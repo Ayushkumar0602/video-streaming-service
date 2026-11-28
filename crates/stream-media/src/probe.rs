@@ -1,0 +1,269 @@
+//! `ffprobe`-backed [`MediaInspector`] implementation and JSON metadata parser.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::Value;
+use stream_core::{CoreError, CoreResult, MediaInspector, MediaProbe};
+use tokio::process::Command;
+
+/// Inspects source media files via `ffprobe` JSON output.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FfprobeInspector;
+
+impl FfprobeInspector {
+    /// Creates a new [`FfprobeInspector`].
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Parses raw `ffprobe -v quiet -print_format json -show_format -show_streams` output
+    /// into a canonical [`MediaProbe`].
+    pub fn parse_ffprobe_json(json: &str) -> CoreResult<MediaProbe> {
+        let parsed: FfprobeOutput = serde_json::from_str(json)
+            .map_err(|err| CoreError::Media(format!("invalid ffprobe JSON: {err}")))?;
+
+        let video_stream = parsed
+            .streams
+            .iter()
+            .find(|s| s.codec_type.as_deref() == Some("video"))
+            .ok_or_else(|| CoreError::Media("no video stream found in media".to_string()))?;
+
+        let width = video_stream.width.unwrap_or(0);
+        let height = video_stream.height.unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Err(CoreError::Media(format!(
+                "invalid video dimensions: {width}x{height}"
+            )));
+        }
+
+        let duration_secs = resolve_duration(
+            parsed.format.as_ref().and_then(|f| f.duration.as_ref()),
+            video_stream.duration.as_ref(),
+        )?;
+
+        let rotation_deg = extract_rotation(video_stream);
+        let (display_width, display_height) = if matches!(rotation_deg.rem_euclid(360), 90 | 270) {
+            (height, width)
+        } else {
+            (width, height)
+        };
+
+        let fps = parse_valid_fps(video_stream.avg_frame_rate.as_deref())
+            .or_else(|| parse_valid_fps(video_stream.r_frame_rate.as_deref()))
+            .unwrap_or(30.0);
+
+        let video_codec = video_stream
+            .codec_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+
+        let audio_stream = parsed
+            .streams
+            .iter()
+            .find(|s| s.codec_type.as_deref() == Some("audio"));
+        let has_audio = audio_stream.is_some();
+        let audio_codec = audio_stream
+            .and_then(|s| s.codec_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        Ok(MediaProbe {
+            width,
+            height,
+            rotation_deg,
+            display_width,
+            display_height,
+            fps,
+            duration_secs,
+            has_audio,
+            video_codec,
+            audio_codec,
+        })
+    }
+}
+
+#[async_trait]
+impl MediaInspector for FfprobeInspector {
+    async fn probe(&self, input_path: &Path) -> CoreResult<MediaProbe> {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(input_path)
+            .output()
+            .await
+            .map_err(|err| CoreError::Media(format!("failed to execute ffprobe: {err}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CoreError::Media(format!(
+                "ffprobe failed for '{}' (status {}): {}",
+                input_path.display(),
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        let stdout = String::from_utf8(output.stdout).map_err(|err| {
+            CoreError::Media(format!("ffprobe output was not valid UTF-8: {err}"))
+        })?;
+        Self::parse_ffprobe_json(&stdout)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    duration: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    duration: Option<Value>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
+    #[serde(default)]
+    tags: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeSideData {
+    side_data_type: Option<String>,
+    rotation: Option<Value>,
+}
+
+fn resolve_duration(format_dur: Option<&Value>, stream_dur: Option<&Value>) -> CoreResult<f64> {
+    let candidate = match format_dur.and_then(parse_duration_value) {
+        Some(res) => res?,
+        None => match stream_dur.and_then(parse_duration_value) {
+            Some(res) => res?,
+            None => {
+                return Err(CoreError::Media(
+                    "missing media duration in format and video stream".to_string(),
+                ));
+            }
+        },
+    };
+
+    if !candidate.is_finite() || candidate <= 0.0 {
+        return Err(CoreError::Media(format!(
+            "invalid media duration: {candidate}"
+        )));
+    }
+
+    Ok(candidate)
+}
+
+fn parse_duration_value(val: &Value) -> Option<CoreResult<f64>> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<f64>()
+                        .map_err(|err| CoreError::Media(format!("invalid duration '{s}': {err}"))),
+                )
+            }
+        }
+        Value::Number(n) => Some(
+            n.as_f64()
+                .ok_or_else(|| CoreError::Media(format!("invalid numeric duration '{n}'"))),
+        ),
+        other => Some(Err(CoreError::Media(format!(
+            "unexpected duration JSON value: {other}"
+        )))),
+    }
+}
+
+fn extract_rotation(stream: &FfprobeStream) -> i32 {
+    for sd in &stream.side_data_list {
+        if sd
+            .side_data_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("Display Matrix"))
+        {
+            if let Some(rot) = sd.rotation.as_ref().and_then(parse_rotation_value) {
+                return rot;
+            }
+        }
+    }
+
+    for (k, v) in &stream.tags {
+        if k.eq_ignore_ascii_case("rotate") {
+            if let Some(rot) = parse_rotation_value(v) {
+                return rot;
+            }
+        }
+    }
+
+    0
+}
+
+fn parse_rotation_value(val: &Value) -> Option<i32> {
+    match val {
+        Value::Number(n) => n.as_i64().map(|v| v as i32).or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.round() as i32)
+        }),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i32),
+        _ => None,
+    }
+}
+
+fn parse_valid_fps(raw: Option<&str>) -> Option<f64> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let fps = if let Some((num_s, den_s)) = raw.split_once('/') {
+        let num: f64 = num_s.trim().parse().ok()?;
+        let den: f64 = den_s.trim().parse().ok()?;
+        if den == 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        raw.parse::<f64>().ok()?
+    };
+
+    if fps.is_finite() && (1.0..=120.0).contains(&fps) {
+        Some(fps)
+    } else {
+        None
+    }
+}

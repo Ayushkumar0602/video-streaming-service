@@ -1,0 +1,545 @@
+//! CMAF HLS/DASH packagers (`ShakaPackager`, `FfmpegHlsFallbackPackager`, and `AutoPackager`).
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use stream_core::{
+    new_id, CoreError, CoreResult, EncodedTrack, ManifestMode, PackageArtifacts, PackageRequest,
+    Packager, PackagerMode, Rendition, StorageKeys,
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+const STDERR_TAIL_LINES: usize = 30;
+const DEFAULT_AUDIO_KBPS: u32 = 128;
+
+/// Packages transcoded ABR tracks into CMAF HLS + MPEG-DASH using Shaka `packager`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShakaPackager;
+
+impl ShakaPackager {
+    /// Creates a new [`ShakaPackager`].
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Packager for ShakaPackager {
+    async fn package(
+        &self,
+        req: PackageRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<PackageArtifacts> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        validate_package_request(&req)?;
+
+        let audio_path = resolve_existing_audio_path(&req.tracks);
+        prepare_output_dirs(&req.output_dir, &req.tracks, audio_path.is_some()).await?;
+
+        let args = build_shaka_args_with_audio(&req, &req.output_dir, audio_path.as_deref());
+        run_packager_subprocess("packager", &args, &cancel).await?;
+
+        let renditions = build_renditions(
+            &req.video_id,
+            &req.tracks,
+            &req.output_dir,
+            audio_path.is_some(),
+        )
+        .await?;
+
+        Ok(PackageArtifacts {
+            output_dir: req.output_dir,
+            hls_master_rel_path: "master.m3u8".to_string(),
+            dash_manifest_rel_path: Some("manifest.mpd".to_string()),
+            renditions,
+            has_dash: true,
+        })
+    }
+}
+
+/// Packages transcoded ABR tracks into fMP4 HLS (`v_{profile}/` + `master.m3u8`) using `ffmpeg`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FfmpegHlsFallbackPackager;
+
+impl FfmpegHlsFallbackPackager {
+    /// Creates a new [`FfmpegHlsFallbackPackager`].
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Packager for FfmpegHlsFallbackPackager {
+    async fn package(
+        &self,
+        req: PackageRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<PackageArtifacts> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        validate_package_request(&req)?;
+
+        let audio_path = resolve_existing_audio_path(&req.tracks);
+        prepare_output_dirs(&req.output_dir, &req.tracks, false).await?;
+
+        for track in &req.tracks {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let args = build_ffmpeg_packager_args(
+                track,
+                audio_path.as_deref(),
+                &req.output_dir,
+                req.segment_duration_secs,
+            );
+            run_packager_subprocess("ffmpeg", &args, &cancel).await?;
+        }
+
+        let master_playlist = build_hls_master_playlist(&req.tracks, audio_path.is_some());
+        let master_path = req.output_dir.join("master.m3u8");
+        tokio::fs::write(&master_path, master_playlist.as_bytes())
+            .await
+            .map_err(|err| {
+                CoreError::Media(format!(
+                    "failed to write HLS master playlist '{}': {err}",
+                    master_path.display()
+                ))
+            })?;
+
+        let renditions = build_renditions(
+            &req.video_id,
+            &req.tracks,
+            &req.output_dir,
+            audio_path.is_some(),
+        )
+        .await?;
+
+        Ok(PackageArtifacts {
+            output_dir: req.output_dir,
+            hls_master_rel_path: "master.m3u8".to_string(),
+            dash_manifest_rel_path: None,
+            renditions,
+            has_dash: false,
+        })
+    }
+}
+
+/// Selects between [`ShakaPackager`] and [`FfmpegHlsFallbackPackager`] per [`PackagerMode`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AutoPackager {
+    shaka_available_override: Option<bool>,
+}
+
+impl AutoPackager {
+    /// Creates an [`AutoPackager`] that probes `packager --version` at runtime.
+    pub fn new() -> Self {
+        Self {
+            shaka_available_override: None,
+        }
+    }
+
+    /// Creates an [`AutoPackager`] with a pre-determined Shaka availability flag.
+    pub fn with_shaka_available(available: bool) -> Self {
+        Self {
+            shaka_available_override: Some(available),
+        }
+    }
+
+    async fn is_shaka_available(&self, cancel: &CancellationToken) -> CoreResult<bool> {
+        if let Some(available) = self.shaka_available_override {
+            return Ok(available);
+        }
+
+        let mut cmd = Command::new("packager");
+        cmd.arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let Ok(child) = cmd.spawn() else {
+            return Ok(false);
+        };
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Cancelled),
+            res = child.wait_with_output() => {
+                Ok(matches!(res, Ok(out) if out.status.success()))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Packager for AutoPackager {
+    async fn package(
+        &self,
+        req: PackageRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<PackageArtifacts> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        match req.packager {
+            PackagerMode::Shaka => {
+                if self.shaka_available_override == Some(false) {
+                    return Err(CoreError::Media(
+                        "Shaka packager requested, but 'packager' binary is not available"
+                            .to_string(),
+                    ));
+                }
+                ShakaPackager::new().package(req, cancel).await
+            }
+            PackagerMode::Ffmpeg => FfmpegHlsFallbackPackager::new().package(req, cancel).await,
+            PackagerMode::Auto => {
+                let shaka_available = self.is_shaka_available(&cancel).await?;
+                if !shaka_available {
+                    tracing::warn!(
+                        "Shaka 'packager' binary unavailable; falling back to FFmpeg fMP4 HLS packager"
+                    );
+                }
+                select_packager(PackagerMode::Auto, shaka_available)
+                    .package(req, cancel)
+                    .await
+            }
+        }
+    }
+}
+
+/// Selects the concrete [`Packager`] implementation for `mode` and Shaka availability.
+pub fn select_packager(mode: PackagerMode, shaka_available: bool) -> Arc<dyn Packager> {
+    match mode {
+        PackagerMode::Shaka => Arc::new(ShakaPackager::new()),
+        PackagerMode::Ffmpeg => Arc::new(FfmpegHlsFallbackPackager::new()),
+        PackagerMode::Auto => {
+            if shaka_available {
+                Arc::new(ShakaPackager::new())
+            } else {
+                Arc::new(FfmpegHlsFallbackPackager::new())
+            }
+        }
+    }
+}
+
+/// Builds the Shaka `packager` CLI argument list for CMAF HLS + MPEG-DASH output.
+pub fn build_shaka_args(req: &PackageRequest, out_dir: &Path) -> Vec<String> {
+    let audio_path = derive_audio_path(&req.tracks);
+    build_shaka_args_with_audio(req, out_dir, audio_path.as_deref())
+}
+
+fn build_shaka_args_with_audio(
+    req: &PackageRequest,
+    out_dir: &Path,
+    audio_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(req.tracks.len() + 10);
+
+    for track in &req.tracks {
+        let name = &track.profile_name;
+        let init_seg = out_dir.join(format!("v_{name}/init.mp4"));
+        let seg_template = out_dir.join(format!("v_{name}/seg_$Number%05d$.m4s"));
+        args.push(format!(
+            "in={},stream=video,init_segment={},segment_template={},playlist_name=v_{name}/playlist.m3u8,iframe_playlist_name=v_{name}/iframe.m3u8",
+            track.file_path.to_string_lossy(),
+            init_seg.to_string_lossy(),
+            seg_template.to_string_lossy(),
+        ));
+    }
+
+    if let Some(audio) = audio_path {
+        let init_seg = out_dir.join("a_default/init.mp4");
+        let seg_template = out_dir.join("a_default/seg_$Number%05d$.m4s");
+        args.push(format!(
+            "in={},stream=audio,init_segment={},segment_template={},playlist_name=a_default/playlist.m3u8,hls_group_id=audio,hls_name=Default",
+            audio.to_string_lossy(),
+            init_seg.to_string_lossy(),
+            seg_template.to_string_lossy(),
+        ));
+    }
+
+    let seg_secs = req.segment_duration_secs.to_string();
+    args.extend([
+        "--segment_duration".to_string(),
+        seg_secs.clone(),
+        "--fragment_duration".to_string(),
+        seg_secs,
+        "--hls_master_playlist_output".to_string(),
+        out_dir.join("master.m3u8").to_string_lossy().into_owned(),
+        "--mpd_output".to_string(),
+        out_dir.join("manifest.mpd").to_string_lossy().into_owned(),
+        "--hls_playlist_type".to_string(),
+        match req.manifest_mode {
+            ManifestMode::Vod => "VOD".to_string(),
+            ManifestMode::LiveSlidingWindow => "LIVE".to_string(),
+        },
+    ]);
+
+    args
+}
+
+/// Builds the `ffmpeg` CLI argument list for packaging a single ABR track into fMP4 HLS.
+pub fn build_ffmpeg_packager_args(
+    track: &EncodedTrack,
+    audio_path: Option<&Path>,
+    out_dir: &Path,
+    segment_duration_secs: u32,
+) -> Vec<String> {
+    let track_dir = out_dir.join(format!("v_{}", track.profile_name));
+    let seg_pattern = track_dir.join("seg_%05d.m4s");
+    let playlist_path = track_dir.join("playlist.m3u8");
+
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-y".to_string(),
+        "-nostats".to_string(),
+        "-i".to_string(),
+        track.file_path.to_string_lossy().into_owned(),
+    ];
+
+    if let Some(audio) = audio_path {
+        args.extend([
+            "-i".to_string(),
+            audio.to_string_lossy().into_owned(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "1:a:0".to_string(),
+        ]);
+    } else {
+        args.extend(["-map".to_string(), "0:v:0".to_string()]);
+    }
+
+    args.extend(["-c".to_string(), "copy".to_string()]);
+
+    if audio_path.is_some() {
+        args.push("-shortest".to_string());
+    }
+
+    args.extend([
+        "-f".to_string(),
+        "hls".to_string(),
+        "-hls_time".to_string(),
+        segment_duration_secs.to_string(),
+        "-hls_segment_type".to_string(),
+        "fmp4".to_string(),
+        "-hls_playlist_type".to_string(),
+        "vod".to_string(),
+        "-hls_flags".to_string(),
+        "independent_segments".to_string(),
+        "-hls_fmp4_init_filename".to_string(),
+        "init.mp4".to_string(),
+        "-hls_segment_filename".to_string(),
+        seg_pattern.to_string_lossy().into_owned(),
+        playlist_path.to_string_lossy().into_owned(),
+    ]);
+
+    args
+}
+
+/// Generates an HLS v7 multivariant `master.m3u8` referencing `v_{profile}/playlist.m3u8`.
+pub fn build_hls_master_playlist(tracks: &[EncodedTrack], has_audio: bool) -> String {
+    let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    let codecs = if has_audio {
+        "avc1.640028,mp4a.40.2"
+    } else {
+        "avc1.640028"
+    };
+
+    for track in tracks {
+        let audio_kbps = if has_audio {
+            track.audio_kbps.unwrap_or(DEFAULT_AUDIO_KBPS)
+        } else {
+            0
+        };
+        let bandwidth_bps = u64::from(track.bitrate_kbps.saturating_add(audio_kbps)) * 1000;
+        out.push_str(&format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth_bps},RESOLUTION={}x{},CODECS=\"{codecs}\"\nv_{}/playlist.m3u8\n",
+            track.width, track.height, track.profile_name
+        ));
+    }
+
+    out
+}
+
+fn validate_package_request(req: &PackageRequest) -> CoreResult<()> {
+    StorageKeys::cmaf_master_hls(&req.video_id)?;
+    if req.tracks.is_empty() {
+        return Err(CoreError::Validation(
+            "package request must contain at least one encoded track".to_string(),
+        ));
+    }
+    if req.segment_duration_secs == 0 {
+        return Err(CoreError::Validation(
+            "segment_duration_secs must be greater than 0".to_string(),
+        ));
+    }
+    for track in &req.tracks {
+        StorageKeys::cmaf_file(
+            &req.video_id,
+            &format!("v_{}/playlist.m3u8", track.profile_name),
+        )?;
+    }
+    Ok(())
+}
+
+fn derive_audio_path(tracks: &[EncodedTrack]) -> Option<PathBuf> {
+    let first = tracks.first()?;
+    first.audio_codec?;
+    let parent = first.file_path.parent()?;
+    Some(parent.join("audio.m4a"))
+}
+
+fn resolve_existing_audio_path(tracks: &[EncodedTrack]) -> Option<PathBuf> {
+    derive_audio_path(tracks).filter(|path| path.is_file())
+}
+
+async fn prepare_output_dirs(
+    out_dir: &Path,
+    tracks: &[EncodedTrack],
+    create_audio_dir: bool,
+) -> CoreResult<()> {
+    tokio::fs::create_dir_all(out_dir).await.map_err(|err| {
+        CoreError::Media(format!(
+            "failed to create package output directory '{}': {err}",
+            out_dir.display()
+        ))
+    })?;
+
+    for track in tracks {
+        let track_dir = out_dir.join(format!("v_{}", track.profile_name));
+        tokio::fs::create_dir_all(&track_dir).await.map_err(|err| {
+            CoreError::Media(format!(
+                "failed to create track output directory '{}': {err}",
+                track_dir.display()
+            ))
+        })?;
+    }
+
+    if create_audio_dir {
+        let audio_dir = out_dir.join("a_default");
+        tokio::fs::create_dir_all(&audio_dir).await.map_err(|err| {
+            CoreError::Media(format!(
+                "failed to create audio output directory '{}': {err}",
+                audio_dir.display()
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+async fn build_renditions(
+    video_id: &str,
+    tracks: &[EncodedTrack],
+    out_dir: &Path,
+    has_audio: bool,
+) -> CoreResult<Vec<Rendition>> {
+    let now = Utc::now();
+    let mut renditions = Vec::with_capacity(tracks.len());
+
+    for track in tracks {
+        let rel_playlist = format!("v_{}/playlist.m3u8", track.profile_name);
+        let playlist_key = StorageKeys::cmaf_file(video_id, &rel_playlist)?;
+        let rendition_dir = out_dir.join(format!("v_{}", track.profile_name));
+        let size_bytes = dir_size_bytes(&rendition_dir).await;
+
+        renditions.push(Rendition {
+            id: new_id(),
+            video_id: video_id.to_string(),
+            profile_name: track.profile_name.clone(),
+            codec: track.codec,
+            audio_codec: if has_audio { track.audio_codec } else { None },
+            width: track.width,
+            height: track.height,
+            bitrate_kbps: track.bitrate_kbps,
+            audio_kbps: if has_audio { track.audio_kbps } else { None },
+            playlist_key,
+            size_bytes: Some(size_bytes),
+            created_at: now,
+        });
+    }
+
+    Ok(renditions)
+}
+
+async fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return 0;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Ok(meta) = entry.metadata().await {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+async fn run_packager_subprocess(
+    binary: &str,
+    args: &[String],
+    cancel: &CancellationToken,
+) -> CoreResult<()> {
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| CoreError::Media(format!("failed to execute {binary}: {err}")))?;
+
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
+        if let Some(err_stream) = stderr {
+            let mut lines = BufReader::new(err_stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tail.len() == STDERR_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
+        }
+        tail
+    });
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(CoreError::Cancelled);
+        }
+        res = child.wait() => {
+            res.map_err(|err| CoreError::Media(format!("failed awaiting {binary}: {err}")))?
+        }
+    };
+
+    let tail = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let tail_joined: String = tail.into_iter().collect::<Vec<_>>().join("\n");
+        return Err(CoreError::Media(format!(
+            "{binary} failed (status {status}):\n{tail_joined}"
+        )));
+    }
+
+    Ok(())
+}

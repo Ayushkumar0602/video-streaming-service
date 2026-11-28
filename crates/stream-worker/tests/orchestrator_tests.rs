@@ -554,6 +554,8 @@ impl TranscodeEngine for MockTranscoder {
         Ok(TranscodeArtifacts {
             tracks,
             poster_path: Some(poster_path),
+            storyboard_sprite_path: None,
+            storyboard_vtt_path: None,
         })
     }
 }

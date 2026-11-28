@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AbrProfile, AccelMode, AudioCodec, Codec, CoreResult, ManifestMode, MediaProbe, PackagerMode,
-    Rendition, TranscodeJob, UploadSession, VideoAsset, VideoStatus,
+    PackagingLayout, Rendition, TranscodeJob, UploadSession, VideoAsset, VideoStatus,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -86,6 +86,8 @@ pub struct TranscodeRequest {
 pub struct TranscodeArtifacts {
     pub tracks: Vec<EncodedTrack>,
     pub poster_path: Option<PathBuf>,
+    pub storyboard_sprite_path: Option<PathBuf>,
+    pub storyboard_vtt_path: Option<PathBuf>,
 }
 
 /// Input specification for packaging transcoded tracks into CMAF HLS/DASH outputs.
@@ -96,6 +98,8 @@ pub struct PackageRequest {
     pub output_dir: PathBuf,
     pub manifest_mode: ManifestMode,
     pub packager: PackagerMode,
+    #[serde(default)]
+    pub packaging_layout: PackagingLayout,
     pub segment_duration_secs: u32,
     /// Reserved seam for future CPIX / Common Encryption packaging.
     pub encryption: Option<EncryptionSpec>,
@@ -213,6 +217,13 @@ pub trait MetadataStore: Send + Sync {
         height: u32,
         has_dash: bool,
     ) -> CoreResult<()>;
+    async fn set_storyboard_key(
+        &self,
+        _video_id: &str,
+        _storyboard_key: Option<&str>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
     async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()>;
     async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>>;
     async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession>;
@@ -333,6 +344,44 @@ impl DiagnosticsLogStore for NoopDiagnosticsLogStore {
     }
 }
 
+/// Composite cache key identifying a packaged manifest variant for a video.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ManifestCacheKey {
+    pub video_id: String,
+    pub artifact_path: String,
+    pub variant_key: String,
+}
+
+/// Cached manifest response payload with precomputed ETag and metadata.
+#[derive(Debug, Clone)]
+pub struct CachedManifest {
+    pub body: Arc<str>,
+    pub etag: String,
+    pub content_type: &'static str,
+    pub manifest_mode: ManifestMode,
+}
+
+/// Port for caching rendered manifest payloads in memory or external stores.
+pub trait ManifestCache: Send + Sync {
+    fn get(&self, key: &ManifestCacheKey) -> Option<CachedManifest>;
+    fn put(&self, key: ManifestCacheKey, value: CachedManifest);
+    fn invalidate_video(&self, video_id: &str);
+}
+
+/// No-op [`ManifestCache`] used when manifest caching is disabled or in unit tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopManifestCache;
+
+impl ManifestCache for NoopManifestCache {
+    fn get(&self, _key: &ManifestCacheKey) -> Option<CachedManifest> {
+        None
+    }
+
+    fn put(&self, _key: ManifestCacheKey, _value: CachedManifest) {}
+
+    fn invalidate_video(&self, _video_id: &str) {}
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -362,6 +411,29 @@ mod tests {
         let _auth: Option<Arc<dyn AuthPolicy>> = None;
         let _webhook: Option<Arc<dyn WebhookNotifier>> = None;
         let _diagnostics: Option<Arc<dyn DiagnosticsLogStore>> = None;
+        let _manifest_cache: Option<Arc<dyn ManifestCache>> = None;
+    }
+
+    #[test]
+    fn noop_manifest_cache_returns_none_and_accepts_writes() {
+        let cache = NoopManifestCache;
+        let key = ManifestCacheKey {
+            video_id: "vid_1".to_string(),
+            artifact_path: "master.m3u8".to_string(),
+            variant_key: "default".to_string(),
+        };
+        assert!(cache.get(&key).is_none());
+        cache.put(
+            key.clone(),
+            CachedManifest {
+                body: Arc::from("#EXTM3U\n"),
+                etag: "\"abc\"".to_string(),
+                content_type: "application/vnd.apple.mpegurl",
+                manifest_mode: ManifestMode::Vod,
+            },
+        );
+        assert!(cache.get(&key).is_none());
+        cache.invalidate_video("vid_1");
     }
 
     #[test]

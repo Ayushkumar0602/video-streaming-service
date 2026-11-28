@@ -59,6 +59,18 @@ impl StorageKeys {
         Ok(format!("videos/{video_id}/thumbnails/poster.jpg"))
     }
 
+    /// Returns the storyboard sprite sheet key (`videos/{video_id}/thumbnails/sprite.jpg`).
+    pub fn storyboard_sprite(video_id: &str) -> CoreResult<String> {
+        validate_id(video_id, "video_id")?;
+        Ok(format!("videos/{video_id}/thumbnails/sprite.jpg"))
+    }
+
+    /// Returns the storyboard WebVTT cues key (`videos/{video_id}/thumbnails/storyboard.vtt`).
+    pub fn storyboard_vtt(video_id: &str) -> CoreResult<String> {
+        validate_id(video_id, "video_id")?;
+        Ok(format!("videos/{video_id}/thumbnails/storyboard.vtt"))
+    }
+
     /// Returns the staging key prefix/object for a resumable upload (`uploads/{upload_id}/staging`).
     pub fn upload_staging(upload_id: &str) -> CoreResult<String> {
         validate_id(upload_id, "upload_id")?;
@@ -201,6 +213,14 @@ mod tests {
             "videos/vid_1/thumbnails/poster.jpg"
         );
         assert_eq!(
+            StorageKeys::storyboard_sprite("vid_1").unwrap(),
+            "videos/vid_1/thumbnails/sprite.jpg"
+        );
+        assert_eq!(
+            StorageKeys::storyboard_vtt("vid_1").unwrap(),
+            "videos/vid_1/thumbnails/storyboard.vtt"
+        );
+        assert_eq!(
             StorageKeys::upload_staging("up_1").unwrap(),
             "uploads/up_1/staging"
         );
@@ -224,6 +244,14 @@ mod tests {
             ));
             assert!(matches!(
                 StorageKeys::poster_thumbnail(bad_id),
+                Err(CoreError::Validation(_))
+            ));
+            assert!(matches!(
+                StorageKeys::storyboard_sprite(bad_id),
+                Err(CoreError::Validation(_))
+            ));
+            assert!(matches!(
+                StorageKeys::storyboard_vtt(bad_id),
                 Err(CoreError::Validation(_))
             ));
             assert!(matches!(

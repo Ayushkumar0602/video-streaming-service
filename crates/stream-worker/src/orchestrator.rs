@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use stream_core::{
-    AbrProfile, AppConfig, BoxAsyncRead, CoreError, CoreResult, JobQueue, MediaInspector,
-    MediaProbe, MetadataStore, PackageArtifacts, PackageRequest, Packager, ProgressSink,
-    StorageBackend, StorageKeys, TranscodeArtifacts, TranscodeEngine, TranscodeJob,
-    TranscodeRequest, VideoStatus, WebhookEvent, WebhookNotifier,
+    resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError, CoreResult,
+    JobQueue, MediaInspector, MediaProbe, MetadataStore, PackageArtifacts, PackageRequest,
+    Packager, ProgressSink, StorageBackend, StorageKeys, TranscodeArtifacts, TranscodeEngine,
+    TranscodeJob, TranscodeRequest, VideoStatus, WebhookEvent, WebhookNotifier,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -393,6 +393,10 @@ impl PipelineOrchestrator {
                     output_dir: cmaf_dir,
                     manifest_mode: video.manifest_mode,
                     packager: self.config.transcoder.packager,
+                    packaging_layout: resolve_effective_packaging_layout(
+                        video.manifest_mode,
+                        self.config.transcoder.packaging_layout,
+                    ),
                     segment_duration_secs: self.config.transcoder.segment_duration_secs,
                     encryption: None,
                 },

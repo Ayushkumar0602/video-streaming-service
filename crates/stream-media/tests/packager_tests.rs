@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use stream_core::{
     AudioCodec, Codec, CoreError, EncodedTrack, ManifestMode, PackageRequest, Packager,
-    PackagerMode,
+    PackagerMode, PackagingLayout,
 };
 use stream_media::{
     build_ffmpeg_packager_args, build_shaka_args, select_packager, AutoPackager,
@@ -42,6 +42,7 @@ fn test_package_request(with_audio: bool) -> PackageRequest {
         output_dir: PathBuf::from("/tmp/out"),
         manifest_mode: ManifestMode::Vod,
         packager: PackagerMode::Auto,
+        packaging_layout: PackagingLayout::MultiSegment,
         segment_duration_secs: 6,
         encryption: None,
     }
@@ -316,6 +317,7 @@ async fn live_ffmpeg_fallback_packager_creates_cmaf_hls_and_valid_fmp4_segments(
         output_dir: out_with_audio.clone(),
         manifest_mode: ManifestMode::Vod,
         packager: PackagerMode::Auto,
+        packaging_layout: PackagingLayout::MultiSegment,
         segment_duration_secs: 6,
         encryption: None,
     };
@@ -433,6 +435,7 @@ async fn live_ffmpeg_fallback_packager_creates_cmaf_hls_and_valid_fmp4_segments(
         output_dir: out_video_only.clone(),
         manifest_mode: ManifestMode::Vod,
         packager: PackagerMode::Ffmpeg,
+        packaging_layout: PackagingLayout::MultiSegment,
         segment_duration_secs: 6,
         encryption: None,
     };

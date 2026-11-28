@@ -49,10 +49,12 @@ url = "sqlite://./data/stream.db?mode=rwc"
 accel = "auto"
 # CMAF packager: "auto" (Shaka Packager if available, else FFmpeg HLS-fMP4), "shaka", or "ffmpeg".
 packager = "auto"
+# CMAF segment layout: "single_file" (byte-range fMP4 for VOD) or "multi_segment" (separate .m4s files).
+packaging_layout = "single_file"
 # Maximum number of concurrent transcode jobs processed by this worker.
 max_concurrent_jobs = 2
 # Target CMAF segment duration in seconds (must be an exact multiple of `keyframe_interval_secs`).
-segment_duration_secs = 6
+segment_duration_secs = 2
 # Forced keyframe/GOP alignment interval in seconds.
 keyframe_interval_secs = 2
 # Enabled ABR ladder rungs (built-ins: "360p", "480p", "720p", "1080p", or custom profile names).

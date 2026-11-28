@@ -6,8 +6,9 @@ use stream_core::{
     ProgressSink, TranscodeEngine, TranscodeRequest,
 };
 use stream_media::{
-    build_ffmpeg_args, build_thumbnail_args, parse_progress_line, AbrPlan, DetectedEncoder,
-    FfmpegTranscoder, FfprobeInspector, PlannedRung,
+    build_ffmpeg_args, build_storyboard_args, build_storyboard_vtt, build_thumbnail_args,
+    compute_storyboard_plan, parse_progress_line, AbrPlan, DetectedEncoder, FfmpegTranscoder,
+    FfprobeInspector, PlannedRung, StoryboardPlan,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -190,6 +191,77 @@ fn progress_parser_computes_percentage_from_out_time_us() {
     assert_eq!(parse_progress_line("out_time_us=5000000", 0.0), None);
 }
 
+#[test]
+fn storyboard_plan_handles_edge_durations_and_caps_grid() {
+    assert_eq!(compute_storyboard_plan(0.2), None);
+    assert_eq!(compute_storyboard_plan(0.0), None);
+    assert_eq!(compute_storyboard_plan(-3.0), None);
+    assert_eq!(compute_storyboard_plan(f64::NAN), None);
+    assert_eq!(compute_storyboard_plan(f64::INFINITY), None);
+
+    let short = compute_storyboard_plan(4.5).expect("4.5s should produce a plan");
+    assert_eq!(
+        short,
+        StoryboardPlan {
+            interval_secs: 1,
+            count: 5,
+            cols: 5,
+            rows: 1,
+            thumb_width: 160,
+            thumb_height: 90,
+        }
+    );
+
+    let ten_min = compute_storyboard_plan(600.0).expect("600s should produce a plan");
+    assert_eq!(
+        ten_min,
+        StoryboardPlan {
+            interval_secs: 10,
+            count: 60,
+            cols: 10,
+            rows: 6,
+            thumb_width: 160,
+            thumb_height: 90,
+        }
+    );
+
+    let hour = compute_storyboard_plan(3600.0).expect("3600s should clamp cleanly");
+    assert_eq!(
+        hour,
+        StoryboardPlan {
+            interval_secs: 10,
+            count: 100,
+            cols: 10,
+            rows: 10,
+            thumb_width: 160,
+            thumb_height: 90,
+        }
+    );
+}
+
+#[test]
+fn storyboard_args_and_vtt_build_valid_filter_and_clamped_cues() {
+    let plan = compute_storyboard_plan(4.5).unwrap();
+    let args = build_storyboard_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work/sprite.jpg"),
+        &plan,
+    )
+    .join(" ");
+    assert!(args.contains("-i /tmp/in.mp4"));
+    assert!(args.contains("-vf fps=1/1,scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2,tile=5x1"));
+    assert!(args.contains("-frames:v 1"));
+    assert!(args.contains("-q:v 5"));
+    assert!(args.contains("/tmp/work/sprite.jpg"));
+
+    let vtt = build_storyboard_vtt(&plan, 4.5, "sprite.jpg");
+    assert!(vtt.starts_with("WEBVTT\n"));
+    assert!(vtt.contains("00:00:00.000 --> 00:00:01.000\nsprite.jpg#xywh=0,0,160,90\n"));
+    assert!(vtt.contains("00:00:03.000 --> 00:00:04.000\nsprite.jpg#xywh=480,0,160,90\n"));
+    assert!(vtt.contains("00:00:04.000 --> 00:00:04.500\nsprite.jpg#xywh=640,0,160,90\n"));
+    assert!(!vtt.contains("00:00:05.000"));
+}
+
 #[tokio::test]
 async fn transcoder_returns_cancelled_when_token_pre_cancelled() {
     let dir = tempfile::tempdir().unwrap();
@@ -349,6 +421,20 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
     let poster_path = artifacts.poster_path.expect("poster_path should be set");
     assert!(poster_path.is_file());
     assert!(std::fs::metadata(&poster_path).unwrap().len() > 0);
+
+    let sprite_path = artifacts
+        .storyboard_sprite_path
+        .expect("storyboard_sprite_path should be set for 4s video");
+    assert!(sprite_path.is_file());
+    assert!(std::fs::metadata(&sprite_path).unwrap().len() > 0);
+
+    let vtt_path = artifacts
+        .storyboard_vtt_path
+        .expect("storyboard_vtt_path should be set for 4s video");
+    assert!(vtt_path.is_file());
+    let vtt_body = std::fs::read_to_string(&vtt_path).unwrap();
+    assert!(vtt_body.starts_with("WEBVTT"));
+    assert!(vtt_body.contains("sprite.jpg#xywh=0,0,160,90"));
 
     {
         let pcts = recorded_progress.lock().unwrap();

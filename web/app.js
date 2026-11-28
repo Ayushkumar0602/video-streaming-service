@@ -40,6 +40,14 @@
     shakaPrevTrackId: null,
     lastShakaBandwidthPersistedAt: 0,
     prefetchedManifests: new Set(),
+    storyboard: {
+      vttUrl: null,
+      cues: [],
+      spriteUrl: null,
+      spriteObjectUrl: null,
+      dragging: false,
+      fetchToken: 0,
+    },
     fragGuard: {
       timer: null,
       sn: null,
@@ -672,6 +680,9 @@
       'selected-copy-watch-btn', 'selected-open-watch-btn', 'selected-copy-hls-btn',
       'selected-copy-dash-btn', 'toggle-stats-btn', 'theater-mode-btn',
       'proto-hls-btn', 'proto-dash-btn', 'reload-player-btn', 'video-player',
+      'scrub-bar-wrap', 'scrub-tooltip', 'scrub-thumb', 'scrub-tooltip-time',
+      'scrub-current-time', 'scrub-track', 'scrub-buffer', 'scrub-progress',
+      'scrub-hover-indicator', 'scrub-duration-time',
       'quality-hud', 'quality-hud-primary', 'quality-hud-secondary',
       'stats-overlay', 'close-stats-btn', 'nerd-video-id', 'nerd-viewport',
       'nerd-quality', 'nerd-connection', 'nerd-bandwidth', 'nerd-buffer', 'nerd-frames',
@@ -1096,6 +1107,7 @@
 
   function clearActivePlayer() {
     destroyPlayers();
+    clearStoryboard();
     state.selectedVideo = null;
     state.customStreamUrl = '';
     if (window.history && typeof window.history.replaceState === 'function' && window.location.search) {
@@ -1182,8 +1194,296 @@
     return apiUrl(`${basePath}?profiles=${encodeURIComponent(filter)}`);
   }
 
+  // ---------------- Storyboard WebVTT & Scrub Timeline ----------------
+
+  function formatScrubTime(secs) {
+    if (!Number.isFinite(secs) || secs < 0) return '0:00';
+    const whole = Math.floor(secs);
+    const h = Math.floor(whole / 3600);
+    const m = Math.floor((whole % 3600) / 60);
+    const s = whole % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function parseVttTimestamp(raw) {
+    const clean = (raw || '').trim().replace(',', '.');
+    const parts = clean.split(':');
+    if (parts.length === 3) {
+      const h = Number(parts[0]);
+      const m = Number(parts[1]);
+      const s = Number(parts[2]);
+      return Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)
+        ? h * 3600 + m * 60 + s
+        : NaN;
+    }
+    if (parts.length === 2) {
+      const m = Number(parts[0]);
+      const s = Number(parts[1]);
+      return Number.isFinite(m) && Number.isFinite(s) ? m * 60 + s : NaN;
+    }
+    return NaN;
+  }
+
+  function parseStoryboardVtt(rawText, vttUrl) {
+    const lines = String(rawText || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+    const baseVtt = new URL(vttUrl, window.location.origin);
+    const cues = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i].trim();
+      i += 1;
+      if (!line || line === 'WEBVTT' || line.startsWith('WEBVTT ') || line.startsWith('WEBVTT\t')) {
+        continue;
+      }
+      if (line === 'NOTE' || line.startsWith('NOTE ') || line.startsWith('NOTE\t')) {
+        while (i < lines.length && lines[i].trim() !== '') {
+          i += 1;
+        }
+        continue;
+      }
+      if (!line.includes('-->')) {
+        continue;
+      }
+
+      const [startRaw, restRaw] = line.split('-->');
+      const endRaw = (restRaw || '').trim().split(/\s+/)[0];
+      const start = parseVttTimestamp(startRaw);
+      const end = parseVttTimestamp(endRaw);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+        continue;
+      }
+
+      let payloadLine = '';
+      while (i < lines.length) {
+        const candidate = lines[i].trim();
+        i += 1;
+        if (!candidate) break;
+        if (!payloadLine) payloadLine = candidate;
+      }
+
+      const xywhMatch = payloadLine.match(/^(.+?)#xywh=(\d+),(\d+),(\d+),(\d+)$/i);
+      if (!xywhMatch) continue;
+
+      const rawSpriteRef = xywhMatch[1].trim();
+      const spriteUrl = /^https?:\/\//i.test(rawSpriteRef)
+        ? rawSpriteRef
+        : new URL(rawSpriteRef, baseVtt).toString();
+      const x = Number.parseInt(xywhMatch[2], 10);
+      const y = Number.parseInt(xywhMatch[3], 10);
+      const w = Number.parseInt(xywhMatch[4], 10);
+      const h = Number.parseInt(xywhMatch[5], 10);
+      if (w > 0 && h > 0) {
+        cues.push({ start, end, spriteUrl, x, y, w, h });
+      }
+    }
+
+    return cues;
+  }
+
+  function clearStoryboard() {
+    state.storyboard.fetchToken += 1;
+    state.storyboard.vttUrl = null;
+    state.storyboard.cues = [];
+    state.storyboard.spriteUrl = null;
+    state.storyboard.dragging = false;
+    if (state.storyboard.spriteObjectUrl) {
+      URL.revokeObjectURL(state.storyboard.spriteObjectUrl);
+      state.storyboard.spriteObjectUrl = null;
+    }
+    if (dom.scrubThumb) {
+      dom.scrubThumb.style.backgroundImage = '';
+      dom.scrubThumb.style.backgroundPosition = '0px 0px';
+    }
+    hideScrubTooltip();
+    if (dom.scrubBarWrap) {
+      dom.scrubBarWrap.classList.add('hidden');
+    }
+  }
+
+  async function resolveSpriteBackgroundUrl(spriteUrl, token) {
+    if (!spriteUrl) return '';
+    if (!state.authToken || !isApiOriginUrl(spriteUrl)) {
+      return spriteUrl;
+    }
+    try {
+      const res = await fetch(spriteUrl, { headers: authHeaders() });
+      if (!res.ok || state.storyboard.fetchToken !== token) return '';
+      const blob = await res.blob();
+      if (state.storyboard.fetchToken !== token) return '';
+      if (state.storyboard.spriteObjectUrl) {
+        URL.revokeObjectURL(state.storyboard.spriteObjectUrl);
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      state.storyboard.spriteObjectUrl = objectUrl;
+      return objectUrl;
+    } catch {
+      return '';
+    }
+  }
+
+  async function loadStoryboardForVideo(video) {
+    const rawVttPath = video?.storyboard_vtt_url;
+    if (!rawVttPath) {
+      clearStoryboard();
+      return;
+    }
+
+    const vttUrl = apiUrl(rawVttPath);
+    if (state.storyboard.vttUrl === vttUrl && state.storyboard.cues.length > 0) {
+      if (dom.scrubBarWrap) {
+        dom.scrubBarWrap.classList.remove('hidden');
+      }
+      updateScrubBarProgress();
+      return;
+    }
+
+    clearStoryboard();
+    const token = state.storyboard.fetchToken;
+    state.storyboard.vttUrl = vttUrl;
+
+    try {
+      const fetchOpts = isApiOriginUrl(vttUrl) ? { headers: authHeaders() } : {};
+      const res = await fetch(vttUrl, fetchOpts);
+      if (!res.ok || state.storyboard.fetchToken !== token) {
+        if (state.storyboard.fetchToken === token) clearStoryboard();
+        return;
+      }
+      const text = await res.text();
+      if (state.storyboard.fetchToken !== token) return;
+
+      const cues = parseStoryboardVtt(text, vttUrl);
+      if (cues.length === 0) {
+        clearStoryboard();
+        return;
+      }
+
+      const bgUrl = await resolveSpriteBackgroundUrl(cues[0].spriteUrl, token);
+      if (state.storyboard.fetchToken !== token || !bgUrl) {
+        if (state.storyboard.fetchToken === token) clearStoryboard();
+        return;
+      }
+
+      state.storyboard.cues = cues;
+      state.storyboard.spriteUrl = bgUrl;
+      if (dom.scrubBarWrap) {
+        dom.scrubBarWrap.classList.remove('hidden');
+      }
+      updateScrubBarProgress();
+    } catch {
+      if (state.storyboard.fetchToken === token) {
+        clearStoryboard();
+      }
+    }
+  }
+
+  function resolveStoryboardDuration() {
+    const vDur = dom.videoPlayer?.duration;
+    if (Number.isFinite(vDur) && vDur > 0) return vDur;
+    const cues = state.storyboard.cues;
+    if (cues.length > 0 && Number.isFinite(cues[cues.length - 1].end)) {
+      return cues[cues.length - 1].end;
+    }
+    const metaDur = state.selectedVideo?.duration_secs;
+    return Number.isFinite(metaDur) && metaDur > 0 ? metaDur : 0;
+  }
+
+  function findStoryboardCueAt(timeSecs) {
+    const cues = state.storyboard.cues;
+    if (!cues.length) return null;
+    for (const cue of cues) {
+      if (timeSecs >= cue.start && timeSecs < cue.end) {
+        return cue;
+      }
+    }
+    if (timeSecs >= cues[cues.length - 1].start) {
+      return cues[cues.length - 1];
+    }
+    return cues[0];
+  }
+
+  function updateScrubBarProgress() {
+    if (!dom.scrubBarWrap || dom.scrubBarWrap.classList.contains('hidden')) return;
+    const duration = resolveStoryboardDuration();
+    const current = Math.max(0, dom.videoPlayer?.currentTime || 0);
+    const pct = duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0;
+
+    if (dom.scrubProgress) {
+      dom.scrubProgress.style.width = `${pct.toFixed(2)}%`;
+    }
+    if (dom.scrubCurrentTime) {
+      dom.scrubCurrentTime.textContent = formatScrubTime(current);
+    }
+    if (dom.scrubDurationTime) {
+      dom.scrubDurationTime.textContent = formatScrubTime(duration);
+    }
+    if (dom.scrubTrack) {
+      dom.scrubTrack.setAttribute('aria-valuenow', String(Math.round(pct)));
+    }
+    if (dom.scrubBuffer && duration > 0) {
+      const bufEnd = current + getBufferedAheadSeconds(dom.videoPlayer);
+      const bufPct = Math.min(100, Math.max(pct, (bufEnd / duration) * 100));
+      dom.scrubBuffer.style.width = `${bufPct.toFixed(2)}%`;
+    }
+  }
+
+  function hideScrubTooltip() {
+    if (dom.scrubTooltip) dom.scrubTooltip.classList.add('hidden');
+    if (dom.scrubHoverIndicator) dom.scrubHoverIndicator.classList.add('hidden');
+  }
+
+  function handleScrubPointer(clientX, seekVideo) {
+    if (!dom.scrubTrack || !dom.scrubBarWrap || state.storyboard.cues.length === 0) return;
+    const trackRect = dom.scrubTrack.getBoundingClientRect();
+    if (trackRect.width <= 0) return;
+
+    const ratio = Math.min(1, Math.max(0, (clientX - trackRect.left) / trackRect.width));
+    const duration = resolveStoryboardDuration();
+    if (duration <= 0) return;
+
+    const targetTime = ratio * duration;
+    const cue = findStoryboardCueAt(targetTime);
+    if (!cue) return;
+
+    if (dom.scrubHoverIndicator) {
+      dom.scrubHoverIndicator.style.left = `${(ratio * 100).toFixed(3)}%`;
+      dom.scrubHoverIndicator.classList.remove('hidden');
+    }
+
+    if (dom.scrubThumb) {
+      dom.scrubThumb.style.width = `${cue.w}px`;
+      dom.scrubThumb.style.height = `${cue.h}px`;
+      const bgUrl = state.storyboard.spriteUrl || cue.spriteUrl;
+      dom.scrubThumb.style.backgroundImage = `url("${bgUrl}")`;
+      dom.scrubThumb.style.backgroundPosition = `-${cue.x}px -${cue.y}px`;
+    }
+    if (dom.scrubTooltipTime) {
+      dom.scrubTooltipTime.textContent = formatScrubTime(targetTime);
+    }
+    if (dom.scrubTooltip) {
+      dom.scrubTooltip.classList.remove('hidden');
+      const wrapRect = dom.scrubBarWrap.getBoundingClientRect();
+      const tooltipHalf = Math.max(cue.w / 2 + 8, dom.scrubTooltip.offsetWidth / 2);
+      const rawLeft = clientX - wrapRect.left;
+      const clampedLeft = Math.min(
+        Math.max(tooltipHalf, rawLeft),
+        Math.max(tooltipHalf, wrapRect.width - tooltipHalf),
+      );
+      dom.scrubTooltip.style.left = `${clampedLeft.toFixed(1)}px`;
+    }
+
+    if (seekVideo && dom.videoPlayer && Number.isFinite(targetTime)) {
+      dom.videoPlayer.currentTime = targetTime;
+      updateScrubBarProgress();
+    }
+  }
+
   async function loadActiveStream() {
     if (state.customStreamUrl) {
+      clearStoryboard();
       await playCustomStreamUrl(state.customStreamUrl, { preserveProtocol: true });
       return;
     }
@@ -1194,6 +1494,8 @@
     await destroyPlayers();
     dom.protoHlsBtn.classList.toggle('active', state.protocol === 'hls');
     dom.protoDashBtn.classList.toggle('active', state.protocol === 'dash');
+
+    loadStoryboardForVideo(video);
 
     if (state.protocol === 'dash') {
       await attachShakaDash(apiUrl(video.dash_url || `/streams/${video.id}/manifest.mpd`));
@@ -1254,6 +1556,7 @@
     dom.telRenditions.textContent = '—';
 
     await destroyPlayers();
+    clearStoryboard();
     switchTab('watch');
     logEvent('info', `Loading custom ${state.protocol.toUpperCase()} stream: ${resolvedUrl}`, 'network');
     if (state.protocol === 'dash') {
@@ -1859,6 +2162,7 @@
     }
 
     updateQualityUi();
+    updateScrubBarProgress();
   }
 
   // ---------------- Upload & Ingestion ----------------
@@ -2272,6 +2576,18 @@
     return lines.join('\n');
   }
 
+  function parseByterangeSpec(rawSpec) {
+    if (!rawSpec) return null;
+    const match = String(rawSpec).trim().match(/^(\d+)(?:@(\d+))?$/);
+    if (!match) return null;
+    const len = Number.parseInt(match[1], 10);
+    const offset = match[2] !== undefined ? Number.parseInt(match[2], 10) : 0;
+    if (!Number.isFinite(len) || len <= 0 || !Number.isFinite(offset) || offset < 0) {
+      return null;
+    }
+    return `bytes=${offset}-${offset + len - 1}`;
+  }
+
   async function resolveFirstSegmentTarget(kind) {
     const video = state.selectedVideo;
     if (!video) return null;
@@ -2304,29 +2620,46 @@
       if (mediaRes.ok) {
         const mediaText = await mediaRes.text();
         if (kind === 'init') {
-          const mapMatch = mediaText.match(/#EXT-X-MAP:URI="([^"]+)"/);
-          if (mapMatch) {
-            const uri = mapMatch[1];
-            return /^https?:\/\//i.test(uri)
-              ? uri
-              : `/streams/${encodeURIComponent(video.id)}/${relDir}/${uri.replace(/^\.\//, '')}`;
-          }
-        } else {
-          const segLine = mediaText
+          const mapLine = mediaText
             .split(/\r?\n/)
             .map((l) => l.trim())
-            .find((l) => l && !l.startsWith('#'));
-          if (segLine) {
-            return /^https?:\/\//i.test(segLine)
-              ? segLine
-              : `/streams/${encodeURIComponent(video.id)}/${relDir}/${segLine.replace(/^\.\//, '')}`;
+            .find((l) => l.startsWith('#EXT-X-MAP:'));
+          const mapMatch = mapLine?.match(/URI="([^"]+)"/);
+          if (mapMatch) {
+            const uri = mapMatch[1];
+            const brMatch = mapLine.match(/BYTERANGE="([^"]+)"/);
+            const rangeHeader = parseByterangeSpec(brMatch?.[1]) || 'bytes=0-511';
+            const url = /^https?:\/\//i.test(uri)
+              ? uri
+              : `/streams/${encodeURIComponent(video.id)}/${relDir}/${uri.replace(/^\.\//, '')}`;
+            return { url, rangeHeader };
+          }
+        } else {
+          let pendingByterange = null;
+          for (const rawLine of mediaText.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            if (line.startsWith('#EXT-X-BYTERANGE:')) {
+              pendingByterange = line.slice('#EXT-X-BYTERANGE:'.length).trim();
+              continue;
+            }
+            if (!line.startsWith('#')) {
+              const rangeHeader = parseByterangeSpec(pendingByterange) || 'bytes=0-511';
+              const url = /^https?:\/\//i.test(line)
+                ? line
+                : `/streams/${encodeURIComponent(video.id)}/${relDir}/${line.replace(/^\.\//, '')}`;
+              return { url, rangeHeader };
+            }
           }
         }
       }
     }
 
     const leaf = kind === 'init' ? 'init.mp4' : 'seg_00001.m4s';
-    return `/streams/${encodeURIComponent(video.id)}/${relDir}/${leaf}`;
+    return {
+      url: `/streams/${encodeURIComponent(video.id)}/${relDir}/${leaf}`,
+      rangeHeader: 'bytes=0-511',
+    };
   }
 
   async function safeReadErrorMessage(res) {
@@ -2523,16 +2856,76 @@
     dom.probeInitBtn.addEventListener('click', async () => {
       const target = await resolveFirstSegmentTarget('init');
       if (target) {
-        await probeEndpoint(target, { rangeHeader: 'bytes=0-511', label: 'Range init.mp4' });
+        await probeEndpoint(target.url, {
+          rangeHeader: target.rangeHeader,
+          label: `Range init (${target.rangeHeader})`,
+        });
       }
     });
 
     dom.probeSegBtn.addEventListener('click', async () => {
       const target = await resolveFirstSegmentTarget('seg');
       if (target) {
-        await probeEndpoint(target, { rangeHeader: 'bytes=0-511', label: 'Range seg .m4s' });
+        await probeEndpoint(target.url, {
+          rangeHeader: target.rangeHeader,
+          label: `Range seg (${target.rangeHeader})`,
+        });
       }
     });
+
+    // Storyboard scrub timeline events
+    if (dom.videoPlayer) {
+      dom.videoPlayer.addEventListener('timeupdate', updateScrubBarProgress);
+      dom.videoPlayer.addEventListener('loadedmetadata', updateScrubBarProgress);
+      dom.videoPlayer.addEventListener('durationchange', updateScrubBarProgress);
+      dom.videoPlayer.addEventListener('progress', updateScrubBarProgress);
+    }
+
+    if (dom.scrubTrack) {
+      dom.scrubTrack.addEventListener('pointerdown', (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        state.storyboard.dragging = true;
+        if (typeof dom.scrubTrack.setPointerCapture === 'function') {
+          try {
+            dom.scrubTrack.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore pointer capture errors on synthetic events.
+          }
+        }
+        handleScrubPointer(e.clientX, true);
+      });
+      dom.scrubTrack.addEventListener('pointermove', (e) => {
+        handleScrubPointer(e.clientX, state.storyboard.dragging);
+      });
+      dom.scrubTrack.addEventListener('pointerup', (e) => {
+        if (state.storyboard.dragging) {
+          handleScrubPointer(e.clientX, true);
+          state.storyboard.dragging = false;
+        }
+      });
+      dom.scrubTrack.addEventListener('pointercancel', () => {
+        state.storyboard.dragging = false;
+        hideScrubTooltip();
+      });
+      dom.scrubTrack.addEventListener('mouseleave', () => {
+        if (!state.storyboard.dragging) {
+          hideScrubTooltip();
+        }
+      });
+      dom.scrubTrack.addEventListener('keydown', (e) => {
+        const duration = resolveStoryboardDuration();
+        if (!dom.videoPlayer || duration <= 0) return;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          dom.videoPlayer.currentTime = Math.max(0, (dom.videoPlayer.currentTime || 0) - 5);
+          updateScrubBarProgress();
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          dom.videoPlayer.currentTime = Math.min(duration, (dom.videoPlayer.currentTime || 0) + 5);
+          updateScrubBarProgress();
+        }
+      });
+    }
 
     // Diagnostics log controls
     dom.logFilterPills.addEventListener('click', (e) => {

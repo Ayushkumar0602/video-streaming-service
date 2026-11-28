@@ -275,6 +275,10 @@ async fn e2e_tus_upload_transcode_cmaf_range_stream_and_delete() {
     };
     assert_eq!(ready_video["source_width"], 1280);
     assert_eq!(ready_video["source_height"], 720);
+    assert_eq!(
+        ready_video["storyboard_vtt_url"],
+        format!("/streams/{video_id}/storyboard.vtt")
+    );
 
     // Verify master.m3u8 contains 720p, 480p, 360p and NOT 1080p (no-upscale).
     let master_res = client
@@ -341,7 +345,74 @@ async fn e2e_tus_upload_transcode_cmaf_range_stream_and_delete() {
         "poster.jpg must begin with JPEG SOI marker"
     );
 
-    // 8. Parse v_360p/playlist.m3u8, test Range 206 + immutable Cache-Control, and validate init + first .m4s via ffprobe.
+    // 7b. Verify storyboard.vtt and sprite.jpg endpoints + 206 range delivery.
+    let sb_vtt_res = client
+        .get(format!("{base_url}/streams/{video_id}/storyboard.vtt"))
+        .send()
+        .await
+        .expect("GET storyboard.vtt");
+    assert_eq!(sb_vtt_res.status(), StatusCode::OK);
+    let sb_vtt_ctype = sb_vtt_res
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        sb_vtt_ctype.starts_with("text/vtt"),
+        "expected text/vtt Content-Type, got '{sb_vtt_ctype}'"
+    );
+    let sb_vtt_text = sb_vtt_res.text().await.expect("read storyboard.vtt");
+    assert!(
+        sb_vtt_text.starts_with("WEBVTT"),
+        "storyboard.vtt:\n{sb_vtt_text}"
+    );
+    assert!(
+        sb_vtt_text.contains("sprite.jpg#xywh=0,0,160,90"),
+        "storyboard.vtt missing expected cue:\n{sb_vtt_text}"
+    );
+
+    let sprite_res = client
+        .get(format!("{base_url}/streams/{video_id}/sprite.jpg"))
+        .send()
+        .await
+        .expect("GET sprite.jpg");
+    assert_eq!(sprite_res.status(), StatusCode::OK);
+    assert_eq!(
+        sprite_res
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let sprite_bytes = sprite_res.bytes().await.expect("read sprite.jpg bytes");
+    assert!(sprite_bytes.len() > 64, "sprite.jpg unexpectedly small");
+    assert!(
+        sprite_bytes.starts_with(&[0xFF, 0xD8]),
+        "sprite.jpg must begin with JPEG SOI marker"
+    );
+
+    let sprite_range_res = client
+        .get(format!("{base_url}/streams/{video_id}/sprite.jpg"))
+        .header(RANGE, "bytes=0-63")
+        .send()
+        .await
+        .expect("GET range on sprite.jpg");
+    assert_eq!(sprite_range_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        sprite_range_res
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    let sprite_partial = sprite_range_res
+        .bytes()
+        .await
+        .expect("read partial sprite.jpg bytes");
+    assert_eq!(sprite_partial.as_ref(), &sprite_bytes[..64]);
+
+    // 8. Parse v_360p/playlist.m3u8 (single-file CMAF media.mp4 + #EXT-X-BYTERANGE),
+    // test Range 206 + immutable Cache-Control, and validate media.mp4 via ffprobe.
     let playlist_res = client
         .get(format!(
             "{base_url}/streams/{video_id}/v_360p/playlist.m3u8"
@@ -354,35 +425,35 @@ async fn e2e_tus_upload_transcode_cmaf_range_stream_and_delete() {
         .text()
         .await
         .expect("read v_360p/playlist.m3u8");
-    let first_seg = playlist_text
+    assert!(
+        playlist_text.contains("#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE="),
+        "expected single-file EXT-X-MAP in v_360p/playlist.m3u8:\n{playlist_text}"
+    );
+    let byterange_spec = playlist_text
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#') && line.ends_with(".m4s"))
-        .expect("expected at least one .m4s segment in v_360p/playlist.m3u8")
+        .find_map(|line| line.strip_prefix("#EXT-X-BYTERANGE:"))
+        .expect("expected #EXT-X-BYTERANGE in v_360p/playlist.m3u8");
+    let (br_len_str, br_offset_str) = byterange_spec
+        .split_once('@')
+        .expect("expected len@offset in #EXT-X-BYTERANGE");
+    let seg_len: usize = br_len_str.parse().expect("parse byterange len");
+    let seg_offset: usize = br_offset_str.parse().expect("parse byterange offset");
+    assert!(seg_len > 0);
+    let media_rel = playlist_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .expect("expected media.mp4 segment URI in v_360p/playlist.m3u8")
         .to_string();
-
-    let init_res = client
-        .get(format!("{base_url}/streams/{video_id}/v_360p/init.mp4"))
-        .send()
-        .await
-        .expect("GET v_360p/init.mp4");
-    assert_eq!(init_res.status(), StatusCode::OK);
-    assert_eq!(
-        init_res
-            .headers()
-            .get(CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("public, max-age=31536000, immutable")
-    );
-    let init_bytes = init_res.bytes().await.expect("read init.mp4 bytes");
-    assert!(!init_bytes.is_empty(), "init.mp4 must not be empty");
+    assert_eq!(media_rel, "media.mp4");
 
     let range_res = client
-        .get(format!("{base_url}/streams/{video_id}/v_360p/{first_seg}"))
+        .get(format!("{base_url}/streams/{video_id}/v_360p/{media_rel}"))
         .header(RANGE, "bytes=0-511")
         .send()
         .await
-        .expect("GET range on first .m4s segment");
+        .expect("GET range on media.mp4");
     assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
         range_res
@@ -410,20 +481,48 @@ async fn e2e_tus_upload_transcode_cmaf_range_stream_and_delete() {
     let partial_bytes = range_res.bytes().await.expect("read 206 partial bytes");
     assert_eq!(partial_bytes.len(), 512);
 
-    let full_seg_res = client
-        .get(format!("{base_url}/streams/{video_id}/v_360p/{first_seg}"))
+    let seg_end = seg_offset + seg_len - 1;
+    let seg_range_hdr = format!("bytes={seg_offset}-{seg_end}");
+    let seg_range_res = client
+        .get(format!("{base_url}/streams/{video_id}/v_360p/{media_rel}"))
+        .header(RANGE, &seg_range_hdr)
         .send()
         .await
-        .expect("GET full first .m4s segment");
-    assert_eq!(full_seg_res.status(), StatusCode::OK);
-    let full_seg_bytes = full_seg_res.bytes().await.expect("read full .m4s bytes");
-    assert_eq!(&full_seg_bytes[..512], partial_bytes.as_ref());
+        .expect("GET exact EXT-X-BYTERANGE segment slice");
+    assert_eq!(seg_range_res.status(), StatusCode::PARTIAL_CONTENT);
+    let seg_content_range = seg_range_res
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Content-Range header on segment 206");
+    assert!(
+        seg_content_range.starts_with(&format!("bytes {seg_offset}-{seg_end}/")),
+        "unexpected segment Content-Range: {seg_content_range}"
+    );
+    let seg_partial_bytes = seg_range_res
+        .bytes()
+        .await
+        .expect("read 206 segment slice bytes");
+    assert_eq!(seg_partial_bytes.len(), seg_len);
+
+    let full_media_res = client
+        .get(format!("{base_url}/streams/{video_id}/v_360p/{media_rel}"))
+        .send()
+        .await
+        .expect("GET full v_360p/media.mp4");
+    assert_eq!(full_media_res.status(), StatusCode::OK);
+    let full_media_bytes = full_media_res
+        .bytes()
+        .await
+        .expect("read full media.mp4 bytes");
+    assert_eq!(&full_media_bytes[..512], partial_bytes.as_ref());
+    assert_eq!(
+        &full_media_bytes[seg_offset..=seg_end],
+        seg_partial_bytes.as_ref()
+    );
 
     let combined_path = temp_dir.path().join("combined_360p.mp4");
-    let mut combined = Vec::with_capacity(init_bytes.len() + full_seg_bytes.len());
-    combined.extend_from_slice(&init_bytes);
-    combined.extend_from_slice(&full_seg_bytes);
-    std::fs::write(&combined_path, &combined).expect("write combined_360p.mp4");
+    std::fs::write(&combined_path, &full_media_bytes).expect("write combined_360p.mp4");
 
     let ffprobe_out = Command::new("ffprobe")
         .args(["-v", "error", "-print_format", "json", "-show_streams"])
@@ -469,6 +568,20 @@ async fn e2e_tus_upload_transcode_cmaf_range_stream_and_delete() {
         .await
         .expect("GET /v1/videos/{id} after delete");
     assert_eq!(after_del_meta.status(), StatusCode::NOT_FOUND);
+
+    let after_del_sb = client
+        .get(format!("{base_url}/streams/{video_id}/storyboard.vtt"))
+        .send()
+        .await
+        .expect("GET storyboard.vtt after delete");
+    assert_eq!(after_del_sb.status(), StatusCode::NOT_FOUND);
+
+    let after_del_sprite = client
+        .get(format!("{base_url}/streams/{video_id}/sprite.jpg"))
+        .send()
+        .await
+        .expect("GET sprite.jpg after delete");
+    assert_eq!(after_del_sprite.status(), StatusCode::NOT_FOUND);
 
     let video_storage_dir = storage_root.join("videos").join(&video_id);
     assert!(

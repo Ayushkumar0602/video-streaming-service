@@ -19,6 +19,22 @@ use crate::{probe_encoder_usable, select_encoder, AbrLadderPlanner, AbrPlan, Det
 
 const STDERR_TAIL_LINES: usize = 30;
 const DEFAULT_AUDIO_KBPS: u32 = 128;
+const STORYBOARD_THUMB_WIDTH: u32 = 160;
+const STORYBOARD_THUMB_HEIGHT: u32 = 90;
+const STORYBOARD_MAX_COLS: u32 = 10;
+const STORYBOARD_MAX_TILES: u32 = 100;
+const STORYBOARD_MIN_DURATION_SECS: f64 = 0.5;
+
+/// Grid and timing plan for generating a tiled JPEG storyboard sprite and WebVTT cue file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoryboardPlan {
+    pub interval_secs: u32,
+    pub count: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+}
 
 /// Transcodes source video into CMAF-ready H.264 intermediate MP4 tracks, optional AAC audio,
 /// and a poster JPEG thumbnail using a single-decode `ffmpeg` filtergraph.
@@ -161,6 +177,14 @@ impl TranscodeEngine for FfmpegTranscoder {
             build_thumbnail_args(&req.input_path, &poster_path, req.probe.duration_secs);
         run_ffmpeg_subprocess(&thumb_args, None, &cancel).await?;
 
+        let (storyboard_sprite_path, storyboard_vtt_path) = generate_storyboard_nonfatal(
+            &req.input_path,
+            &req.output_dir,
+            req.probe.duration_secs,
+            &cancel,
+        )
+        .await?;
+
         let audio_kbps = plan_audio_kbps(&plan);
         let mut tracks = Vec::with_capacity(plan.rungs.len());
         for rung in &plan.rungs {
@@ -186,8 +210,8 @@ impl TranscodeEngine for FfmpegTranscoder {
         Ok(TranscodeArtifacts {
             tracks,
             poster_path: Some(poster_path),
-            storyboard_sprite_path: None,
-            storyboard_vtt_path: None,
+            storyboard_sprite_path,
+            storyboard_vtt_path,
         })
     }
 }
@@ -309,6 +333,165 @@ pub fn build_thumbnail_args(
         "3".to_string(),
         output_path.to_string_lossy().into_owned(),
     ]
+}
+
+/// Computes a compact tiled storyboard grid plan for `duration_secs`, or `None` when
+/// the duration is non-finite or shorter than 0.5 seconds.
+pub fn compute_storyboard_plan(duration_secs: f64) -> Option<StoryboardPlan> {
+    if !duration_secs.is_finite() || duration_secs < STORYBOARD_MIN_DURATION_SECS {
+        return None;
+    }
+
+    let interval_secs = (duration_secs / 60.0).ceil().clamp(1.0, 10.0) as u32;
+    let count =
+        ((duration_secs / f64::from(interval_secs)).ceil() as u32).clamp(1, STORYBOARD_MAX_TILES);
+    let cols = count.min(STORYBOARD_MAX_COLS);
+    let rows = count.div_ceil(cols);
+
+    Some(StoryboardPlan {
+        interval_secs,
+        count,
+        cols,
+        rows,
+        thumb_width: STORYBOARD_THUMB_WIDTH,
+        thumb_height: STORYBOARD_THUMB_HEIGHT,
+    })
+}
+
+/// Builds the `ffmpeg` argument list for generating a tiled JPEG storyboard sprite sheet.
+pub fn build_storyboard_args(
+    input_path: &Path,
+    sprite_path: &Path,
+    plan: &StoryboardPlan,
+) -> Vec<String> {
+    let filter = format!(
+        "fps=1/{},scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,tile={}x{}",
+        plan.interval_secs,
+        plan.thumb_width,
+        plan.thumb_height,
+        plan.thumb_width,
+        plan.thumb_height,
+        plan.cols,
+        plan.rows,
+    );
+
+    vec![
+        "-hide_banner".to_string(),
+        "-y".to_string(),
+        "-nostats".to_string(),
+        "-i".to_string(),
+        input_path.to_string_lossy().into_owned(),
+        "-vf".to_string(),
+        filter,
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-q:v".to_string(),
+        "5".to_string(),
+        sprite_path.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Builds a WebVTT storyboard cue file referencing `sprite_ref#xywh=x,y,w,h` tiles.
+pub fn build_storyboard_vtt(plan: &StoryboardPlan, duration_secs: f64, sprite_ref: &str) -> String {
+    let mut out = String::from("WEBVTT\n");
+    if !duration_secs.is_finite() || duration_secs <= 0.0 || plan.cols == 0 {
+        return out;
+    }
+
+    let interval = f64::from(plan.interval_secs);
+    for idx in 0..plan.count {
+        let start_secs = f64::from(idx) * interval;
+        if start_secs >= duration_secs {
+            break;
+        }
+        let end_secs = (f64::from(idx + 1) * interval).min(duration_secs);
+        let start_ms = (start_secs.max(0.0) * 1000.0).round() as u64;
+        let end_ms = (end_secs.max(0.0) * 1000.0).round() as u64;
+        if start_ms >= end_ms {
+            continue;
+        }
+
+        let col = idx % plan.cols;
+        let row = idx / plan.cols;
+        let x = col * plan.thumb_width;
+        let y = row * plan.thumb_height;
+
+        out.push('\n');
+        out.push_str(&format_vtt_ms(start_ms));
+        out.push_str(" --> ");
+        out.push_str(&format_vtt_ms(end_ms));
+        out.push('\n');
+        out.push_str(&format!(
+            "{sprite_ref}#xywh={x},{y},{},{}\n",
+            plan.thumb_width, plan.thumb_height
+        ));
+    }
+
+    out
+}
+
+fn format_vtt_ms(total_ms: u64) -> String {
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let s = total_secs % 60;
+    let m = (total_secs / 60) % 60;
+    let h = total_secs / 3600;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+async fn generate_storyboard_nonfatal(
+    input_path: &Path,
+    output_dir: &Path,
+    duration_secs: f64,
+    cancel: &CancellationToken,
+) -> CoreResult<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let Some(plan) = compute_storyboard_plan(duration_secs) else {
+        return Ok((None, None));
+    };
+
+    let sprite_path = output_dir.join("sprite.jpg");
+    let vtt_path = output_dir.join("storyboard.vtt");
+    let sb_args = build_storyboard_args(input_path, &sprite_path, &plan);
+
+    match run_ffmpeg_subprocess(&sb_args, None, cancel).await {
+        Ok(()) => {}
+        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        Err(err) => {
+            tracing::warn!(
+                input = %input_path.display(),
+                error = %err,
+                "storyboard sprite generation failed; continuing without storyboard"
+            );
+            return Ok((None, None));
+        }
+    }
+
+    let valid_sprite = tokio::fs::metadata(&sprite_path)
+        .await
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false);
+    if !valid_sprite {
+        tracing::warn!(
+            sprite = %sprite_path.display(),
+            "storyboard sprite file missing or empty; continuing without storyboard"
+        );
+        return Ok((None, None));
+    }
+
+    let vtt_contents = build_storyboard_vtt(&plan, duration_secs, "sprite.jpg");
+    if let Err(err) = tokio::fs::write(&vtt_path, vtt_contents.as_bytes()).await {
+        tracing::warn!(
+            vtt = %vtt_path.display(),
+            error = %err,
+            "failed writing storyboard.vtt; continuing without storyboard"
+        );
+        return Ok((None, None));
+    }
+
+    Ok((Some(sprite_path), Some(vtt_path)))
 }
 
 /// Parses a single `ffmpeg -progress pipe:1` line into a clamped percentage (`0..=100`).
@@ -529,4 +712,33 @@ async fn run_ffmpeg_subprocess(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn generate_storyboard_nonfatal_returns_none_on_ffmpeg_failure_and_propagates_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_input = dir.path().join("missing.mp4");
+
+        let res = generate_storyboard_nonfatal(
+            &missing_input,
+            dir.path(),
+            10.0,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("storyboard failure must be non-fatal");
+        assert_eq!(res, (None, None));
+        assert!(!dir.path().join("sprite.jpg").exists());
+        assert!(!dir.path().join("storyboard.vtt").exists());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_res =
+            generate_storyboard_nonfatal(&missing_input, dir.path(), 10.0, &cancel).await;
+        assert_eq!(cancel_res, Err(CoreError::Cancelled));
+    }
 }

@@ -5,7 +5,8 @@ use stream_core::{
     PackagerMode, PackagingLayout,
 };
 use stream_media::{
-    build_ffmpeg_packager_args, build_shaka_args, select_packager, AutoPackager,
+    build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout, build_shaka_args,
+    build_shaka_args_for_layout, normalize_shaka_mpd_base_urls, select_packager, AutoPackager,
     FfmpegHlsFallbackPackager, ShakaPackager,
 };
 use tokio_util::sync::CancellationToken;
@@ -106,6 +107,116 @@ fn ffmpeg_packager_args_emit_fmp4_hls_flags_with_and_without_audio() {
     assert!(with_audio.contains("-map 1:a:0"));
     assert!(with_audio.contains("-c copy"));
     assert!(with_audio.contains("-shortest"));
+}
+
+#[test]
+fn ffmpeg_packager_args_for_layout_emits_single_file_byte_range_flags() {
+    let req = test_package_request(true);
+    let track = &req.tracks[0];
+
+    let single_file = build_ffmpeg_packager_args_for_layout(
+        track,
+        Some(Path::new("/tmp/work/audio.m4a")),
+        Path::new("/tmp/out"),
+        2,
+        PackagingLayout::SingleFileByteRange,
+    )
+    .join(" ");
+
+    assert!(single_file.contains("-hls_time 2"));
+    assert!(single_file.contains("-hls_segment_type fmp4"));
+    assert!(single_file.contains("-hls_flags single_file+independent_segments"));
+    assert!(single_file.contains("-hls_segment_filename /tmp/out/v_720p/media.mp4"));
+    assert!(single_file.contains("/tmp/out/v_720p/playlist.m3u8"));
+    assert!(!single_file.contains("-hls_fmp4_init_filename"));
+    assert!(!single_file.contains("seg_%05d.m4s"));
+
+    let multi_seg = build_ffmpeg_packager_args_for_layout(
+        track,
+        None,
+        Path::new("/tmp/out"),
+        2,
+        PackagingLayout::MultiSegment,
+    )
+    .join(" ");
+    assert!(multi_seg.contains("-hls_flags independent_segments"));
+    assert!(multi_seg.contains("-hls_fmp4_init_filename init.mp4"));
+    assert!(multi_seg.contains("-hls_segment_filename /tmp/out/v_720p/seg_%05d.m4s"));
+}
+
+#[test]
+fn shaka_args_for_layout_supports_single_file_and_forces_multi_segment_for_live() {
+    let mut vod_single = test_package_request(true);
+    vod_single.packaging_layout = PackagingLayout::SingleFileByteRange;
+    vod_single.segment_duration_secs = 2;
+
+    let vod_joined = build_shaka_args_for_layout(
+        &vod_single,
+        Path::new("/tmp/out"),
+        Some(Path::new("/tmp/work/audio.m4a")),
+    )
+    .join(" ");
+
+    assert!(vod_joined.contains("--segment_duration 2"));
+    assert!(vod_joined.contains("--hls_playlist_type VOD"));
+    assert!(vod_joined.contains(
+        "in=/tmp/work/video_720p.mp4,stream=video,output=/tmp/out/v_720p/media.mp4,playlist_name=v_720p/playlist.m3u8,iframe_playlist_name=v_720p/iframe.m3u8"
+    ));
+    assert!(vod_joined.contains(
+        "in=/tmp/work/video_360p.mp4,stream=video,output=/tmp/out/v_360p/media.mp4,playlist_name=v_360p/playlist.m3u8,iframe_playlist_name=v_360p/iframe.m3u8"
+    ));
+    assert!(vod_joined.contains(
+        "in=/tmp/work/audio.m4a,stream=audio,output=/tmp/out/a_default/media.mp4,playlist_name=a_default/playlist.m3u8,hls_group_id=audio,hls_name=Default"
+    ));
+    assert!(!vod_joined.contains("init_segment="));
+
+    // LiveSlidingWindow MUST always override SingleFileByteRange to MultiSegment.
+    let mut live_req = vod_single;
+    live_req.manifest_mode = ManifestMode::LiveSlidingWindow;
+    let live_joined = build_shaka_args_for_layout(
+        &live_req,
+        Path::new("/tmp/out"),
+        Some(Path::new("/tmp/work/audio.m4a")),
+    )
+    .join(" ");
+    assert!(live_joined.contains("--hls_playlist_type LIVE"));
+    assert!(live_joined.contains(
+        "in=/tmp/work/video_720p.mp4,stream=video,init_segment=/tmp/out/v_720p/init.mp4,segment_template=/tmp/out/v_720p/seg_$Number%05d$.m4s,playlist_name=v_720p/playlist.m3u8,iframe_playlist_name=v_720p/iframe.m3u8"
+    ));
+    assert!(live_joined.contains(
+        "in=/tmp/work/audio.m4a,stream=audio,init_segment=/tmp/out/a_default/init.mp4,segment_template=/tmp/out/a_default/seg_$Number%05d$.m4s,playlist_name=a_default/playlist.m3u8,hls_group_id=audio,hls_name=Default"
+    ));
+    assert!(!live_joined.contains("media.mp4"));
+}
+
+#[test]
+fn normalize_shaka_mpd_base_urls_decodes_slashes_only_inside_base_url_tags() {
+    let raw = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+  <Period id="0">
+    <AdaptationSet id="0">
+      <Representation id="0">
+        <BaseURL>v_720p%2Fmedia.mp4</BaseURL>
+      </Representation>
+      <Representation id="1">
+        <BaseURL serviceLocation="edge">v_360p%2fmedia.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet id="1" note="keep%2Foutside">
+      <Representation id="2">
+        <BaseURL>a_default%2Fmedia.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let normalized = normalize_shaka_mpd_base_urls(raw);
+    assert!(normalized.contains("<BaseURL>v_720p/media.mp4</BaseURL>"));
+    assert!(normalized.contains("<BaseURL serviceLocation=\"edge\">v_360p/media.mp4</BaseURL>"));
+    assert!(normalized.contains("<BaseURL>a_default/media.mp4</BaseURL>"));
+    assert!(normalized.contains("note=\"keep%2Foutside\""));
+    assert!(!normalized.contains("v_720p%2Fmedia.mp4"));
+    assert!(!normalized.contains("v_360p%2fmedia.mp4"));
 }
 
 #[test]
@@ -429,7 +540,7 @@ async fn live_ffmpeg_fallback_packager_creates_cmaf_hls_and_valid_fmp4_segments(
             height: 360,
             bitrate_kbps: 800,
             audio_kbps: None,
-            file_path: v360,
+            file_path: v360.clone(),
             size_bytes: None,
         }],
         output_dir: out_video_only.clone(),
@@ -452,4 +563,100 @@ async fn live_ffmpeg_fallback_packager_creates_cmaf_hls_and_valid_fmp4_segments(
     assert!(!master_vo.contains("mp4a.40.2"));
     assert!(out_video_only.join("v_360p/init.mp4").is_file());
     assert!(out_video_only.join("v_360p/seg_00000.m4s").is_file());
+
+    // Case 3: SingleFileByteRange (2s segments -> v_{name}/media.mp4 + #EXT-X-BYTERANGE)
+    let out_single_file = dir.path().join("cmaf_single_file");
+    let req_single_file = PackageRequest {
+        video_id: "vid_live_single".to_string(),
+        tracks: vec![
+            EncodedTrack {
+                profile_name: "720p".to_string(),
+                codec: Codec::H264,
+                audio_codec: Some(AudioCodec::Aac),
+                width: 1280,
+                height: 720,
+                bitrate_kbps: 2800,
+                audio_kbps: Some(128),
+                file_path: v720,
+                size_bytes: None,
+            },
+            EncodedTrack {
+                profile_name: "360p".to_string(),
+                codec: Codec::H264,
+                audio_codec: Some(AudioCodec::Aac),
+                width: 640,
+                height: 360,
+                bitrate_kbps: 800,
+                audio_kbps: Some(128),
+                file_path: v360,
+                size_bytes: None,
+            },
+        ],
+        output_dir: out_single_file.clone(),
+        manifest_mode: ManifestMode::Vod,
+        packager: PackagerMode::Ffmpeg,
+        packaging_layout: PackagingLayout::SingleFileByteRange,
+        segment_duration_secs: 2,
+        encryption: None,
+    };
+
+    let artifacts_sf = FfmpegHlsFallbackPackager::new()
+        .package(req_single_file, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(artifacts_sf.renditions.len(), 2);
+
+    for (name, w, h) in [("720p", "1280", "720"), ("360p", "640", "360")] {
+        let dir_path = out_single_file.join(format!("v_{name}"));
+        let media_path = dir_path.join("media.mp4");
+        let pl_path = dir_path.join("playlist.m3u8");
+        assert!(media_path.is_file(), "expected {}", media_path.display());
+        assert!(pl_path.is_file(), "expected {}", pl_path.display());
+        assert!(
+            !dir_path.join("init.mp4").exists(),
+            "single-file layout must not emit separate init.mp4"
+        );
+        assert!(
+            !dir_path.join("seg_00000.m4s").exists(),
+            "single-file layout must not emit .m4s segments"
+        );
+
+        let pl_text = std::fs::read_to_string(&pl_path).unwrap();
+        assert!(
+            pl_text.contains("#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE="),
+            "expected single-file EXT-X-MAP in:\n{pl_text}"
+        );
+        assert!(
+            pl_text.contains("#EXT-X-BYTERANGE:"),
+            "expected #EXT-X-BYTERANGE in:\n{pl_text}"
+        );
+        assert!(
+            pl_text.lines().any(|l| l.trim() == "media.mp4"),
+            "expected media.mp4 segment entries in:\n{pl_text}"
+        );
+
+        let probe_media = run_cmd(
+            "ffprobe",
+            &[
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,codec_type,width,height",
+                "-of",
+                "json",
+                media_path.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(
+            probe_media.status.success(),
+            "ffprobe single-file media.mp4 failed: {}",
+            String::from_utf8_lossy(&probe_media.stderr)
+        );
+        let media_json = String::from_utf8_lossy(&probe_media.stdout);
+        assert!(media_json.contains("h264"), "missing h264: {media_json}");
+        assert!(media_json.contains("aac"), "missing aac: {media_json}");
+        assert!(media_json.contains(w), "missing width {w}: {media_json}");
+        assert!(media_json.contains(h), "missing height {h}: {media_json}");
+    }
 }

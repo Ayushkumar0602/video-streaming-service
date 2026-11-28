@@ -420,19 +420,24 @@ impl PipelineOrchestrator {
             let _ = self.deps.storage.delete_prefix(&cmaf_prefix).await;
         }
 
-        if let Err(err) = self
+        let uploaded_storyboard_key = match self
             .upload_artifacts(
                 &job.video_id,
                 transcode_artifacts.poster_path.as_deref(),
+                transcode_artifacts.storyboard_sprite_path.as_deref(),
+                transcode_artifacts.storyboard_vtt_path.as_deref(),
                 &pkg_artifacts,
                 cancel,
             )
             .await
         {
-            self.cleanup_published_artifacts_unless_ready(&job.video_id)
-                .await;
-            return Err(wrap_err(err));
-        }
+            Ok(sb_key) => sb_key,
+            Err(err) => {
+                self.cleanup_published_artifacts_unless_ready(&job.video_id)
+                    .await;
+                return Err(wrap_err(err));
+            }
+        };
 
         match self.check_active_state(job, worker_id, cancel).await {
             Ok(ActiveState::AlreadyReady) => return Ok(None),
@@ -445,7 +450,12 @@ impl PipelineOrchestrator {
         }
 
         if let Err(err) = self
-            .commit_ready_metadata(&job.video_id, &probe, &pkg_artifacts)
+            .commit_ready_metadata(
+                &job.video_id,
+                &probe,
+                &pkg_artifacts,
+                uploaded_storyboard_key.as_deref(),
+            )
             .await
         {
             if self.is_video_ready(&job.video_id).await.unwrap_or(false) {
@@ -600,13 +610,31 @@ impl PipelineOrchestrator {
         &self,
         video_id: &str,
         poster_path: Option<&Path>,
+        storyboard_sprite_path: Option<&Path>,
+        storyboard_vtt_path: Option<&Path>,
         pkg_artifacts: &PackageArtifacts,
         cancel: &CancellationToken,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Option<String>> {
         if let Some(poster) = poster_path {
             if tokio::fs::try_exists(poster).await.unwrap_or(false) {
                 let poster_key = StorageKeys::poster_thumbnail(video_id)?;
                 self.upload_file_stream(&poster_key, poster, cancel).await?;
+            }
+        }
+
+        if let Some(sprite) = storyboard_sprite_path {
+            if tokio::fs::try_exists(sprite).await.unwrap_or(false) {
+                let sprite_key = StorageKeys::storyboard_sprite(video_id)?;
+                self.upload_file_stream(&sprite_key, sprite, cancel).await?;
+            }
+        }
+
+        let mut uploaded_storyboard_key = None;
+        if let Some(vtt) = storyboard_vtt_path {
+            if tokio::fs::try_exists(vtt).await.unwrap_or(false) {
+                let vtt_key = StorageKeys::storyboard_vtt(video_id)?;
+                self.upload_file_stream(&vtt_key, vtt, cancel).await?;
+                uploaded_storyboard_key = Some(vtt_key);
             }
         }
 
@@ -617,7 +645,7 @@ impl PipelineOrchestrator {
             self.upload_file_stream(&key, &full_path, cancel).await?;
         }
 
-        Ok(())
+        Ok(uploaded_storyboard_key)
     }
 
     async fn upload_file_stream(
@@ -650,6 +678,7 @@ impl PipelineOrchestrator {
         video_id: &str,
         probe: &MediaProbe,
         pkg_artifacts: &PackageArtifacts,
+        storyboard_key: Option<&str>,
     ) -> CoreResult<()> {
         self.deps
             .metadata
@@ -661,6 +690,13 @@ impl PipelineOrchestrator {
                 pkg_artifacts.has_dash,
             )
             .await?;
+
+        if let Some(sb_key) = storyboard_key {
+            self.deps
+                .metadata
+                .set_storyboard_key(video_id, Some(sb_key))
+                .await?;
+        }
 
         self.deps
             .metadata
@@ -737,6 +773,16 @@ impl PipelineOrchestrator {
         if let Ok(poster_key) = StorageKeys::poster_thumbnail(video_id) {
             if let Err(err) = self.deps.storage.delete_prefix(&poster_key).await {
                 warn!(video_id = %video_id, error = %err, "failed to clean up poster thumbnail");
+            }
+        }
+        if let Ok(sprite_key) = StorageKeys::storyboard_sprite(video_id) {
+            if let Err(err) = self.deps.storage.delete_prefix(&sprite_key).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up storyboard sprite");
+            }
+        }
+        if let Ok(vtt_key) = StorageKeys::storyboard_vtt(video_id) {
+            if let Err(err) = self.deps.storage.delete_prefix(&vtt_key).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up storyboard vtt");
             }
         }
     }

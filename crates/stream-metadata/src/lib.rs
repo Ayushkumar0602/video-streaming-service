@@ -1,0 +1,678 @@
+//! SQLite-backed [`MetadataStore`] implementation with embedded migrations.
+
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
+use sqlx::pool::PoolConnection;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
+use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
+use stream_core::{
+    AudioCodec, Codec, CoreError, CoreResult, ManifestMode, MetadataStore, Rendition, SourceType,
+    StorageKeys, UploadSession, VideoAsset, VideoStatus,
+};
+use tracing::{debug, info};
+
+/// Persistent SQLite metadata store implementing [`MetadataStore`].
+#[derive(Debug, Clone)]
+pub struct SqliteMetadataStore {
+    pool: SqlitePool,
+}
+
+impl SqliteMetadataStore {
+    /// Connects to a SQLite database URL, configures WAL/foreign keys/busy timeout,
+    /// creates missing parent directories for file-backed URLs, and runs embedded migrations.
+    pub async fn connect_and_migrate(database_url: &str) -> CoreResult<Self> {
+        let mut options = SqliteConnectOptions::from_str(database_url)
+            .map_err(|err| CoreError::Validation(format!("invalid sqlite database URL: {err}")))?;
+
+        let is_memory = is_in_memory_sqlite(database_url, &options);
+        if !is_memory {
+            let filename = options.get_filename();
+            if let Some(parent) = filename.parent() {
+                if !parent.as_os_str().is_empty() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                        CoreError::Database(format!(
+                            "failed to create sqlite parent directory '{}': {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+            }
+            options = options.create_if_missing(true);
+        }
+
+        options = options
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_millis(5000));
+
+        // Keep in-memory SQLite databases on a single pooled connection so `:memory:`
+        // state is never fragmented across isolated connections.
+        let max_connections = if is_memory { 1 } else { 16 };
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max_connections)
+            .connect_with(options)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(|err| CoreError::Database(format!("failed to run migrations: {err}")))?;
+
+        info!(is_memory, max_connections, "sqlite metadata store ready");
+        Ok(Self { pool })
+    }
+
+    /// Returns a reference to the underlying SQLite connection pool.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+}
+
+#[async_trait]
+impl MetadataStore for SqliteMetadataStore {
+    async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
+        if upload.video_id != asset.id {
+            return Err(CoreError::Validation(format!(
+                "upload session video_id '{}' does not match asset id '{}'",
+                upload.video_id, asset.id
+            )));
+        }
+        if asset.progress_pct > 100 {
+            return Err(CoreError::Validation(format!(
+                "progress_pct {} exceeds 100",
+                asset.progress_pct
+            )));
+        }
+
+        let total_bytes = u64_to_i64(upload.total_bytes, "total_bytes")?;
+        let received_bytes = u64_to_i64(upload.received_bytes, "received_bytes")?;
+        let completed_at = upload.completed.then(|| to_sqlite_ts(upload.updated_at));
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            sqlx::query(
+                "INSERT INTO videos (
+                    id, tenant_id, title, original_filename, source_type, manifest_mode,
+                    status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                    poster_key, has_dash, duration_secs, source_width, source_height,
+                    webhook_url, error_message, created_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15, ?16,
+                    ?17, ?18, ?19, ?20
+                )",
+            )
+            .bind(&asset.id)
+            .bind(&asset.tenant_id)
+            .bind(&asset.title)
+            .bind(&asset.original_filename)
+            .bind(asset.source_type.as_str())
+            .bind(asset.manifest_mode.as_str())
+            .bind(asset.status.as_str())
+            .bind(i64::from(asset.progress_pct))
+            .bind(&asset.source_key)
+            .bind(&asset.hls_master_key)
+            .bind(&asset.dash_manifest_key)
+            .bind(&asset.poster_key)
+            .bind(bool_to_i64(asset.has_dash))
+            .bind(asset.duration_secs)
+            .bind(asset.source_width.map(i64::from))
+            .bind(asset.source_height.map(i64::from))
+            .bind(&asset.webhook_url)
+            .bind(&asset.error_message)
+            .bind(to_sqlite_ts(asset.created_at))
+            .bind(to_sqlite_ts(asset.updated_at))
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "INSERT INTO upload_sessions (
+                    id, video_id, target_key, storage_upload_id, total_bytes,
+                    received_bytes, completed, completed_at, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )
+            .bind(&upload.id)
+            .bind(&upload.video_id)
+            .bind(&upload.target_key)
+            .bind(&upload.storage_upload_id)
+            .bind(total_bytes)
+            .bind(received_bytes)
+            .bind(bool_to_i64(upload.completed))
+            .bind(completed_at)
+            .bind(to_sqlite_ts(upload.created_at))
+            .bind(to_sqlite_ts(upload.updated_at))
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok::<(), CoreError>(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                debug!(video_id = %asset.id, upload_id = %upload.id, "created video and upload session");
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
+        let row = sqlx::query(
+            "SELECT
+                id, tenant_id, title, original_filename, source_type, manifest_mode,
+                status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                poster_key, has_dash, duration_secs, source_width, source_height,
+                webhook_url, error_message, created_at, updated_at
+            FROM videos
+            WHERE id = ?1",
+        )
+        .bind(video_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        match row {
+            Some(row) => row_to_video_asset(&row),
+            None => Err(CoreError::NotFound(format!("video '{video_id}'"))),
+        }
+    }
+
+    async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>> {
+        let rows = sqlx::query(
+            "SELECT
+                id, tenant_id, title, original_filename, source_type, manifest_mode,
+                status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                poster_key, has_dash, duration_secs, source_width, source_height,
+                webhook_url, error_message, created_at, updated_at
+            FROM videos
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?1 OFFSET ?2",
+        )
+        .bind(i64::from(limit))
+        .bind(i64::from(offset))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_video_asset).collect()
+    }
+
+    async fn transition_video_status(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+    ) -> CoreResult<()> {
+        if let Some(pct) = progress_pct {
+            if pct > 100 {
+                return Err(CoreError::Validation(format!(
+                    "progress_pct {pct} exceeds 100"
+                )));
+            }
+        }
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let current_str: Option<String> =
+                sqlx::query_scalar("SELECT status FROM videos WHERE id = ?1")
+                    .bind(video_id)
+                    .fetch_optional(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+            let Some(current_str) = current_str else {
+                return Err(CoreError::NotFound(format!("video '{video_id}'")));
+            };
+
+            let current = VideoStatus::from_str(&current_str)?;
+            current.transition_to(next)?;
+
+            let clear_error = error_message.is_none() && next == VideoStatus::Ready;
+            let now = to_sqlite_ts(Utc::now());
+
+            sqlx::query(
+                "UPDATE videos
+                SET status = ?1,
+                    progress_pct = COALESCE(?2, progress_pct),
+                    error_message = CASE
+                        WHEN ?3 IS NOT NULL THEN ?3
+                        WHEN ?4 = 1 THEN NULL
+                        ELSE error_message
+                    END,
+                    updated_at = ?5
+                WHERE id = ?6",
+            )
+            .bind(next.as_str())
+            .bind(progress_pct.map(i64::from))
+            .bind(error_message)
+            .bind(bool_to_i64(clear_error))
+            .bind(now)
+            .bind(video_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok::<(), CoreError>(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                debug!(video_id, next = next.as_str(), "transitioned video status");
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn set_video_metadata(
+        &self,
+        video_id: &str,
+        duration_secs: f64,
+        width: u32,
+        height: u32,
+        has_dash: bool,
+    ) -> CoreResult<()> {
+        if !duration_secs.is_finite() || duration_secs < 0.0 {
+            return Err(CoreError::Validation(format!(
+                "invalid duration_secs '{duration_secs}'"
+            )));
+        }
+
+        let hls_master_key = StorageKeys::cmaf_master_hls(video_id)?;
+        let dash_manifest_key = if has_dash {
+            Some(StorageKeys::cmaf_manifest_dash(video_id)?)
+        } else {
+            None
+        };
+        let poster_key = StorageKeys::poster_thumbnail(video_id)?;
+        let now = to_sqlite_ts(Utc::now());
+
+        let result = sqlx::query(
+            "UPDATE videos
+            SET duration_secs = ?1,
+                source_width = ?2,
+                source_height = ?3,
+                has_dash = ?4,
+                hls_master_key = ?5,
+                dash_manifest_key = ?6,
+                poster_key = ?7,
+                updated_at = ?8
+            WHERE id = ?9",
+        )
+        .bind(duration_secs)
+        .bind(i64::from(width))
+        .bind(i64::from(height))
+        .bind(bool_to_i64(has_dash))
+        .bind(hls_master_key)
+        .bind(dash_manifest_key)
+        .bind(poster_key)
+        .bind(now)
+        .bind(video_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        }
+
+        Ok(())
+    }
+
+    async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()> {
+        for rendition in renditions {
+            if rendition.video_id != video_id {
+                return Err(CoreError::Validation(format!(
+                    "rendition '{}' belongs to video '{}', expected '{video_id}'",
+                    rendition.id, rendition.video_id
+                )));
+            }
+        }
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let exists: Option<String> = sqlx::query_scalar("SELECT id FROM videos WHERE id = ?1")
+                .bind(video_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+
+            if exists.is_none() {
+                return Err(CoreError::NotFound(format!("video '{video_id}'")));
+            }
+
+            sqlx::query("DELETE FROM renditions WHERE video_id = ?1")
+                .bind(video_id)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+
+            for rendition in renditions {
+                let size_bytes = rendition
+                    .size_bytes
+                    .map(|bytes| u64_to_i64(bytes, "size_bytes"))
+                    .transpose()?;
+
+                sqlx::query(
+                    "INSERT INTO renditions (
+                        id, video_id, profile_name, codec, audio_codec, width, height,
+                        bitrate_kbps, audio_kbps, playlist_key, size_bytes, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )
+                .bind(&rendition.id)
+                .bind(&rendition.video_id)
+                .bind(&rendition.profile_name)
+                .bind(rendition.codec.as_str())
+                .bind(rendition.audio_codec.map(|c| c.as_str()))
+                .bind(i64::from(rendition.width))
+                .bind(i64::from(rendition.height))
+                .bind(i64::from(rendition.bitrate_kbps))
+                .bind(rendition.audio_kbps.map(i64::from))
+                .bind(&rendition.playlist_key)
+                .bind(size_bytes)
+                .bind(to_sqlite_ts(rendition.created_at))
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
+            Ok::<(), CoreError>(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                debug!(video_id, count = renditions.len(), "saved video renditions");
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
+        let rows = sqlx::query(
+            "SELECT
+                id, video_id, profile_name, codec, audio_codec, width, height,
+                bitrate_kbps, audio_kbps, playlist_key, size_bytes, created_at
+            FROM renditions
+            WHERE video_id = ?1
+            ORDER BY height ASC, bitrate_kbps ASC, id ASC",
+        )
+        .bind(video_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_rendition).collect()
+    }
+
+    async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
+        let row = sqlx::query(
+            "SELECT
+                id, video_id, target_key, storage_upload_id, total_bytes,
+                received_bytes, completed, created_at, updated_at
+            FROM upload_sessions
+            WHERE id = ?1",
+        )
+        .bind(upload_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        match row {
+            Some(row) => row_to_upload_session(&row),
+            None => Err(CoreError::NotFound(format!("upload session '{upload_id}'"))),
+        }
+    }
+
+    async fn update_upload_offset(
+        &self,
+        upload_id: &str,
+        bytes_received: u64,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> CoreResult<()> {
+        let received_bytes = u64_to_i64(bytes_received, "bytes_received")?;
+        let completed_ts = completed_at.map(to_sqlite_ts);
+        let now = to_sqlite_ts(Utc::now());
+
+        let result = sqlx::query(
+            "UPDATE upload_sessions
+            SET received_bytes = ?1,
+                completed = CASE WHEN ?2 IS NOT NULL THEN 1 ELSE completed END,
+                completed_at = COALESCE(?2, completed_at),
+                updated_at = ?3
+            WHERE id = ?4",
+        )
+        .bind(received_bytes)
+        .bind(completed_ts)
+        .bind(now)
+        .bind(upload_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+        }
+
+        Ok(())
+    }
+}
+
+/// Write-lock-first SQLite transaction that rolls back if dropped before [`Self::commit`].
+struct ImmediateTx {
+    conn: Option<PoolConnection<Sqlite>>,
+}
+
+impl ImmediateTx {
+    async fn begin(pool: &SqlitePool) -> CoreResult<Self> {
+        let mut conn = pool.acquire().await.map_err(map_sqlx_err)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(Self { conn: Some(conn) })
+    }
+
+    fn conn(&mut self) -> &mut SqliteConnection {
+        self.conn.as_mut().expect("transaction already finalized")
+    }
+
+    async fn commit(mut self) -> CoreResult<()> {
+        let mut conn = self.conn.take().expect("transaction already finalized");
+        sqlx::query("COMMIT")
+            .execute(&mut *conn)
+            .await
+            .map(|_| ())
+            .map_err(map_sqlx_err)
+    }
+
+    async fn rollback(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        }
+    }
+}
+
+impl Drop for ImmediateTx {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                });
+            }
+        }
+    }
+}
+
+fn is_in_memory_sqlite(database_url: &str, options: &SqliteConnectOptions) -> bool {
+    database_url == ":memory:"
+        || database_url.starts_with("sqlite::memory:")
+        || database_url.starts_with("sqlite://:memory:")
+        || database_url.contains("mode=memory")
+        || options.get_filename() == Path::new(":memory:")
+}
+
+fn map_sqlx_err(err: sqlx::Error) -> CoreError {
+    match err {
+        sqlx::Error::RowNotFound => CoreError::NotFound("record not found".to_string()),
+        sqlx::Error::Database(db_err) => {
+            if db_err.is_unique_violation() {
+                CoreError::Conflict(db_err.message().to_string())
+            } else {
+                CoreError::Database(db_err.message().to_string())
+            }
+        }
+        other => CoreError::Database(other.to_string()),
+    }
+}
+
+fn to_sqlite_ts(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn from_sqlite_ts(raw: &str, field: &str) -> CoreResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| CoreError::Database(format!("invalid timestamp in '{field}': {err}")))
+}
+
+fn bool_to_i64(value: bool) -> i64 {
+    i64::from(value)
+}
+
+fn u64_to_i64(value: u64, field: &str) -> CoreResult<i64> {
+    i64::try_from(value)
+        .map_err(|_| CoreError::Validation(format!("{field} value {value} exceeds i64::MAX")))
+}
+
+fn i64_to_u8(value: i64, field: &str) -> CoreResult<u8> {
+    u8::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u8 in '{field}': {value}")))
+}
+
+fn i64_to_u32(value: i64, field: &str) -> CoreResult<u32> {
+    u32::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u32 in '{field}': {value}")))
+}
+
+fn i64_to_u64(value: i64, field: &str) -> CoreResult<u64> {
+    u64::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u64 in '{field}': {value}")))
+}
+
+fn row_to_video_asset(row: &SqliteRow) -> CoreResult<VideoAsset> {
+    let source_type_raw: String = row.try_get("source_type").map_err(map_sqlx_err)?;
+    let manifest_mode_raw: String = row.try_get("manifest_mode").map_err(map_sqlx_err)?;
+    let status_raw: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let progress_pct_raw: i64 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
+    let has_dash_raw: i64 = row.try_get("has_dash").map_err(map_sqlx_err)?;
+    let source_width_raw: Option<i64> = row.try_get("source_width").map_err(map_sqlx_err)?;
+    let source_height_raw: Option<i64> = row.try_get("source_height").map_err(map_sqlx_err)?;
+    let created_at_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let updated_at_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+
+    Ok(VideoAsset {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        title: row.try_get("title").map_err(map_sqlx_err)?,
+        original_filename: row.try_get("original_filename").map_err(map_sqlx_err)?,
+        source_type: SourceType::from_str(&source_type_raw)?,
+        manifest_mode: ManifestMode::from_str(&manifest_mode_raw)?,
+        status: VideoStatus::from_str(&status_raw)?,
+        progress_pct: i64_to_u8(progress_pct_raw, "progress_pct")?,
+        source_key: row.try_get("source_key").map_err(map_sqlx_err)?,
+        hls_master_key: row.try_get("hls_master_key").map_err(map_sqlx_err)?,
+        dash_manifest_key: row.try_get("dash_manifest_key").map_err(map_sqlx_err)?,
+        poster_key: row.try_get("poster_key").map_err(map_sqlx_err)?,
+        has_dash: has_dash_raw != 0,
+        duration_secs: row.try_get("duration_secs").map_err(map_sqlx_err)?,
+        source_width: source_width_raw
+            .map(|v| i64_to_u32(v, "source_width"))
+            .transpose()?,
+        source_height: source_height_raw
+            .map(|v| i64_to_u32(v, "source_height"))
+            .transpose()?,
+        webhook_url: row.try_get("webhook_url").map_err(map_sqlx_err)?,
+        error_message: row.try_get("error_message").map_err(map_sqlx_err)?,
+        created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
+        updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
+    })
+}
+
+fn row_to_rendition(row: &SqliteRow) -> CoreResult<Rendition> {
+    let codec_raw: String = row.try_get("codec").map_err(map_sqlx_err)?;
+    let audio_codec_raw: Option<String> = row.try_get("audio_codec").map_err(map_sqlx_err)?;
+    let width_raw: i64 = row.try_get("width").map_err(map_sqlx_err)?;
+    let height_raw: i64 = row.try_get("height").map_err(map_sqlx_err)?;
+    let bitrate_raw: i64 = row.try_get("bitrate_kbps").map_err(map_sqlx_err)?;
+    let audio_kbps_raw: Option<i64> = row.try_get("audio_kbps").map_err(map_sqlx_err)?;
+    let size_bytes_raw: Option<i64> = row.try_get("size_bytes").map_err(map_sqlx_err)?;
+    let created_at_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+
+    Ok(Rendition {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        profile_name: row.try_get("profile_name").map_err(map_sqlx_err)?,
+        codec: Codec::from_str(&codec_raw)?,
+        audio_codec: audio_codec_raw
+            .as_deref()
+            .map(AudioCodec::from_str)
+            .transpose()?,
+        width: i64_to_u32(width_raw, "width")?,
+        height: i64_to_u32(height_raw, "height")?,
+        bitrate_kbps: i64_to_u32(bitrate_raw, "bitrate_kbps")?,
+        audio_kbps: audio_kbps_raw
+            .map(|v| i64_to_u32(v, "audio_kbps"))
+            .transpose()?,
+        playlist_key: row.try_get("playlist_key").map_err(map_sqlx_err)?,
+        size_bytes: size_bytes_raw
+            .map(|v| i64_to_u64(v, "size_bytes"))
+            .transpose()?,
+        created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
+    })
+}
+
+fn row_to_upload_session(row: &SqliteRow) -> CoreResult<UploadSession> {
+    let total_bytes_raw: i64 = row.try_get("total_bytes").map_err(map_sqlx_err)?;
+    let received_bytes_raw: i64 = row.try_get("received_bytes").map_err(map_sqlx_err)?;
+    let completed_raw: i64 = row.try_get("completed").map_err(map_sqlx_err)?;
+    let created_at_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let updated_at_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+
+    Ok(UploadSession {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        target_key: row.try_get("target_key").map_err(map_sqlx_err)?,
+        storage_upload_id: row.try_get("storage_upload_id").map_err(map_sqlx_err)?,
+        total_bytes: i64_to_u64(total_bytes_raw, "total_bytes")?,
+        received_bytes: i64_to_u64(received_bytes_raw, "received_bytes")?,
+        completed: completed_raw != 0,
+        created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
+        updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
+    })
+}

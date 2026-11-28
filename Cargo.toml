@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/stream-core", "crates/stream-storage"]
+members = ["crates/stream-core", "crates/stream-storage", "crates/stream-metadata"]
 
 [workspace.package]
 edition = "2021"
@@ -22,3 +22,4 @@ tokio-util = { version = "0.7", features = ["io"] }
 futures-core = "0.3"
 futures-util = "0.3"
 opendal = { version = "0.59", features = ["services-fs", "services-s3"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "migrate"] }

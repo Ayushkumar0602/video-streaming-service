@@ -8,8 +8,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use stream_core::{
-    new_id, CoreError, CoreResult, EncodedTrack, ManifestMode, PackageArtifacts, PackageRequest,
-    Packager, PackagerMode, Rendition, StorageKeys,
+    new_id, resolve_effective_packaging_layout, CoreError, CoreResult, EncodedTrack, ManifestMode,
+    PackageArtifacts, PackageRequest, Packager, PackagerMode, PackagingLayout, Rendition,
+    StorageKeys,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -44,8 +45,29 @@ impl Packager for ShakaPackager {
         let audio_path = resolve_existing_audio_path(&req.tracks);
         prepare_output_dirs(&req.output_dir, &req.tracks, audio_path.is_some()).await?;
 
-        let args = build_shaka_args_with_audio(&req, &req.output_dir, audio_path.as_deref());
+        let args = build_shaka_args_for_layout(&req, &req.output_dir, audio_path.as_deref());
         run_packager_subprocess("packager", &args, &cancel).await?;
+
+        let mpd_path = req.output_dir.join("manifest.mpd");
+        if tokio::fs::try_exists(&mpd_path).await.unwrap_or(false) {
+            let raw_mpd = tokio::fs::read_to_string(&mpd_path).await.map_err(|err| {
+                CoreError::Media(format!(
+                    "failed to read DASH manifest '{}': {err}",
+                    mpd_path.display()
+                ))
+            })?;
+            let normalized = normalize_shaka_mpd_base_urls(&raw_mpd);
+            if normalized != raw_mpd {
+                tokio::fs::write(&mpd_path, normalized.as_bytes())
+                    .await
+                    .map_err(|err| {
+                        CoreError::Media(format!(
+                            "failed to write normalized DASH manifest '{}': {err}",
+                            mpd_path.display()
+                        ))
+                    })?;
+            }
+        }
 
         let renditions = build_renditions(
             &req.video_id,
@@ -89,17 +111,19 @@ impl Packager for FfmpegHlsFallbackPackager {
         validate_package_request(&req)?;
 
         let audio_path = resolve_existing_audio_path(&req.tracks);
+        let layout = resolve_effective_packaging_layout(req.manifest_mode, req.packaging_layout);
         prepare_output_dirs(&req.output_dir, &req.tracks, false).await?;
 
         for track in &req.tracks {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let args = build_ffmpeg_packager_args(
+            let args = build_ffmpeg_packager_args_for_layout(
                 track,
                 audio_path.as_deref(),
                 &req.output_dir,
                 req.segment_duration_secs,
+                layout,
             );
             run_packager_subprocess("ffmpeg", &args, &cancel).await?;
         }
@@ -235,37 +259,65 @@ pub fn select_packager(mode: PackagerMode, shaka_available: bool) -> Arc<dyn Pac
 /// Builds the Shaka `packager` CLI argument list for CMAF HLS + MPEG-DASH output.
 pub fn build_shaka_args(req: &PackageRequest, out_dir: &Path) -> Vec<String> {
     let audio_path = derive_audio_path(&req.tracks);
-    build_shaka_args_with_audio(req, out_dir, audio_path.as_deref())
+    build_shaka_args_for_layout(req, out_dir, audio_path.as_deref())
 }
 
-fn build_shaka_args_with_audio(
+/// Builds the Shaka `packager` CLI argument list respecting the resolved [`PackagingLayout`].
+pub fn build_shaka_args_for_layout(
     req: &PackageRequest,
     out_dir: &Path,
     audio_path: Option<&Path>,
 ) -> Vec<String> {
+    let layout = resolve_effective_packaging_layout(req.manifest_mode, req.packaging_layout);
     let mut args = Vec::with_capacity(req.tracks.len() + 10);
 
     for track in &req.tracks {
         let name = &track.profile_name;
-        let init_seg = out_dir.join(format!("v_{name}/init.mp4"));
-        let seg_template = out_dir.join(format!("v_{name}/seg_$Number%05d$.m4s"));
-        args.push(format!(
-            "in={},stream=video,init_segment={},segment_template={},playlist_name=v_{name}/playlist.m3u8,iframe_playlist_name=v_{name}/iframe.m3u8",
-            track.file_path.to_string_lossy(),
-            init_seg.to_string_lossy(),
-            seg_template.to_string_lossy(),
-        ));
+        let stream_spec = match layout {
+            PackagingLayout::MultiSegment => {
+                let init_seg = out_dir.join(format!("v_{name}/init.mp4"));
+                let seg_template = out_dir.join(format!("v_{name}/seg_$Number%05d$.m4s"));
+                format!(
+                    "in={},stream=video,init_segment={},segment_template={},playlist_name=v_{name}/playlist.m3u8,iframe_playlist_name=v_{name}/iframe.m3u8",
+                    track.file_path.to_string_lossy(),
+                    init_seg.to_string_lossy(),
+                    seg_template.to_string_lossy(),
+                )
+            }
+            PackagingLayout::SingleFileByteRange => {
+                let media_file = out_dir.join(format!("v_{name}/media.mp4"));
+                format!(
+                    "in={},stream=video,output={},playlist_name=v_{name}/playlist.m3u8,iframe_playlist_name=v_{name}/iframe.m3u8",
+                    track.file_path.to_string_lossy(),
+                    media_file.to_string_lossy(),
+                )
+            }
+        };
+        args.push(stream_spec);
     }
 
     if let Some(audio) = audio_path {
-        let init_seg = out_dir.join("a_default/init.mp4");
-        let seg_template = out_dir.join("a_default/seg_$Number%05d$.m4s");
-        args.push(format!(
-            "in={},stream=audio,init_segment={},segment_template={},playlist_name=a_default/playlist.m3u8,hls_group_id=audio,hls_name=Default",
-            audio.to_string_lossy(),
-            init_seg.to_string_lossy(),
-            seg_template.to_string_lossy(),
-        ));
+        let audio_spec = match layout {
+            PackagingLayout::MultiSegment => {
+                let init_seg = out_dir.join("a_default/init.mp4");
+                let seg_template = out_dir.join("a_default/seg_$Number%05d$.m4s");
+                format!(
+                    "in={},stream=audio,init_segment={},segment_template={},playlist_name=a_default/playlist.m3u8,hls_group_id=audio,hls_name=Default",
+                    audio.to_string_lossy(),
+                    init_seg.to_string_lossy(),
+                    seg_template.to_string_lossy(),
+                )
+            }
+            PackagingLayout::SingleFileByteRange => {
+                let media_file = out_dir.join("a_default/media.mp4");
+                format!(
+                    "in={},stream=audio,output={},playlist_name=a_default/playlist.m3u8,hls_group_id=audio,hls_name=Default",
+                    audio.to_string_lossy(),
+                    media_file.to_string_lossy(),
+                )
+            }
+        };
+        args.push(audio_spec);
     }
 
     let seg_secs = req.segment_duration_secs.to_string();
@@ -288,15 +340,77 @@ fn build_shaka_args_with_audio(
     args
 }
 
-/// Builds the `ffmpeg` CLI argument list for packaging a single ABR track into fMP4 HLS.
+/// Replaces percent-encoded slashes (`%2F` / `%2f`) inside `<BaseURL>...</BaseURL>` tags
+/// with `/` so single-file DASH representations resolve cleanly against Axum `*path` routes.
+pub fn normalize_shaka_mpd_base_urls(mpd_xml: &str) -> String {
+    let mut out = String::with_capacity(mpd_xml.len());
+    let mut rest = mpd_xml;
+
+    while let Some(open_idx) = rest.find("<BaseURL") {
+        let after_name = &rest[open_idx + "<BaseURL".len()..];
+        let Some(first_ch) = after_name.chars().next() else {
+            out.push_str(rest);
+            return out;
+        };
+        if first_ch != '>' && !first_ch.is_ascii_whitespace() {
+            out.push_str(&rest[..open_idx + "<BaseURL".len()]);
+            rest = after_name;
+            continue;
+        }
+        let Some(gt_rel) = after_name.find('>') else {
+            out.push_str(rest);
+            return out;
+        };
+        let tag_end = open_idx + "<BaseURL".len() + gt_rel + 1;
+        out.push_str(&rest[..tag_end]);
+        let is_self_closing = rest[..tag_end - 1].trim_end().ends_with('/');
+        rest = &rest[tag_end..];
+        if is_self_closing {
+            continue;
+        }
+
+        if let Some(close_rel) = rest.find("</BaseURL>") {
+            let inner = &rest[..close_rel];
+            let normalized = inner.replace("%2F", "/").replace("%2f", "/");
+            out.push_str(&normalized);
+            out.push_str("</BaseURL>");
+            rest = &rest[close_rel + "</BaseURL>".len()..];
+        } else {
+            out.push_str(rest);
+            return out;
+        }
+    }
+
+    out.push_str(rest);
+    out
+}
+
+/// Builds the `ffmpeg` CLI argument list for packaging a single ABR track into multi-segment fMP4 HLS.
 pub fn build_ffmpeg_packager_args(
     track: &EncodedTrack,
     audio_path: Option<&Path>,
     out_dir: &Path,
     segment_duration_secs: u32,
 ) -> Vec<String> {
+    build_ffmpeg_packager_args_for_layout(
+        track,
+        audio_path,
+        out_dir,
+        segment_duration_secs,
+        PackagingLayout::MultiSegment,
+    )
+}
+
+/// Builds the `ffmpeg` CLI argument list for packaging a single ABR track into fMP4 HLS
+/// according to the given [`PackagingLayout`].
+pub fn build_ffmpeg_packager_args_for_layout(
+    track: &EncodedTrack,
+    audio_path: Option<&Path>,
+    out_dir: &Path,
+    segment_duration_secs: u32,
+    layout: PackagingLayout,
+) -> Vec<String> {
     let track_dir = out_dir.join(format!("v_{}", track.profile_name));
-    let seg_pattern = track_dir.join("seg_%05d.m4s");
     let playlist_path = track_dir.join("playlist.m3u8");
 
     let mut args = vec![
@@ -335,15 +449,32 @@ pub fn build_ffmpeg_packager_args(
         "fmp4".to_string(),
         "-hls_playlist_type".to_string(),
         "vod".to_string(),
-        "-hls_flags".to_string(),
-        "independent_segments".to_string(),
-        "-hls_fmp4_init_filename".to_string(),
-        "init.mp4".to_string(),
-        "-hls_segment_filename".to_string(),
-        seg_pattern.to_string_lossy().into_owned(),
-        playlist_path.to_string_lossy().into_owned(),
     ]);
 
+    match layout {
+        PackagingLayout::MultiSegment => {
+            let seg_pattern = track_dir.join("seg_%05d.m4s");
+            args.extend([
+                "-hls_flags".to_string(),
+                "independent_segments".to_string(),
+                "-hls_fmp4_init_filename".to_string(),
+                "init.mp4".to_string(),
+                "-hls_segment_filename".to_string(),
+                seg_pattern.to_string_lossy().into_owned(),
+            ]);
+        }
+        PackagingLayout::SingleFileByteRange => {
+            let media_file = track_dir.join("media.mp4");
+            args.extend([
+                "-hls_flags".to_string(),
+                "single_file+independent_segments".to_string(),
+                "-hls_segment_filename".to_string(),
+                media_file.to_string_lossy().into_owned(),
+            ]);
+        }
+    }
+
+    args.push(playlist_path.to_string_lossy().into_owned());
     args
 }
 

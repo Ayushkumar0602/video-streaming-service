@@ -95,6 +95,32 @@
             </aside>
           </div>
 
+          <!-- Storyboard Seek Scrub Strip (hidden when no storyboard cues exist) -->
+          <div id="scrub-bar-wrap" class="scrub-bar-wrap hidden" aria-label="Storyboard seek timeline">
+            <div id="scrub-tooltip" class="scrub-tooltip hidden" role="tooltip">
+              <div id="scrub-thumb" class="scrub-thumb"></div>
+              <div id="scrub-tooltip-time" class="scrub-tooltip-time mono">0:00</div>
+            </div>
+            <div class="scrub-bar-row">
+              <span id="scrub-current-time" class="scrub-time mono">0:00</span>
+              <div
+                id="scrub-track"
+                class="scrub-track"
+                role="slider"
+                tabindex="0"
+                aria-label="Seek video with thumbnail preview"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="0"
+              >
+                <div id="scrub-buffer" class="scrub-buffer" style="width: 0%"></div>
+                <div id="scrub-progress" class="scrub-progress" style="width: 0%"></div>
+                <div id="scrub-hover-indicator" class="scrub-hover-indicator hidden"></div>
+              </div>
+              <span id="scrub-duration-time" class="scrub-time mono">0:00</span>
+            </div>
+          </div>
+
           <!-- Video Header + Action Strip -->
           <div class="card watch-header-card">
             <div class="watch-title-row">

@@ -284,6 +284,19 @@ impl MetadataStore for InMemoryMetadata {
         Ok(())
     }
 
+    async fn set_storyboard_key(
+        &self,
+        video_id: &str,
+        storyboard_key: Option<&str>,
+    ) -> CoreResult<()> {
+        let mut videos = self.videos.lock().unwrap();
+        let video = videos
+            .get_mut(video_id)
+            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+        video.storyboard_key = storyboard_key.map(ToOwned::to_owned);
+        Ok(())
+    }
+
     async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()> {
         self.renditions
             .lock()
@@ -456,6 +469,9 @@ enum TranscodeBehavior {
         progress_steps: Vec<u8>,
         delay: Duration,
     },
+    EmitProgressFilesAndStoryboard {
+        progress_steps: Vec<u8>,
+    },
     DeleteVideoMidTranscode {
         meta: Arc<InMemoryMetadata>,
     },
@@ -499,6 +515,11 @@ impl TranscodeEngine for MockTranscoder {
                         _ = cancel.cancelled() => return Err(CoreError::Cancelled),
                         _ = tokio::time::sleep(*delay) => {}
                     }
+                }
+            }
+            TranscodeBehavior::EmitProgressFilesAndStoryboard { progress_steps } => {
+                for &pct in progress_steps {
+                    progress(pct);
                 }
             }
             TranscodeBehavior::DeleteVideoMidTranscode { meta } => {
@@ -551,11 +572,31 @@ impl TranscodeEngine for MockTranscoder {
             });
         }
 
+        let (storyboard_sprite_path, storyboard_vtt_path) = if matches!(
+            self.behavior,
+            TranscodeBehavior::EmitProgressFilesAndStoryboard { .. }
+        ) {
+            let sprite_path = req.output_dir.join("sprite.jpg");
+            let vtt_path = req.output_dir.join("storyboard.vtt");
+            tokio::fs::write(&sprite_path, b"jpeg-sprite-bytes")
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            tokio::fs::write(
+                &vtt_path,
+                b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nsprite.jpg#xywh=0,0,160,90\n",
+            )
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+            (Some(sprite_path), Some(vtt_path))
+        } else {
+            (None, None)
+        };
+
         Ok(TranscodeArtifacts {
             tracks,
             poster_path: Some(poster_path),
-            storyboard_sprite_path: None,
-            storyboard_vtt_path: None,
+            storyboard_sprite_path,
+            storyboard_vtt_path,
         })
     }
 }
@@ -1441,4 +1482,80 @@ async fn orchestrator_preserves_ready_artifacts_if_another_worker_marks_ready_mi
     );
     assert!(ctx.queue.failed_jobs().is_empty());
     assert!(!ctx.staging_exists("job_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_uploads_storyboard_artifacts_and_persists_storyboard_key() {
+    let ctx = TestHarness::builder()
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressFilesAndStoryboard {
+                progress_steps: vec![25, 100],
+            },
+        }))
+        .build()
+        .await;
+
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    let video = ctx.meta.get_video("vid_1").await.unwrap();
+    assert_eq!(video.status, VideoStatus::Ready);
+    assert_eq!(
+        video.storyboard_key.as_deref(),
+        Some("videos/vid_1/thumbnails/storyboard.vtt")
+    );
+    assert_eq!(
+        ctx.storage
+            .get("videos/vid_1/thumbnails/sprite.jpg")
+            .as_deref(),
+        Some(&b"jpeg-sprite-bytes"[..])
+    );
+    assert_eq!(
+        ctx.storage
+            .get("videos/vid_1/thumbnails/storyboard.vtt")
+            .as_deref(),
+        Some(&b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nsprite.jpg#xywh=0,0,160,90\n"[..])
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_cleans_up_storyboard_artifacts_when_deleted_before_commit() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw");
+    let meta = Arc::new(InMemoryMetadata::new());
+    meta.insert_video(test_video("vid_1"));
+
+    let meta_hook = Arc::clone(&meta);
+    storage.set_on_put_prefix_hook("videos/vid_1/cmaf/master.m3u8", move || {
+        meta_hook.mark_deleted_sync("vid_1");
+    });
+
+    let ctx = TestHarness::builder()
+        .with_storage(storage)
+        .with_meta(meta)
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressFilesAndStoryboard {
+                progress_steps: vec![100],
+            },
+        }))
+        .build()
+        .await;
+
+    let res = ctx.orchestrator.process_job(test_job("vid_1")).await;
+    assert!(matches!(res, Err(CoreError::Cancelled)));
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/thumbnails/sprite.jpg")
+        .is_none());
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/thumbnails/storyboard.vtt")
+        .is_none());
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().storyboard_key,
+        None
+    );
 }

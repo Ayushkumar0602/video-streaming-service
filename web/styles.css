@@ -563,6 +563,113 @@ pre,
   overflow-wrap: anywhere;
 }
 
+/* Storyboard Scrub Strip & Hover Thumbnail Tooltip */
+.scrub-bar-wrap {
+  position: relative;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 12px;
+  user-select: none;
+  touch-action: none;
+}
+
+.scrub-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.scrub-time {
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 44px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.scrub-track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 10px;
+  border-radius: 999px;
+  background: #1a2232;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  overflow: visible;
+}
+
+.scrub-track:hover,
+.scrub-track:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.scrub-buffer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: rgba(139, 155, 180, 0.28);
+  pointer-events: none;
+}
+
+.scrub-progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-strong), var(--accent));
+  pointer-events: none;
+}
+
+.scrub-hover-indicator {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.scrub-tooltip {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  transform: translateX(-50%);
+  z-index: 15;
+  pointer-events: none;
+  padding: 4px;
+  border-radius: 8px;
+  background: rgba(7, 10, 15, 0.96);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.scrub-thumb {
+  width: 160px;
+  height: 90px;
+  border-radius: 5px;
+  background-color: #0b0e14;
+  background-repeat: no-repeat;
+  overflow: hidden;
+}
+
+.scrub-tooltip-time {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text);
+  padding: 1px 6px;
+}
+
 .watch-header-card {
   gap: 12px;
 }

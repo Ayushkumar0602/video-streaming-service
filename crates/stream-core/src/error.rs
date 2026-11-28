@@ -1,0 +1,110 @@
+//! Typed domain and infrastructure-boundary errors for `stream-core`.
+
+use thiserror::Error;
+
+/// Typed error returned across all `stream-core` domain operations and port traits.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CoreError {
+    /// Requested resource was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Lifecycle state transition is not permitted.
+    #[error("invalid state transition from {from} to {to}")]
+    InvalidState { from: String, to: String },
+    /// Input or configuration failed validation.
+    #[error("validation error: {0}")]
+    Validation(String),
+    /// Operation conflicted with current resource state or uniqueness constraint.
+    #[error("conflict: {0}")]
+    Conflict(String),
+    /// Caller lacks valid authentication or authorization for the operation.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    /// Request payload or upload exceeds configured size limits.
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+    /// Object/file storage backend failure.
+    #[error("storage error: {0}")]
+    Storage(String),
+    /// Metadata or queue database failure.
+    #[error("database error: {0}")]
+    Database(String),
+    /// Media probing, transcoding, or packaging failure.
+    #[error("media processing error: {0}")]
+    Media(String),
+    /// Downstream external integration failure (e.g., webhook delivery).
+    #[error("external service error: {0}")]
+    External(String),
+    /// Operation was cancelled via cooperative cancellation token.
+    #[error("operation cancelled")]
+    Cancelled,
+}
+
+impl CoreError {
+    /// Returns a stable, snake_case machine-readable error code for API responses and logs.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::InvalidState { .. } => "invalid_state",
+            Self::Validation(_) => "validation",
+            Self::Conflict(_) => "conflict",
+            Self::Unauthorized(_) => "unauthorized",
+            Self::PayloadTooLarge(_) => "payload_too_large",
+            Self::Storage(_) => "storage",
+            Self::Database(_) => "database",
+            Self::Media(_) => "media",
+            Self::External(_) => "external",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Convenience result alias using [`CoreError`].
+pub type CoreResult<T> = Result<T, CoreError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_error_exposes_machine_codes() {
+        let err = CoreError::NotFound("video_123".into());
+        assert_eq!(err.code(), "not_found");
+        let state_err = CoreError::InvalidState {
+            from: "ready".into(),
+            to: "uploading".into(),
+        };
+        assert_eq!(state_err.code(), "invalid_state");
+    }
+
+    #[test]
+    fn core_error_all_variants_have_expected_codes_and_display() {
+        let cases = [
+            (CoreError::NotFound("x".into()), "not_found"),
+            (
+                CoreError::InvalidState {
+                    from: "a".into(),
+                    to: "b".into(),
+                },
+                "invalid_state",
+            ),
+            (CoreError::Validation("bad".into()), "validation"),
+            (CoreError::Conflict("dup".into()), "conflict"),
+            (CoreError::Unauthorized("denied".into()), "unauthorized"),
+            (
+                CoreError::PayloadTooLarge("too big".into()),
+                "payload_too_large",
+            ),
+            (CoreError::Storage("io".into()), "storage"),
+            (CoreError::Database("sql".into()), "database"),
+            (CoreError::Media("ffmpeg".into()), "media"),
+            (CoreError::External("hook".into()), "external"),
+            (CoreError::Cancelled, "cancelled"),
+        ];
+
+        for (err, expected_code) in cases {
+            assert_eq!(err.code(), expected_code);
+            assert!(!err.to_string().is_empty());
+        }
+    }
+}

@@ -32,7 +32,7 @@ docker compose up --build
 
 - **Reference Web Studio & ABR Player:** `http://localhost:8080`
 - **Health & Capabilities:** `http://localhost:8080/healthz`
-- Persistent storage and SQLite database are mounted under `./data`.
+- Persistent storage and SQLite database are stored in the named Docker volume `stream_data` (mounted at `/data` inside the container).
 
 ### Option 2: Native macOS / Linux
 

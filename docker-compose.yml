@@ -6,7 +6,7 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - ./data:/data
+      - stream_data:/data
       # Uncomment to mount a custom configuration file:
       # - ./stream.toml:/etc/stream/stream.toml:ro
     environment:
@@ -21,3 +21,6 @@ services:
       retries: 5
       start_period: 10s
     restart: unless-stopped
+
+volumes:
+  stream_data:

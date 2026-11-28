@@ -1,0 +1,10 @@
+target/
+.git/
+.worktrees/
+.superpowers/
+data/
+stream.toml
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

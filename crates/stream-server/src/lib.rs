@@ -1,14 +1,17 @@
 //! Runtime composition root and lifecycle management for `stream-server`.
 
+pub mod diagnostics;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
+pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{build_router, AppState};
 use stream_core::{
-    new_id, AllowAllAuthPolicy, AppConfig, AuthPolicy, CoreError, CoreResult, JobQueue,
-    MediaInspector, MetadataStore, Packager, ServerMode, StorageBackend, TranscodeEngine,
+    new_id, AllowAllAuthPolicy, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore,
+    JobQueue, MediaInspector, MetadataStore, Packager, ServerMode, StorageBackend, TranscodeEngine,
     WebhookNotifier,
 };
 use stream_media::{
@@ -35,6 +38,17 @@ pub struct ServerRuntime {
 
 /// Initializes storage, database, queue, media capabilities, worker orchestrator, and Axum router.
 pub async fn build_runtime(cfg: AppConfig, web_dir: Option<PathBuf>) -> CoreResult<ServerRuntime> {
+    let diagnostics_logs: Arc<dyn DiagnosticsLogStore> =
+        Arc::new(RingDiagnosticsLogStore::default());
+    build_runtime_with_logs(cfg, web_dir, diagnostics_logs).await
+}
+
+/// Initializes the server runtime using the supplied [`DiagnosticsLogStore`].
+pub async fn build_runtime_with_logs(
+    cfg: AppConfig,
+    web_dir: Option<PathBuf>,
+    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
+) -> CoreResult<ServerRuntime> {
     cfg.validate()?;
 
     let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
@@ -79,6 +93,7 @@ pub async fn build_runtime(cfg: AppConfig, web_dir: Option<PathBuf>) -> CoreResu
         auth,
         cancellations,
         capabilities: capabilities.clone(),
+        diagnostics_logs,
     };
 
     let router = build_router(state.clone(), web_dir);

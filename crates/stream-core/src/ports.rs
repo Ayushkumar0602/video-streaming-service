@@ -306,6 +306,33 @@ impl WebhookNotifier for NoopWebhookNotifier {
     }
 }
 
+/// Structured diagnostic log entry captured from server and API runtime events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticLogEntry {
+    pub timestamp: DateTime<Utc>,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+}
+
+/// Port for recording and querying recent runtime diagnostic log entries.
+pub trait DiagnosticsLogStore: Send + Sync {
+    fn push(&self, entry: DiagnosticLogEntry);
+    fn recent(&self, limit: usize) -> Vec<DiagnosticLogEntry>;
+}
+
+/// No-op [`DiagnosticsLogStore`] used when in-memory log capture is disabled.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopDiagnosticsLogStore;
+
+impl DiagnosticsLogStore for NoopDiagnosticsLogStore {
+    fn push(&self, _entry: DiagnosticLogEntry) {}
+
+    fn recent(&self, _limit: usize) -> Vec<DiagnosticLogEntry> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -334,6 +361,19 @@ mod tests {
         let _packager: Option<Arc<dyn Packager>> = None;
         let _auth: Option<Arc<dyn AuthPolicy>> = None;
         let _webhook: Option<Arc<dyn WebhookNotifier>> = None;
+        let _diagnostics: Option<Arc<dyn DiagnosticsLogStore>> = None;
+    }
+
+    #[test]
+    fn noop_diagnostics_log_store_ignores_entries_and_returns_empty() {
+        let store = NoopDiagnosticsLogStore;
+        store.push(DiagnosticLogEntry {
+            timestamp: Utc::now(),
+            level: "INFO".to_string(),
+            target: "stream_api::routes::streams".to_string(),
+            message: "test".to_string(),
+        });
+        assert!(store.recent(10).is_empty());
     }
 
     #[test]

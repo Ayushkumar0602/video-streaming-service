@@ -2,6 +2,7 @@
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Redirect;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,7 @@ pub struct VideoResponse {
     pub hls_url: String,
     pub dash_url: Option<String>,
     pub poster_url: Option<String>,
+    pub watch_url: String,
     pub direct_hls_url: Option<String>,
     pub direct_dash_url: Option<String>,
     pub error_message: Option<String>,
@@ -81,6 +83,7 @@ impl VideoResponse {
             .map(|_| format!("/streams/{}/poster.jpg", video.id));
 
         let hls_url = format!("/streams/{}/master.m3u8", video.id);
+        let watch_url = format!("/watch/{}", video.id);
 
         Ok(Self {
             id: video.id,
@@ -98,6 +101,7 @@ impl VideoResponse {
             hls_url,
             dash_url,
             poster_url,
+            watch_url,
             direct_hls_url,
             direct_dash_url,
             error_message: video.error_message,
@@ -191,4 +195,10 @@ pub async fn delete_video(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /watch/{id}` validates the video ID and redirects to the web player deep link.
+pub async fn watch_video(AxumPath(id): AxumPath<String>) -> Result<Redirect, ApiError> {
+    StorageKeys::video_root(&id)?;
+    Ok(Redirect::temporary(&format!("/?video={id}")))
 }

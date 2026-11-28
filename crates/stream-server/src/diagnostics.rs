@@ -1,0 +1,218 @@
+//! In-memory ring-buffer diagnostics log store and `tracing_subscriber` layer.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use stream_core::{DiagnosticLogEntry, DiagnosticsLogStore};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::Layer;
+
+/// Default maximum number of diagnostic log entries retained in memory.
+pub const DEFAULT_DIAGNOSTICS_CAPACITY: usize = 500;
+
+/// Thread-safe bounded ring buffer implementing [`DiagnosticsLogStore`].
+#[derive(Debug)]
+pub struct RingDiagnosticsLogStore {
+    capacity: usize,
+    entries: Mutex<VecDeque<DiagnosticLogEntry>>,
+}
+
+impl RingDiagnosticsLogStore {
+    /// Creates a new bounded ring store retaining at most `capacity` entries.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Mutex::new(VecDeque::with_capacity(capacity.min(1024))),
+        }
+    }
+}
+
+impl Default for RingDiagnosticsLogStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_DIAGNOSTICS_CAPACITY)
+    }
+}
+
+impl DiagnosticsLogStore for RingDiagnosticsLogStore {
+    fn push(&self, entry: DiagnosticLogEntry) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut guard = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        while guard.len() >= self.capacity {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    fn recent(&self, limit: usize) -> Vec<DiagnosticLogEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let guard = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        guard.iter().rev().take(limit).cloned().collect()
+    }
+}
+
+/// `tracing_subscriber::Layer` capturing `INFO`, `WARN`, and `ERROR` events from
+/// `stream_*` and `tower_http` targets into a [`DiagnosticsLogStore`].
+#[derive(Clone)]
+pub struct RingLogLayer {
+    store: Arc<dyn DiagnosticsLogStore>,
+}
+
+impl RingLogLayer {
+    /// Creates a new layer forwarding matching events to `store`.
+    pub fn new(store: Arc<dyn DiagnosticsLogStore>) -> Self {
+        Self { store }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for RingLogLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        if !matches!(*meta.level(), Level::INFO | Level::WARN | Level::ERROR) {
+            return;
+        }
+        let target = meta.target();
+        if !is_captured_target(target) {
+            return;
+        }
+
+        let mut visitor = EventFieldVisitor::default();
+        event.record(&mut visitor);
+
+        let entry = DiagnosticLogEntry {
+            timestamp: Utc::now(),
+            level: meta.level().to_string(),
+            target: target.to_string(),
+            message: visitor.finish(),
+        };
+        self.store.push(entry);
+    }
+}
+
+fn is_captured_target(target: &str) -> bool {
+    target.starts_with("stream_") || target.starts_with("tower_http")
+}
+
+#[derive(Default)]
+struct EventFieldVisitor {
+    message: Option<String>,
+    fields: Vec<String>,
+}
+
+impl EventFieldVisitor {
+    fn push_value(&mut self, field: &Field, rendered: String) {
+        if field.name() == "message" {
+            self.message = Some(rendered);
+        } else {
+            self.fields.push(format!("{}={rendered}", field.name()));
+        }
+    }
+
+    fn finish(self) -> String {
+        match (self.message, self.fields.is_empty()) {
+            (Some(msg), true) => msg,
+            (Some(msg), false) => format!("{msg} [{}]", self.fields.join(" ")),
+            (None, false) => self.fields.join(" "),
+            (None, true) => String::new(),
+        }
+    }
+}
+
+impl Visit for EventFieldVisitor {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.push_value(field, value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.push_value(field, format!("{value:?}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+
+    fn sample_entry(msg: &str) -> DiagnosticLogEntry {
+        DiagnosticLogEntry {
+            timestamp: Utc::now(),
+            level: "INFO".to_string(),
+            target: "stream_api::routes::streams".to_string(),
+            message: msg.to_string(),
+        }
+    }
+
+    #[test]
+    fn ring_store_evicts_oldest_at_capacity_and_returns_newest_first() {
+        let store = RingDiagnosticsLogStore::new(3);
+        store.push(sample_entry("one"));
+        store.push(sample_entry("two"));
+        store.push(sample_entry("three"));
+        store.push(sample_entry("four"));
+
+        let all = store.recent(10);
+        let msgs: Vec<&str> = all.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, vec!["four", "three", "two"]);
+
+        let top_two = store.recent(2);
+        let top_msgs: Vec<&str> = top_two.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(top_msgs, vec!["four", "three"]);
+    }
+
+    #[test]
+    fn ring_store_handles_zero_capacity_and_zero_limit() {
+        let zero_cap = RingDiagnosticsLogStore::new(0);
+        zero_cap.push(sample_entry("ignored"));
+        assert!(zero_cap.recent(10).is_empty());
+
+        let store = RingDiagnosticsLogStore::new(2);
+        store.push(sample_entry("kept"));
+        assert!(store.recent(0).is_empty());
+    }
+
+    #[test]
+    fn ring_log_layer_captures_info_warn_error_for_stream_and_tower_http_targets() {
+        let store = Arc::new(RingDiagnosticsLogStore::new(10));
+        let subscriber = tracing_subscriber::registry().with(RingLogLayer::new(
+            Arc::clone(&store) as Arc<dyn DiagnosticsLogStore>
+        ));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "stream_api::routes::streams", "debug ignored");
+            tracing::info!(
+                target: "stream_api::routes::streams",
+                video_id = "vid-1",
+                status = 200u16,
+                "stream artifact served"
+            );
+            tracing::warn!(target: "tower_http::trace", latency_ms = 15u64, "slow request");
+            tracing::error!(target: "stream_worker::pipeline", "transcode failed");
+            tracing::info!(target: "sqlx::query", "external target ignored");
+        });
+
+        let logs = store.recent(10);
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[0].level, "ERROR");
+        assert_eq!(logs[0].target, "stream_worker::pipeline");
+        assert_eq!(logs[0].message, "transcode failed");
+
+        assert_eq!(logs[1].level, "WARN");
+        assert_eq!(logs[1].target, "tower_http::trace");
+        assert!(logs[1].message.contains("slow request"));
+        assert!(logs[1].message.contains("latency_ms=15"));
+
+        assert_eq!(logs[2].level, "INFO");
+        assert_eq!(logs[2].target, "stream_api::routes::streams");
+        assert!(logs[2].message.contains("stream artifact served"));
+        assert!(logs[2].message.contains("video_id=vid-1"));
+        assert!(logs[2].message.contains("status=200"));
+    }
+}

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 stream-api = { path = "../stream-api" }
 stream-core = { path = "../stream-core" }
@@ -17,7 +18,7 @@ stream-worker = { path = "../stream-worker" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -33,6 +33,8 @@ pub fn base_api_router(state: AppState) -> Router {
 
     Router::new()
         .route("/healthz", get(health::healthz))
+        .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
+        .route("/watch/{id}", get(videos::watch_video))
         .route(
             "/v1/videos",
             options(uploads::tus_options)
@@ -117,6 +119,7 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             HeaderName::from_static("upload-offset"),
             HeaderName::from_static("upload-length"),
             header::LOCATION,
+            header::ETAG,
             header::CONTENT_RANGE,
             header::ACCEPT_RANGES,
             header::CONTENT_LENGTH,

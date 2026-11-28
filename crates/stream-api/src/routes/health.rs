@@ -1,10 +1,17 @@
-//! Health and media-capability diagnostics endpoint.
+//! Health, media-capability, and runtime log diagnostics endpoints.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use stream_core::DiagnosticLogEntry;
 
+use crate::error::ApiError;
+use crate::state::auth_context_from_headers;
 use crate::AppState;
+
+const DEFAULT_DIAGNOSTICS_LOGS_LIMIT: usize = 100;
+const MAX_DIAGNOSTICS_LOGS_LIMIT: usize = 500;
 
 /// Response payload returned by `GET /healthz`.
 #[derive(Debug, Serialize)]
@@ -20,6 +27,18 @@ pub struct HealthResponse {
     pub profiles: Vec<String>,
 }
 
+/// Query parameters for `GET /v1/diagnostics/logs`.
+#[derive(Debug, Default, Deserialize)]
+pub struct DiagnosticsLogsQuery {
+    pub limit: Option<usize>,
+}
+
+/// Response payload returned by `GET /v1/diagnostics/logs` (ordered newest-first).
+#[derive(Debug, Serialize)]
+pub struct DiagnosticsLogsResponse {
+    pub logs: Vec<DiagnosticLogEntry>,
+}
+
 /// `GET /healthz` liveness and runtime capability probe.
 pub async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
@@ -33,4 +52,24 @@ pub async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         max_concurrent_jobs: state.config.transcoder.max_concurrent_jobs,
         profiles: state.config.transcoder.profiles.clone(),
     })
+}
+
+/// `GET /v1/diagnostics/logs` returns recent server diagnostic logs ordered newest-first.
+pub async fn diagnostics_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DiagnosticsLogsQuery>,
+) -> Result<Json<DiagnosticsLogsResponse>, ApiError> {
+    state
+        .auth
+        .authorize(auth_context_from_headers(&headers))
+        .await?;
+
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_DIAGNOSTICS_LOGS_LIMIT)
+        .clamp(1, MAX_DIAGNOSTICS_LOGS_LIMIT);
+    let logs = state.diagnostics_logs.recent(limit);
+
+    Ok(Json(DiagnosticsLogsResponse { logs }))
 }

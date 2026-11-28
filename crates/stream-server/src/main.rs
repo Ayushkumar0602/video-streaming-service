@@ -2,12 +2,15 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
-use stream_core::{AppConfig, CoreResult, ServerMode};
-use stream_server::{build_runtime, run_runtime};
+use stream_core::{AppConfig, CoreResult, DiagnosticsLogStore, ServerMode};
+use stream_server::{build_runtime_with_logs, run_runtime, RingDiagnosticsLogStore, RingLogLayer};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -36,9 +39,11 @@ fn parse_server_mode(raw: &str) -> Result<ServerMode, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
+    let diagnostics_logs: Arc<dyn DiagnosticsLogStore> =
+        Arc::new(RingDiagnosticsLogStore::default());
+    init_tracing(Arc::clone(&diagnostics_logs));
 
-    if let Err(err) = async_main().await {
+    if let Err(err) = async_main(diagnostics_logs).await {
         error!(error = %err, "stream-server terminated with error");
         return ExitCode::FAILURE;
     }
@@ -46,14 +51,14 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn async_main() -> CoreResult<()> {
+async fn async_main(diagnostics_logs: Arc<dyn DiagnosticsLogStore>) -> CoreResult<()> {
     let cli = Cli::parse();
     let mut cfg = AppConfig::load(cli.config.as_deref())?;
     if let Some(mode) = cli.mode {
         cfg.server.mode = mode;
     }
 
-    let runtime = build_runtime(cfg, Some(cli.web_dir)).await?;
+    let runtime = build_runtime_with_logs(cfg, Some(cli.web_dir), diagnostics_logs).await?;
     let shutdown = CancellationToken::new();
     let signal_task = tokio::spawn(wait_for_shutdown_signal(shutdown.clone()));
 
@@ -64,10 +69,12 @@ async fn async_main() -> CoreResult<()> {
     res
 }
 
-fn init_tracing() {
+fn init_tracing(diagnostics_logs: Arc<dyn DiagnosticsLogStore>) {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
+    let _ = tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(RingLogLayer::new(diagnostics_logs))
         .try_init();
 }
 

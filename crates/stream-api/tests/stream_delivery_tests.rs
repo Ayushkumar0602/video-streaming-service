@@ -9,8 +9,9 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use stream_api::{build_router, AppState};
 use stream_core::{
-    AllowAllAuthPolicy, AppConfig, AuthContext, AuthPolicy, CoreError, CoreResult, MetadataStore,
-    StorageBackendKind, StorageKeys, TenantScope, UploadSession, VideoAsset, VideoStatus,
+    AllowAllAuthPolicy, AppConfig, AuthContext, AuthPolicy, CoreError, CoreResult, ManifestMode,
+    MetadataStore, NoopDiagnosticsLogStore, StorageBackendKind, StorageKeys, TenantScope,
+    UploadSession, VideoAsset, VideoStatus,
 };
 use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
@@ -65,6 +66,7 @@ async fn test_harness(
         auth: auth.unwrap_or_else(|| Arc::new(AllowAllAuthPolicy)),
         cancellations,
         capabilities,
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
     };
     let router = build_router(state.clone(), web_dir);
 
@@ -348,8 +350,10 @@ async fn master_m3u8_returns_202_while_processing_and_206_range_for_m4s_when_rea
     );
     assert_eq!(
         master_res.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=60"
+        "public, max-age=300"
     );
+    assert_eq!(master_res.headers().get(header::VARY).unwrap(), "Origin");
+    assert!(master_res.headers().get(header::ETAG).is_some());
     let master_text = read_text(master_res).await;
     assert!(master_text.contains("v_360p/playlist.m3u8"));
     assert!(!master_text.contains("v_720p"));
@@ -389,8 +393,10 @@ async fn master_m3u8_returns_202_while_processing_and_206_range_for_m4s_when_rea
     );
     assert_eq!(
         mpd_res.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=60"
+        "public, max-age=300"
     );
+    assert_eq!(mpd_res.headers().get(header::VARY).unwrap(), "Origin");
+    assert!(mpd_res.headers().get(header::ETAG).is_some());
 
     // Range request on .m4s -> 206 Partial Content + immutable Cache-Control
     let range_res = h
@@ -854,5 +860,311 @@ async fn build_cors_layer_fails_closed_when_all_configured_origins_are_invalid()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none(),
         "invalid CORS origins must fail closed, not widen to AllowOrigin::any()"
+    );
+}
+
+#[tokio::test]
+async fn etag_vary_origin_and_if_none_match_304_work_for_manifests_and_segments() {
+    let h = test_harness(None, vec!["*".into()], None, None).await;
+
+    seed_video(&h.state, "vid-cache", VideoStatus::Ready, 100, true, None).await;
+    let master_m3u8 =
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8\n";
+    let media_m3u8 =
+        "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n";
+    let mpd = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period id=\"0\"/></MPD>";
+
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-cache").unwrap(),
+            Bytes::from_static(master_m3u8.as_bytes()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-cache", "v_360p/playlist.m3u8").unwrap(),
+            Bytes::from_static(media_m3u8.as_bytes()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_manifest_dash("vid-cache").unwrap(),
+            Bytes::from_static(mpd.as_bytes()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-cache", "v_360p/seg_00001.m4s").unwrap(),
+            Bytes::from_static(b"SEGMENTBYTES"),
+        )
+        .await
+        .unwrap();
+
+    // 1. master.m3u8 emits ETag + Vary: Origin + Cache-Control: public, max-age=300
+    let master_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(master_res.status(), StatusCode::OK);
+    assert_eq!(master_res.headers().get(header::VARY).unwrap(), "Origin");
+    assert_eq!(
+        master_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=300"
+    );
+    let master_etag = master_res
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(master_etag.starts_with('"') && master_etag.ends_with('"'));
+
+    // Matching If-None-Match (comma-separated list) -> 304 Not Modified with empty body
+    let master_304 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/master.m3u8")
+                .header(header::IF_NONE_MATCH, format!("\"stale\", {master_etag}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(master_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        master_304.headers().get(header::ETAG).unwrap(),
+        &master_etag
+    );
+    assert_eq!(master_304.headers().get(header::VARY).unwrap(), "Origin");
+    assert_eq!(
+        master_304.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=300"
+    );
+    assert!(master_304
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
+
+    // Media playlist without public_base_url also emits ETag + Vary: Origin + 304
+    let media_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/v_360p/playlist.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(media_res.status(), StatusCode::OK);
+    let media_etag = media_res
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let media_304 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/v_360p/playlist.m3u8")
+                .header(header::IF_NONE_MATCH, &media_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(media_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 2. Segment .m4s emits ETag + Vary: Origin + immutable Cache-Control, and 304 on If-None-Match
+    let seg_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/v_360p/seg_00001.m4s")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_res.status(), StatusCode::OK);
+    assert_eq!(seg_res.headers().get(header::VARY).unwrap(), "Origin");
+    assert_eq!(
+        seg_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    let seg_etag = seg_res
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let seg_304 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/v_360p/seg_00001.m4s")
+                .header(header::IF_NONE_MATCH, &seg_etag)
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(seg_304.headers().get(header::ETAG).unwrap(), &seg_etag);
+    assert_eq!(seg_304.headers().get(header::VARY).unwrap(), "Origin");
+    assert_eq!(
+        seg_304.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    assert!(seg_304
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
+
+    // Wildcard If-None-Match -> 304
+    let seg_wildcard_304 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/v_360p/seg_00001.m4s")
+                .header(header::IF_NONE_MATCH, "*")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_wildcard_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Mismatched If-None-Match -> 200 OK with body
+    let seg_miss = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cache/v_360p/seg_00001.m4s")
+                .header(header::IF_NONE_MATCH, "\"different-etag\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_miss.status(), StatusCode::OK);
+    assert_eq!(
+        seg_miss
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"SEGMENTBYTES"
+    );
+
+    // 3. LiveSlidingWindow manifest emits Cache-Control: no-cache
+    let now = Utc::now();
+    let mut live_asset = VideoAsset::new_vod(
+        "vid-live",
+        Some("Live".to_string()),
+        Some("live.mp4".to_string()),
+        None,
+    );
+    live_asset.manifest_mode = ManifestMode::LiveSlidingWindow;
+    let live_upload = UploadSession {
+        id: "up-vid-live".to_string(),
+        video_id: "vid-live".to_string(),
+        target_key: StorageKeys::raw_source("vid-live", "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 10,
+        received_bytes: 10,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    h.state
+        .metadata
+        .create_video(&live_asset, &live_upload)
+        .await
+        .unwrap();
+    h.state
+        .metadata
+        .transition_video_status("vid-live", VideoStatus::Queued, Some(0), None)
+        .await
+        .unwrap();
+    h.state
+        .metadata
+        .transition_video_status("vid-live", VideoStatus::Processing, Some(50), None)
+        .await
+        .unwrap();
+    h.state
+        .metadata
+        .transition_video_status("vid-live", VideoStatus::Ready, Some(100), None)
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-live").unwrap(),
+            Bytes::from_static(master_m3u8.as_bytes()),
+        )
+        .await
+        .unwrap();
+
+    let live_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-live/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_res.status(), StatusCode::OK);
+    assert_eq!(
+        live_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-cache"
     );
 }

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use stream_api::{base_api_router, AppState};
 use stream_core::{
     AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, Codec, CoreError,
-    CoreResult, MetadataStore, Rendition, StorageBackend, StorageBackendKind, StorageKeys,
-    TenantScope, VideoStatus,
+    CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, MetadataStore, NoopDiagnosticsLogStore,
+    Rendition, StorageBackend, StorageBackendKind, StorageKeys, TenantScope, VideoStatus,
 };
 use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
@@ -34,6 +34,21 @@ async fn test_harness(
     max_upload_bytes: u64,
     public_base_url: Option<&str>,
     auth: Option<Arc<dyn AuthPolicy>>,
+) -> TestHarness {
+    test_harness_with_logs(
+        max_upload_bytes,
+        public_base_url,
+        auth,
+        Arc::new(NoopDiagnosticsLogStore),
+    )
+    .await
+}
+
+async fn test_harness_with_logs(
+    max_upload_bytes: u64,
+    public_base_url: Option<&str>,
+    auth: Option<Arc<dyn AuthPolicy>>,
+    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
 ) -> TestHarness {
     let dir = TempDir::new().unwrap();
     let mut config = AppConfig::default();
@@ -68,6 +83,7 @@ async fn test_harness(
         auth: auth.unwrap_or_else(|| Arc::new(AllowAllAuthPolicy)),
         cancellations,
         capabilities,
+        diagnostics_logs,
     };
     let router = base_api_router(state.clone());
 
@@ -683,6 +699,7 @@ async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storag
         videos[0]["poster_url"],
         format!("/streams/{ready_id}/poster.jpg")
     );
+    assert_eq!(videos[0]["watch_url"], format!("/watch/{ready_id}"));
     assert_eq!(
         videos[0]["direct_hls_url"],
         format!("https://cdn.example.com/media/videos/{ready_id}/cmaf/master.m3u8")
@@ -707,6 +724,7 @@ async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storag
         .unwrap();
     assert_eq!(detail_res.status(), StatusCode::OK);
     let detail_json = read_json(detail_res).await;
+    assert_eq!(detail_json["watch_url"], format!("/watch/{ready_id}"));
     assert_eq!(detail_json["renditions"].as_array().unwrap().len(), 1);
     assert_eq!(detail_json["renditions"][0]["profile_name"], "720p");
 
@@ -1205,4 +1223,139 @@ async fn delete_while_uploading_purges_staging_directory_and_blocks_late_patch()
             .await,
         Err(CoreError::NotFound(_))
     ));
+}
+
+#[derive(Default)]
+struct InMemoryDiagnosticsStore {
+    entries: Mutex<Vec<DiagnosticLogEntry>>,
+}
+
+impl DiagnosticsLogStore for InMemoryDiagnosticsStore {
+    fn push(&self, entry: DiagnosticLogEntry) {
+        self.entries.lock().unwrap().push(entry);
+    }
+
+    fn recent(&self, limit: usize) -> Vec<DiagnosticLogEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn watch_redirect_and_diagnostics_logs_endpoint() {
+    let store = Arc::new(InMemoryDiagnosticsStore::default());
+    for i in 1..=5 {
+        store.push(DiagnosticLogEntry {
+            timestamp: Utc::now(),
+            level: "INFO".to_string(),
+            target: "stream_api::routes::streams".to_string(),
+            message: format!("event-{i}"),
+        });
+    }
+
+    let auth: Arc<dyn AuthPolicy> = Arc::new(BearerAuthPolicy {
+        expected: "secret-token".into(),
+    });
+    let h = test_harness_with_logs(
+        1024,
+        None,
+        Some(auth),
+        Arc::clone(&store) as Arc<dyn DiagnosticsLogStore>,
+    )
+    .await;
+
+    // GET /watch/{id} -> 307 Temporary Redirect to /?video={id}
+    let watch_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/watch/vid-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(watch_res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        watch_res.headers().get(header::LOCATION).unwrap(),
+        "/?video=vid-123"
+    );
+
+    // Invalid id on /watch/{id} -> 400 Bad Request
+    let bad_watch = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/watch/vid..bad")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_watch.status(), StatusCode::BAD_REQUEST);
+
+    // GET /v1/diagnostics/logs requires auth -> 401
+    let unauth_logs = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/diagnostics/logs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_logs.status(), StatusCode::UNAUTHORIZED);
+
+    // GET /v1/diagnostics/logs?limit=2 -> 200 newest-first
+    let logs_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/diagnostics/logs?limit=2")
+                .header(header::AUTHORIZATION, "Bearer secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs_res.status(), StatusCode::OK);
+    let logs_json = read_json(logs_res).await;
+    let logs = logs_json["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0]["message"], "event-5");
+    assert_eq!(logs[1]["message"], "event-4");
+
+    // limit=0 clamps to 1
+    let clamped_min = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/diagnostics/logs?limit=0")
+                .header(header::AUTHORIZATION, "Bearer secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clamped_min.status(), StatusCode::OK);
+    let min_json = read_json(clamped_min).await;
+    assert_eq!(min_json["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(min_json["logs"][0]["message"], "event-5");
 }

@@ -1,0 +1,872 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use stream_api::{base_api_router, AppState};
+use stream_core::{
+    AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, Codec, CoreError,
+    CoreResult, MetadataStore, Rendition, StorageBackend, StorageBackendKind, StorageKeys,
+    TenantScope, VideoStatus,
+};
+use stream_media::{DetectedEncoder, MediaCapabilities};
+use stream_metadata::SqliteMetadataStore;
+use stream_queue::SqliteJobQueue;
+use stream_storage::OpenDalStorage;
+use stream_worker::CancellationRegistry;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+struct TestHarness {
+    _dir: TempDir,
+    state: AppState,
+    router: axum::Router,
+}
+
+async fn test_harness(
+    max_upload_bytes: u64,
+    public_base_url: Option<&str>,
+    auth: Option<Arc<dyn AuthPolicy>>,
+) -> TestHarness {
+    let dir = TempDir::new().unwrap();
+    let mut config = AppConfig::default();
+    config.server.max_upload_bytes = max_upload_bytes;
+    config.storage.backend = StorageBackendKind::Local;
+    config.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    config.storage.public_base_url = public_base_url.map(ToOwned::to_owned);
+
+    let storage = Arc::new(OpenDalStorage::from_config(&config.storage).await.unwrap());
+    let db_path = dir.path().join("test.sqlite");
+    let metadata_store = SqliteMetadataStore::connect_and_migrate(&format!(
+        "sqlite://{}?mode=rwc",
+        db_path.display()
+    ))
+    .await
+    .unwrap();
+    let queue = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+    let cancellations = Arc::new(CancellationRegistry::new());
+    let capabilities = MediaCapabilities {
+        ffmpeg_available: true,
+        ffprobe_available: true,
+        shaka_available: false,
+        encoder: DetectedEncoder::VideoToolbox,
+    };
+
+    let state = AppState {
+        config,
+        storage,
+        metadata,
+        queue,
+        auth: auth.unwrap_or_else(|| Arc::new(AllowAllAuthPolicy)),
+        cancellations,
+        capabilities,
+    };
+    let router = base_api_router(state.clone());
+
+    TestHarness {
+        _dir: dir,
+        state,
+        router,
+    }
+}
+
+async fn read_json(res: axum::response::Response) -> Value {
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn collect_storage_bytes(storage: &dyn StorageBackend, key: &str) -> Vec<u8> {
+    let mut stream = storage.open_read(key, None).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk.unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn tus_creation_offset_conflict_and_completion_enqueues_job() {
+    let h = test_harness(1024, None, None).await;
+
+    // OPTIONS /v1/videos reports tus v1.0.0 capabilities
+    let opt_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/v1/videos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(opt_res.headers().get("tus-resumable").unwrap(), "1.0.0");
+    assert_eq!(opt_res.headers().get("tus-version").unwrap(), "1.0.0");
+    assert_eq!(opt_res.headers().get("tus-extension").unwrap(), "creation");
+    assert_eq!(opt_res.headers().get("tus-max-size").unwrap(), "1024");
+
+    // Missing Tus-Resumable on PATCH -> 412
+    let pre_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/v1/uploads/does-not-matter")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::from("abc"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pre_res.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(pre_res.headers().get("tus-version").unwrap(), "1.0.0");
+
+    // Wrong Tus-Resumable on POST -> 412
+    let bad_post = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "0.2.2")
+                .header("upload-length", "11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_post.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(bad_post.headers().get("tus-version").unwrap(), "1.0.0");
+
+    // Create video via POST /v1/videos with Upload-Length: 11
+    let create_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/videos")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("tus-resumable", "1.0.0")
+        .header("upload-length", "11")
+        .body(Body::from(
+            json!({
+                "title": "Demo Clip",
+                "filename": "demo.mp4",
+                "webhook_url": "https://example.com/hook"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let create_res = h.router.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    assert_eq!(create_res.headers().get("tus-resumable").unwrap(), "1.0.0");
+    let location = create_res
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let create_json = read_json(create_res).await;
+    let video_id = create_json["video_id"].as_str().unwrap().to_string();
+    let upload_id = create_json["upload_id"].as_str().unwrap().to_string();
+    assert_eq!(location, format!("/v1/uploads/{upload_id}"));
+    assert_eq!(create_json["upload_url"], location);
+    assert_eq!(create_json["upload_method"], "tus");
+
+    // OPTIONS /v1/uploads/{id}
+    let opt_up = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri(&location)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_up.status(), StatusCode::NO_CONTENT);
+    assert_eq!(opt_up.headers().get("tus-max-size").unwrap(), "1024");
+
+    // HEAD without Tus-Resumable -> 412
+    let head_no_tus = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&location)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_no_tus.status(), StatusCode::PRECONDITION_FAILED);
+
+    // HEAD /v1/uploads/{id} -> Upload-Offset: 0
+    let head_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&location)
+                .header("tus-resumable", "1.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_res.status(), StatusCode::OK);
+    assert_eq!(head_res.headers().get("tus-resumable").unwrap(), "1.0.0");
+    assert_eq!(head_res.headers().get("upload-offset").unwrap(), "0");
+    assert_eq!(head_res.headers().get("upload-length").unwrap(), "11");
+    assert_eq!(
+        head_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+
+    // PATCH with wrong offset -> 409 Conflict with Upload-Offset: 0
+    let conflict_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&location)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "4")
+                .body(Body::from("hello "))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+    assert_eq!(conflict_res.headers().get("upload-offset").unwrap(), "0");
+
+    // PATCH with wrong Content-Type -> 415
+    let ct_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&location)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::from("hello "))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ct_res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // PATCH 0..6 -> 204, Upload-Offset: 6
+    let patch1 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&location)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::from("hello "))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch1.status(), StatusCode::NO_CONTENT);
+    assert_eq!(patch1.headers().get("tus-resumable").unwrap(), "1.0.0");
+    assert_eq!(patch1.headers().get("upload-offset").unwrap(), "6");
+
+    // PATCH exceeding remaining bytes (without Content-Length via chunked stream) -> 413
+    let stream_too_big = futures_util::stream::iter(vec![
+        Ok::<Bytes, std::io::Error>(Bytes::from_static(b"123")),
+        Ok::<Bytes, std::io::Error>(Bytes::from_static(b"456789")),
+    ]);
+    let over_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&location)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "6")
+                .body(Body::from_stream(stream_too_big))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Offset remained 6 after rollback
+    let head2 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&location)
+                .header("tus-resumable", "1.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head2.headers().get("upload-offset").unwrap(), "6");
+
+    // PATCH 6..11 -> 204
+    let patch2 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&location)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "6")
+                .body(Body::from("world"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch2.status(), StatusCode::NO_CONTENT);
+    assert_eq!(patch2.headers().get("upload-offset").unwrap(), "11");
+
+    // GET /v1/videos/{id} shows status == "queued"
+    let get_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/videos/{video_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let video_json = read_json(get_res).await;
+    assert_eq!(video_json["id"], video_id);
+    assert_eq!(video_json["status"], "queued");
+    assert_eq!(video_json["title"], "Demo Clip");
+    assert_eq!(video_json["original_filename"], "demo.mp4");
+    assert_eq!(
+        video_json["hls_url"],
+        format!("/streams/{video_id}/master.m3u8")
+    );
+    assert_eq!(video_json["renditions"], json!([]));
+
+    let stored = collect_storage_bytes(
+        &*h.state.storage,
+        &StorageKeys::raw_source(&video_id, "mp4").unwrap(),
+    )
+    .await;
+    assert_eq!(stored, b"hello world");
+
+    let job = h
+        .state
+        .queue
+        .claim_next("worker-test", 30)
+        .await
+        .unwrap()
+        .expect("transcode job should be enqueued");
+    assert_eq!(job.video_id, video_id);
+    assert_eq!(job.max_attempts, 3);
+}
+
+#[tokio::test]
+async fn tus_post_supports_upload_metadata_base64_and_rejects_oversized_upload_length() {
+    let h = test_harness(100, None, None).await;
+
+    let meta_header = format!(
+        "filename {},title {}",
+        BASE64_STANDARD.encode("my clip.MOV"),
+        BASE64_STANDARD.encode("Holiday Video")
+    );
+
+    let res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "5")
+                .header("upload-metadata", meta_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = read_json(res).await;
+    let video_id = body["video_id"].as_str().unwrap();
+
+    let stored_video = h.state.metadata.get_video(video_id).await.unwrap();
+    assert_eq!(stored_video.title.as_deref(), Some("Holiday Video"));
+    assert_eq!(
+        stored_video.original_filename.as_deref(),
+        Some("my clip.MOV")
+    );
+    assert_eq!(
+        stored_video.source_key.as_deref(),
+        Some(StorageKeys::raw_source(video_id, "mov").unwrap().as_str())
+    );
+
+    // Oversized Upload-Length -> 413
+    let too_big = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "101")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Invalid base64 in Upload-Metadata -> 400
+    let bad_meta = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "5")
+                .header("upload-metadata", "filename !!!not-base64!!!")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_meta.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn put_shortcut_streams_upload_enforces_max_size_and_enqueues_job() {
+    let h = test_harness(16, None, None).await;
+
+    let create_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Shortcut",
+                        "filename": "clip.mkv"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = read_json(create_res).await;
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    let upload_url = created["upload_url"].as_str().unwrap().to_string();
+
+    // PUT exceeding max_upload_bytes via Content-Length -> 413
+    let too_big_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&upload_url)
+                .header(header::CONTENT_LENGTH, "17")
+                .body(Body::from("12345678901234567"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // PUT exceeding max_upload_bytes via chunked stream without Content-Length -> 413
+    let over_stream = futures_util::stream::iter(vec![
+        Ok::<Bytes, std::io::Error>(Bytes::from_static(b"1234567890")),
+        Ok::<Bytes, std::io::Error>(Bytes::from_static(b"1234567")),
+    ]);
+    let too_big_stream_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&upload_url)
+                .body(Body::from_stream(over_stream))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big_stream_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Valid PUT upload -> 200 OK { video_id, status: "queued" }
+    let put_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&upload_url)
+                .body(Body::from("direct-mkv-data!"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+    let put_json = read_json(put_res).await;
+    assert_eq!(put_json["video_id"], video_id);
+    assert_eq!(put_json["status"], "queued");
+
+    let stored = collect_storage_bytes(
+        &*h.state.storage,
+        &StorageKeys::raw_source(&video_id, "mkv").unwrap(),
+    )
+    .await;
+    assert_eq!(stored, b"direct-mkv-data!");
+
+    let job = h
+        .state
+        .queue
+        .claim_next("worker-put", 30)
+        .await
+        .unwrap()
+        .expect("PUT shortcut should enqueue job");
+    assert_eq!(job.video_id, video_id);
+}
+
+#[tokio::test]
+async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storage() {
+    let h = test_harness(1024, Some("https://cdn.example.com/media"), None).await;
+
+    // Seed two ready videos via POST + metadata transitions
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/videos")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("Video {i}"),
+                            "filename": "sample.mp4"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = read_json(res).await;
+        let vid = body["video_id"].as_str().unwrap().to_string();
+        let upload_url = body["upload_url"].as_str().unwrap().to_string();
+        let put_res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(&upload_url)
+                    .body(Body::from("bytes"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+        ids.push(vid);
+    }
+
+    // Mark second video Ready with DASH + renditions
+    let ready_id = &ids[1];
+    h.state
+        .metadata
+        .transition_video_status(ready_id, VideoStatus::Processing, Some(50), None)
+        .await
+        .unwrap();
+    h.state
+        .metadata
+        .set_video_metadata(ready_id, 42.5, 1280, 720, true)
+        .await
+        .unwrap();
+    h.state
+        .metadata
+        .save_renditions(
+            ready_id,
+            &[Rendition {
+                id: "ren_720".into(),
+                video_id: ready_id.clone(),
+                profile_name: "720p".into(),
+                codec: Codec::H264,
+                audio_codec: Some(AudioCodec::Aac),
+                width: 1280,
+                height: 720,
+                bitrate_kbps: 2800,
+                audio_kbps: Some(128),
+                playlist_key: StorageKeys::cmaf_file(ready_id, "v_720p/playlist.m3u8").unwrap(),
+                size_bytes: Some(12345),
+                created_at: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    h.state
+        .metadata
+        .transition_video_status(ready_id, VideoStatus::Ready, Some(100), None)
+        .await
+        .unwrap();
+
+    // GET /v1/videos?limit=1&offset=0
+    let list_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos?limit=1&offset=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json = read_json(list_res).await;
+    let videos = list_json["videos"].as_array().unwrap();
+    assert_eq!(videos.len(), 1);
+    assert_eq!(videos[0]["id"], *ready_id);
+    assert_eq!(
+        videos[0]["hls_url"],
+        format!("/streams/{ready_id}/master.m3u8")
+    );
+    assert_eq!(
+        videos[0]["dash_url"],
+        format!("/streams/{ready_id}/manifest.mpd")
+    );
+    assert_eq!(
+        videos[0]["poster_url"],
+        format!("/streams/{ready_id}/poster.jpg")
+    );
+    assert_eq!(
+        videos[0]["direct_hls_url"],
+        format!("https://cdn.example.com/media/videos/{ready_id}/cmaf/master.m3u8")
+    );
+    assert_eq!(
+        videos[0]["direct_dash_url"],
+        format!("https://cdn.example.com/media/videos/{ready_id}/cmaf/manifest.mpd")
+    );
+
+    // GET /v1/videos/{id} includes renditions
+    let detail_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/videos/{ready_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_res.status(), StatusCode::OK);
+    let detail_json = read_json(detail_res).await;
+    assert_eq!(detail_json["renditions"].as_array().unwrap().len(), 1);
+    assert_eq!(detail_json["renditions"][0]["profile_name"], "720p");
+
+    // Register active cancellation token and write CMAF artifact, then DELETE
+    let cancel_token = h.state.cancellations.register(ready_id);
+    let seg_key = StorageKeys::cmaf_file(ready_id, "v_720p/init.mp4").unwrap();
+    h.state
+        .storage
+        .put_bytes(&seg_key, Bytes::from_static(b"ftyp"))
+        .await
+        .unwrap();
+
+    let del_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/videos/{ready_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    assert!(cancel_token.is_cancelled());
+    assert!(matches!(
+        h.state.storage.stat(&seg_key).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        h.state
+            .storage
+            .stat(&StorageKeys::raw_source(ready_id, "mp4").unwrap())
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // GET /v1/videos/{id} after DELETE -> 404
+    let after_del = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/videos/{ready_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    let err_json = read_json(after_del).await;
+    assert_eq!(err_json["error"], "not_found");
+
+    // Deleted video does not appear in GET /v1/videos
+    let list_after = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_after_json = read_json(list_after).await;
+    let remaining = list_after_json["videos"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], ids[0]);
+}
+
+struct BearerAuthPolicy {
+    expected: String,
+}
+
+#[async_trait]
+impl AuthPolicy for BearerAuthPolicy {
+    async fn authorize(&self, ctx: AuthContext) -> CoreResult<TenantScope> {
+        if ctx.bearer_token.as_deref() == Some(self.expected.as_str()) {
+            Ok(TenantScope {
+                tenant_id: ctx.tenant_hint,
+                subject: Some("tester".into()),
+                roles: vec!["admin".into()],
+            })
+        } else {
+            Err(CoreError::Unauthorized(
+                "missing or invalid bearer token".into(),
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn healthz_and_auth_policy_enforcement() {
+    let auth: Arc<dyn AuthPolicy> = Arc::new(BearerAuthPolicy {
+        expected: "secret-token".into(),
+    });
+    let h = test_harness(1024, None, Some(auth)).await;
+
+    // GET /healthz succeeds without auth
+    let health_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+    let health_json = read_json(health_res).await;
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["mode"], "all");
+    assert_eq!(health_json["storage_backend"], "local");
+    assert_eq!(health_json["ffmpeg_available"], true);
+    assert_eq!(health_json["ffprobe_available"], true);
+    assert_eq!(health_json["shaka_available"], false);
+    assert_eq!(health_json["encoder"], "h264_videotoolbox");
+    assert_eq!(health_json["max_concurrent_jobs"], 2);
+    assert_eq!(
+        health_json["profiles"],
+        json!(["360p", "480p", "720p", "1080p"])
+    );
+
+    // Unauthenticated API request -> 401 JSON
+    let unauth_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+    let unauth_json = read_json(unauth_res).await;
+    assert_eq!(unauth_json["error"], "unauthorized");
+
+    // Authenticated API request -> 200
+    let auth_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos")
+                .header(header::AUTHORIZATION, "Bearer secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_res.status(), StatusCode::OK);
+}

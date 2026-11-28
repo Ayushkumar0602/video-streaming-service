@@ -1,0 +1,190 @@
+//! Pure, zero-I/O ABR ladder planning (no-upscale, portrait/landscape, even dimensions, GOP math).
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use stream_core::{AbrProfile, CoreError, CoreResult, MediaProbe, TranscoderConfig};
+
+/// Single planned ABR encoding rung with aspect-preserving even output dimensions and GOP size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedRung {
+    pub profile: AbrProfile,
+    pub target_width: u32,
+    pub target_height: u32,
+    pub gop_frames: u32,
+}
+
+/// Complete ABR transcode plan derived from a [`MediaProbe`] and configured [`AbrProfile`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbrPlan {
+    pub rungs: Vec<PlannedRung>,
+    pub target_fps: u32,
+    pub include_audio: bool,
+    pub segment_duration_secs: u32,
+}
+
+/// Pure domain service computing a no-upscale ABR ladder from probed media geometry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbrLadderPlanner;
+
+impl AbrLadderPlanner {
+    /// Plans an ABR ladder using `segment_duration_secs` and `keyframe_interval_secs` from `cfg`.
+    pub fn plan(
+        probe: &MediaProbe,
+        profiles: &[AbrProfile],
+        cfg: &TranscoderConfig,
+    ) -> CoreResult<AbrPlan> {
+        Self::plan_from_params(
+            probe,
+            profiles,
+            cfg.segment_duration_secs,
+            cfg.keyframe_interval_secs,
+        )
+    }
+
+    /// Plans an ABR ladder from explicit segment and keyframe interval durations.
+    pub fn plan_from_params(
+        probe: &MediaProbe,
+        profiles: &[AbrProfile],
+        segment_duration_secs: u32,
+        keyframe_interval_secs: u32,
+    ) -> CoreResult<AbrPlan> {
+        validate_inputs(
+            probe,
+            profiles,
+            segment_duration_secs,
+            keyframe_interval_secs,
+        )?;
+
+        let target_fps = if probe.fps.is_finite() {
+            probe.fps.round().clamp(15.0, 60.0) as u32
+        } else {
+            30
+        };
+        let gop_frames = target_fps
+            .checked_mul(keyframe_interval_secs)
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "gop_frames overflows u32 for keyframe_interval_secs".to_string(),
+                )
+            })?;
+
+        let short_edge = probe.display_width.min(probe.display_height);
+        let mut matched: Vec<&AbrProfile> = profiles
+            .iter()
+            .filter(|p| p.max_height <= short_edge)
+            .collect();
+
+        matched.sort_by(|a, b| {
+            b.max_height
+                .cmp(&a.max_height)
+                .then_with(|| b.maxrate_kbps.cmp(&a.maxrate_kbps))
+        });
+
+        let mut seen_names = HashSet::new();
+        let mut seen_heights = HashSet::new();
+        matched.retain(|p| seen_names.insert(p.name.as_str()) && seen_heights.insert(p.max_height));
+
+        let rungs = if matched.is_empty() {
+            let lowest = profiles
+                .iter()
+                .min_by(|a, b| {
+                    a.max_height
+                        .cmp(&b.max_height)
+                        .then_with(|| a.maxrate_kbps.cmp(&b.maxrate_kbps))
+                })
+                .expect("profiles validated non-empty");
+            vec![PlannedRung {
+                profile: lowest.clone(),
+                target_width: make_even(probe.display_width),
+                target_height: make_even(probe.display_height),
+                gop_frames,
+            }]
+        } else {
+            matched
+                .into_iter()
+                .map(|profile| {
+                    let (target_width, target_height) = compute_rung_dimensions(
+                        probe.display_width,
+                        probe.display_height,
+                        profile.max_height,
+                    );
+                    PlannedRung {
+                        profile: profile.clone(),
+                        target_width,
+                        target_height,
+                        gop_frames,
+                    }
+                })
+                .collect()
+        };
+
+        Ok(AbrPlan {
+            rungs,
+            target_fps,
+            include_audio: probe.has_audio,
+            segment_duration_secs,
+        })
+    }
+}
+
+fn validate_inputs(
+    probe: &MediaProbe,
+    profiles: &[AbrProfile],
+    segment_duration_secs: u32,
+    keyframe_interval_secs: u32,
+) -> CoreResult<()> {
+    if profiles.is_empty() {
+        return Err(CoreError::Validation(
+            "at least one ABR profile is required".to_string(),
+        ));
+    }
+    if profiles.iter().any(|p| p.max_height == 0) {
+        return Err(CoreError::Validation(
+            "ABR profile max_height must be greater than 0".to_string(),
+        ));
+    }
+    if probe.display_width == 0 || probe.display_height == 0 {
+        return Err(CoreError::Validation(
+            "probe display dimensions must be greater than 0".to_string(),
+        ));
+    }
+    if segment_duration_secs == 0 || keyframe_interval_secs == 0 {
+        return Err(CoreError::Validation(
+            "segment_duration_secs and keyframe_interval_secs must be greater than 0".to_string(),
+        ));
+    }
+    if !segment_duration_secs.is_multiple_of(keyframe_interval_secs) {
+        return Err(CoreError::Validation(format!(
+            "segment_duration_secs ({segment_duration_secs}) must be a multiple of keyframe_interval_secs ({keyframe_interval_secs})"
+        )));
+    }
+    Ok(())
+}
+
+fn compute_rung_dimensions(
+    display_width: u32,
+    display_height: u32,
+    rung_short_edge: u32,
+) -> (u32, u32) {
+    let short = make_even(rung_short_edge);
+    if display_width >= display_height {
+        let target_height = short;
+        let scaled_width = ((display_width as f64) * (target_height as f64)
+            / (display_height as f64))
+            .round() as u32;
+        (make_even(scaled_width), target_height)
+    } else {
+        let target_width = short;
+        let scaled_height = ((display_height as f64) * (target_width as f64)
+            / (display_width as f64))
+            .round() as u32;
+        (target_width, make_even(scaled_height))
+    }
+}
+
+fn make_even(value: u32) -> u32 {
+    // Round down to an even pixel count (clamped to >= 2) so encoders never receive odd dimensions
+    // and tiny odd sources are never upscaled past their source resolution.
+    (value & !1).max(2)
+}

@@ -1,0 +1,9 @@
+/target/
+/data/
+.worktrees/
+.superpowers/
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+stream.toml

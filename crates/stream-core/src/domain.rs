@@ -1,0 +1,552 @@
+//! Core domain models, ABR presets, and video lifecycle state machine.
+
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{CoreError, CoreResult};
+
+/// Generates a time-ordered UUID v7 string identifier for domain entities.
+pub fn new_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// Origin of a video asset's media stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceType {
+    /// Video-on-demand file upload (tus v1.0.0 or direct PUT).
+    #[default]
+    VodUpload,
+    /// Reserved for future live stream ingestion (RTMP / WHIP / SRT).
+    LiveStream,
+}
+
+impl SourceType {
+    /// Returns the canonical snake_case identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::VodUpload => "vod_upload",
+            Self::LiveStream => "live_stream",
+        }
+    }
+}
+
+impl fmt::Display for SourceType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SourceType {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "vod_upload" => Ok(Self::VodUpload),
+            "live_stream" => Ok(Self::LiveStream),
+            other => Err(CoreError::Validation(format!(
+                "unknown source_type '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Packaging manifest mode for playback delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestMode {
+    /// Static VOD playlist with `#EXT-X-PLAYLIST-TYPE:VOD` and `#EXT-X-ENDLIST`.
+    #[default]
+    Vod,
+    /// Reserved for future live sliding-window playlists.
+    LiveSlidingWindow,
+}
+
+impl ManifestMode {
+    /// Returns the canonical snake_case identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Vod => "vod",
+            Self::LiveSlidingWindow => "live_sliding_window",
+        }
+    }
+}
+
+impl fmt::Display for ManifestMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ManifestMode {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "vod" => Ok(Self::Vod),
+            "live_sliding_window" => Ok(Self::LiveSlidingWindow),
+            other => Err(CoreError::Validation(format!(
+                "unknown manifest_mode '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Lifecycle states of a [`VideoAsset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoStatus {
+    Uploading,
+    Queued,
+    Processing,
+    Ready,
+    Failed,
+    Deleted,
+}
+
+impl VideoStatus {
+    /// Returns the canonical snake_case status name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Uploading => "uploading",
+            Self::Queued => "queued",
+            Self::Processing => "processing",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    /// Validates whether transitioning from `self` to `next` is permitted.
+    ///
+    /// `Deleted` is strictly terminal so late workers cannot resurrect deleted videos,
+    /// and `Ready` cannot regress to earlier upload or processing states.
+    pub fn can_transition_to(&self, next: VideoStatus) -> bool {
+        matches!(
+            (self, next),
+            (Self::Uploading, Self::Queued | Self::Failed | Self::Deleted)
+                | (
+                    Self::Queued,
+                    Self::Processing | Self::Failed | Self::Deleted
+                )
+                | (
+                    Self::Processing,
+                    Self::Processing | Self::Queued | Self::Ready | Self::Failed | Self::Deleted
+                )
+                | (Self::Ready, Self::Deleted)
+                | (Self::Failed, Self::Deleted)
+        )
+    }
+
+    /// Attempts a validated transition, returning [`CoreError::InvalidState`] if disallowed.
+    pub fn transition_to(&self, next: VideoStatus) -> CoreResult<VideoStatus> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(CoreError::InvalidState {
+                from: self.as_str().to_string(),
+                to: next.as_str().to_string(),
+            })
+        }
+    }
+}
+
+impl fmt::Display for VideoStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for VideoStatus {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "uploading" => Ok(Self::Uploading),
+            "queued" => Ok(Self::Queued),
+            "processing" => Ok(Self::Processing),
+            "ready" => Ok(Self::Ready),
+            "failed" => Ok(Self::Failed),
+            "deleted" => Ok(Self::Deleted),
+            other => Err(CoreError::Validation(format!(
+                "unknown video status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Supported video codecs. MVP encodes strictly with [`Codec::H264`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    #[default]
+    H264,
+    /// Reserved for future AV1 encoding support.
+    Av1,
+}
+
+impl Codec {
+    /// Returns the canonical snake_case codec name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Av1 => "av1",
+        }
+    }
+}
+
+impl fmt::Display for Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Codec {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "h264" => Ok(Self::H264),
+            "av1" => Ok(Self::Av1),
+            other => Err(CoreError::Validation(format!("unknown codec '{other}'"))),
+        }
+    }
+}
+
+/// Supported audio codecs. MVP encodes strictly with [`AudioCodec::Aac`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    #[default]
+    Aac,
+}
+
+impl AudioCodec {
+    /// Returns the canonical snake_case audio codec name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+        }
+    }
+}
+
+impl fmt::Display for AudioCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AudioCodec {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "aac" => Ok(Self::Aac),
+            other => Err(CoreError::Validation(format!(
+                "unknown audio_codec '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Target ABR encoding rung configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbrProfile {
+    pub name: String,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub crf: u8,
+    pub maxrate_kbps: u32,
+    pub bufsize_kbps: u32,
+    pub audio_kbps: u32,
+    pub codec: Codec,
+}
+
+/// Returns the built-in H.264 ABR ladder presets (`360p`, `480p`, `720p`, `1080p`).
+pub fn built_in_profiles() -> Vec<AbrProfile> {
+    vec![
+        AbrProfile {
+            name: "360p".to_string(),
+            max_width: 640,
+            max_height: 360,
+            crf: 24,
+            maxrate_kbps: 800,
+            bufsize_kbps: 1600,
+            audio_kbps: 128,
+            codec: Codec::H264,
+        },
+        AbrProfile {
+            name: "480p".to_string(),
+            max_width: 854,
+            max_height: 480,
+            crf: 23,
+            maxrate_kbps: 1400,
+            bufsize_kbps: 2800,
+            audio_kbps: 128,
+            codec: Codec::H264,
+        },
+        AbrProfile {
+            name: "720p".to_string(),
+            max_width: 1280,
+            max_height: 720,
+            crf: 22,
+            maxrate_kbps: 2800,
+            bufsize_kbps: 5600,
+            audio_kbps: 128,
+            codec: Codec::H264,
+        },
+        AbrProfile {
+            name: "1080p".to_string(),
+            max_width: 1920,
+            max_height: 1080,
+            crf: 21,
+            maxrate_kbps: 5000,
+            bufsize_kbps: 10000,
+            audio_kbps: 128,
+            codec: Codec::H264,
+        },
+    ]
+}
+
+/// Canonical metadata extracted from a source media file via `ffprobe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaProbe {
+    pub width: u32,
+    pub height: u32,
+    pub rotation_deg: i32,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub fps: f64,
+    pub duration_secs: f64,
+    pub has_audio: bool,
+    pub video_codec: String,
+    pub audio_codec: Option<String>,
+}
+
+/// Top-level video asset record tracked through ingestion, transcoding, and delivery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoAsset {
+    pub id: String,
+    pub tenant_id: Option<String>,
+    pub title: Option<String>,
+    pub original_filename: Option<String>,
+    pub source_type: SourceType,
+    pub manifest_mode: ManifestMode,
+    pub status: VideoStatus,
+    pub progress_pct: u8,
+    pub source_key: Option<String>,
+    pub hls_master_key: Option<String>,
+    pub dash_manifest_key: Option<String>,
+    pub poster_key: Option<String>,
+    pub has_dash: bool,
+    pub duration_secs: Option<f64>,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+    pub webhook_url: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VideoAsset {
+    /// Creates a new VOD upload [`VideoAsset`] in [`VideoStatus::Uploading`].
+    pub fn new_vod(
+        id: impl Into<String>,
+        title: Option<String>,
+        original_filename: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            id: id.into(),
+            tenant_id: None,
+            title,
+            original_filename,
+            source_type: SourceType::VodUpload,
+            manifest_mode: ManifestMode::Vod,
+            status: VideoStatus::Uploading,
+            progress_pct: 0,
+            source_key: None,
+            hls_master_key: None,
+            dash_manifest_key: None,
+            poster_key: None,
+            has_dash: false,
+            duration_secs: None,
+            source_width: None,
+            source_height: None,
+            webhook_url,
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// Packaged ABR rendition belonging to a [`VideoAsset`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rendition {
+    pub id: String,
+    pub video_id: String,
+    pub profile_name: String,
+    pub codec: Codec,
+    pub audio_codec: Option<AudioCodec>,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
+    pub audio_kbps: Option<u32>,
+    pub playlist_key: String,
+    pub size_bytes: Option<u64>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Resumable (`tus` v1.0.0) or direct upload session tied to a [`VideoAsset`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSession {
+    pub id: String,
+    pub video_id: String,
+    pub target_key: String,
+    pub storage_upload_id: Option<String>,
+    pub total_bytes: u64,
+    pub received_bytes: u64,
+    pub completed: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Durable background transcode job claimed with a timed worker lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscodeJob {
+    pub id: String,
+    pub video_id: String,
+    pub source_key: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub claimed_by: Option<String>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub next_run_at: DateTime<Utc>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_status_state_machine_prevents_resurrection_after_delete() {
+        assert!(VideoStatus::Uploading.can_transition_to(VideoStatus::Queued));
+        assert!(VideoStatus::Queued.can_transition_to(VideoStatus::Processing));
+        assert!(VideoStatus::Processing.can_transition_to(VideoStatus::Ready));
+        assert!(VideoStatus::Processing.can_transition_to(VideoStatus::Deleted));
+        assert!(!VideoStatus::Deleted.can_transition_to(VideoStatus::Ready));
+        assert!(!VideoStatus::Ready.can_transition_to(VideoStatus::Uploading));
+    }
+
+    #[test]
+    fn video_status_state_machine_enforces_full_transition_matrix() {
+        let all = [
+            VideoStatus::Uploading,
+            VideoStatus::Queued,
+            VideoStatus::Processing,
+            VideoStatus::Ready,
+            VideoStatus::Failed,
+            VideoStatus::Deleted,
+        ];
+
+        for next in all {
+            assert!(!VideoStatus::Deleted.can_transition_to(next));
+        }
+
+        assert!(VideoStatus::Uploading.can_transition_to(VideoStatus::Failed));
+        assert!(VideoStatus::Uploading.can_transition_to(VideoStatus::Deleted));
+        assert!(!VideoStatus::Uploading.can_transition_to(VideoStatus::Ready));
+        assert!(!VideoStatus::Uploading.can_transition_to(VideoStatus::Processing));
+
+        assert!(VideoStatus::Queued.can_transition_to(VideoStatus::Failed));
+        assert!(VideoStatus::Queued.can_transition_to(VideoStatus::Deleted));
+        assert!(!VideoStatus::Queued.can_transition_to(VideoStatus::Ready));
+        assert!(!VideoStatus::Queued.can_transition_to(VideoStatus::Uploading));
+
+        assert!(VideoStatus::Processing.can_transition_to(VideoStatus::Processing));
+        assert!(VideoStatus::Processing.can_transition_to(VideoStatus::Queued));
+        assert!(VideoStatus::Processing.can_transition_to(VideoStatus::Failed));
+        assert!(!VideoStatus::Processing.can_transition_to(VideoStatus::Uploading));
+
+        assert!(VideoStatus::Ready.can_transition_to(VideoStatus::Deleted));
+        assert!(!VideoStatus::Ready.can_transition_to(VideoStatus::Failed));
+        assert!(!VideoStatus::Ready.can_transition_to(VideoStatus::Ready));
+
+        assert!(VideoStatus::Failed.can_transition_to(VideoStatus::Deleted));
+        assert!(!VideoStatus::Failed.can_transition_to(VideoStatus::Ready));
+
+        let err = VideoStatus::Deleted
+            .transition_to(VideoStatus::Ready)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::InvalidState {
+                from: "deleted".into(),
+                to: "ready".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn built_in_profiles_match_exact_abr_spec() {
+        let profiles = built_in_profiles();
+        assert_eq!(profiles.len(), 4);
+
+        let expected = [
+            ("360p", 640, 360, 24, 800, 1600),
+            ("480p", 854, 480, 23, 1400, 2800),
+            ("720p", 1280, 720, 22, 2800, 5600),
+            ("1080p", 1920, 1080, 21, 5000, 10000),
+        ];
+
+        for (profile, (name, w, h, crf, maxrate, bufsize)) in profiles.iter().zip(expected) {
+            assert_eq!(profile.name, name);
+            assert_eq!(profile.max_width, w);
+            assert_eq!(profile.max_height, h);
+            assert_eq!(profile.crf, crf);
+            assert_eq!(profile.maxrate_kbps, maxrate);
+            assert_eq!(profile.bufsize_kbps, bufsize);
+            assert_eq!(profile.audio_kbps, 128);
+            assert_eq!(profile.codec, Codec::H264);
+        }
+    }
+
+    #[test]
+    fn enums_parse_and_display_consistently() {
+        assert_eq!(
+            VideoStatus::from_str("queued").unwrap(),
+            VideoStatus::Queued
+        );
+        assert_eq!(VideoStatus::Processing.to_string(), "processing");
+        assert!(VideoStatus::from_str("invalid").is_err());
+
+        assert_eq!(
+            SourceType::from_str("vod_upload").unwrap(),
+            SourceType::VodUpload
+        );
+        assert_eq!(
+            ManifestMode::from_str("live_sliding_window").unwrap(),
+            ManifestMode::LiveSlidingWindow
+        );
+        assert_eq!(Codec::from_str("h264").unwrap(), Codec::H264);
+        assert_eq!(AudioCodec::from_str("aac").unwrap(), AudioCodec::Aac);
+    }
+
+    #[test]
+    fn new_id_generates_unique_uuid_v7_strings() {
+        let a = new_id();
+        let b = new_id();
+        assert_ne!(a, b);
+        let parsed = Uuid::parse_str(&a).unwrap();
+        assert_eq!(parsed.get_version_num(), 7);
+    }
+}

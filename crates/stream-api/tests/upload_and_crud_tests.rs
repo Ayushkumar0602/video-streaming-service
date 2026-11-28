@@ -10,7 +10,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use stream_api::{base_api_router, AppState};
+use stream_api::{base_api_router, AppState, BoundedManifestCache};
 use stream_core::{
     AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, Codec, CoreError,
     CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, MetadataStore, NoopDiagnosticsLogStore,
@@ -84,6 +84,7 @@ async fn test_harness_with_logs(
         cancellations,
         capabilities,
         diagnostics_logs,
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
     };
     let router = base_api_router(state.clone());
 
@@ -642,6 +643,12 @@ async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storag
         .set_video_metadata(ready_id, 42.5, 1280, 720, true)
         .await
         .unwrap();
+    let sb_key = StorageKeys::storyboard_vtt(ready_id).unwrap();
+    h.state
+        .metadata
+        .set_storyboard_key(ready_id, Some(&sb_key))
+        .await
+        .unwrap();
     h.state
         .metadata
         .save_renditions(
@@ -699,6 +706,10 @@ async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storag
         videos[0]["poster_url"],
         format!("/streams/{ready_id}/poster.jpg")
     );
+    assert_eq!(
+        videos[0]["storyboard_vtt_url"],
+        format!("/streams/{ready_id}/storyboard.vtt")
+    );
     assert_eq!(videos[0]["watch_url"], format!("/watch/{ready_id}"));
     assert_eq!(
         videos[0]["direct_hls_url"],
@@ -725,6 +736,10 @@ async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storag
     assert_eq!(detail_res.status(), StatusCode::OK);
     let detail_json = read_json(detail_res).await;
     assert_eq!(detail_json["watch_url"], format!("/watch/{ready_id}"));
+    assert_eq!(
+        detail_json["storyboard_vtt_url"],
+        format!("/streams/{ready_id}/storyboard.vtt")
+    );
     assert_eq!(detail_json["renditions"].as_array().unwrap().len(), 1);
     assert_eq!(detail_json["renditions"][0]["profile_name"], "720p");
 
@@ -797,6 +812,7 @@ async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storag
     let remaining = list_after_json["videos"].as_array().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["id"], ids[0]);
+    assert!(remaining[0]["storyboard_vtt_url"].is_null());
 }
 
 struct BearerAuthPolicy {

@@ -48,6 +48,7 @@ pub struct VideoResponse {
     pub hls_url: String,
     pub dash_url: Option<String>,
     pub poster_url: Option<String>,
+    pub storyboard_vtt_url: Option<String>,
     pub watch_url: String,
     pub direct_hls_url: Option<String>,
     pub direct_dash_url: Option<String>,
@@ -82,6 +83,11 @@ impl VideoResponse {
             .as_ref()
             .map(|_| format!("/streams/{}/poster.jpg", video.id));
 
+        let storyboard_vtt_url = video
+            .storyboard_key
+            .as_ref()
+            .map(|_| format!("/streams/{}/storyboard.vtt", video.id));
+
         let hls_url = format!("/streams/{}/master.m3u8", video.id);
         let watch_url = format!("/watch/{}", video.id);
 
@@ -101,6 +107,7 @@ impl VideoResponse {
             hls_url,
             dash_url,
             poster_url,
+            storyboard_vtt_url,
             watch_url,
             direct_hls_url,
             direct_dash_url,
@@ -188,6 +195,7 @@ pub async fn delete_video(
         .metadata
         .transition_video_status(&id, VideoStatus::Deleted, None, None)
         .await?;
+    state.manifest_cache.invalidate_video(&id);
     state.storage.delete_prefix(&root_prefix).await?;
     if let Some(session) = state.metadata.get_upload_by_video(&id).await? {
         let upload_prefix = StorageKeys::upload_prefix(&session.id)?;

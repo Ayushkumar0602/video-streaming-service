@@ -1,6 +1,7 @@
 //! Stream delivery routes for HLS master/media playlists, DASH manifests, CMAF segments, and thumbnails.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
@@ -8,15 +9,25 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use stream_core::{CoreError, ManifestMode, ObjectMeta, StorageKeys, VideoAsset, VideoStatus};
+use stream_core::{
+    CachedManifest, CoreError, ManifestCacheKey, ManifestMode, ObjectMeta, StorageKeys, VideoAsset,
+    VideoStatus,
+};
 
 use crate::error::{json_error_response, ApiError};
-use crate::manifest::{filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url};
+use crate::manifest::{
+    filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
+    rewrite_storyboard_vtt,
+};
 use crate::range::{parse_http_range, RangeError};
 use crate::state::auth_context_from_headers;
 use crate::AppState;
+
+const MAX_PROFILES_QUERY_BYTES: usize = 256;
+const MAX_PROFILES_QUERY_ITEMS: usize = 16;
 
 /// Optional query parameters for `GET /streams/{id}/master.m3u8`.
 #[derive(Debug, Default, Deserialize)]
@@ -49,23 +60,30 @@ pub async fn get_master_m3u8(
         Err(early_resp) => return Ok(early_resp),
     };
 
-    let profiles_filter = parse_profiles_query(query.profiles.as_deref());
+    let (profiles_filter, variant_key) = parse_profiles_query(query.profiles.as_deref())?;
     let key = StorageKeys::cmaf_master_hls(&id)?;
-    let raw = read_storage_utf8(&state, &key).await?;
-    let body = filter_and_rewrite_m3u8(
-        &raw,
-        profiles_filter.as_deref(),
-        state.config.storage.public_base_url.as_deref(),
-        &id,
-    )?;
-
-    let cache_control = manifest_cache_control(video.manifest_mode);
-    let (resp, status, bytes_served, is_304) = manifest_response(
+    let cache_key = ManifestCacheKey {
+        video_id: id.clone(),
+        artifact_path: "master.m3u8".to_string(),
+        variant_key,
+    };
+    let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+        &state,
         &headers,
+        &video,
+        cache_key,
+        &key,
         "application/vnd.apple.mpegurl",
-        cache_control,
-        body,
-    )?;
+        |raw| {
+            Ok(filter_and_rewrite_m3u8(
+                raw,
+                profiles_filter.as_deref(),
+                state.config.storage.public_base_url.as_deref(),
+                &id,
+            )?)
+        },
+    )
+    .await?;
 
     log_stream_delivery(
         &id,
@@ -73,7 +91,7 @@ pub async fn get_master_m3u8(
         status,
         "-",
         bytes_served,
-        is_304,
+        cache_hit,
         started,
     );
 
@@ -106,12 +124,27 @@ pub async fn get_manifest_mpd(
     }
 
     let key = StorageKeys::cmaf_manifest_dash(&id)?;
-    let raw = read_storage_utf8(&state, &key).await?;
-    let body = rewrite_mpd_base_url(&raw, state.config.storage.public_base_url.as_deref(), &id);
-
-    let cache_control = manifest_cache_control(video.manifest_mode);
-    let (resp, status, bytes_served, is_304) =
-        manifest_response(&headers, "application/dash+xml", cache_control, body)?;
+    let cache_key = ManifestCacheKey {
+        video_id: id.clone(),
+        artifact_path: "manifest.mpd".to_string(),
+        variant_key: String::new(),
+    };
+    let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+        &state,
+        &headers,
+        &video,
+        cache_key,
+        &key,
+        "application/dash+xml",
+        |raw| {
+            Ok(rewrite_mpd_base_url(
+                raw,
+                state.config.storage.public_base_url.as_deref(),
+                &id,
+            ))
+        },
+    )
+    .await?;
 
     log_stream_delivery(
         &id,
@@ -119,14 +152,14 @@ pub async fn get_manifest_mpd(
         status,
         "-",
         bytes_served,
-        is_304,
+        cache_hit,
         started,
     );
 
     Ok(resp)
 }
 
-/// `GET /streams/{id}/{*path}` streams CMAF playlists, init/media segments, and poster thumbnails
+/// `GET /streams/{id}/{*path}` streams CMAF playlists, init/media segments, and thumbnails
 /// with `ETag` / `If-None-Match` (`304`) and RFC 9110 `Range` support.
 pub async fn get_stream_artifact(
     State(state): State<AppState>,
@@ -144,8 +177,13 @@ pub async fn get_stream_artifact(
         Err(early_resp) => return Ok(early_resp),
     };
 
+    let is_storyboard_vtt = path == "storyboard.vtt" || path == "thumbnails/storyboard.vtt";
     let storage_key = if path == "poster.jpg" || path == "thumbnails/poster.jpg" {
         StorageKeys::poster_thumbnail(&id)?
+    } else if is_storyboard_vtt {
+        StorageKeys::storyboard_vtt(&id)?
+    } else if path == "sprite.jpg" || path == "thumbnails/sprite.jpg" {
+        StorageKeys::storyboard_sprite(&id)?
     } else {
         StorageKeys::cmaf_file(&id, &path)?
     };
@@ -159,21 +197,55 @@ pub async fn get_stream_artifact(
         .filter(|s| !s.is_empty());
 
     if is_m3u8_path(&path) {
-        let raw = read_storage_utf8(&state, &storage_key).await?;
         let rel_dir = Path::new(&path)
             .parent()
             .and_then(|p| p.to_str())
             .unwrap_or("");
-        let body = rewrite_media_playlist_m3u8(&raw, public_base_url, &id, rel_dir);
-        let cache_control = manifest_cache_control(video.manifest_mode);
-        let (resp, status, bytes_served, is_304) = manifest_response(
+        let cache_key = ManifestCacheKey {
+            video_id: id.clone(),
+            artifact_path: path.clone(),
+            variant_key: String::new(),
+        };
+        let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+            &state,
             &headers,
+            &video,
+            cache_key,
+            &storage_key,
             "application/vnd.apple.mpegurl",
-            cache_control,
-            body,
-        )?;
+            |raw| {
+                Ok(rewrite_media_playlist_m3u8(
+                    raw,
+                    public_base_url,
+                    &id,
+                    rel_dir,
+                ))
+            },
+        )
+        .await?;
 
-        log_stream_delivery(&id, &path, status, "-", bytes_served, is_304, started);
+        log_stream_delivery(&id, &path, status, "-", bytes_served, cache_hit, started);
+        return Ok(resp);
+    }
+
+    if is_storyboard_vtt {
+        let cache_key = ManifestCacheKey {
+            video_id: id.clone(),
+            artifact_path: "storyboard.vtt".to_string(),
+            variant_key: String::new(),
+        };
+        let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+            &state,
+            &headers,
+            &video,
+            cache_key,
+            &storage_key,
+            "text/vtt; charset=utf-8",
+            |raw| Ok(rewrite_storyboard_vtt(raw, public_base_url, &id)),
+        )
+        .await?;
+
+        log_stream_delivery(&id, &path, status, "-", bytes_served, cache_hit, started);
         return Ok(resp);
     }
 
@@ -322,16 +394,38 @@ async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiErr
     })
 }
 
-fn parse_profiles_query(raw: Option<&str>) -> Option<Vec<String>> {
-    raw.and_then(|s| {
-        let profiles: Vec<String> = s
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        (!profiles.is_empty()).then_some(profiles)
-    })
+fn parse_profiles_query(raw: Option<&str>) -> Result<(Option<Vec<String>>, String), ApiError> {
+    let Some(raw) = raw else {
+        return Ok((None, String::new()));
+    };
+    if raw.len() > MAX_PROFILES_QUERY_BYTES {
+        return Err(ApiError(CoreError::Validation(format!(
+            "profiles query exceeds maximum length of {MAX_PROFILES_QUERY_BYTES} bytes"
+        ))));
+    }
+
+    let raw_items: Vec<&str> = raw.split(',').collect();
+    if raw_items.len() > MAX_PROFILES_QUERY_ITEMS {
+        return Err(ApiError(CoreError::Validation(format!(
+            "profiles query exceeds maximum of {MAX_PROFILES_QUERY_ITEMS} items"
+        ))));
+    }
+
+    let mut profiles: Vec<String> = raw_items
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    profiles.sort();
+    profiles.dedup();
+
+    if profiles.is_empty() {
+        Ok((None, String::new()))
+    } else {
+        let variant_key = profiles.join(",");
+        Ok((Some(profiles), variant_key))
+    }
 }
 
 fn manifest_cache_control(mode: ManifestMode) -> &'static str {
@@ -415,15 +509,63 @@ fn cache_headers(etag: &str, cache_control: Option<&'static str>) -> Result<Head
     Ok(headers)
 }
 
-fn manifest_response(
+struct ArcStrBytes(Arc<str>);
+
+impl AsRef<[u8]> for ArcStrBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+async fn serve_cached_or_render_manifest<F>(
+    state: &AppState,
     req_headers: &HeaderMap,
+    video: &VideoAsset,
+    cache_key: ManifestCacheKey,
+    storage_key: &str,
     content_type: &'static str,
-    cache_control: &'static str,
-    body: String,
-) -> Result<(Response, StatusCode, u64, bool), ApiError> {
+    render: F,
+) -> Result<(Response, StatusCode, u64, bool), ApiError>
+where
+    F: FnOnce(&str) -> Result<String, ApiError>,
+{
+    let cache_control = manifest_cache_control(video.manifest_mode);
+    let use_cache = video.manifest_mode == ManifestMode::Vod;
+
+    if use_cache {
+        if let Some(cached) = state.manifest_cache.get(&cache_key) {
+            let (resp, status, bytes_served, _is_304) =
+                cached_manifest_response(req_headers, &cached, cache_control)?;
+            return Ok((resp, status, bytes_served, true));
+        }
+    }
+
+    let raw = read_storage_utf8(state, storage_key).await?;
+    let body = render(&raw)?;
     let etag = fnv1a_64_etag(body.as_bytes());
-    let mut headers = cache_headers(&etag, Some(cache_control))?;
-    if if_none_match_matches(req_headers, &etag) {
+    let cached = CachedManifest {
+        body: Arc::from(body),
+        etag,
+        content_type,
+        manifest_mode: video.manifest_mode,
+    };
+
+    if use_cache {
+        state.manifest_cache.put(cache_key, cached.clone());
+    }
+
+    let (resp, status, bytes_served, is_304) =
+        cached_manifest_response(req_headers, &cached, cache_control)?;
+    Ok((resp, status, bytes_served, is_304))
+}
+
+fn cached_manifest_response(
+    req_headers: &HeaderMap,
+    cached: &CachedManifest,
+    cache_control: &'static str,
+) -> Result<(Response, StatusCode, u64, bool), ApiError> {
+    let mut headers = cache_headers(&cached.etag, Some(cache_control))?;
+    if if_none_match_matches(req_headers, &cached.etag) {
         return Ok((
             (StatusCode::NOT_MODIFIED, headers, Body::empty()).into_response(),
             StatusCode::NOT_MODIFIED,
@@ -432,8 +574,12 @@ fn manifest_response(
         ));
     }
 
-    let bytes_served = body.len() as u64;
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let bytes_served = cached.body.len() as u64;
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(cached.content_type),
+    );
+    let body = Body::from(Bytes::from_owner(ArcStrBytes(Arc::clone(&cached.body))));
     Ok((
         (StatusCode::OK, headers, body).into_response(),
         StatusCode::OK,
@@ -497,6 +643,7 @@ fn mime_type_for_path(path: &str) -> &'static str {
     match ext.as_deref() {
         Some("m3u8") => "application/vnd.apple.mpegurl",
         Some("mpd") => "application/dash+xml",
+        Some("vtt") => "text/vtt; charset=utf-8",
         Some("m4s") => "video/iso.segment",
         Some("mp4") => "video/mp4",
         Some("jpg") | Some("jpeg") => "image/jpeg",
@@ -511,7 +658,7 @@ fn cache_control_for_path(path: &str) -> Option<&'static str> {
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("m4s") | Some("mp4") => Some("public, max-age=31536000, immutable"),
-        Some("m3u8") | Some("mpd") => Some("public, max-age=300"),
+        Some("m3u8") | Some("mpd") | Some("vtt") => Some("public, max-age=300"),
         Some("jpg") | Some("jpeg") => Some("public, max-age=300"),
         _ => None,
     }

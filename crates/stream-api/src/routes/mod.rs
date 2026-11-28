@@ -8,9 +8,10 @@ pub mod videos;
 use std::path::PathBuf;
 
 use axum::extract::DefaultBodyLimit;
-use axum::http::{header, HeaderName, HeaderValue, Method};
+use axum::http::{header, HeaderName, HeaderValue, Method, Response, StatusCode};
 use axum::routing::{get, options};
 use axum::Router;
+use tower_http::compression::{CompressionLayer, Predicate};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
@@ -68,7 +69,44 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         }
     }
 
-    router.layer(TraceLayer::new_for_http()).layer(cors)
+    router
+        .layer(CompressionLayer::new().compress_when(CompressTextAndManifests))
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+}
+
+/// Selective compression predicate that compresses only text and streaming manifest responses
+/// while skipping `304`, `206` partial content, any `Content-Range` response, and binary media.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompressTextAndManifests;
+
+impl Predicate for CompressTextAndManifests {
+    fn should_compress<B>(&self, response: &Response<B>) -> bool {
+        let status = response.status();
+        if status == StatusCode::NOT_MODIFIED
+            || status == StatusCode::PARTIAL_CONTENT
+            || response.headers().contains_key(header::CONTENT_RANGE)
+        {
+            return false;
+        }
+
+        let Some(ct) = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        media_type.eq_ignore_ascii_case("application/vnd.apple.mpegurl")
+            || media_type.eq_ignore_ascii_case("application/dash+xml")
+            || media_type.eq_ignore_ascii_case("application/json")
+            || media_type.eq_ignore_ascii_case("application/javascript")
+            || media_type
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
+    }
 }
 
 fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {

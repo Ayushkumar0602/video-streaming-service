@@ -198,6 +198,12 @@
         <div>
           <h2 id="player-heading">Interactive ABR Player &amp; Protocol / Range Tester</h2>
           <p id="active-video-summary" class="card-sub">Select a ready video from the library to play and inspect</p>
+          <div id="selected-video-links" class="btn-row selected-video-links" hidden>
+            <button id="selected-copy-watch-btn" class="btn btn-ghost btn-sm" type="button">Copy Watch Link</button>
+            <button id="selected-open-watch-btn" class="btn btn-ghost btn-sm" type="button">Open Watch Tab</button>
+            <button id="selected-copy-hls-btn" class="btn btn-ghost btn-sm" type="button">Copy HLS URL</button>
+            <button id="selected-copy-dash-btn" class="btn btn-ghost btn-sm" type="button" disabled>Copy DASH URL</button>
+          </div>
         </div>
         <div class="btn-row">
           <div class="segmented" role="group" aria-label="Streaming protocol">
@@ -212,15 +218,30 @@
         <div class="player-column">
           <div class="video-stage">
             <video id="video-player" controls playsinline preload="metadata"></video>
+            <div id="quality-hud" class="quality-hud hidden" aria-hidden="true">
+              <div id="quality-hud-primary" class="quality-hud-primary">— · Auto</div>
+              <div id="quality-hud-secondary" class="quality-hud-secondary">— · Buf 0.0s</div>
+            </div>
+          </div>
+
+          <div class="custom-stream-row">
+            <label class="field-inline custom-stream-field" title="Play any external or local HLS (.m3u8) or DASH (.mpd) manifest URL">
+              <span>Custom URL</span>
+              <input id="custom-stream-url" type="url" spellcheck="false" placeholder="Paste any .m3u8 or .mpd stream URL…">
+            </label>
+            <button id="play-custom-url-btn" class="btn btn-secondary btn-sm" type="button">Play Custom URL</button>
           </div>
 
           <div class="controls-strip">
-            <label class="field-inline">
-              <span>Quality Level</span>
-              <select id="quality-select" disabled>
-                <option value="-1">Auto (ABR)</option>
-              </select>
-            </label>
+            <div class="quality-controls-row">
+              <label class="field-inline">
+                <span>Quality Level</span>
+                <select id="quality-select" disabled>
+                  <option value="-1">Auto (ABR)</option>
+                </select>
+              </label>
+              <div id="quality-pills" class="quality-pills" role="group" aria-label="1-click quality selector"></div>
+            </div>
 
             <div class="profile-filter-box">
               <span class="diag-label">?profiles= Filter Tester</span>
@@ -289,8 +310,23 @@
 
           <div class="log-panel">
             <div class="probe-toolbar">
-              <h3>Live Event &amp; Request Log</h3>
-              <button id="clear-log-btn" class="btn btn-ghost btn-sm" type="button">Clear Log</button>
+              <h3>Live ABR, Network &amp; Server Diagnostics</h3>
+              <div class="btn-row">
+                <label class="toggle-pill" title="Auto-poll GET /v1/diagnostics/logs?limit=100 every 2.5s">
+                  <input id="server-logs-auto-toggle" type="checkbox">
+                  <span>Server Logs</span>
+                </label>
+                <button id="refresh-server-logs-btn" class="btn btn-secondary btn-sm" type="button">Refresh Server Logs</button>
+                <button id="export-logs-btn" class="btn btn-secondary btn-sm" type="button">Export JSON</button>
+                <button id="clear-log-btn" class="btn btn-ghost btn-sm" type="button">Clear Log</button>
+              </div>
+            </div>
+            <div id="log-filter-pills" class="log-filter-bar" role="group" aria-label="Diagnostic log category filter">
+              <button class="filter-pill active" type="button" data-log-filter="all">All</button>
+              <button class="filter-pill" type="button" data-log-filter="abr">ABR</button>
+              <button class="filter-pill" type="button" data-log-filter="network">Network</button>
+              <button class="filter-pill" type="button" data-log-filter="server">Server</button>
+              <button class="filter-pill" type="button" data-log-filter="error">Errors</button>
             </div>
             <div id="event-log" class="event-log" aria-live="polite"></div>
           </div>

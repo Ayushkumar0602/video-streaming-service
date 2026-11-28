@@ -2,7 +2,12 @@
   'use strict';
 
   const TUS_VERSION = '1.0.0';
-  const MAX_LOG_ENTRIES = 200;
+  const MAX_LOG_ENTRIES = 250;
+  const ABR_BANDWIDTH_STORAGE_KEY = 'vss_abr_bandwidth_bps';
+  const DEFAULT_ABR_BANDWIDTH_BPS = 5_000_000;
+  const MIN_ABR_BANDWIDTH_BPS = 350_000;
+  const MAX_ABR_BANDWIDTH_BPS = 50_000_000;
+  const ABR_EWMA_ALPHA = 0.3;
 
   const state = {
     apiBase: defaultApiBase(),
@@ -11,13 +16,27 @@
     pollTimer: null,
     telemetryTimer: null,
     transcodePollTimer: null,
+    serverLogsPollTimer: null,
+    serverLogsAutoPoll: false,
     health: null,
     videos: [],
     selectedVideo: null,
+    customStreamUrl: '',
     protocol: 'hls', // 'hls' | 'dash'
     activeProfilesFilter: '',
     hls: null,
     shaka: null,
+    qualityOptions: [],
+    selectedQualityValue: '-1',
+    activeQualityValue: null,
+    pendingSwitchReason: 'initial',
+    hlsPrevLevelIndex: -1,
+    shakaPrevTrackId: null,
+    lastShakaBandwidthPersistedAt: 0,
+    clientLogs: [],
+    serverLogs: [],
+    logFilter: 'all', // 'all' | 'abr' | 'network' | 'server' | 'error'
+    nextLogId: 1,
     upload: {
       file: null,
       videoId: null,
@@ -54,12 +73,58 @@
     return `${state.apiBase}${cleanPath}`;
   }
 
+  function isApiOriginUrl(targetUrl) {
+    try {
+      const target = new URL(targetUrl, window.location.origin);
+      const api = new URL(state.apiBase, window.location.origin);
+      return target.origin === api.origin;
+    } catch {
+      return false;
+    }
+  }
+
   function authHeaders(extra = {}) {
     const headers = { ...extra };
     if (state.authToken) {
       headers.Authorization = `Bearer ${state.authToken}`;
     }
     return headers;
+  }
+
+  function clampBandwidthBps(bps) {
+    if (!Number.isFinite(bps) || bps <= 0) return DEFAULT_ABR_BANDWIDTH_BPS;
+    return Math.min(MAX_ABR_BANDWIDTH_BPS, Math.max(MIN_ABR_BANDWIDTH_BPS, Math.round(bps)));
+  }
+
+  function getInitialBandwidthBps() {
+    try {
+      const raw = window.localStorage.getItem(ABR_BANDWIDTH_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          return clampBandwidthBps(parsed);
+        }
+      }
+    } catch {
+      // Ignore storage access errors in private browsing or restricted contexts.
+    }
+    return DEFAULT_ABR_BANDWIDTH_BPS;
+  }
+
+  function persistBandwidthBps(measuredBps) {
+    if (!Number.isFinite(measuredBps) || measuredBps <= 0) {
+      return getInitialBandwidthBps();
+    }
+    const prev = getInitialBandwidthBps();
+    const clampedMeasured = clampBandwidthBps(measuredBps);
+    const ewma = prev * (1 - ABR_EWMA_ALPHA) + clampedMeasured * ABR_EWMA_ALPHA;
+    const next = clampBandwidthBps(ewma);
+    try {
+      window.localStorage.setItem(ABR_BANDWIDTH_STORAGE_KEY, String(next));
+    } catch {
+      // Ignore storage access errors.
+    }
+    return next;
   }
 
   function el(tag, className, text) {
@@ -99,16 +164,149 @@
     return `${Math.round(bps / 1000)} kbps`;
   }
 
-  function logEvent(level, message) {
-    const now = new Date().toLocaleTimeString('en-GB', { hour12: false });
-    const row = el('div', 'log-entry');
-    row.appendChild(el('span', 'log-time', now));
-    row.appendChild(el('span', `log-level-${level}`, message));
+  function formatTimeLabel(isoOrDate) {
+    const date = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+    if (Number.isNaN(date.getTime())) return '--:--:--';
+    return date.toLocaleTimeString('en-GB', { hour12: false });
+  }
 
-    dom.eventLog.prepend(row);
-    while (dom.eventLog.childElementCount > MAX_LOG_ENTRIES) {
-      dom.eventLog.lastElementChild.remove();
+  function mapServerLogLevel(rawLevel) {
+    const upper = String(rawLevel || '').toUpperCase();
+    if (upper === 'ERROR') return 'err';
+    if (upper === 'WARN') return 'warn';
+    if (upper === 'DEBUG' || upper === 'TRACE') return 'ok';
+    return 'info';
+  }
+
+  function categoryBadgeInfo(entry) {
+    if (entry.source === 'server' || entry.category === 'server') {
+      return { label: 'SERVER', cls: 'server' };
     }
+    if (entry.category === 'abr') return { label: 'ABR', cls: 'abr' };
+    if (entry.category === 'network') return { label: 'NET', cls: 'network' };
+    if (entry.category === 'error' || entry.level === 'err') return { label: 'ERR', cls: 'error' };
+    return { label: 'APP', cls: 'general' };
+  }
+
+  function matchesLogFilter(entry, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'server') return entry.source === 'server' || entry.category === 'server';
+    if (filter === 'abr') return entry.category === 'abr';
+    if (filter === 'network') return entry.category === 'network';
+    if (filter === 'error') {
+      return entry.category === 'error'
+        || entry.level === 'err'
+        || String(entry.rawLevel || '').toUpperCase() === 'ERROR';
+    }
+    return true;
+  }
+
+  function renderDiagnosticsLogs() {
+    if (!dom.eventLog) return;
+    const merged = [...state.clientLogs, ...state.serverLogs]
+      .filter((entry) => matchesLogFilter(entry, state.logFilter))
+      .sort((a, b) => b.timestampMs - a.timestampMs)
+      .slice(0, MAX_LOG_ENTRIES);
+
+    if (merged.length === 0) {
+      dom.eventLog.replaceChildren(
+        el('div', 'muted', 'No diagnostic entries match the current filter.'),
+      );
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const entry of merged) {
+      const row = el('div', 'log-entry');
+      row.appendChild(el('span', 'log-time', entry.timeLabel));
+      const badge = categoryBadgeInfo(entry);
+      row.appendChild(el('span', `log-cat-badge log-cat-${badge.cls}`, badge.label));
+      const text = entry.target ? `[${entry.target}] ${entry.message}` : entry.message;
+      row.appendChild(el('span', `log-level-${entry.level}`, text));
+      fragment.appendChild(row);
+    }
+    dom.eventLog.replaceChildren(fragment);
+  }
+
+  function logEvent(level, message, category = 'general', details = null) {
+    const now = new Date();
+    const resolvedCategory = category === 'general' && level === 'err' ? 'error' : category;
+    state.clientLogs.unshift({
+      id: `client-${state.nextLogId++}`,
+      timestamp: now.toISOString(),
+      timestampMs: now.getTime(),
+      timeLabel: formatTimeLabel(now),
+      level,
+      category: resolvedCategory,
+      source: 'client',
+      message,
+      details,
+    });
+    if (state.clientLogs.length > MAX_LOG_ENTRIES) {
+      state.clientLogs.length = MAX_LOG_ENTRIES;
+    }
+    renderDiagnosticsLogs();
+  }
+
+  async function fetchServerLogs(manual = false) {
+    try {
+      const res = await apiFetch('/v1/diagnostics/logs?limit=100');
+      if (!res.ok) {
+        if (manual) {
+          const msg = await safeReadErrorMessage(res);
+          logEvent('warn', `GET /v1/diagnostics/logs -> ${res.status}: ${msg}`, 'network');
+        }
+        return;
+      }
+      const data = await res.json();
+      const rawLogs = Array.isArray(data.logs) ? data.logs : [];
+      state.serverLogs = rawLogs.map((entry, idx) => {
+        const tsMs = Date.parse(entry.timestamp || '') || Date.now();
+        return {
+          id: `server-${idx}-${tsMs}`,
+          timestamp: entry.timestamp || new Date(tsMs).toISOString(),
+          timestampMs: tsMs,
+          timeLabel: formatTimeLabel(new Date(tsMs)),
+          level: mapServerLogLevel(entry.level),
+          rawLevel: entry.level || 'INFO',
+          category: 'server',
+          source: 'server',
+          target: entry.target || 'server',
+          message: entry.message || '',
+        };
+      });
+      renderDiagnosticsLogs();
+      if (manual) {
+        logEvent('ok', `Fetched ${state.serverLogs.length} server diagnostic log entries`, 'network');
+      }
+    } catch (err) {
+      if (manual) {
+        logEvent('err', `Server logs fetch failed: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function exportDiagnosticsJson() {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      api_base: state.apiBase,
+      video_id: state.selectedVideo?.id || null,
+      custom_stream_url: state.customStreamUrl || null,
+      protocol: state.protocol,
+      abr_bandwidth_bps: getInitialBandwidthBps(),
+      client_logs: state.clientLogs,
+      server_logs: state.serverLogs,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'stream-diagnostics.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    logEvent('ok', 'Exported client + server diagnostics to stream-diagnostics.json', 'general');
   }
 
   function setConnectionPill(kind, text) {
@@ -128,14 +326,19 @@
       'pause-upload-btn', 'resume-upload-btn', 'reset-upload-btn', 'upload-stage-label',
       'upload-bytes-label', 'upload-progress-bar', 'transcode-stage-label',
       'transcode-pct-label', 'transcode-progress-bar', 'library-count',
-      'video-library-list', 'active-video-summary', 'proto-hls-btn', 'proto-dash-btn',
-      'reload-player-btn', 'video-player', 'quality-select', 'profile-checkboxes',
+      'video-library-list', 'active-video-summary', 'selected-video-links',
+      'selected-copy-watch-btn', 'selected-open-watch-btn', 'selected-copy-hls-btn',
+      'selected-copy-dash-btn', 'proto-hls-btn', 'proto-dash-btn',
+      'reload-player-btn', 'video-player', 'quality-hud', 'quality-hud-primary',
+      'quality-hud-secondary', 'custom-stream-url', 'play-custom-url-btn',
+      'quality-select', 'quality-pills', 'profile-checkboxes',
       'profiles-custom-input', 'apply-profiles-btn', 'test-invalid-profiles-btn',
       'profiles-feedback', 'tel-engine', 'tel-resolution', 'tel-bitrate', 'tel-buffer',
       'tel-frames', 'tel-renditions', 'selected-renditions-panel', 'probe-master-btn',
       'probe-mpd-btn', 'probe-init-btn', 'probe-seg-btn', 'probe-url', 'probe-status',
       'probe-ctype', 'probe-crange', 'probe-cache', 'probe-clen', 'probe-preview',
-      'clear-log-btn', 'event-log',
+      'server-logs-auto-toggle', 'refresh-server-logs-btn', 'export-logs-btn',
+      'clear-log-btn', 'log-filter-pills', 'event-log',
     ];
     for (const id of ids) {
       const camel = id.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
@@ -300,6 +503,16 @@
       });
       actions.appendChild(copyDashBtn);
 
+      const copyWatchBtn = el('button', 'btn btn-ghost btn-sm', 'Copy Watch Link');
+      copyWatchBtn.type = 'button';
+      copyWatchBtn.addEventListener('click', () => copyWatchLink(video));
+      actions.appendChild(copyWatchBtn);
+
+      const openWatchBtn = el('button', 'btn btn-ghost btn-sm', 'Open Watch Tab');
+      openWatchBtn.type = 'button';
+      openWatchBtn.addEventListener('click', () => openWatchTab(video.id));
+      actions.appendChild(openWatchBtn);
+
       const deleteBtn = el('button', 'btn btn-danger btn-sm', 'Delete (Cancel)');
       deleteBtn.type = 'button';
       deleteBtn.addEventListener('click', () => deleteVideo(video.id));
@@ -325,13 +538,35 @@
     }
   }
 
+  function buildWatchUrl(video) {
+    const originBase = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
+      ? window.location.origin
+      : state.apiBase;
+    return new URL(video.watch_url || `/watch/${video.id}`, originBase).toString();
+  }
+
+  async function copyWatchLink(video) {
+    const watchUrl = buildWatchUrl(video);
+    try {
+      await navigator.clipboard.writeText(watchUrl);
+      logEvent('ok', `Copied Watch Link: ${watchUrl}`, 'general');
+    } catch {
+      logEvent('info', `Watch Link: ${watchUrl}`, 'general');
+    }
+  }
+
+  function openWatchTab(videoId) {
+    const target = `/?video=${encodeURIComponent(videoId)}`;
+    window.open(target, '_blank', 'noopener');
+  }
+
   async function copyUrlToClipboard(relOrAbs, label) {
     const full = apiUrl(relOrAbs);
     try {
       await navigator.clipboard.writeText(full);
-      logEvent('ok', `Copied ${label}: ${full}`);
+      logEvent('ok', `Copied ${label}: ${full}`, 'general');
     } catch {
-      logEvent('info', `${label}: ${full}`);
+      logEvent('info', `${label}: ${full}`, 'general');
     }
   }
 
@@ -341,33 +576,38 @@
         method: 'DELETE',
       });
       if (res.status === 204 || res.ok) {
-        logEvent('ok', `DELETE /v1/videos/${videoId} -> ${res.status}`);
+        logEvent('ok', `DELETE /v1/videos/${videoId} -> ${res.status}`, 'network');
         if (state.selectedVideo && state.selectedVideo.id === videoId) {
           clearActivePlayer();
         }
         await pollSystemState(false);
       } else {
         const msg = await safeReadErrorMessage(res);
-        logEvent('err', `DELETE /v1/videos/${videoId} -> ${res.status}: ${msg}`);
+        logEvent('err', `DELETE /v1/videos/${videoId} -> ${res.status}: ${msg}`, 'error');
       }
     } catch (err) {
-      logEvent('err', `Delete failed: ${err.message}`);
+      logEvent('err', `Delete failed: ${err.message}`, 'error');
     }
   }
 
-  async function selectVideo(videoId) {
+  async function selectVideo(videoId, { updateHistory = true } = {}) {
     try {
       const res = await apiFetch(`/v1/videos/${encodeURIComponent(videoId)}`);
       if (!res.ok) {
         const msg = await safeReadErrorMessage(res);
-        logEvent('err', `GET /v1/videos/${videoId} -> ${res.status}: ${msg}`);
+        logEvent('err', `GET /v1/videos/${videoId} -> ${res.status}: ${msg}`, 'error');
         return;
       }
       const video = await res.json();
       state.selectedVideo = video;
+      state.customStreamUrl = '';
+      if (updateHistory && window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', `?video=${encodeURIComponent(video.id)}`);
+      }
       logEvent(
         'info',
         `Selected video ${video.id} (${video.status}, ${Array.isArray(video.renditions) ? video.renditions.length : 0} renditions)`,
+        'general',
       );
       renderSelectedVideoDetails(video);
       renderVideoLibrary(state.videos);
@@ -378,18 +618,20 @@
         }
         await loadActiveStream();
       } else {
-        destroyPlayers();
+        await destroyPlayers();
         dom.telEngine.textContent = video.status;
         await probeEndpoint(video.hls_url, { label: 'GET master.m3u8' });
       }
     } catch (err) {
-      logEvent('err', `Inspect failed: ${err.message}`);
+      logEvent('err', `Inspect failed: ${err.message}`, 'error');
     }
   }
 
   function renderSelectedVideoDetails(video) {
     const title = video.title || video.original_filename || video.id;
     dom.activeVideoSummary.textContent = `${title} · ${video.id} · status=${video.status}`;
+    dom.selectedVideoLinks.hidden = false;
+    dom.selectedCopyDashBtn.disabled = !video.has_dash || !video.dash_url;
 
     dom.protoHlsBtn.disabled = video.status !== 'ready';
     dom.protoDashBtn.disabled = video.status !== 'ready' || !video.has_dash;
@@ -440,7 +682,12 @@
   function clearActivePlayer() {
     destroyPlayers();
     state.selectedVideo = null;
+    state.customStreamUrl = '';
+    if (window.history && typeof window.history.replaceState === 'function' && window.location.search) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
     dom.activeVideoSummary.textContent = 'Select a ready video from the library to play and inspect';
+    dom.selectedVideoLinks.hidden = true;
     dom.protoHlsBtn.disabled = true;
     dom.protoDashBtn.disabled = true;
     dom.reloadPlayerBtn.disabled = true;
@@ -473,10 +720,38 @@
       }
       state.shaka = null;
     }
+    state.qualityOptions = [];
+    state.selectedQualityValue = '-1';
+    state.activeQualityValue = null;
+    state.pendingSwitchReason = 'initial';
+    state.hlsPrevLevelIndex = -1;
+    state.shakaPrevTrackId = null;
+
     dom.videoPlayer.removeAttribute('src');
     dom.videoPlayer.load();
     dom.qualitySelect.replaceChildren(new Option('Auto (ABR)', '-1'));
+    dom.qualitySelect.value = '-1';
     dom.qualitySelect.disabled = true;
+    dom.qualityPills.replaceChildren();
+    hideQualityHud();
+  }
+
+  function hideQualityHud() {
+    if (!dom.qualityHud) return;
+    dom.qualityHud.classList.add('hidden');
+    dom.qualityHudPrimary.textContent = '— · Auto';
+    dom.qualityHudSecondary.textContent = '— · Buf 0.0s';
+  }
+
+  function getBufferedAheadSeconds(videoEl) {
+    if (!videoEl || !videoEl.buffered) return 0;
+    const t = videoEl.currentTime || 0;
+    for (let i = 0; i < videoEl.buffered.length; i += 1) {
+      if (t >= videoEl.buffered.start(i) && t <= videoEl.buffered.end(i)) {
+        return Math.max(0, videoEl.buffered.end(i) - t);
+      }
+    }
+    return 0;
   }
 
   function currentMasterUrl() {
@@ -488,6 +763,11 @@
   }
 
   async function loadActiveStream() {
+    if (state.customStreamUrl) {
+      await playCustomStreamUrl(state.customStreamUrl, { preserveProtocol: true });
+      return;
+    }
+
     const video = state.selectedVideo;
     if (!video || video.status !== 'ready') return;
 
@@ -502,53 +782,225 @@
     }
   }
 
-  async function attachHls(streamUrl) {
-    dom.profilesFeedback.textContent = '';
-
-    // Pre-flight manifest fetch when ?profiles= is active or for transparent diagnostics.
-    try {
-      const probeRes = await fetch(streamUrl, { headers: authHeaders() });
-      if (!probeRes.ok) {
-        const msg = await safeReadErrorMessage(probeRes);
-        dom.profilesFeedback.textContent = `HTTP ${probeRes.status}: ${msg}`;
-        logEvent('err', `HLS manifest ${streamUrl} -> ${probeRes.status}: ${msg}`);
-        return;
-      }
-    } catch (err) {
-      dom.profilesFeedback.textContent = `Fetch error: ${err.message}`;
-      logEvent('err', `HLS manifest check failed: ${err.message}`);
+  async function playCustomStreamUrl(rawUrl, { preserveProtocol = false } = {}) {
+    const trimmed = (rawUrl || '').trim();
+    if (!trimmed) {
+      logEvent('warn', 'Enter an .m3u8 or .mpd URL to play', 'general');
       return;
     }
 
+    let resolvedUrl = trimmed;
+    if (!/^https?:\/\//i.test(trimmed)) {
+      resolvedUrl = apiUrl(trimmed);
+    }
+
+    let isDash = state.protocol === 'dash';
+    if (!preserveProtocol) {
+      try {
+        const parsed = new URL(resolvedUrl, window.location.origin);
+        isDash = parsed.pathname.toLowerCase().endsWith('.mpd') || resolvedUrl.toLowerCase().includes('.mpd');
+      } catch {
+        isDash = resolvedUrl.toLowerCase().includes('.mpd');
+      }
+      state.protocol = isDash ? 'dash' : 'hls';
+    }
+
+    state.selectedVideo = null;
+    state.customStreamUrl = resolvedUrl;
+    if (window.history && typeof window.history.replaceState === 'function' && window.location.search) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+    renderVideoLibrary(state.videos);
+
+    dom.selectedVideoLinks.hidden = true;
+    dom.activeVideoSummary.textContent = `Custom stream · ${resolvedUrl}`;
+    dom.protoHlsBtn.disabled = false;
+    dom.protoDashBtn.disabled = false;
+    dom.protoHlsBtn.classList.toggle('active', state.protocol === 'hls');
+    dom.protoDashBtn.classList.toggle('active', state.protocol === 'dash');
+    dom.reloadPlayerBtn.disabled = false;
+    dom.applyProfilesBtn.disabled = true;
+    dom.testInvalidProfilesBtn.disabled = true;
+    dom.probeMasterBtn.disabled = true;
+    dom.probeMpdBtn.disabled = true;
+    dom.probeInitBtn.disabled = true;
+    dom.probeSegBtn.disabled = true;
+    dom.selectedRenditionsPanel.replaceChildren();
+    dom.profileCheckboxes.replaceChildren();
+    dom.telRenditions.textContent = '—';
+
+    await destroyPlayers();
+    logEvent('info', `Loading custom ${state.protocol.toUpperCase()} stream: ${resolvedUrl}`, 'network');
+    if (state.protocol === 'dash') {
+      await attachShakaDash(resolvedUrl);
+    } else {
+      await attachHls(resolvedUrl);
+    }
+  }
+
+  function extractFragFilename(frag) {
+    const raw = frag?.relurl || frag?.url || '';
+    if (!raw) return 'segment';
+    const clean = raw.split('?')[0].split('#')[0];
+    const lastSlash = clean.lastIndexOf('/');
+    return lastSlash >= 0 ? clean.slice(lastSlash + 1) || clean : clean;
+  }
+
+  function formatRungShort(levelOrTrack, fallbackIdx) {
+    if (levelOrTrack && Number(levelOrTrack.height) > 0) {
+      return `${levelOrTrack.height}p`;
+    }
+    return fallbackIdx !== undefined ? `L${fallbackIdx}` : '—';
+  }
+
+  async function attachHls(streamUrl) {
+    dom.profilesFeedback.textContent = '';
+
+    // Pre-flight manifest fetch for API-hosted streams to surface 202/400/404 cleanly.
+    if (isApiOriginUrl(streamUrl)) {
+      try {
+        const probeRes = await fetch(streamUrl, { headers: authHeaders() });
+        if (!probeRes.ok) {
+          const msg = await safeReadErrorMessage(probeRes);
+          dom.profilesFeedback.textContent = `HTTP ${probeRes.status}: ${msg}`;
+          logEvent('err', `HLS manifest ${streamUrl} -> ${probeRes.status}: ${msg}`, 'error');
+          return;
+        }
+      } catch (err) {
+        dom.profilesFeedback.textContent = `Fetch error: ${err.message}`;
+        logEvent('err', `HLS manifest check failed: ${err.message}`, 'error');
+        return;
+      }
+    }
+
     if (window.Hls && window.Hls.isSupported()) {
+      const initialBandwidthBps = getInitialBandwidthBps();
+      const sendAuth = Boolean(state.authToken && isApiOriginUrl(streamUrl));
       const hls = new window.Hls({
         enableWorker: true,
-        xhrSetup: (xhr) => {
-          if (state.authToken) {
+        startLevel: -1,
+        testBandwidth: true,
+        abrEwmaDefaultEstimate: initialBandwidthBps,
+        abrBandWidthFactor: 0.9,
+        abrBandWidthUpFactor: 0.7,
+        maxBufferLength: 18,
+        maxMaxBufferLength: 30,
+        backBufferLength: 30,
+        maxBufferSize: 40 * 1000 * 1000,
+        startFragPrefetch: false,
+        xhrSetup: (xhr, url) => {
+          if (sendAuth && (!url || isApiOriginUrl(url))) {
             xhr.setRequestHeader('Authorization', `Bearer ${state.authToken}`);
           }
         },
       });
       state.hls = hls;
+      state.pendingSwitchReason = 'initial';
+      state.hlsPrevLevelIndex = -1;
       dom.telEngine.textContent = 'hls.js';
+      dom.qualityHud.classList.remove('hidden');
 
       hls.on(window.Hls.Events.MANIFEST_PARSED, (_evt, data) => {
         const levels = data.levels || hls.levels || [];
         populateHlsQualitySelector(levels);
-        logEvent('ok', `hls.js manifest parsed (${levels.length} quality rungs)`);
+        const rungsDesc = levels.map((l, i) => formatRungShort(l, i)).join(', ') || 'none';
+        logEvent(
+          'ok',
+          `MANIFEST_PARSED (${levels.length} rungs: ${rungsDesc}; initial bw=${formatBitrate(initialBandwidthBps)})`,
+          'abr',
+        );
+        updateQualityUi();
+      });
+
+      hls.on(window.Hls.Events.LEVEL_SWITCHING, (_evt, data) => {
+        const nextIdx = data.level;
+        const nextLvl = hls.levels[nextIdx];
+        const prevLvl = state.hlsPrevLevelIndex >= 0 ? hls.levels[state.hlsPrevLevelIndex] : null;
+        const reason = state.pendingSwitchReason || 'abr';
+        const prevDesc = prevLvl ? formatRungShort(prevLvl, state.hlsPrevLevelIndex) : 'init';
+        const nextDesc = nextLvl ? formatRungShort(nextLvl, nextIdx) : `L${nextIdx}`;
+        const resStr = nextLvl && nextLvl.width && nextLvl.height ? `${nextLvl.width}x${nextLvl.height}` : '—';
+        const kbpsStr = nextLvl?.bitrate ? `${Math.round(nextLvl.bitrate / 1000)} kbps` : '—';
+        logEvent(
+          'info',
+          `LEVEL_SWITCHING [${reason}] ${prevDesc} -> ${nextDesc} (${resStr}, ${kbpsStr})`,
+          'abr',
+        );
       });
 
       hls.on(window.Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
-        const lvl = hls.levels[data.level];
-        const desc = lvl ? `${lvl.width}x${lvl.height} (${formatBitrate(lvl.bitrate)})` : `level ${data.level}`;
-        logEvent('info', `ABR switched to ${desc}`);
+        const nextIdx = data.level;
+        const nextLvl = hls.levels[nextIdx];
+        const prevLvl = state.hlsPrevLevelIndex >= 0 ? hls.levels[state.hlsPrevLevelIndex] : null;
+        const reason = state.pendingSwitchReason || 'abr';
+        const prevDesc = prevLvl ? formatRungShort(prevLvl, state.hlsPrevLevelIndex) : 'init';
+        const nextDesc = nextLvl ? formatRungShort(nextLvl, nextIdx) : `L${nextIdx}`;
+        const resStr = nextLvl && nextLvl.width && nextLvl.height ? `${nextLvl.width}x${nextLvl.height}` : '—';
+        const kbpsStr = nextLvl?.bitrate ? `${Math.round(nextLvl.bitrate / 1000)} kbps` : '—';
+
+        state.hlsPrevLevelIndex = nextIdx;
+        state.activeQualityValue = String(nextIdx);
+        state.pendingSwitchReason = state.selectedQualityValue === '-1' ? 'abr' : 'manual';
+
+        logEvent(
+          'ok',
+          `LEVEL_SWITCHED [${reason}] ${prevDesc} -> ${nextDesc} (${resStr}, ${kbpsStr})`,
+          'abr',
+        );
+        updateQualityUi();
+      });
+
+      hls.on(window.Hls.Events.FRAG_LOADING, (_evt, data) => {
+        const frag = data.frag || {};
+        const lvl = hls.levels[frag.level];
+        const rung = formatRungShort(lvl, frag.level);
+        const sn = frag.sn ?? '?';
+        const filename = extractFragFilename(frag);
+        logEvent('info', `FRAG_LOADING ${rung} sn=${sn} (${filename})`, 'network');
+      });
+
+      hls.on(window.Hls.Events.FRAG_BUFFERED, (_evt, data) => {
+        const frag = data.frag || {};
+        const stats = data.stats || frag.stats || {};
+        const bytes = stats.total || stats.loaded || 0;
+        const loading = stats.loading || {};
+        const startMs = loading.start ?? stats.trequest ?? 0;
+        const endMs = loading.end ?? stats.tload ?? 0;
+        const latencyMs = endMs > startMs ? Math.max(1, Math.round(endMs - startMs)) : 0;
+        const throughputBps = (bytes > 0 && latencyMs > 0)
+          ? (bytes * 8 * 1000) / latencyMs
+          : (hls.bandwidthEstimate || 0);
+        const updatedEwmaBps = throughputBps > 0
+          ? persistBandwidthBps(throughputBps)
+          : getInitialBandwidthBps();
+        const bufferedAhead = getBufferedAheadSeconds(dom.videoPlayer);
+        const lvl = hls.levels[frag.level];
+        const rung = formatRungShort(lvl, frag.level);
+        const sn = frag.sn ?? '?';
+        const kb = (bytes / 1024).toFixed(1);
+        const tpMbps = throughputBps > 0 ? `${(throughputBps / 1_000_000).toFixed(2)} Mbps` : '—';
+        const ewmaMbps = `${(updatedEwmaBps / 1_000_000).toFixed(2)} Mbps`;
+
+        logEvent(
+          'ok',
+          `FRAG_BUFFERED ${rung} sn=${sn} (${kb} KB in ${latencyMs}ms, tp=${tpMbps}, ewma=${ewmaMbps}, buf=${bufferedAhead.toFixed(1)}s)`,
+          'network',
+        );
+        updateQualityUi();
+      });
+
+      hls.on(window.Hls.Events.BUFFER_FLUSHING, (_evt, data) => {
+        const start = Number.isFinite(data.startOffset) ? data.startOffset.toFixed(1) : '?';
+        const end = Number.isFinite(data.endOffset) ? data.endOffset.toFixed(1) : '?';
+        logEvent('info', `BUFFER_FLUSHING ${data.type || 'media'} [${start}s..${end}s]`, 'abr');
       });
 
       hls.on(window.Hls.Events.ERROR, (_evt, data) => {
+        const code = data.response?.code ? ` HTTP ${data.response.code}` : '';
         if (data.fatal) {
-          logEvent('err', `hls.js fatal error (${data.type}): ${data.details}`);
+          logEvent('err', `hls.js fatal ERROR (${data.type}): ${data.details}${code}`, 'error');
         } else {
-          logEvent('warn', `hls.js error: ${data.details}`);
+          logEvent('warn', `hls.js ERROR (${data.type}): ${data.details}${code}`, 'error');
         }
       });
 
@@ -560,60 +1012,122 @@
     if (dom.videoPlayer.canPlayType('application/vnd.apple.mpegurl')) {
       dom.telEngine.textContent = 'Safari native HLS';
       dom.videoPlayer.src = streamUrl;
-      logEvent('ok', `Attached native HLS stream: ${streamUrl}`);
+      dom.qualityHud.classList.remove('hidden');
+      updateQualityUi();
+      logEvent('ok', `Attached native HLS stream: ${streamUrl}`, 'abr');
       return;
     }
 
     dom.telEngine.textContent = 'Unsupported';
-    logEvent('err', 'Neither hls.js nor native HLS playback is supported in this browser.');
+    logEvent('err', 'Neither hls.js nor native HLS playback is supported in this browser.', 'error');
   }
 
   function populateHlsQualitySelector(levels) {
-    dom.qualitySelect.replaceChildren(new Option('Auto (ABR)', '-1'));
-    levels.forEach((lvl, idx) => {
-      const label = lvl.height
+    const options = levels.map((lvl, idx) => ({
+      value: String(idx),
+      shortLabel: formatRungShort(lvl, idx),
+      label: lvl.height
         ? `${lvl.height}p — ${formatBitrate(lvl.bitrate)}`
-        : `Level ${idx} — ${formatBitrate(lvl.bitrate)}`;
-      dom.qualitySelect.appendChild(new Option(label, String(idx)));
+        : `Level ${idx} — ${formatBitrate(lvl.bitrate)}`,
+      height: Number(lvl.height) || 0,
+      bitrate: Number(lvl.bitrate) || 0,
+    }));
+
+    dom.qualitySelect.replaceChildren(new Option('Auto (ABR)', '-1'));
+    options.forEach((opt) => {
+      dom.qualitySelect.appendChild(new Option(opt.label, opt.value));
     });
+    state.selectedQualityValue = '-1';
     dom.qualitySelect.value = '-1';
     dom.qualitySelect.disabled = levels.length === 0;
+
+    state.qualityOptions = options;
+    renderQualityPills(options);
   }
 
   async function attachShakaDash(mpdUrl) {
     if (!window.shaka || !window.shaka.Player) {
       dom.telEngine.textContent = 'Shaka missing';
-      logEvent('err', 'shaka-player script is not loaded.');
+      logEvent('err', 'shaka-player script is not loaded.', 'error');
       return;
     }
 
     window.shaka.polyfill.installAll();
     if (!window.shaka.Player.isBrowserSupported()) {
       dom.telEngine.textContent = 'Unsupported';
-      logEvent('err', 'Shaka Player is not supported in this browser.');
+      logEvent('err', 'Shaka Player is not supported in this browser.', 'error');
       return;
     }
 
+    const initialBandwidthBps = getInitialBandwidthBps();
     const player = new window.shaka.Player();
     await player.attach(dom.videoPlayer);
+    player.configure({
+      streaming: {
+        bufferingGoal: 18,
+        rebufferingGoal: 2,
+        bufferBehind: 30,
+      },
+      abr: {
+        enabled: true,
+        defaultBandwidthEstimate: initialBandwidthBps,
+        switchInterval: 4,
+      },
+    });
     state.shaka = player;
+    state.pendingSwitchReason = 'initial';
+    state.shakaPrevTrackId = null;
     dom.telEngine.textContent = 'shaka-player (DASH)';
+    dom.qualityHud.classList.remove('hidden');
 
-    if (state.authToken) {
+    if (state.authToken && isApiOriginUrl(mpdUrl)) {
       player.getNetworkingEngine().registerRequestFilter((_type, request) => {
-        request.headers.Authorization = `Bearer ${state.authToken}`;
+        const uri = request.uris?.[0];
+        if (!uri || isApiOriginUrl(uri)) {
+          request.headers.Authorization = `Bearer ${state.authToken}`;
+        }
       });
     }
 
     player.addEventListener('error', (event) => {
       const detail = event.detail || event;
-      logEvent('err', `Shaka error code ${detail.code ?? '?'}: ${detail.message || 'playback error'}`);
+      logEvent('err', `Shaka error code ${detail.code ?? '?'}: ${detail.message || 'playback error'}`, 'error');
+    });
+
+    player.addEventListener('buffering', (event) => {
+      const isBuffering = Boolean(event.buffering);
+      const buf = getBufferedAheadSeconds(dom.videoPlayer);
+      if (!isBuffering) {
+        const stats = player.getStats();
+        if (Number.isFinite(stats.estimatedBandwidth) && stats.estimatedBandwidth > 0) {
+          persistBandwidthBps(stats.estimatedBandwidth);
+        }
+      }
+      logEvent(
+        isBuffering ? 'warn' : 'ok',
+        `Shaka buffering=${isBuffering} (buf=${buf.toFixed(1)}s)`,
+        'network',
+      );
+      updateQualityUi();
     });
 
     player.addEventListener('adaptation', () => {
       const active = player.getVariantTracks().find((t) => t.active);
       if (active) {
-        logEvent('info', `DASH ABR adapted to ${active.width}x${active.height} (${formatBitrate(active.bandwidth)})`);
+        const reason = state.pendingSwitchReason || 'abr';
+        const stats = player.getStats();
+        if (Number.isFinite(stats.estimatedBandwidth) && stats.estimatedBandwidth > 0) {
+          persistBandwidthBps(stats.estimatedBandwidth);
+        }
+        state.activeQualityValue = String(active.id);
+        state.shakaPrevTrackId = active.id;
+        state.pendingSwitchReason = state.selectedQualityValue === '-1' ? 'abr' : 'manual';
+        logEvent(
+          'info',
+          `DASH adaptation [${reason}] -> ${formatRungShort(active, active.id)} (${active.width}x${active.height}, ${formatBitrate(active.bandwidth)})`,
+          'abr',
+        );
+        updateQualityUi();
       }
     });
 
@@ -621,49 +1135,182 @@
       await player.load(mpdUrl);
       const tracks = player.getVariantTracks();
       populateShakaQualitySelector(tracks);
-      logEvent('ok', `Loaded DASH MPD (${tracks.length} variant tracks)`);
+      const active = tracks.find((t) => t.active);
+      if (active) {
+        state.activeQualityValue = String(active.id);
+      }
+      logEvent(
+        'ok',
+        `Loaded DASH MPD (${tracks.length} tracks; initial bw=${formatBitrate(initialBandwidthBps)})`,
+        'abr',
+      );
+      updateQualityUi();
     } catch (err) {
-      logEvent('err', `Failed to load DASH MPD: ${err.message || err.code}`);
+      logEvent('err', `Failed to load DASH MPD: ${err.message || err.code}`, 'error');
     }
   }
 
   function populateShakaQualitySelector(tracks) {
-    dom.qualitySelect.replaceChildren(new Option('Auto (ABR)', '-1'));
-    tracks.forEach((track) => {
-      const label = track.height
+    const options = tracks.map((track) => ({
+      value: String(track.id),
+      shortLabel: formatRungShort(track, track.id),
+      label: track.height
         ? `${track.height}p — ${formatBitrate(track.bandwidth)}`
-        : `Track ${track.id} — ${formatBitrate(track.bandwidth)}`;
-      dom.qualitySelect.appendChild(new Option(label, String(track.id)));
+        : `Track ${track.id} — ${formatBitrate(track.bandwidth)}`,
+      height: Number(track.height) || 0,
+      bitrate: Number(track.bandwidth) || 0,
+    }));
+
+    dom.qualitySelect.replaceChildren(new Option('Auto (ABR)', '-1'));
+    options.forEach((opt) => {
+      dom.qualitySelect.appendChild(new Option(opt.label, opt.value));
     });
+    state.selectedQualityValue = '-1';
     dom.qualitySelect.value = '-1';
     dom.qualitySelect.disabled = tracks.length === 0;
+
+    state.qualityOptions = options;
+    renderQualityPills(options);
+  }
+
+  function renderQualityPills(options) {
+    if (!dom.qualityPills) return;
+    if (!options || options.length === 0) {
+      dom.qualityPills.replaceChildren();
+      return;
+    }
+
+    const sorted = [...options].sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate));
+    const fragment = document.createDocumentFragment();
+
+    const autoBtn = el('button', 'quality-pill', 'Auto');
+    autoBtn.type = 'button';
+    autoBtn.dataset.qualityValue = '-1';
+    autoBtn.addEventListener('click', () => applyQualitySelection('-1'));
+    fragment.appendChild(autoBtn);
+
+    for (const opt of sorted) {
+      const btn = el('button', 'quality-pill', opt.shortLabel);
+      btn.type = 'button';
+      btn.dataset.qualityValue = opt.value;
+      btn.title = opt.label;
+      btn.addEventListener('click', () => applyQualitySelection(opt.value));
+      fragment.appendChild(btn);
+    }
+
+    dom.qualityPills.replaceChildren(fragment);
+    updateQualityUi();
+  }
+
+  function applyQualitySelection(val) {
+    const normalizedVal = String(val);
+    state.selectedQualityValue = normalizedVal;
+    dom.qualitySelect.value = normalizedVal;
+
+    if (state.hls) {
+      const level = Number.parseInt(normalizedVal, 10);
+      if (Number.isNaN(level) || level === -1) {
+        state.pendingSwitchReason = 'abr';
+        state.hls.currentLevel = -1;
+        state.hls.nextLevel = -1;
+        logEvent('info', '[ABR] Switched to Auto (ABR)', 'abr');
+      } else {
+        const lvl = state.hls.levels[level];
+        const rungLabel = formatRungShort(lvl, level);
+        state.pendingSwitchReason = 'manual';
+        state.hls.currentLevel = level;
+        state.hls.nextLevel = level;
+        logEvent('info', `[ABR] Manual switch -> ${rungLabel}`, 'abr');
+      }
+    } else if (state.shaka) {
+      if (normalizedVal === '-1') {
+        state.pendingSwitchReason = 'abr';
+        state.shaka.configure({ abr: { enabled: true } });
+        logEvent('info', '[ABR] Switched to Auto (ABR)', 'abr');
+      } else {
+        const trackId = Number.parseInt(normalizedVal, 10);
+        const track = state.shaka.getVariantTracks().find((t) => t.id === trackId);
+        if (track) {
+          state.pendingSwitchReason = 'manual';
+          state.shaka.configure({ abr: { enabled: false } });
+          state.shaka.selectVariantTrack(track, true);
+          state.activeQualityValue = String(track.id);
+          logEvent('info', `[ABR] Manual switch -> ${formatRungShort(track, track.id)}`, 'abr');
+        }
+      }
+    }
+
+    updateQualityUi();
   }
 
   function handleQualitySelectionChange() {
-    const val = dom.qualitySelect.value;
+    applyQualitySelection(dom.qualitySelect.value);
+  }
+
+  function getActiveStreamMetrics() {
+    const isAuto = state.selectedQualityValue === '-1';
+    let activeValue = state.activeQualityValue;
+    let height = 0;
+    let bitrate = 0;
+
     if (state.hls) {
-      const level = Number.parseInt(val, 10);
-      state.hls.currentLevel = Number.isNaN(level) ? -1 : level;
-      logEvent('info', level === -1 ? 'HLS quality set to Auto (ABR)' : `HLS quality locked to level ${level}`);
-    } else if (state.shaka) {
-      if (val === '-1') {
-        state.shaka.configure({ abr: { enabled: true } });
-        logEvent('info', 'DASH quality set to Auto (ABR)');
-      } else {
-        const trackId = Number.parseInt(val, 10);
-        const track = state.shaka.getVariantTracks().find((t) => t.id === trackId);
-        if (track) {
-          state.shaka.configure({ abr: { enabled: false } });
-          state.shaka.selectVariantTrack(track, true);
-          logEvent('info', `DASH quality locked to ${track.height}p`);
+      const idx = state.hls.currentLevel >= 0 ? state.hls.currentLevel : state.hls.loadLevel;
+      if (idx >= 0) {
+        activeValue = String(idx);
+        const lvl = state.hls.levels[idx];
+        if (lvl) {
+          height = Number(lvl.height) || 0;
+          bitrate = Number(lvl.bitrate) || 0;
         }
       }
+    } else if (state.shaka) {
+      const active = state.shaka.getVariantTracks().find((t) => t.active);
+      if (active) {
+        activeValue = String(active.id);
+        height = Number(active.height) || 0;
+        bitrate = Number(active.bandwidth) || 0;
+      }
+    }
+
+    if (!height && dom.videoPlayer?.videoHeight) {
+      height = dom.videoPlayer.videoHeight;
+    }
+
+    return { isAuto, activeValue, height, bitrate };
+  }
+
+  function updateQualityUi() {
+    const { isAuto, activeValue, height, bitrate } = getActiveStreamMetrics();
+
+    if (dom.qualitySelect && dom.qualitySelect.options.length > 0) {
+      const autoOption = dom.qualitySelect.options[0];
+      if (autoOption && autoOption.value === '-1') {
+        autoOption.textContent = height > 0 ? `Auto (${height}p)` : 'Auto (ABR)';
+      }
+    }
+
+    if (dom.qualityPills) {
+      const buttons = dom.qualityPills.querySelectorAll('.quality-pill');
+      buttons.forEach((btn) => {
+        const val = btn.dataset.qualityValue;
+        btn.classList.toggle('is-selected', val === state.selectedQualityValue);
+        btn.classList.toggle('is-active', activeValue !== null && val === activeValue);
+      });
+    }
+
+    if (dom.qualityHud && !dom.qualityHud.classList.contains('hidden')) {
+      const resLabel = height > 0 ? `${height}p` : 'ABR';
+      const modeLabel = isAuto ? 'Auto' : 'Manual';
+      const bufferedAhead = getBufferedAheadSeconds(dom.videoPlayer);
+      const brLabel = bitrate > 0 ? formatBitrate(bitrate) : '—';
+      dom.qualityHudPrimary.textContent = `${resLabel} · ${modeLabel}`;
+      dom.qualityHudSecondary.textContent = `${brLabel} · Buf ${bufferedAhead.toFixed(1)}s`;
     }
   }
 
   function updateTelemetry() {
     const v = dom.videoPlayer;
-    if (!v || !state.selectedVideo) return;
+    if (!v || (!state.selectedVideo && !state.customStreamUrl)) return;
 
     if (v.videoWidth && v.videoHeight) {
       dom.telResolution.textContent = `${v.videoWidth}x${v.videoHeight}`;
@@ -671,14 +1318,7 @@
       dom.telResolution.textContent = '—';
     }
 
-    let bufferedAhead = 0;
-    const t = v.currentTime || 0;
-    for (let i = 0; i < v.buffered.length; i += 1) {
-      if (t >= v.buffered.start(i) && t <= v.buffered.end(i)) {
-        bufferedAhead = v.buffered.end(i) - t;
-        break;
-      }
-    }
+    const bufferedAhead = getBufferedAheadSeconds(v);
     dom.telBuffer.textContent = `${bufferedAhead.toFixed(2)} s`;
 
     if (typeof v.getVideoPlaybackQuality === 'function') {
@@ -696,9 +1336,20 @@
     } else if (state.shaka) {
       const stats = state.shaka.getStats();
       dom.telBitrate.textContent = `${formatBitrate(stats.streamBandwidth)} (est ${formatBitrate(stats.estimatedBandwidth)})`;
+      const now = Date.now();
+      if (
+        Number.isFinite(stats.estimatedBandwidth)
+        && stats.estimatedBandwidth > 0
+        && now - state.lastShakaBandwidthPersistedAt > 4000
+      ) {
+        state.lastShakaBandwidthPersistedAt = now;
+        persistBandwidthBps(stats.estimatedBandwidth);
+      }
     } else {
       dom.telBitrate.textContent = '—';
     }
+
+    updateQualityUi();
   }
 
   // ---------------- Upload & Ingestion ----------------
@@ -1087,11 +1738,11 @@
       }
 
       const logLevel = res.ok || res.status === 206 ? 'ok' : res.status === 202 ? 'info' : 'warn';
-      logEvent(logLevel, `${label} -> HTTP ${res.status}${rangeHeader ? ` [${rangeHeader}]` : ''}`);
+      logEvent(logLevel, `${label} -> HTTP ${res.status}${rangeHeader ? ` [${rangeHeader}]` : ''}`, 'network');
     } catch (err) {
       dom.probeStatus.textContent = 'Network Error';
       dom.probePreview.textContent = err.message;
-      logEvent('err', `${label} failed: ${err.message}`);
+      logEvent('err', `${label} failed: ${err.message}`, 'error');
     }
   }
 
@@ -1194,13 +1845,38 @@
     }
   }
 
+  function startServerLogsPolling() {
+    if (state.serverLogsPollTimer) {
+      clearInterval(state.serverLogsPollTimer);
+      state.serverLogsPollTimer = null;
+    }
+    if (state.serverLogsAutoPoll) {
+      fetchServerLogs(false);
+      state.serverLogsPollTimer = setInterval(() => fetchServerLogs(false), 2500);
+    }
+  }
+
+  function setLogFilter(filter) {
+    state.logFilter = filter;
+    if (dom.logFilterPills) {
+      const pills = dom.logFilterPills.querySelectorAll('.filter-pill');
+      pills.forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.logFilter === filter);
+      });
+    }
+    renderDiagnosticsLogs();
+  }
+
   function bindEvents() {
     dom.applyConfigBtn.addEventListener('click', () => {
       state.apiBase = normalizeBaseUrl(dom.apiBaseInput.value);
       dom.apiBaseInput.value = state.apiBase;
       state.authToken = dom.authTokenInput.value.trim();
-      logEvent('info', `API Base set to ${state.apiBase}`);
+      logEvent('info', `API Base set to ${state.apiBase}`, 'general');
       pollSystemState(true);
+      if (state.serverLogsAutoPoll) {
+        fetchServerLogs(false);
+      }
     });
 
     dom.autoRefreshToggle.addEventListener('change', () => {
@@ -1249,13 +1925,38 @@
     dom.resumeUploadBtn.addEventListener('click', resumeUpload);
     dom.resetUploadBtn.addEventListener('click', resetUploadTester);
 
+    // Selected video quick links
+    dom.selectedCopyWatchBtn.addEventListener('click', () => {
+      if (state.selectedVideo) copyWatchLink(state.selectedVideo);
+    });
+    dom.selectedOpenWatchBtn.addEventListener('click', () => {
+      if (state.selectedVideo) openWatchTab(state.selectedVideo.id);
+    });
+    dom.selectedCopyHlsBtn.addEventListener('click', () => {
+      if (state.selectedVideo) copyUrlToClipboard(state.selectedVideo.hls_url, 'HLS URL');
+    });
+    dom.selectedCopyDashBtn.addEventListener('click', () => {
+      if (state.selectedVideo?.dash_url) copyUrlToClipboard(state.selectedVideo.dash_url, 'DASH URL');
+    });
+
+    // Custom stream URL player
+    dom.playCustomUrlBtn.addEventListener('click', () => {
+      playCustomStreamUrl(dom.customStreamUrl.value);
+    });
+    dom.customStreamUrl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        playCustomStreamUrl(dom.customStreamUrl.value);
+      }
+    });
+
     // Player & profile filters
     dom.protoHlsBtn.addEventListener('click', () => {
       state.protocol = 'hls';
       loadActiveStream();
     });
     dom.protoDashBtn.addEventListener('click', () => {
-      if (state.selectedVideo?.has_dash) {
+      if (state.customStreamUrl || state.selectedVideo?.has_dash) {
         state.protocol = 'dash';
         loadActiveStream();
       }
@@ -1309,8 +2010,23 @@
       }
     });
 
+    // Diagnostics log controls
+    dom.logFilterPills.addEventListener('click', (e) => {
+      const btn = e.target.closest('.filter-pill');
+      if (btn && btn.dataset.logFilter) {
+        setLogFilter(btn.dataset.logFilter);
+      }
+    });
+    dom.serverLogsAutoToggle.addEventListener('change', () => {
+      state.serverLogsAutoPoll = dom.serverLogsAutoToggle.checked;
+      startServerLogsPolling();
+    });
+    dom.refreshServerLogsBtn.addEventListener('click', () => fetchServerLogs(true));
+    dom.exportLogsBtn.addEventListener('click', exportDiagnosticsJson);
     dom.clearLogBtn.addEventListener('click', () => {
-      dom.eventLog.replaceChildren();
+      state.clientLogs = [];
+      state.serverLogs = [];
+      renderDiagnosticsLogs();
     });
   }
 
@@ -1319,9 +2035,15 @@
     dom.apiBaseInput.value = state.apiBase;
     bindEvents();
     updateUploadButtons();
+    renderDiagnosticsLogs();
     pollSystemState(false);
     startAutoPolling();
     state.telemetryTimer = setInterval(updateTelemetry, 500);
+
+    const videoId = new URLSearchParams(window.location.search).get('video');
+    if (videoId && videoId.trim()) {
+      selectVideo(videoId.trim(), { updateHistory: false });
+    }
   }
 
   document.addEventListener('DOMContentLoaded', init);

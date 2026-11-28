@@ -181,6 +181,63 @@ pub fn rewrite_mpd_base_url(raw: &str, public_base_url: Option<&str>, video_id: 
     )
 }
 
+/// Rewrites relative storyboard sprite image references in a WebVTT cues file when
+/// `public_base_url` is configured, preserving headers, comments, `NOTE` blocks,
+/// timestamps, empty lines, and absolute `http(s)://` URLs.
+pub fn rewrite_storyboard_vtt(raw: &str, public_base_url: Option<&str>, video_id: &str) -> String {
+    let Some(base) = normalize_base_url(public_base_url) else {
+        return raw.to_string();
+    };
+
+    let mut out = String::with_capacity(raw.len());
+    let mut in_note_block = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_note_block = false;
+            out.push('\n');
+            continue;
+        }
+
+        if in_note_block {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let without_bom = trimmed.trim_start_matches('\u{feff}');
+        if without_bom == "WEBVTT"
+            || without_bom.starts_with("WEBVTT ")
+            || without_bom.starts_with("WEBVTT\t")
+        {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        if trimmed == "NOTE" || trimmed.starts_with("NOTE ") || trimmed.starts_with("NOTE\t") {
+            in_note_block = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        if trimmed.starts_with('#') || trimmed.contains("-->") || is_absolute_http_uri(trimmed) {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let clean = trimmed.trim_start_matches("./");
+        let clean = clean.strip_prefix("thumbnails/").unwrap_or(clean);
+        out.push_str(&format!("{base}/videos/{video_id}/thumbnails/{clean}"));
+        out.push('\n');
+    }
+
+    out
+}
+
 fn normalize_base_url(public_base_url: Option<&str>) -> Option<&str> {
     public_base_url
         .map(|b| b.trim().trim_end_matches('/'))

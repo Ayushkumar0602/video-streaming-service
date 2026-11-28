@@ -1,6 +1,6 @@
 use stream_api::{
     filter_and_rewrite_m3u8, parse_http_range, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
-    RangeError,
+    rewrite_storyboard_vtt, RangeError,
 };
 use stream_core::CoreError;
 
@@ -186,4 +186,24 @@ fn parse_http_range_rejects_unsatisfiable_and_malformed_headers() {
         parse_http_range("bytes= 0-5", 100),
         Err(RangeError::Malformed)
     );
+}
+
+#[test]
+fn rewrite_storyboard_vtt_rewrites_relative_sprites_and_preserves_metadata() {
+    let raw = "WEBVTT\n\nNOTE\nMulti-line comment should remain untouched\n\n# inline hash comment\n00:00:00.000 --> 00:00:02.000\nsprite.jpg#xywh=0,0,160,90\n\n00:00:02.000 --> 00:00:04.000\n./thumbnails/sprite.jpg#xywh=160,0,160,90\n\n00:00:04.000 --> 00:00:06.000\nhttps://external.cdn.example/sprite.jpg#xywh=320,0,160,90\n";
+
+    assert_eq!(rewrite_storyboard_vtt(raw, None, "vid_1"), raw);
+    assert_eq!(rewrite_storyboard_vtt(raw, Some("   "), "vid_1"), raw);
+
+    let rewritten = rewrite_storyboard_vtt(raw, Some("https://cdn.example.com/media/"), "vid_1");
+    assert!(rewritten.starts_with("WEBVTT\n\nNOTE\nMulti-line comment should remain untouched\n\n"));
+    assert!(rewritten.contains("# inline hash comment\n00:00:00.000 --> 00:00:02.000\n"));
+    assert!(rewritten.contains(
+        "https://cdn.example.com/media/videos/vid_1/thumbnails/sprite.jpg#xywh=0,0,160,90\n"
+    ));
+    assert!(rewritten.contains(
+        "https://cdn.example.com/media/videos/vid_1/thumbnails/sprite.jpg#xywh=160,0,160,90\n"
+    ));
+    assert!(rewritten.contains("https://external.cdn.example/sprite.jpg#xywh=320,0,160,90\n"));
+    assert!(!rewritten.contains("/thumbnails/https://"));
 }

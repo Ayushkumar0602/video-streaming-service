@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use axum::Router;
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
-use stream_api::{build_router, AppState};
+use stream_api::{build_router, AppState, BoundedManifestCache};
 use stream_core::{
     new_id, AllowAllAuthPolicy, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore,
-    JobQueue, MediaInspector, MetadataStore, Packager, ServerMode, StorageBackend, TranscodeEngine,
-    WebhookNotifier,
+    JobQueue, ManifestCache, MediaInspector, MetadataStore, Packager, ServerMode, StorageBackend,
+    TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
@@ -85,6 +85,8 @@ pub async fn build_runtime_with_logs(
         cfg.clone(),
     );
 
+    let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
+
     let state = AppState {
         config: cfg.clone(),
         storage,
@@ -94,6 +96,7 @@ pub async fn build_runtime_with_logs(
         cancellations,
         capabilities: capabilities.clone(),
         diagnostics_logs,
+        manifest_cache,
     };
 
     let router = build_router(state.clone(), web_dir);

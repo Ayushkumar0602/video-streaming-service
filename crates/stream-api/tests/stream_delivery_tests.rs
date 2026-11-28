@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,11 +9,12 @@ use bytes::Bytes;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::Value;
-use stream_api::{build_router, AppState};
+use stream_api::{build_router, AppState, BoundedManifestCache};
 use stream_core::{
-    AllowAllAuthPolicy, AppConfig, AuthContext, AuthPolicy, CoreError, CoreResult, ManifestMode,
-    MetadataStore, NoopDiagnosticsLogStore, StorageBackendKind, StorageKeys, TenantScope,
-    UploadSession, VideoAsset, VideoStatus,
+    AllowAllAuthPolicy, AppConfig, AuthContext, AuthPolicy, BoxAsyncRead, ByteStream, CoreError,
+    CoreResult, ManifestCacheKey, ManifestMode, MetadataStore, NoopDiagnosticsLogStore, ObjectMeta,
+    StorageBackend, StorageBackendKind, StorageKeys, TenantScope, UploadHandle, UploadSession,
+    VideoAsset, VideoStatus,
 };
 use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
@@ -67,6 +70,7 @@ async fn test_harness(
         cancellations,
         capabilities,
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
     };
     let router = build_router(state.clone(), web_dir);
 
@@ -1167,4 +1171,594 @@ async fn etag_vary_origin_and_if_none_match_304_work_for_manifests_and_segments(
         live_res.headers().get(header::CACHE_CONTROL).unwrap(),
         "no-cache"
     );
+}
+
+struct CountingStorage {
+    inner: Arc<dyn StorageBackend>,
+    open_read_calls: AtomicUsize,
+}
+
+impl CountingStorage {
+    fn new(inner: Arc<dyn StorageBackend>) -> Self {
+        Self {
+            inner,
+            open_read_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn read_count(&self) -> usize {
+        self.open_read_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl StorageBackend for CountingStorage {
+    async fn put_stream(&self, key: &str, reader: BoxAsyncRead) -> CoreResult<u64> {
+        self.inner.put_stream(key, reader).await
+    }
+
+    async fn put_bytes(&self, key: &str, bytes: Bytes) -> CoreResult<()> {
+        self.inner.put_bytes(key, bytes).await
+    }
+
+    async fn open_read(
+        &self,
+        key: &str,
+        range: Option<RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        self.open_read_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.open_read(key, range).await
+    }
+
+    async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
+        self.inner.stat(key).await
+    }
+
+    async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
+        self.inner.delete_prefix(prefix).await
+    }
+
+    async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle> {
+        self.inner.init_upload(upload_id, target_key).await
+    }
+
+    async fn append_upload_chunk(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        self.inner.append_upload_chunk(handle, offset, reader).await
+    }
+
+    async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
+        self.inner.finalize_upload(handle, target_key).await
+    }
+
+    async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+        self.inner.abort_upload(handle).await
+    }
+
+    fn public_url(&self, key: &str) -> Option<String> {
+        self.inner.public_url(key)
+    }
+}
+
+#[tokio::test]
+async fn compression_layer_compresses_manifests_and_vtt_and_skips_binary_and_range_responses() {
+    let h = test_harness(None, vec!["https://player.example.com".into()], None, None).await;
+    seed_video(&h.state, "vid-comp", VideoStatus::Ready, 100, true, None).await;
+
+    let master = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nv_360p/playlist.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\nv_720p/playlist.m3u8\n";
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nsprite.jpg#xywh=0,0,160,90\n\n00:00:02.000 --> 00:00:04.000\nsprite.jpg#xywh=160,0,160,90\n";
+    let segment_bytes = vec![0x42u8; 2048];
+    let sprite_bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-comp").unwrap(),
+            Bytes::from_static(master.as_bytes()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::storyboard_vtt("vid-comp").unwrap(),
+            Bytes::from_static(vtt.as_bytes()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-comp", "v_360p/seg_00001.m4s").unwrap(),
+            Bytes::from(segment_bytes.clone()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-comp", "v_360p/init.mp4").unwrap(),
+            Bytes::from(segment_bytes.clone()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::storyboard_sprite("vid-comp").unwrap(),
+            Bytes::from(sprite_bytes.clone()),
+        )
+        .await
+        .unwrap();
+
+    // master.m3u8 with Accept-Encoding: gzip -> compressed + CORS preserved
+    let gzip_m3u8 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-comp/master.m3u8")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .header(header::ORIGIN, "https://player.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gzip_m3u8.status(), StatusCode::OK);
+    assert_eq!(
+        gzip_m3u8.headers().get(header::CONTENT_ENCODING).unwrap(),
+        "gzip"
+    );
+    assert_eq!(
+        gzip_m3u8
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
+        "https://player.example.com"
+    );
+    let m3u8_bytes = gzip_m3u8.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&m3u8_bytes[..2], &[0x1f, 0x8b]);
+
+    // storyboard.vtt with Accept-Encoding: gzip -> compressed
+    let gzip_vtt = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-comp/storyboard.vtt")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gzip_vtt.status(), StatusCode::OK);
+    assert_eq!(
+        gzip_vtt.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/vtt; charset=utf-8"
+    );
+    assert_eq!(
+        gzip_vtt.headers().get(header::CONTENT_ENCODING).unwrap(),
+        "gzip"
+    );
+    let vtt_bytes = gzip_vtt.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&vtt_bytes[..2], &[0x1f, 0x8b]);
+
+    // .mp4, .m4s (full & 206 Range), and sprite.jpg -> NEVER compressed even with Accept-Encoding: gzip, br
+    for uri in [
+        "/streams/vid-comp/v_360p/init.mp4",
+        "/streams/vid-comp/v_360p/seg_00001.m4s",
+        "/streams/vid-comp/sprite.jpg",
+    ] {
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::ACCEPT_ENCODING, "gzip, br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers().get(header::CONTENT_ENCODING).is_none(),
+            "binary asset {uri} must not be compressed"
+        );
+    }
+
+    let range_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-comp/v_360p/seg_00001.m4s")
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .header(header::RANGE, "bytes=0-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(range_res.headers().get(header::CONTENT_ENCODING).is_none());
+    let range_bytes = range_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(range_bytes.as_ref(), &segment_bytes[..16]);
+}
+
+#[tokio::test]
+async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_and_skips_live() {
+    let dir = TempDir::new().unwrap();
+    let mut config = AppConfig::default();
+    config.storage.backend = StorageBackendKind::Local;
+    config.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+
+    let raw_storage = Arc::new(OpenDalStorage::from_config(&config.storage).await.unwrap());
+    let counting_storage = Arc::new(CountingStorage::new(raw_storage));
+    let db_path = dir.path().join("test.sqlite");
+    let metadata_store = SqliteMetadataStore::connect_and_migrate(&format!(
+        "sqlite://{}?mode=rwc",
+        db_path.display()
+    ))
+    .await
+    .unwrap();
+    let queue = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+    let state = AppState {
+        config,
+        storage: counting_storage.clone(),
+        metadata,
+        queue,
+        auth: Arc::new(AllowAllAuthPolicy),
+        cancellations: Arc::new(CancellationRegistry::new()),
+        capabilities: MediaCapabilities {
+            ffmpeg_available: true,
+            ffprobe_available: true,
+            shaka_available: false,
+            encoder: DetectedEncoder::VideoToolbox,
+        },
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+    };
+    let router = build_router(state.clone(), None);
+
+    seed_video(&state, "vid-vod", VideoStatus::Ready, 100, true, None).await;
+    let master_m3u8 = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2800000\nv_720p/playlist.m3u8\n";
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-vod").unwrap(),
+            Bytes::from_static(master_m3u8.as_bytes()),
+        )
+        .await
+        .unwrap();
+
+    // 1. First filtered request reads storage once and populates canonicalized cache key "360p,720p"
+    let first = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-vod/master.m3u8?profiles=720p,360p")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let etag = first
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(counting_storage.read_count(), 1);
+
+    // 2. Reordered / duplicated / whitespace-padded profiles query hits cache (zero storage reads)
+    let second = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-vod/master.m3u8?profiles=%20360p%20,%20720p,360p")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(counting_storage.read_count(), 1);
+
+    // 3. 304 If-None-Match also hits cache without storage I/O
+    let third_304 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-vod/master.m3u8?profiles=360p,720p")
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(third_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(counting_storage.read_count(), 1);
+
+    // 4. Profile query validation guards (> 256 bytes or > 16 comma items -> 400 Bad Request)
+    let too_long = "a".repeat(257);
+    let long_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/streams/vid-vod/master.m3u8?profiles={too_long}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(long_res.status(), StatusCode::BAD_REQUEST);
+
+    let too_many = vec!["360p"; 17].join(",");
+    let many_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/streams/vid-vod/master.m3u8?profiles={too_many}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(many_res.status(), StatusCode::BAD_REQUEST);
+
+    // 5. DELETE /v1/videos/{id} invalidates cache for that video
+    let cached_key = ManifestCacheKey {
+        video_id: "vid-vod".to_string(),
+        artifact_path: "master.m3u8".to_string(),
+        variant_key: "360p,720p".to_string(),
+    };
+    assert!(state.manifest_cache.get(&cached_key).is_some());
+    let del_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/videos/vid-vod")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    assert!(state.manifest_cache.get(&cached_key).is_none());
+
+    // 6. LiveSlidingWindow bypasses cache completely on repeated reads
+    let now = Utc::now();
+    let mut live_asset = VideoAsset::new_vod("vid-live-cache", None, None, None);
+    live_asset.manifest_mode = ManifestMode::LiveSlidingWindow;
+    let live_upload = UploadSession {
+        id: "up-vid-live-cache".to_string(),
+        video_id: "vid-live-cache".to_string(),
+        target_key: StorageKeys::raw_source("vid-live-cache", "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 10,
+        received_bytes: 10,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    state
+        .metadata
+        .create_video(&live_asset, &live_upload)
+        .await
+        .unwrap();
+    state
+        .metadata
+        .transition_video_status("vid-live-cache", VideoStatus::Queued, Some(0), None)
+        .await
+        .unwrap();
+    state
+        .metadata
+        .transition_video_status("vid-live-cache", VideoStatus::Processing, Some(50), None)
+        .await
+        .unwrap();
+    state
+        .metadata
+        .transition_video_status("vid-live-cache", VideoStatus::Ready, Some(100), None)
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-live-cache").unwrap(),
+            Bytes::from_static(master_m3u8.as_bytes()),
+        )
+        .await
+        .unwrap();
+
+    let live_1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-live-cache/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_1.status(), StatusCode::OK);
+    assert_eq!(counting_storage.read_count(), 2);
+
+    let live_2 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-live-cache/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_2.status(), StatusCode::OK);
+    assert_eq!(counting_storage.read_count(), 3);
+    assert!(state
+        .manifest_cache
+        .get(&ManifestCacheKey {
+            video_id: "vid-live-cache".to_string(),
+            artifact_path: "master.m3u8".to_string(),
+            variant_key: String::new(),
+        })
+        .is_none());
+}
+
+#[tokio::test]
+async fn storyboard_vtt_and_sprite_delivery_support_cdn_rewriting_etag_and_range() {
+    let h = test_harness(
+        Some("https://cdn.example.com/assets"),
+        vec!["*".into()],
+        None,
+        None,
+    )
+    .await;
+    seed_video(&h.state, "vid-sb", VideoStatus::Ready, 100, false, None).await;
+
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nsprite.jpg#xywh=0,0,160,90\n";
+    let sprite = b"\xff\xd8\xff\xe0SPRITEDATA";
+
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::storyboard_vtt("vid-sb").unwrap(),
+            Bytes::from_static(vtt.as_bytes()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::storyboard_sprite("vid-sb").unwrap(),
+            Bytes::from_static(sprite),
+        )
+        .await
+        .unwrap();
+
+    for vtt_path in [
+        "/streams/vid-sb/storyboard.vtt",
+        "/streams/vid-sb/thumbnails/storyboard.vtt",
+    ] {
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(vtt_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/vtt; charset=utf-8"
+        );
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=300"
+        );
+        let etag = res
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = read_text(res).await;
+        assert!(body.contains(
+            "https://cdn.example.com/assets/videos/vid-sb/thumbnails/sprite.jpg#xywh=0,0,160,90"
+        ));
+
+        let res_304 = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(vtt_path)
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    for sprite_path in [
+        "/streams/vid-sb/sprite.jpg",
+        "/streams/vid-sb/thumbnails/sprite.jpg",
+    ] {
+        let full = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(sprite_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        assert_eq!(
+            full.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=300"
+        );
+        let bytes = full.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), sprite);
+    }
+
+    let sprite_range = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-sb/sprite.jpg")
+                .header(header::RANGE, "bytes=4-9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sprite_range.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        sprite_range.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 4-9/14"
+    );
+    let partial = sprite_range.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(partial.as_ref(), b"SPRITE");
 }

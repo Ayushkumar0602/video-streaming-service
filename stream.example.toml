@@ -1,0 +1,77 @@
+# Video Streaming Service — Example Configuration
+#
+# Copy this file to `stream.toml` in your working directory (auto-detected)
+# or pass an explicit path via `stream-server --config /path/to/stream.toml`.
+#
+# Any setting can be overridden via environment variables prefixed with `STREAM_`
+# using `__` as the section separator, for example:
+#   STREAM_SERVER__PORT=9090
+#   STREAM_STORAGE__BACKEND=s3
+#   STREAM_STORAGE__LOCAL_ROOT=/data/storage
+#   STREAM_DATABASE__URL=sqlite:///data/stream.db?mode=rwc
+#   STREAM_TRANSCODER__MAX_CONCURRENT_JOBS=4
+
+[server]
+# Bind address for the HTTP API and static web studio.
+host = "0.0.0.0"
+# Listening TCP port (must be > 0).
+port = 8080
+# Runtime mode: "all" (API + worker), "api" (HTTP only), or "worker" (transcode worker only).
+mode = "all"
+# Allowed CORS origins. Use ["*"] for open development or explicit origins in production.
+cors_allowed_origins = ["*"]
+# Maximum allowed upload size in bytes (default: 5 GiB = 5368709120).
+max_upload_bytes = 5368709120
+
+[storage]
+# Storage backend: "local" (OpenDAL LocalFS) or "s3" (AWS S3, Cloudflare R2, MinIO).
+backend = "local"
+# Root directory used when `backend = "local"`.
+local_root = "./data/storage"
+# Required when `backend = "s3"` (provide credentials via AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY).
+# s3_bucket = "my-stream-bucket"
+# AWS region (use "auto" for Cloudflare R2 or your S3/MinIO region).
+s3_region = "us-east-1"
+# Custom S3-compatible endpoint URL (for Cloudflare R2, MinIO, DigitalOcean Spaces, etc.).
+# s3_endpoint = "https://<account-id>.r2.cloudflarestorage.com"
+# Optional CDN/object-store base URL. When set, master/media playlists and DASH MPDs rewrite
+# segment and variant URIs to offload heavy `.m4s` delivery from the API server.
+# public_base_url = "https://cdn.example.com"
+# When true, deletes the raw uploaded mezzanine file after CMAF packaging succeeds.
+delete_raw_after_ready = false
+
+[database]
+# SQLite connection string (auto-creates database file and runs migrations on startup).
+url = "sqlite://./data/stream.db?mode=rwc"
+
+[transcoder]
+# Hardware acceleration: "auto", "videotoolbox", "nvenc", "qsv", "vaapi", or "cpu".
+accel = "auto"
+# CMAF packager: "auto" (Shaka Packager if available, else FFmpeg HLS-fMP4), "shaka", or "ffmpeg".
+packager = "auto"
+# Maximum number of concurrent transcode jobs processed by this worker.
+max_concurrent_jobs = 2
+# Target CMAF segment duration in seconds (must be an exact multiple of `keyframe_interval_secs`).
+segment_duration_secs = 6
+# Forced keyframe/GOP alignment interval in seconds.
+keyframe_interval_secs = 2
+# Enabled ABR ladder rungs (built-ins: "360p", "480p", "720p", "1080p", or custom profile names).
+profiles = ["360p", "480p", "720p", "1080p"]
+# Local temporary workspace for raw staging and intermediate transcode outputs.
+raw_staging_dir = "./data/tmp"
+
+# Optional custom ABR ladder definitions referenced in `transcoder.profiles`.
+# [transcoder.custom_profiles.540p]
+# max_width = 960
+# max_height = 540
+# crf = 22
+# maxrate_kbps = 1800
+# audio_kbps = 128
+
+# Optional async webhook delivery on `video.ready` and `video.failed` events.
+# Payloads are signed with `X-Stream-Signature: sha256=<hex>` when `secret` is set.
+# [webhooks]
+# url = "https://example.com/hooks/video"
+# secret = "replace-with-hmac-secret"
+# timeout_secs = 5
+# max_retries = 3

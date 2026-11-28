@@ -1,0 +1,23 @@
+services:
+  stream:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+      # Uncomment to mount a custom configuration file:
+      # - ./stream.toml:/etc/stream/stream.toml:ro
+    environment:
+      STREAM_STORAGE__LOCAL_ROOT: /data/storage
+      STREAM_DATABASE__URL: sqlite:///data/stream.db?mode=rwc
+      STREAM_TRANSCODER__RAW_STAGING_DIR: /data/tmp
+      RUST_LOG: info
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped

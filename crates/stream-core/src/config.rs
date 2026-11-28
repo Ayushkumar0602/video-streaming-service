@@ -9,7 +9,7 @@ use figment::providers::{Env, Format, Serialized, Toml};
 use figment::Figment;
 use serde::{Deserialize, Serialize};
 
-use crate::{built_in_profiles, AbrProfile, Codec, CoreError, CoreResult};
+use crate::{built_in_profiles, AbrProfile, Codec, CoreError, CoreResult, PackagingLayout};
 
 /// Execution mode of the `stream-server` binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -266,6 +266,8 @@ pub struct CustomProfileConfig {
 pub struct TranscoderConfig {
     pub accel: AccelMode,
     pub packager: PackagerMode,
+    #[serde(default)]
+    pub packaging_layout: PackagingLayout,
     pub max_concurrent_jobs: usize,
     pub segment_duration_secs: u32,
     pub keyframe_interval_secs: u32,
@@ -279,8 +281,9 @@ impl Default for TranscoderConfig {
         Self {
             accel: AccelMode::Auto,
             packager: PackagerMode::Auto,
+            packaging_layout: PackagingLayout::SingleFileByteRange,
             max_concurrent_jobs: 2,
-            segment_duration_secs: 6,
+            segment_duration_secs: 2,
             keyframe_interval_secs: 2,
             profiles: vec![
                 "360p".to_string(),
@@ -635,8 +638,12 @@ mod tests {
 
         assert_eq!(cfg.transcoder.accel, AccelMode::Auto);
         assert_eq!(cfg.transcoder.packager, PackagerMode::Auto);
+        assert_eq!(
+            cfg.transcoder.packaging_layout,
+            PackagingLayout::SingleFileByteRange
+        );
         assert_eq!(cfg.transcoder.max_concurrent_jobs, 2);
-        assert_eq!(cfg.transcoder.segment_duration_secs, 6);
+        assert_eq!(cfg.transcoder.segment_duration_secs, 2);
         assert_eq!(cfg.transcoder.keyframe_interval_secs, 2);
         assert_eq!(
             cfg.transcoder.profiles,

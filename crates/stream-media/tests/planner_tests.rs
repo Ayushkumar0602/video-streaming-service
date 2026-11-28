@@ -28,7 +28,7 @@ fn planner_never_upscales_and_guarantees_lowest_rung_for_tiny_sources() {
     assert_eq!(plan.rungs[0].gop_frames, 60);
     assert!(plan.include_audio);
     assert_eq!(plan.target_fps, 30);
-    assert_eq!(plan.segment_duration_secs, 6);
+    assert_eq!(plan.segment_duration_secs, 2);
 
     for rung in &plan.rungs {
         assert!(rung.target_width <= probe.display_width);

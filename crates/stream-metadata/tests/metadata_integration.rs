@@ -498,3 +498,71 @@ async fn metadata_concurrent_transitions_on_file_db_do_not_deadlock() {
     assert_eq!(video.status, VideoStatus::Processing);
     assert!(video.progress_pct >= 5 && video.progress_pct <= 60);
 }
+
+#[tokio::test]
+async fn metadata_persists_and_migrates_storyboard_key_cleanly() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("storyboard_migration.sqlite");
+    let url = format!("sqlite://{}", db_path.display());
+
+    // Simulate a pre-0002 database initialized with 0001_init.sql and a legacy row.
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO videos (
+                id, source_type, manifest_mode, status, progress_pct, has_dash,
+                created_at, updated_at
+            ) VALUES (
+                'vid_legacy', 'vod_upload', 'vod', 'ready', 100, 0,
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Running connect_and_migrate applies 0002_storyboard.sql cleanly without losing legacy rows.
+    let store = SqliteMetadataStore::connect_and_migrate(&url)
+        .await
+        .unwrap();
+
+    let legacy = store.get_video("vid_legacy").await.unwrap();
+    assert_eq!(legacy.storyboard_key, None);
+
+    // Transition None -> Some(key) via set_storyboard_key and verify both get_video & list_videos.
+    let sb_key = StorageKeys::storyboard_vtt("vid_legacy").unwrap();
+    store
+        .set_storyboard_key("vid_legacy", Some(&sb_key))
+        .await
+        .unwrap();
+
+    let updated = store.get_video("vid_legacy").await.unwrap();
+    assert_eq!(updated.storyboard_key.as_deref(), Some(sb_key.as_str()));
+
+    let listed = store.list_videos(10, 0).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].storyboard_key.as_deref(), Some(sb_key.as_str()));
+
+    // Clearing back to None also persists.
+    store.set_storyboard_key("vid_legacy", None).await.unwrap();
+    let cleared = store.get_video("vid_legacy").await.unwrap();
+    assert_eq!(cleared.storyboard_key, None);
+
+    // Unknown video returns NotFound.
+    assert!(matches!(
+        store.set_storyboard_key("missing", Some(&sb_key)).await,
+        Err(CoreError::NotFound(_))
+    ));
+}

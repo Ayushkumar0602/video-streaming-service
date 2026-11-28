@@ -186,6 +186,8 @@ impl TranscodeEngine for FfmpegTranscoder {
         Ok(TranscodeArtifacts {
             tracks,
             poster_path: Some(poster_path),
+            storyboard_sprite_path: None,
+            storyboard_vtt_path: None,
         })
     }
 }

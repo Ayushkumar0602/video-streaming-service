@@ -99,13 +99,13 @@ impl MetadataStore for SqliteMetadataStore {
                 "INSERT INTO videos (
                     id, tenant_id, title, original_filename, source_type, manifest_mode,
                     status, progress_pct, source_key, hls_master_key, dash_manifest_key,
-                    poster_key, has_dash, duration_secs, source_width, source_height,
-                    webhook_url, error_message, created_at, updated_at
+                    poster_key, storyboard_key, has_dash, duration_secs, source_width,
+                    source_height, webhook_url, error_message, created_at, updated_at
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19, ?20
+                    ?17, ?18, ?19, ?20, ?21
                 )",
             )
             .bind(&asset.id)
@@ -120,6 +120,7 @@ impl MetadataStore for SqliteMetadataStore {
             .bind(&asset.hls_master_key)
             .bind(&asset.dash_manifest_key)
             .bind(&asset.poster_key)
+            .bind(&asset.storyboard_key)
             .bind(bool_to_i64(asset.has_dash))
             .bind(asset.duration_secs)
             .bind(asset.source_width.map(i64::from))
@@ -174,7 +175,7 @@ impl MetadataStore for SqliteMetadataStore {
             "SELECT
                 id, tenant_id, title, original_filename, source_type, manifest_mode,
                 status, progress_pct, source_key, hls_master_key, dash_manifest_key,
-                poster_key, has_dash, duration_secs, source_width, source_height,
+                poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                 webhook_url, error_message, created_at, updated_at
             FROM videos
             WHERE id = ?1",
@@ -195,7 +196,7 @@ impl MetadataStore for SqliteMetadataStore {
             "SELECT
                 id, tenant_id, title, original_filename, source_type, manifest_mode,
                 status, progress_pct, source_key, hls_master_key, dash_manifest_key,
-                poster_key, has_dash, duration_secs, source_width, source_height,
+                poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                 webhook_url, error_message, created_at, updated_at
             FROM videos
             WHERE status != 'deleted'
@@ -326,6 +327,32 @@ impl MetadataStore for SqliteMetadataStore {
         .bind(hls_master_key)
         .bind(dash_manifest_key)
         .bind(poster_key)
+        .bind(now)
+        .bind(video_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        }
+
+        Ok(())
+    }
+
+    async fn set_storyboard_key(
+        &self,
+        video_id: &str,
+        storyboard_key: Option<&str>,
+    ) -> CoreResult<()> {
+        let now = to_sqlite_ts(Utc::now());
+        let result = sqlx::query(
+            "UPDATE videos
+            SET storyboard_key = ?1,
+                updated_at = ?2
+            WHERE id = ?3",
+        )
+        .bind(storyboard_key)
         .bind(now)
         .bind(video_id)
         .execute(&self.pool)
@@ -628,6 +655,7 @@ fn row_to_video_asset(row: &SqliteRow) -> CoreResult<VideoAsset> {
         hls_master_key: row.try_get("hls_master_key").map_err(map_sqlx_err)?,
         dash_manifest_key: row.try_get("dash_manifest_key").map_err(map_sqlx_err)?,
         poster_key: row.try_get("poster_key").map_err(map_sqlx_err)?,
+        storyboard_key: row.try_get("storyboard_key").map_err(map_sqlx_err)?,
         has_dash: has_dash_raw != 0,
         duration_secs: row.try_get("duration_secs").map_err(map_sqlx_err)?,
         source_width: source_width_raw

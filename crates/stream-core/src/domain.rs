@@ -96,6 +96,61 @@ impl FromStr for ManifestMode {
     }
 }
 
+/// CMAF segment packaging layout on storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackagingLayout {
+    /// Separate `.m4s` segment files per segment (`init.mp4` + `seg_00001.m4s`).
+    MultiSegment,
+    /// Single fragmented MP4 per rendition addressed via `#EXT-X-BYTERANGE` / `SegmentBase`.
+    #[default]
+    #[serde(rename = "single_file", alias = "single_file_byte_range")]
+    SingleFileByteRange,
+}
+
+impl PackagingLayout {
+    /// Returns the canonical snake_case packaging layout identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MultiSegment => "multi_segment",
+            Self::SingleFileByteRange => "single_file",
+        }
+    }
+}
+
+impl fmt::Display for PackagingLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PackagingLayout {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "multi_segment" => Ok(Self::MultiSegment),
+            "single_file" | "single_file_byte_range" => Ok(Self::SingleFileByteRange),
+            other => Err(CoreError::Validation(format!(
+                "unknown packaging_layout '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Resolves the effective [`PackagingLayout`] for a given [`ManifestMode`].
+///
+/// Live sliding-window playlists always require [`PackagingLayout::MultiSegment`].
+pub fn resolve_effective_packaging_layout(
+    mode: ManifestMode,
+    configured: PackagingLayout,
+) -> PackagingLayout {
+    match mode {
+        ManifestMode::LiveSlidingWindow => PackagingLayout::MultiSegment,
+        ManifestMode::Vod => configured,
+    }
+}
+
 /// Lifecycle states of a [`VideoAsset`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -342,6 +397,7 @@ pub struct VideoAsset {
     pub hls_master_key: Option<String>,
     pub dash_manifest_key: Option<String>,
     pub poster_key: Option<String>,
+    pub storyboard_key: Option<String>,
     pub has_dash: bool,
     pub duration_secs: Option<f64>,
     pub source_width: Option<u32>,
@@ -374,6 +430,7 @@ impl VideoAsset {
             hls_master_key: None,
             dash_manifest_key: None,
             poster_key: None,
+            storyboard_key: None,
             has_dash: false,
             duration_secs: None,
             source_width: None,
@@ -539,6 +596,58 @@ mod tests {
         );
         assert_eq!(Codec::from_str("h264").unwrap(), Codec::H264);
         assert_eq!(AudioCodec::from_str("aac").unwrap(), AudioCodec::Aac);
+
+        assert_eq!(
+            PackagingLayout::default(),
+            PackagingLayout::SingleFileByteRange
+        );
+        assert_eq!(
+            PackagingLayout::SingleFileByteRange.to_string(),
+            "single_file"
+        );
+        assert_eq!(PackagingLayout::MultiSegment.to_string(), "multi_segment");
+        assert_eq!(
+            PackagingLayout::from_str("single_file").unwrap(),
+            PackagingLayout::SingleFileByteRange
+        );
+        assert_eq!(
+            PackagingLayout::from_str("single_file_byte_range").unwrap(),
+            PackagingLayout::SingleFileByteRange
+        );
+        assert_eq!(
+            PackagingLayout::from_str("multi_segment").unwrap(),
+            PackagingLayout::MultiSegment
+        );
+        assert!(PackagingLayout::from_str("invalid").is_err());
+    }
+
+    #[test]
+    fn resolve_effective_packaging_layout_forces_multi_segment_for_live() {
+        assert_eq!(
+            resolve_effective_packaging_layout(
+                ManifestMode::LiveSlidingWindow,
+                PackagingLayout::SingleFileByteRange
+            ),
+            PackagingLayout::MultiSegment
+        );
+        assert_eq!(
+            resolve_effective_packaging_layout(
+                ManifestMode::LiveSlidingWindow,
+                PackagingLayout::MultiSegment
+            ),
+            PackagingLayout::MultiSegment
+        );
+        assert_eq!(
+            resolve_effective_packaging_layout(
+                ManifestMode::Vod,
+                PackagingLayout::SingleFileByteRange
+            ),
+            PackagingLayout::SingleFileByteRange
+        );
+        assert_eq!(
+            resolve_effective_packaging_layout(ManifestMode::Vod, PackagingLayout::MultiSegment),
+            PackagingLayout::MultiSegment
+        );
     }
 
     #[test]

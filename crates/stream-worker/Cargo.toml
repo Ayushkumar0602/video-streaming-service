@@ -6,16 +6,22 @@ license.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+futures-util = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 reqwest = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 stream-core = { path = "../stream-core" }
+stream-media = { path = "../stream-media" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true }

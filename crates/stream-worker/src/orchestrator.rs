@@ -1,0 +1,1044 @@
+//! Worker pipeline orchestration with lease heartbeats, active cancellation, and RAII cleanup.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use stream_core::{
+    AbrProfile, AppConfig, BoxAsyncRead, CoreError, CoreResult, JobQueue, MediaInspector,
+    MediaProbe, MetadataStore, PackageArtifacts, PackageRequest, Packager, ProgressSink,
+    StorageBackend, StorageKeys, TranscodeArtifacts, TranscodeEngine, TranscodeJob,
+    TranscodeRequest, VideoStatus, WebhookEvent, WebhookNotifier,
+};
+use stream_media::AbrLadderPlanner;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio_util::io::StreamReader;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::CancellationRegistry;
+
+const DEFAULT_LEASE_SECS: i64 = 60;
+const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
+const DEFAULT_RETRY_AFTER_SECS: i64 = 10;
+const DEFAULT_PROGRESS_STEP_PCT: u8 = 5;
+
+/// Runtime tuning parameters for [`PipelineOrchestrator`] lease renewal, polling, and retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerConfig {
+    /// Fallback worker identifier used when [`PipelineOrchestrator::process_job`] is invoked
+    /// on a job whose `claimed_by` is `None`.
+    pub worker_id: String,
+    /// Duration in seconds for claimed job leases.
+    pub lease_secs: i64,
+    /// Optional explicit heartbeat cadence; defaults to `(lease_secs / 3).max(1)` seconds.
+    pub heartbeat_interval: Option<Duration>,
+    /// Delay between idle queue polls when no pending jobs are available.
+    pub poll_interval: Duration,
+    /// Delay in seconds before a failed retryable job is eligible for re-claim.
+    pub retry_after_secs: i64,
+    /// Minimum progress percentage delta before persisting a `Processing` update.
+    pub progress_step_pct: u8,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            worker_id: "worker-default".to_string(),
+            lease_secs: DEFAULT_LEASE_SECS,
+            heartbeat_interval: None,
+            poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+            retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
+            progress_step_pct: DEFAULT_PROGRESS_STEP_PCT,
+        }
+    }
+}
+
+impl WorkerConfig {
+    fn effective_lease_secs(&self) -> i64 {
+        self.lease_secs.max(1)
+    }
+
+    fn effective_heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval.unwrap_or_else(|| {
+            let secs = (self.effective_lease_secs() / 3).max(1) as u64;
+            Duration::from_secs(secs)
+        })
+    }
+}
+
+/// Port dependencies injected into [`PipelineOrchestrator`].
+#[derive(Clone)]
+pub struct OrchestratorDeps {
+    pub storage: Arc<dyn StorageBackend>,
+    pub metadata: Arc<dyn MetadataStore>,
+    pub queue: Arc<dyn JobQueue>,
+    pub inspector: Arc<dyn MediaInspector>,
+    pub transcoder: Arc<dyn TranscodeEngine>,
+    pub packager: Arc<dyn Packager>,
+    pub webhook: Arc<dyn WebhookNotifier>,
+    pub cancellation: Arc<CancellationRegistry>,
+}
+
+/// Coordinates end-to-end transcode job execution, lease heartbeats, cancellation, and storage cleanup.
+#[derive(Clone)]
+pub struct PipelineOrchestrator {
+    deps: OrchestratorDeps,
+    config: AppConfig,
+    worker: WorkerConfig,
+}
+
+impl PipelineOrchestrator {
+    /// Creates a [`PipelineOrchestrator`] with default [`WorkerConfig`].
+    pub fn new(deps: OrchestratorDeps, config: AppConfig) -> Self {
+        Self::with_worker_config(deps, config, WorkerConfig::default())
+    }
+
+    /// Creates a [`PipelineOrchestrator`] with custom [`WorkerConfig`].
+    pub fn with_worker_config(
+        deps: OrchestratorDeps,
+        config: AppConfig,
+        worker: WorkerConfig,
+    ) -> Self {
+        Self {
+            deps,
+            config,
+            worker,
+        }
+    }
+
+    /// Returns the shared [`CancellationRegistry`].
+    pub fn cancellation(&self) -> &Arc<CancellationRegistry> {
+        &self.deps.cancellation
+    }
+
+    /// Returns the application configuration.
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// Returns the worker runtime configuration.
+    pub fn worker_config(&self) -> &WorkerConfig {
+        &self.worker
+    }
+
+    /// Executes a single claimed [`TranscodeJob`] through staging, probing, transcoding,
+    /// CMAF packaging, upload, metadata commit, and best-effort webhook notification.
+    pub async fn process_job(&self, job: TranscodeJob) -> CoreResult<()> {
+        let worker_id = job
+            .claimed_by
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| self.worker.worker_id.clone());
+        self.process_job_with_worker(job, worker_id).await
+    }
+
+    /// Polls `JobQueue::claim_next` up to `max_concurrent_jobs` concurrently until `shutdown`
+    /// is cancelled, then drains all active job tasks gracefully before returning.
+    pub async fn run_worker_loop(&self, worker_id: String, shutdown: CancellationToken) {
+        let max_concurrent = self.config.transcoder.max_concurrent_jobs.max(1);
+        let semaphore = Arc::new(Semaphore::new(max_concurrent));
+        let mut tasks = JoinSet::new();
+        let lease_secs = self.worker.effective_lease_secs();
+
+        loop {
+            while let Some(res) = tasks.try_join_next() {
+                log_spawned_job_exit(res);
+            }
+
+            let permit = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                res = Arc::clone(&semaphore).acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
+            };
+
+            if shutdown.is_cancelled() {
+                drop(permit);
+                break;
+            }
+
+            match self.deps.queue.claim_next(&worker_id, lease_secs).await {
+                Ok(Some(job)) => {
+                    let orchestrator = self.clone();
+                    let task_worker_id = worker_id.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let job_id = job.id.clone();
+                        let video_id = job.video_id.clone();
+                        if let Err(err) = orchestrator
+                            .process_job_with_worker(job, task_worker_id)
+                            .await
+                        {
+                            if matches!(err, CoreError::Cancelled) {
+                                info!(job_id = %job_id, video_id = %video_id, "job cancelled");
+                            } else {
+                                warn!(job_id = %job_id, video_id = %video_id, error = %err, "job failed");
+                            }
+                        }
+                    });
+                }
+                Ok(None) => {
+                    drop(permit);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(self.worker.poll_interval) => {}
+                    }
+                }
+                Err(err) => {
+                    drop(permit);
+                    warn!(worker_id = %worker_id, error = %err, "failed to claim next transcode job");
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(self.worker.poll_interval) => {}
+                    }
+                }
+            }
+        }
+
+        while let Some(res) = tasks.join_next().await {
+            log_spawned_job_exit(res);
+        }
+    }
+
+    async fn process_job_with_worker(
+        &self,
+        job: TranscodeJob,
+        worker_id: String,
+    ) -> CoreResult<()> {
+        validate_path_segment(&job.id, "job.id")?;
+        StorageKeys::cmaf_master_hls(&job.video_id)?;
+
+        let cancel = self.deps.cancellation.register(&job.video_id);
+        let _cancel_guard = CancelRegistrationGuard {
+            registry: Arc::clone(&self.deps.cancellation),
+            video_id: job.video_id.clone(),
+            token: cancel.clone(),
+        };
+
+        let mut heartbeat = HeartbeatGuard::spawn(
+            Arc::clone(&self.deps.queue),
+            job.id.clone(),
+            worker_id.clone(),
+            self.worker.effective_lease_secs(),
+            self.worker.effective_heartbeat_interval(),
+        );
+
+        let staging =
+            TempDirGuard::create(Path::new(&self.config.transcoder.raw_staging_dir), &job.id).await;
+        let outcome = match staging {
+            Ok(staging) => {
+                let res = self
+                    .execute_pipeline(&job, &worker_id, &cancel, staging.path())
+                    .await;
+                staging.cleanup().await;
+                res
+            }
+            Err(err) => Err(PipelineFailure {
+                err,
+                webhook_url: None,
+            }),
+        };
+
+        heartbeat.stop();
+
+        match outcome {
+            Ok(ready_event) => {
+                if let Err(err) = self.deps.webhook.notify(ready_event).await {
+                    warn!(
+                        job_id = %job.id,
+                        video_id = %job.video_id,
+                        error = %err,
+                        "failed to deliver video.ready webhook"
+                    );
+                }
+                Ok(())
+            }
+            Err(failure) => {
+                self.handle_pipeline_failure(&job, &worker_id, &cancel, failure)
+                    .await
+            }
+        }
+    }
+
+    async fn execute_pipeline(
+        &self,
+        job: &TranscodeJob,
+        worker_id: &str,
+        cancel: &CancellationToken,
+        staging_dir: &Path,
+    ) -> Result<WebhookEvent, PipelineFailure> {
+        let video = self
+            .deps
+            .metadata
+            .get_video(&job.video_id)
+            .await
+            .map_err(PipelineFailure::without_hook)?;
+
+        let webhook_url = video.webhook_url.clone();
+        let wrap_err = |err: CoreError| PipelineFailure {
+            err,
+            webhook_url: webhook_url.clone(),
+        };
+
+        if video.status == VideoStatus::Deleted || cancel.is_cancelled() {
+            return Err(wrap_err(CoreError::Cancelled));
+        }
+
+        self.deps
+            .metadata
+            .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
+            .await
+            .map_err(&wrap_err)?;
+
+        let source_key = resolve_source_key(job, &video)?;
+        let input_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
+        let input_path = staging_dir.join(format!("input.{input_ext}"));
+
+        self.stage_source(&source_key, &input_path, cancel)
+            .await
+            .map_err(&wrap_err)?;
+        self.ensure_active(&job.video_id, cancel)
+            .await
+            .map_err(&wrap_err)?;
+
+        let probe = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(wrap_err(CoreError::Cancelled)),
+            res = self.deps.inspector.probe(&input_path) => res.map_err(&wrap_err)?,
+        };
+
+        let profiles = self.config.resolve_profiles().map_err(&wrap_err)?;
+        let plan = AbrLadderPlanner::plan(&probe, &profiles, &self.config.transcoder)
+            .map_err(&wrap_err)?;
+        let planned_profiles: Vec<AbrProfile> =
+            plan.rungs.iter().map(|r| r.profile.clone()).collect();
+
+        let transcode_dir = staging_dir.join("transcoded");
+        let transcode_artifacts = self
+            .run_transcode_with_progress(
+                TranscodeRequest {
+                    video_id: job.video_id.clone(),
+                    input_path,
+                    output_dir: transcode_dir,
+                    probe: probe.clone(),
+                    profiles: planned_profiles,
+                    accel: self.config.transcoder.accel,
+                    segment_duration_secs: self.config.transcoder.segment_duration_secs,
+                    keyframe_interval_secs: self.config.transcoder.keyframe_interval_secs,
+                    encryption: None,
+                },
+                cancel,
+            )
+            .await
+            .map_err(&wrap_err)?;
+
+        self.ensure_active(&job.video_id, cancel)
+            .await
+            .map_err(&wrap_err)?;
+
+        let cmaf_dir = staging_dir.join("cmaf");
+        let pkg_artifacts = self
+            .deps
+            .packager
+            .package(
+                PackageRequest {
+                    video_id: job.video_id.clone(),
+                    tracks: transcode_artifacts.tracks,
+                    output_dir: cmaf_dir,
+                    manifest_mode: video.manifest_mode,
+                    packager: self.config.transcoder.packager,
+                    segment_duration_secs: self.config.transcoder.segment_duration_secs,
+                    encryption: None,
+                },
+                cancel.clone(),
+            )
+            .await
+            .map_err(&wrap_err)?;
+
+        self.ensure_active(&job.video_id, cancel)
+            .await
+            .map_err(&wrap_err)?;
+
+        if job.attempts > 1 {
+            let cmaf_prefix = StorageKeys::cmaf_prefix(&job.video_id).map_err(&wrap_err)?;
+            let _ = self.deps.storage.delete_prefix(&cmaf_prefix).await;
+        }
+
+        if let Err(err) = self
+            .upload_artifacts(
+                &job.video_id,
+                transcode_artifacts.poster_path.as_deref(),
+                &pkg_artifacts,
+                cancel,
+            )
+            .await
+        {
+            self.cleanup_published_artifacts(&job.video_id).await;
+            return Err(wrap_err(err));
+        }
+
+        if let Err(err) = self.ensure_active(&job.video_id, cancel).await {
+            self.cleanup_published_artifacts(&job.video_id).await;
+            return Err(wrap_err(err));
+        }
+
+        if let Err(err) = self
+            .commit_ready_metadata(&job.video_id, &probe, &pkg_artifacts)
+            .await
+        {
+            self.cleanup_published_artifacts(&job.video_id).await;
+            return Err(wrap_err(err));
+        }
+
+        if self.config.storage.delete_raw_after_ready {
+            if let Ok(raw_prefix) = StorageKeys::raw_prefix(&job.video_id) {
+                if let Err(err) = self.deps.storage.delete_prefix(&raw_prefix).await {
+                    warn!(
+                        job_id = %job.id,
+                        video_id = %job.video_id,
+                        error = %err,
+                        "failed to delete raw prefix after video became ready"
+                    );
+                }
+            }
+        }
+
+        if let Err(err) = self.deps.queue.complete(&job.id, worker_id).await {
+            warn!(
+                job_id = %job.id,
+                worker_id = %worker_id,
+                error = %err,
+                "failed to mark job complete after video became ready"
+            );
+        }
+
+        Ok(WebhookEvent::ready(&job.video_id, webhook_url))
+    }
+
+    async fn stage_source(
+        &self,
+        source_key: &str,
+        input_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        let byte_stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = self.deps.storage.open_read(source_key, None) => res?,
+        };
+
+        let mut reader = StreamReader::new(
+            byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
+        );
+        let mut file = tokio::fs::File::create(input_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to create staged source '{}': {err}",
+                input_path.display()
+            ))
+        })?;
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = tokio::io::copy(&mut reader, &mut file) => {
+                res.map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed streaming source '{source_key}' to '{}': {err}",
+                        input_path.display()
+                    ))
+                })?;
+            }
+        }
+
+        file.flush().await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed flushing staged source '{}': {err}",
+                input_path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    async fn run_transcode_with_progress(
+        &self,
+        req: TranscodeRequest,
+        cancel: &CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<u8>();
+        let stop_progress = CancellationToken::new();
+        let last_pct = Arc::new(AtomicU8::new(0));
+        let step = self.worker.progress_step_pct.max(1);
+
+        let progress_sink: ProgressSink = Arc::new(move |pct| {
+            let clamped = pct.min(100);
+            let mut prev = last_pct.load(Ordering::Acquire);
+            while clamped >= prev.saturating_add(step) {
+                match last_pct.compare_exchange_weak(
+                    prev,
+                    clamped,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let _ = tx.send(clamped);
+                        break;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
+        });
+
+        let metadata = Arc::clone(&self.deps.metadata);
+        let video_id = req.video_id.clone();
+        let task_cancel = cancel.clone();
+        let task_stop = stop_progress.clone();
+
+        let progress_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    maybe_pct = rx.recv() => match maybe_pct {
+                        Some(pct) => {
+                            if !persist_progress(&*metadata, &video_id, pct).await {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = task_stop.cancelled() => {
+                        while let Ok(pct) = rx.try_recv() {
+                            if task_cancel.is_cancelled() || !persist_progress(&*metadata, &video_id, pct).await {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        let result = self
+            .deps
+            .transcoder
+            .transcode(req, progress_sink, cancel.clone())
+            .await;
+
+        stop_progress.cancel();
+        let _ = progress_task.await;
+        result
+    }
+
+    async fn upload_artifacts(
+        &self,
+        video_id: &str,
+        poster_path: Option<&Path>,
+        pkg_artifacts: &PackageArtifacts,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if let Some(poster) = poster_path {
+            if tokio::fs::try_exists(poster).await.unwrap_or(false) {
+                let poster_key = StorageKeys::poster_thumbnail(video_id)?;
+                self.upload_file_stream(&poster_key, poster, cancel).await?;
+            }
+        }
+
+        let files = collect_relative_files(&pkg_artifacts.output_dir).await?;
+        for rel_path in files {
+            let key = StorageKeys::cmaf_file(video_id, &rel_path)?;
+            let full_path = pkg_artifacts.output_dir.join(&rel_path);
+            self.upload_file_stream(&key, &full_path, cancel).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn upload_file_stream(
+        &self,
+        key: &str,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let file = tokio::fs::File::open(path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to open packaged file '{}' for upload: {err}",
+                path.display()
+            ))
+        })?;
+        let reader: BoxAsyncRead = Box::new(file);
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Cancelled),
+            res = self.deps.storage.put_stream(key, reader) => res.map(|_| ()),
+        }
+    }
+
+    async fn commit_ready_metadata(
+        &self,
+        video_id: &str,
+        probe: &MediaProbe,
+        pkg_artifacts: &PackageArtifacts,
+    ) -> CoreResult<()> {
+        self.deps
+            .metadata
+            .set_video_metadata(
+                video_id,
+                probe.duration_secs,
+                probe.display_width,
+                probe.display_height,
+                pkg_artifacts.has_dash,
+            )
+            .await?;
+
+        self.deps
+            .metadata
+            .save_renditions(video_id, &pkg_artifacts.renditions)
+            .await?;
+
+        self.deps
+            .metadata
+            .transition_video_status(video_id, VideoStatus::Ready, Some(100), None)
+            .await?;
+
+        Ok(())
+    }
+
+    async fn ensure_active(&self, video_id: &str, cancel: &CancellationToken) -> CoreResult<()> {
+        if cancel.is_cancelled() || self.is_video_deleted(video_id).await? {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn is_video_deleted(&self, video_id: &str) -> CoreResult<bool> {
+        let video = self.deps.metadata.get_video(video_id).await?;
+        Ok(video.status == VideoStatus::Deleted)
+    }
+
+    async fn cleanup_published_artifacts(&self, video_id: &str) {
+        if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(video_id) {
+            if let Err(err) = self.deps.storage.delete_prefix(&cmaf_prefix).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up cmaf prefix");
+            }
+        }
+        if let Ok(poster_key) = StorageKeys::poster_thumbnail(video_id) {
+            if let Err(err) = self.deps.storage.delete_prefix(&poster_key).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up poster thumbnail");
+            }
+        }
+    }
+
+    async fn handle_pipeline_failure(
+        &self,
+        job: &TranscodeJob,
+        worker_id: &str,
+        cancel: &CancellationToken,
+        failure: PipelineFailure,
+    ) -> CoreResult<()> {
+        let deleted_in_db = self.is_video_deleted(&job.video_id).await.unwrap_or(false);
+        let is_cancelled =
+            matches!(failure.err, CoreError::Cancelled) || cancel.is_cancelled() || deleted_in_db;
+
+        self.cleanup_published_artifacts(&job.video_id).await;
+
+        if is_cancelled {
+            if let Err(err) = self.deps.queue.complete(&job.id, worker_id).await {
+                warn!(
+                    job_id = %job.id,
+                    worker_id = %worker_id,
+                    error = %err,
+                    "failed to complete cancelled job"
+                );
+            }
+            return Err(CoreError::Cancelled);
+        }
+
+        let err_msg = failure.err.to_string();
+        if let Err(q_err) = self
+            .deps
+            .queue
+            .fail(&job.id, worker_id, &err_msg, self.worker.retry_after_secs)
+            .await
+        {
+            warn!(
+                job_id = %job.id,
+                worker_id = %worker_id,
+                error = %q_err,
+                "failed to record job failure in queue"
+            );
+        }
+
+        if job.attempts >= job.max_attempts {
+            match self
+                .deps
+                .metadata
+                .transition_video_status(&job.video_id, VideoStatus::Failed, None, Some(&err_msg))
+                .await
+            {
+                Ok(()) => {
+                    let event = WebhookEvent::failed(&job.video_id, &err_msg, failure.webhook_url);
+                    if let Err(wh_err) = self.deps.webhook.notify(event).await {
+                        warn!(
+                            job_id = %job.id,
+                            video_id = %job.video_id,
+                            error = %wh_err,
+                            "failed to deliver video.failed webhook"
+                        );
+                    }
+                }
+                Err(CoreError::InvalidState { .. })
+                    if self.is_video_deleted(&job.video_id).await.unwrap_or(false) =>
+                {
+                    return Err(CoreError::Cancelled);
+                }
+                Err(meta_err) => {
+                    warn!(
+                        job_id = %job.id,
+                        video_id = %job.video_id,
+                        error = %meta_err,
+                        "failed to transition exhausted video to failed status"
+                    );
+                }
+            }
+        } else if let Ok(current) = self.deps.metadata.get_video(&job.video_id).await {
+            if current.status == VideoStatus::Processing {
+                let _ = self
+                    .deps
+                    .metadata
+                    .transition_video_status(&job.video_id, VideoStatus::Queued, Some(0), None)
+                    .await;
+            }
+        }
+
+        Err(failure.err)
+    }
+}
+
+struct PipelineFailure {
+    err: CoreError,
+    webhook_url: Option<String>,
+}
+
+impl PipelineFailure {
+    fn without_hook(err: CoreError) -> Self {
+        Self {
+            err,
+            webhook_url: None,
+        }
+    }
+}
+
+struct CancelRegistrationGuard {
+    registry: Arc<CancellationRegistry>,
+    video_id: String,
+    token: CancellationToken,
+}
+
+impl Drop for CancelRegistrationGuard {
+    fn drop(&mut self) {
+        self.registry.remove(&self.video_id, &self.token);
+    }
+}
+
+struct HeartbeatGuard {
+    stop_token: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HeartbeatGuard {
+    fn spawn(
+        queue: Arc<dyn JobQueue>,
+        job_id: String,
+        worker_id: String,
+        lease_secs: i64,
+        interval: Duration,
+    ) -> Self {
+        let stop_token = CancellationToken::new();
+        let loop_token = stop_token.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = loop_token.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match queue.heartbeat(&job_id, &worker_id, lease_secs).await {
+                            Ok(()) => debug!(job_id = %job_id, worker_id = %worker_id, "renewed job lease"),
+                            Err(err @ (CoreError::Conflict(_) | CoreError::NotFound(_))) => {
+                                warn!(job_id = %job_id, worker_id = %worker_id, error = %err, "stopping heartbeat after lease loss");
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(job_id = %job_id, worker_id = %worker_id, error = %err, "job lease heartbeat failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            stop_token,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_token.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// RAII temporary staging directory guard guaranteeing cleanup via async `cleanup` or sync `Drop`.
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    async fn create(base_dir: &Path, job_id: &str) -> CoreResult<Self> {
+        let dir = base_dir.join(job_id);
+        match tokio::fs::remove_dir_all(&dir).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CoreError::Storage(format!(
+                    "failed to clear stale staging directory '{}': {err}",
+                    dir.display()
+                )));
+            }
+        }
+
+        tokio::fs::create_dir_all(&dir).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to create staging directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+
+        Ok(Self { path: Some(dir) })
+    }
+
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("staging dir guard already cleaned up")
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(dir) = self.path.take() {
+            if let Err(err) = tokio::fs::remove_dir_all(&dir).await {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %dir.display(), error = %err, "failed to remove staging directory");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            if let Err(err) = std::fs::remove_dir_all(&dir) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        path = %dir.display(),
+                        error = %err,
+                        "failed to remove staging directory on drop"
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn persist_progress(store: &dyn MetadataStore, video_id: &str, pct: u8) -> bool {
+    match store
+        .transition_video_status(video_id, VideoStatus::Processing, Some(pct), None)
+        .await
+    {
+        Ok(()) => true,
+        Err(CoreError::InvalidState { .. } | CoreError::NotFound(_)) => false,
+        Err(err) => {
+            warn!(video_id = %video_id, pct, error = %err, "failed to persist transcode progress");
+            true
+        }
+    }
+}
+
+fn validate_path_segment(value: &str, field: &str) -> CoreResult<()> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} contains forbidden path characters: '{value}'"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_source_key(
+    job: &TranscodeJob,
+    video: &stream_core::VideoAsset,
+) -> Result<String, PipelineFailure> {
+    let from_job = job.source_key.trim();
+    if !from_job.is_empty() {
+        return Ok(from_job.to_string());
+    }
+    if let Some(from_video) = video
+        .source_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(from_video.to_string());
+    }
+    let ext = resolve_extension(None, video.original_filename.as_deref());
+    StorageKeys::raw_source(&video.id, &ext).map_err(|err| PipelineFailure {
+        err,
+        webhook_url: video.webhook_url.clone(),
+    })
+}
+
+fn resolve_extension(source_key: Option<&str>, original_filename: Option<&str>) -> String {
+    let candidate = source_key
+        .and_then(|s| Path::new(s).extension().and_then(|e| e.to_str()))
+        .or_else(|| {
+            original_filename.and_then(|s| Path::new(s).extension().and_then(|e| e.to_str()))
+        });
+
+    match candidate {
+        Some(ext)
+            if !ext.is_empty()
+                && ext.len() <= 16
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            ext.to_ascii_lowercase()
+        }
+        _ => "mp4".to_string(),
+    }
+}
+
+async fn collect_relative_files(root: &Path) -> CoreResult<Vec<String>> {
+    let mut files = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+
+    while let Some(dir) = queue.pop_front() {
+        let mut entries = tokio::fs::read_dir(&dir).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to read packaged output directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+
+        let mut child_dirs = Vec::new();
+        let mut child_files = Vec::new();
+
+        while let Some(entry) = entries.next_entry().await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed reading entry in '{}': {err}",
+                dir.display()
+            ))
+        })? {
+            let file_type = entry.file_type().await.map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed inspecting entry '{}': {err}",
+                    entry.path().display()
+                ))
+            })?;
+
+            if file_type.is_dir() {
+                child_dirs.push(entry.path());
+            } else if file_type.is_file() {
+                let entry_path = entry.path();
+                let rel = entry_path.strip_prefix(root).map_err(|err| {
+                    CoreError::Storage(format!("failed computing relative path: {err}"))
+                })?;
+                let parts: Result<Vec<&str>, CoreError> = rel
+                    .iter()
+                    .map(|part| {
+                        part.to_str().ok_or_else(|| {
+                            CoreError::Storage("non-UTF-8 path in packaged output".to_string())
+                        })
+                    })
+                    .collect();
+                child_files.push(parts?.join("/"));
+            }
+        }
+
+        child_dirs.sort();
+        child_files.sort();
+        queue.extend(child_dirs);
+        files.extend(child_files);
+    }
+
+    // Upload segments & variant playlists before top-level manifests.
+    files.sort_by_key(|rel| {
+        let is_top_manifest = matches!(rel.as_str(), "master.m3u8" | "manifest.mpd");
+        (is_top_manifest, rel.clone())
+    });
+
+    Ok(files)
+}
+
+fn log_spawned_job_exit(res: Result<(), JoinError>) {
+    if let Err(err) = res {
+        if err.is_panic() {
+            warn!(error = %err, "worker job task panicked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn temp_dir_guard_removes_directory_on_drop_without_cleanup() {
+        let root = TempDir::new().unwrap();
+        let expected_path = root.path().join("job_drop");
+
+        {
+            let guard = TempDirGuard::create(root.path(), "job_drop").await.unwrap();
+            tokio::fs::write(guard.path().join("temp.txt"), b"data")
+                .await
+                .unwrap();
+            assert!(expected_path.exists());
+        }
+
+        assert!(!expected_path.exists());
+    }
+}

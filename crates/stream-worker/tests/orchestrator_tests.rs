@@ -1,0 +1,1316 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::stream;
+use stream_core::{
+    AppConfig, AudioCodec, BoxAsyncRead, ByteStream, Codec, CoreError, CoreResult, EncodedTrack,
+    JobQueue, MediaInspector, MediaProbe, MetadataStore, ObjectMeta, PackageArtifacts,
+    PackageRequest, Packager, ProgressSink, Rendition, StorageBackend, StorageKeys,
+    TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle,
+    UploadSession, VideoAsset, VideoStatus, WebhookEvent, WebhookNotifier,
+};
+use stream_worker::{CancellationRegistry, OrchestratorDeps, PipelineOrchestrator, WorkerConfig};
+use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+type PutHook = (String, Box<dyn Fn() + Send + Sync>);
+type TransitionRecord = (VideoStatus, Option<u8>, Option<String>);
+
+#[derive(Default)]
+struct InMemoryStorage {
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    delete_prefix_calls: Mutex<Vec<String>>,
+    fail_put_stream_after: Mutex<Option<usize>>,
+    put_stream_calls: AtomicUsize,
+    on_put_stream_key_prefix: Mutex<Option<PutHook>>,
+}
+
+impl InMemoryStorage {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn seed(&self, key: &str, data: &[u8]) {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), data.to_vec());
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.objects.lock().unwrap().get(key).cloned()
+    }
+
+    fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    fn set_fail_put_stream_after(&self, count: usize) {
+        *self.fail_put_stream_after.lock().unwrap() = Some(count);
+    }
+
+    fn set_on_put_prefix_hook<F>(&self, prefix: &str, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self.on_put_stream_key_prefix.lock().unwrap() = Some((prefix.to_string(), Box::new(hook)));
+    }
+}
+
+#[async_trait]
+impl StorageBackend for InMemoryStorage {
+    async fn put_stream(&self, key: &str, mut reader: BoxAsyncRead) -> CoreResult<u64> {
+        let call_num = self.put_stream_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(limit) = *self.fail_put_stream_after.lock().unwrap() {
+            if call_num > limit {
+                return Err(CoreError::Storage(format!(
+                    "simulated upload failure at call {call_num} for '{key}'"
+                )));
+            }
+        }
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let len = buf.len() as u64;
+        self.objects.lock().unwrap().insert(key.to_string(), buf);
+
+        let hook = self.on_put_stream_key_prefix.lock().unwrap();
+        if let Some((prefix, f)) = hook.as_ref() {
+            if key.starts_with(prefix) {
+                f();
+            }
+        }
+        Ok(len)
+    }
+
+    async fn put_bytes(&self, key: &str, bytes: Bytes) -> CoreResult<()> {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), bytes.to_vec());
+        Ok(())
+    }
+
+    async fn open_read(
+        &self,
+        key: &str,
+        _range: Option<RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        let data = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("object '{key}'")))?;
+        let chunk = Bytes::from(data);
+        Ok(Box::pin(stream::once(async move { Ok(chunk) })))
+    }
+
+    async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
+        let size = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|v| v.len() as u64)
+            .ok_or_else(|| CoreError::NotFound(format!("object '{key}'")))?;
+        Ok(ObjectMeta {
+            size,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+        })
+    }
+
+    async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
+        self.delete_prefix_calls
+            .lock()
+            .unwrap()
+            .push(prefix.to_string());
+        let mut map = self.objects.lock().unwrap();
+        map.retain(|k, _| !k.starts_with(prefix));
+        Ok(())
+    }
+
+    async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle> {
+        Ok(UploadHandle {
+            upload_id: upload_id.to_string(),
+            target_key: target_key.to_string(),
+            backend_upload_id: None,
+        })
+    }
+
+    async fn append_upload_chunk(
+        &self,
+        _handle: &UploadHandle,
+        _offset: u64,
+        _reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        Ok(0)
+    }
+
+    async fn finalize_upload(&self, _handle: &UploadHandle, _target_key: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn abort_upload(&self, _handle: &UploadHandle) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn public_url(&self, _key: &str) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct InMemoryMetadata {
+    videos: Mutex<HashMap<String, VideoAsset>>,
+    renditions: Mutex<HashMap<String, Vec<Rendition>>>,
+    status_transitions: Mutex<Vec<TransitionRecord>>,
+}
+
+impl InMemoryMetadata {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert_video(&self, asset: VideoAsset) {
+        self.videos.lock().unwrap().insert(asset.id.clone(), asset);
+    }
+
+    fn mark_deleted_sync(&self, video_id: &str) {
+        if let Some(v) = self.videos.lock().unwrap().get_mut(video_id) {
+            v.status = VideoStatus::Deleted;
+        }
+    }
+
+    fn transitions(&self) -> Vec<TransitionRecord> {
+        self.status_transitions.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl MetadataStore for InMemoryMetadata {
+    async fn create_video(&self, asset: &VideoAsset, _upload: &UploadSession) -> CoreResult<()> {
+        self.videos
+            .lock()
+            .unwrap()
+            .insert(asset.id.clone(), asset.clone());
+        Ok(())
+    }
+
+    async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
+        self.videos
+            .lock()
+            .unwrap()
+            .get(video_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))
+    }
+
+    async fn list_videos(&self, _limit: u32, _offset: u32) -> CoreResult<Vec<VideoAsset>> {
+        Ok(self.videos.lock().unwrap().values().cloned().collect())
+    }
+
+    async fn transition_video_status(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+    ) -> CoreResult<()> {
+        let mut videos = self.videos.lock().unwrap();
+        let video = videos
+            .get_mut(video_id)
+            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+        video.status.transition_to(next)?;
+        video.status = next;
+        if let Some(pct) = progress_pct {
+            video.progress_pct = pct;
+        }
+        if let Some(msg) = error_message {
+            video.error_message = Some(msg.to_string());
+        } else if next == VideoStatus::Ready {
+            video.error_message = None;
+        }
+        video.updated_at = Utc::now();
+        self.status_transitions.lock().unwrap().push((
+            next,
+            progress_pct,
+            error_message.map(ToOwned::to_owned),
+        ));
+        Ok(())
+    }
+
+    async fn set_video_metadata(
+        &self,
+        video_id: &str,
+        duration_secs: f64,
+        width: u32,
+        height: u32,
+        has_dash: bool,
+    ) -> CoreResult<()> {
+        let mut videos = self.videos.lock().unwrap();
+        let video = videos
+            .get_mut(video_id)
+            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+        video.duration_secs = Some(duration_secs);
+        video.source_width = Some(width);
+        video.source_height = Some(height);
+        video.has_dash = has_dash;
+        video.hls_master_key = Some(StorageKeys::cmaf_master_hls(video_id)?);
+        video.dash_manifest_key = has_dash
+            .then(|| StorageKeys::cmaf_manifest_dash(video_id))
+            .transpose()?;
+        video.poster_key = Some(StorageKeys::poster_thumbnail(video_id)?);
+        Ok(())
+    }
+
+    async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()> {
+        self.renditions
+            .lock()
+            .unwrap()
+            .insert(video_id.to_string(), renditions.to_vec());
+        Ok(())
+    }
+
+    async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
+        Ok(self
+            .renditions
+            .lock()
+            .unwrap()
+            .get(video_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
+        Err(CoreError::NotFound(upload_id.to_string()))
+    }
+
+    async fn update_upload_offset(
+        &self,
+        _upload_id: &str,
+        _bytes_received: u64,
+        _completed_at: Option<chrono::DateTime<Utc>>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct InMemoryQueue {
+    pending: Mutex<VecDeque<TranscodeJob>>,
+    completed: Mutex<Vec<(String, String)>>,
+    failed: Mutex<Vec<(String, String, String, i64)>>,
+    heartbeats: Mutex<Vec<(String, String, i64)>>,
+    claimed_count: AtomicUsize,
+}
+
+impl InMemoryQueue {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push_job(&self, job: TranscodeJob) {
+        self.pending.lock().unwrap().push_back(job);
+    }
+
+    fn completed_jobs(&self) -> Vec<(String, String)> {
+        self.completed.lock().unwrap().clone()
+    }
+
+    fn failed_jobs(&self) -> Vec<(String, String, String, i64)> {
+        self.failed.lock().unwrap().clone()
+    }
+
+    fn heartbeats(&self) -> Vec<(String, String, i64)> {
+        self.heartbeats.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl JobQueue for InMemoryQueue {
+    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+        let mut job = test_job(video_id);
+        job.max_attempts = max_attempts;
+        job.attempts = 0;
+        let id = job.id.clone();
+        self.pending.lock().unwrap().push_back(job);
+        Ok(id)
+    }
+
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        _lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        let mut pending = self.pending.lock().unwrap();
+        let Some(mut job) = pending.pop_front() else {
+            return Ok(None);
+        };
+        job.attempts += 1;
+        job.claimed_by = Some(worker_id.to_string());
+        self.claimed_count.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(job))
+    }
+
+    async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
+        self.heartbeats.lock().unwrap().push((
+            job_id.to_string(),
+            worker_id.to_string(),
+            lease_secs,
+        ));
+        Ok(())
+    }
+
+    async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.completed
+            .lock()
+            .unwrap()
+            .push((job_id.to_string(), worker_id.to_string()));
+        Ok(())
+    }
+
+    async fn fail(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> CoreResult<()> {
+        self.failed.lock().unwrap().push((
+            job_id.to_string(),
+            worker_id.to_string(),
+            error.to_string(),
+            retry_after_secs,
+        ));
+        Ok(())
+    }
+}
+
+struct MockInspector {
+    result: Mutex<Option<CoreResult<MediaProbe>>>,
+}
+
+impl MockInspector {
+    fn ok() -> Self {
+        Self {
+            result: Mutex::new(Some(Ok(MediaProbe {
+                width: 1280,
+                height: 720,
+                rotation_deg: 0,
+                display_width: 1280,
+                display_height: 720,
+                fps: 30.0,
+                duration_secs: 12.5,
+                has_audio: true,
+                video_codec: "h264".to_string(),
+                audio_codec: Some("aac".to_string()),
+            }))),
+        }
+    }
+
+    fn failing(msg: &str) -> Self {
+        Self {
+            result: Mutex::new(Some(Err(CoreError::Media(msg.to_string())))),
+        }
+    }
+}
+
+#[async_trait]
+impl MediaInspector for MockInspector {
+    async fn probe(&self, _input_path: &Path) -> CoreResult<MediaProbe> {
+        self.result
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Err(CoreError::Media("no probe configured".into())))
+    }
+}
+
+enum TranscodeBehavior {
+    EmitProgressAndFiles {
+        progress_steps: Vec<u8>,
+        delay: Duration,
+    },
+    DeleteVideoMidTranscode {
+        meta: Arc<InMemoryMetadata>,
+    },
+    WaitForCancellation {
+        started: Arc<Notify>,
+    },
+    TrackConcurrency {
+        in_flight: Arc<AtomicUsize>,
+        max_seen: Arc<AtomicUsize>,
+        delay: Duration,
+        started: Option<Arc<Notify>>,
+    },
+}
+
+struct MockTranscoder {
+    behavior: TranscodeBehavior,
+}
+
+#[async_trait]
+impl TranscodeEngine for MockTranscoder {
+    async fn transcode(
+        &self,
+        req: TranscodeRequest,
+        progress: ProgressSink,
+        cancel: CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        tokio::fs::create_dir_all(&req.output_dir)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        match &self.behavior {
+            TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps,
+                delay,
+            } => {
+                for &pct in progress_steps {
+                    progress(pct);
+                }
+                if !delay.is_zero() {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                        _ = tokio::time::sleep(*delay) => {}
+                    }
+                }
+            }
+            TranscodeBehavior::DeleteVideoMidTranscode { meta } => {
+                progress(25);
+                meta.mark_deleted_sync(&req.video_id);
+            }
+            TranscodeBehavior::WaitForCancellation { started } => {
+                started.notify_one();
+                cancel.cancelled().await;
+                return Err(CoreError::Cancelled);
+            }
+            TranscodeBehavior::TrackConcurrency {
+                in_flight,
+                max_seen,
+                delay,
+                started,
+            } => {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(current, Ordering::SeqCst);
+                if let Some(notify) = started {
+                    notify.notify_one();
+                }
+                tokio::time::sleep(*delay).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                progress(100);
+            }
+        }
+
+        let poster_path = req.output_dir.join("poster.jpg");
+        tokio::fs::write(&poster_path, b"jpeg-poster-bytes")
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let mut tracks = Vec::new();
+        for profile in &req.profiles {
+            let track_path = req.output_dir.join(format!("video_{}.mp4", profile.name));
+            tokio::fs::write(&track_path, b"mp4-track-bytes")
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            tracks.push(EncodedTrack {
+                profile_name: profile.name.clone(),
+                codec: Codec::H264,
+                audio_codec: Some(AudioCodec::Aac),
+                width: profile.max_width,
+                height: profile.max_height,
+                bitrate_kbps: profile.maxrate_kbps,
+                audio_kbps: Some(profile.audio_kbps),
+                file_path: track_path,
+                size_bytes: Some(15),
+            });
+        }
+
+        Ok(TranscodeArtifacts {
+            tracks,
+            poster_path: Some(poster_path),
+        })
+    }
+}
+
+struct MockPackager {
+    has_dash: bool,
+}
+
+#[async_trait]
+impl Packager for MockPackager {
+    async fn package(
+        &self,
+        req: PackageRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<PackageArtifacts> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        tokio::fs::create_dir_all(&req.output_dir)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        tokio::fs::write(req.output_dir.join("master.m3u8"), b"#EXTM3U\n")
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let dash_manifest_rel_path = if self.has_dash {
+            tokio::fs::write(req.output_dir.join("manifest.mpd"), b"<MPD/>")
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            Some("manifest.mpd".to_string())
+        } else {
+            None
+        };
+
+        let mut renditions = Vec::new();
+        for track in &req.tracks {
+            let dir_name = format!("v_{}", track.profile_name);
+            let sub = req.output_dir.join(&dir_name);
+            tokio::fs::create_dir_all(&sub)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            tokio::fs::write(sub.join("playlist.m3u8"), b"#EXTM3U\n")
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            tokio::fs::write(sub.join("init.mp4"), b"init-box")
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            tokio::fs::write(sub.join("seg_00001.m4s"), b"seg-data")
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+
+            renditions.push(Rendition {
+                id: format!("ren_{}", track.profile_name),
+                video_id: req.video_id.clone(),
+                profile_name: track.profile_name.clone(),
+                codec: track.codec,
+                audio_codec: track.audio_codec,
+                width: track.width,
+                height: track.height,
+                bitrate_kbps: track.bitrate_kbps,
+                audio_kbps: track.audio_kbps,
+                playlist_key: StorageKeys::cmaf_file(
+                    &req.video_id,
+                    &format!("{dir_name}/playlist.m3u8"),
+                )?,
+                size_bytes: Some(26),
+                created_at: Utc::now(),
+            });
+        }
+
+        Ok(PackageArtifacts {
+            output_dir: req.output_dir,
+            hls_master_rel_path: "master.m3u8".to_string(),
+            dash_manifest_rel_path,
+            renditions,
+            has_dash: self.has_dash,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RecordingWebhook {
+    events: Mutex<Vec<WebhookEvent>>,
+    should_fail: AtomicBool,
+}
+
+impl RecordingWebhook {
+    fn new(should_fail: bool) -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            should_fail: AtomicBool::new(should_fail),
+        }
+    }
+
+    fn events(&self) -> Vec<WebhookEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl WebhookNotifier for RecordingWebhook {
+    async fn notify(&self, event: WebhookEvent) -> CoreResult<()> {
+        self.events.lock().unwrap().push(event);
+        if self.should_fail.load(Ordering::SeqCst) {
+            return Err(CoreError::External("webhook endpoint down".into()));
+        }
+        Ok(())
+    }
+}
+
+fn test_video(video_id: &str) -> VideoAsset {
+    let mut asset = VideoAsset::new_vod(
+        video_id,
+        Some("Demo".into()),
+        Some("demo.mp4".into()),
+        Some("https://example.com/hook".into()),
+    );
+    asset.status = VideoStatus::Queued;
+    asset.source_key = Some(StorageKeys::raw_source(video_id, "mp4").unwrap());
+    asset
+}
+
+fn test_job(video_id: &str) -> TranscodeJob {
+    let now = Utc::now();
+    TranscodeJob {
+        id: "job_1".to_string(),
+        video_id: video_id.to_string(),
+        source_key: StorageKeys::raw_source(video_id, "mp4").unwrap(),
+        attempts: 1,
+        max_attempts: 3,
+        claimed_by: Some("worker-test".to_string()),
+        lease_expires_at: None,
+        next_run_at: now,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+struct TestHarness {
+    _staging_root: TempDir,
+    staging_path: PathBuf,
+    storage: Arc<InMemoryStorage>,
+    meta: Arc<InMemoryMetadata>,
+    queue: Arc<InMemoryQueue>,
+    webhook: Arc<RecordingWebhook>,
+    cancellation: Arc<CancellationRegistry>,
+    orchestrator: PipelineOrchestrator,
+}
+
+impl TestHarness {
+    async fn new() -> Self {
+        Self::builder().build().await
+    }
+
+    async fn new_with_delete_mid_transcode(video_id: &str) -> Self {
+        let meta = Arc::new(InMemoryMetadata::new());
+        let mut video = test_video(video_id);
+        video.id = video_id.to_string();
+        meta.insert_video(video);
+        Self::builder()
+            .with_meta(meta.clone())
+            .with_transcoder(Arc::new(MockTranscoder {
+                behavior: TranscodeBehavior::DeleteVideoMidTranscode { meta },
+            }))
+            .build()
+            .await
+    }
+
+    fn builder() -> HarnessBuilder {
+        HarnessBuilder::default()
+    }
+
+    fn staging_exists(&self, job_id: &str) -> bool {
+        self.staging_path.join(job_id).exists()
+    }
+
+    fn storage_has_cmaf(&self, video_id: &str) -> bool {
+        let prefix = StorageKeys::cmaf_prefix(video_id).unwrap();
+        !self.storage.keys_with_prefix(&prefix).is_empty()
+    }
+}
+
+#[derive(Default)]
+struct HarnessBuilder {
+    storage: Option<Arc<InMemoryStorage>>,
+    meta: Option<Arc<InMemoryMetadata>>,
+    queue: Option<Arc<InMemoryQueue>>,
+    inspector: Option<Arc<dyn MediaInspector>>,
+    transcoder: Option<Arc<dyn TranscodeEngine>>,
+    packager: Option<Arc<dyn Packager>>,
+    webhook: Option<Arc<RecordingWebhook>>,
+    cancellation: Option<Arc<CancellationRegistry>>,
+    delete_raw_after_ready: bool,
+    max_concurrent_jobs: Option<usize>,
+    worker_config: Option<WorkerConfig>,
+    seed_default_video: bool,
+}
+
+impl HarnessBuilder {
+    fn with_meta(mut self, meta: Arc<InMemoryMetadata>) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    fn with_transcoder(mut self, transcoder: Arc<dyn TranscodeEngine>) -> Self {
+        self.transcoder = Some(transcoder);
+        self
+    }
+
+    fn with_inspector(mut self, inspector: Arc<dyn MediaInspector>) -> Self {
+        self.inspector = Some(inspector);
+        self
+    }
+
+    fn with_packager(mut self, packager: Arc<dyn Packager>) -> Self {
+        self.packager = Some(packager);
+        self
+    }
+
+    fn with_webhook(mut self, webhook: Arc<RecordingWebhook>) -> Self {
+        self.webhook = Some(webhook);
+        self
+    }
+
+    fn with_storage(mut self, storage: Arc<InMemoryStorage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    fn with_delete_raw(mut self, delete_raw: bool) -> Self {
+        self.delete_raw_after_ready = delete_raw;
+        self
+    }
+
+    fn with_max_concurrent(mut self, max: usize) -> Self {
+        self.max_concurrent_jobs = Some(max);
+        self
+    }
+
+    fn with_worker_config(mut self, cfg: WorkerConfig) -> Self {
+        self.worker_config = Some(cfg);
+        self
+    }
+
+    async fn build(self) -> TestHarness {
+        let staging_root = TempDir::new().unwrap();
+        let staging_path = staging_root.path().to_path_buf();
+
+        let storage = self
+            .storage
+            .unwrap_or_else(|| Arc::new(InMemoryStorage::new()));
+        if storage.get("videos/vid_1/raw/source.mp4").is_none() {
+            storage.seed("videos/vid_1/raw/source.mp4", b"raw-video-bytes");
+        }
+
+        let meta = self.meta.unwrap_or_else(|| {
+            let m = Arc::new(InMemoryMetadata::new());
+            m.insert_video(test_video("vid_1"));
+            m
+        });
+        let _ = self.seed_default_video;
+
+        let queue = self.queue.unwrap_or_else(|| Arc::new(InMemoryQueue::new()));
+        let inspector = self
+            .inspector
+            .unwrap_or_else(|| Arc::new(MockInspector::ok()));
+        let transcoder = self.transcoder.unwrap_or_else(|| {
+            Arc::new(MockTranscoder {
+                behavior: TranscodeBehavior::EmitProgressAndFiles {
+                    progress_steps: vec![0, 2, 5, 7, 35, 38, 100],
+                    delay: Duration::ZERO,
+                },
+            })
+        });
+        let packager = self
+            .packager
+            .unwrap_or_else(|| Arc::new(MockPackager { has_dash: true }));
+        let webhook = self
+            .webhook
+            .unwrap_or_else(|| Arc::new(RecordingWebhook::new(false)));
+        let cancellation = self
+            .cancellation
+            .unwrap_or_else(|| Arc::new(CancellationRegistry::new()));
+
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.raw_staging_dir = staging_path.to_string_lossy().into_owned();
+        cfg.storage.delete_raw_after_ready = self.delete_raw_after_ready;
+        if let Some(max) = self.max_concurrent_jobs {
+            cfg.transcoder.max_concurrent_jobs = max;
+        }
+
+        let deps = OrchestratorDeps {
+            storage: storage.clone(),
+            metadata: meta.clone(),
+            queue: queue.clone(),
+            inspector,
+            transcoder,
+            packager,
+            webhook: webhook.clone(),
+            cancellation: cancellation.clone(),
+        };
+
+        let orchestrator = match self.worker_config {
+            Some(wcfg) => PipelineOrchestrator::with_worker_config(deps, cfg, wcfg),
+            None => PipelineOrchestrator::new(deps, cfg),
+        };
+
+        TestHarness {
+            _staging_root: staging_root,
+            staging_path,
+            storage,
+            meta,
+            queue,
+            webhook,
+            cancellation,
+            orchestrator,
+        }
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_processes_job_uploads_cmaf_and_cleans_staging() {
+    let ctx = TestHarness::new().await;
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    let video = ctx.meta.get_video("vid_1").await.unwrap();
+    assert_eq!(video.status, VideoStatus::Ready);
+    assert_eq!(video.progress_pct, 100);
+    assert_eq!(video.duration_secs, Some(12.5));
+    assert_eq!(video.source_width, Some(1280));
+    assert_eq!(video.source_height, Some(720));
+    assert!(video.has_dash);
+    assert_eq!(
+        video.hls_master_key.as_deref(),
+        Some("videos/vid_1/cmaf/master.m3u8")
+    );
+    assert_eq!(
+        video.dash_manifest_key.as_deref(),
+        Some("videos/vid_1/cmaf/manifest.mpd")
+    );
+    assert_eq!(
+        video.poster_key.as_deref(),
+        Some("videos/vid_1/thumbnails/poster.jpg")
+    );
+    assert!(!ctx.staging_exists("job_1"));
+
+    let renditions = ctx.meta.get_renditions("vid_1").await.unwrap();
+    assert_eq!(renditions.len(), 3); // 720p, 480p, 360p (1080p skipped by no-upscale!)
+
+    assert!(ctx.storage.get("videos/vid_1/cmaf/master.m3u8").is_some());
+    assert!(ctx.storage.get("videos/vid_1/cmaf/manifest.mpd").is_some());
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/cmaf/v_720p/seg_00001.m4s")
+        .is_some());
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/thumbnails/poster.jpg")
+        .is_some());
+    assert!(ctx.storage.get("videos/vid_1/raw/source.mp4").is_some());
+
+    // Progress updates throttled to >=5% increments (2, 7, 38 skipped; 0, 5, 35, 100 emitted).
+    let processing_pcts: Vec<u8> = ctx
+        .meta
+        .transitions()
+        .into_iter()
+        .filter(|(s, _, _)| *s == VideoStatus::Processing)
+        .filter_map(|(_, pct, _)| pct)
+        .collect();
+    assert_eq!(processing_pcts, vec![0, 5, 35, 100]);
+
+    assert_eq!(
+        ctx.queue.completed_jobs(),
+        vec![("job_1".into(), "worker-test".into())]
+    );
+    assert!(ctx.queue.failed_jobs().is_empty());
+
+    let hooks = ctx.webhook.events();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0].event_type, "video.ready");
+    assert_eq!(hooks[0].video_id, "vid_1");
+}
+
+#[tokio::test]
+async fn orchestrator_deletes_raw_source_when_configured_and_ignores_webhook_failure() {
+    let ctx = TestHarness::builder()
+        .with_packager(Arc::new(MockPackager { has_dash: false }))
+        .with_webhook(Arc::new(RecordingWebhook::new(true)))
+        .with_delete_raw(true)
+        .build()
+        .await;
+
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    let video = ctx.meta.get_video("vid_1").await.unwrap();
+    assert_eq!(video.status, VideoStatus::Ready);
+    assert!(!video.has_dash);
+    assert_eq!(video.dash_manifest_key, None);
+    assert!(ctx.storage.get("videos/vid_1/raw/source.mp4").is_none());
+    assert_eq!(ctx.webhook.events().len(), 1);
+    assert!(!ctx.staging_exists("job_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_aborts_commit_if_video_deleted_mid_processing() {
+    let ctx = TestHarness::new_with_delete_mid_transcode("vid_1").await;
+    let res = ctx.orchestrator.process_job(test_job("vid_1")).await;
+    assert!(matches!(res, Err(CoreError::Cancelled)));
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/thumbnails/poster.jpg")
+        .is_none());
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Deleted
+    );
+    assert_eq!(
+        ctx.queue.completed_jobs(),
+        vec![("job_1".into(), "worker-test".into())]
+    );
+    assert!(ctx.webhook.events().is_empty());
+    assert!(!ctx.staging_exists("job_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_cancels_active_transcode_via_cancellation_registry() {
+    let started = Arc::new(Notify::new());
+    let ctx = TestHarness::builder()
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::WaitForCancellation {
+                started: Arc::clone(&started),
+            },
+        }))
+        .build()
+        .await;
+
+    let cancel_reg = Arc::clone(&ctx.cancellation);
+    let handle = tokio::spawn({
+        let orch = ctx.orchestrator.clone();
+        async move { orch.process_job(test_job("vid_1")).await }
+    });
+
+    started.notified().await;
+    cancel_reg.cancel("vid_1");
+
+    let res = handle.await.unwrap();
+    assert!(matches!(res, Err(CoreError::Cancelled)));
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(!ctx.staging_exists("job_1"));
+    assert!(!ctx.cancellation.is_registered("vid_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_cleans_partial_cmaf_uploads_on_mid_upload_failure_and_retries() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw");
+    storage.set_fail_put_stream_after(2);
+
+    let ctx = TestHarness::builder().with_storage(storage).build().await;
+
+    let res = ctx.orchestrator.process_job(test_job("vid_1")).await;
+    assert!(matches!(res, Err(CoreError::Storage(_))));
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/thumbnails/poster.jpg")
+        .is_none());
+    assert_eq!(ctx.queue.failed_jobs().len(), 1);
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Queued
+    );
+    assert!(ctx.webhook.events().is_empty());
+    assert!(!ctx.staging_exists("job_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_marks_video_failed_and_sends_webhook_when_attempts_exhausted() {
+    let ctx = TestHarness::builder()
+        .with_inspector(Arc::new(MockInspector::failing("corrupt header")))
+        .build()
+        .await;
+
+    let mut job = test_job("vid_1");
+    job.attempts = 3;
+    job.max_attempts = 3;
+
+    let res = ctx.orchestrator.process_job(job).await;
+    assert!(matches!(res, Err(CoreError::Media(_))));
+
+    let video = ctx.meta.get_video("vid_1").await.unwrap();
+    assert_eq!(video.status, VideoStatus::Failed);
+    assert!(video
+        .error_message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("corrupt header"));
+
+    assert_eq!(ctx.queue.failed_jobs().len(), 1);
+    let hooks = ctx.webhook.events();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0].event_type, "video.failed");
+    assert_eq!(
+        hooks[0].override_url.as_deref(),
+        Some("https://example.com/hook")
+    );
+    assert!(!ctx.staging_exists("job_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_aborts_if_deleted_after_upload_before_db_commit() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw");
+    let meta = Arc::new(InMemoryMetadata::new());
+    meta.insert_video(test_video("vid_1"));
+
+    let meta_hook = Arc::clone(&meta);
+    storage.set_on_put_prefix_hook("videos/vid_1/cmaf/master.m3u8", move || {
+        meta_hook.mark_deleted_sync("vid_1");
+    });
+
+    let ctx = TestHarness::builder()
+        .with_storage(storage)
+        .with_meta(meta)
+        .build()
+        .await;
+
+    let res = ctx.orchestrator.process_job(test_job("vid_1")).await;
+    assert!(matches!(res, Err(CoreError::Cancelled)));
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/thumbnails/poster.jpg")
+        .is_none());
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Deleted
+    );
+    assert!(ctx.webhook.events().is_empty());
+}
+
+#[tokio::test]
+async fn orchestrator_renews_lease_via_background_heartbeat_and_stops_on_finish() {
+    let wcfg = WorkerConfig {
+        lease_secs: 3,
+        heartbeat_interval: Some(Duration::from_millis(25)),
+        ..WorkerConfig::default()
+    };
+
+    let ctx = TestHarness::builder()
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![50, 100],
+                delay: Duration::from_millis(120),
+            },
+        }))
+        .with_worker_config(wcfg)
+        .build()
+        .await;
+
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    let count_after_finish = ctx.queue.heartbeats().len();
+    assert!(
+        count_after_finish >= 2,
+        "expected >= 2 heartbeats, got {count_after_finish}"
+    );
+    assert!(ctx
+        .queue
+        .heartbeats()
+        .iter()
+        .all(|(jid, wid, lease)| jid == "job_1" && wid == "worker-test" && *lease == 3));
+
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert_eq!(
+        ctx.queue.heartbeats().len(),
+        count_after_finish,
+        "heartbeat task continued running after process_job finished"
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_uses_source_key_fallback_when_job_source_key_empty() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mov", b"mov-bytes");
+
+    let meta = Arc::new(InMemoryMetadata::new());
+    let mut video = test_video("vid_1");
+    video.source_key = None;
+    video.original_filename = Some("clip.mov".into());
+    meta.insert_video(video);
+
+    let ctx = TestHarness::builder()
+        .with_storage(storage)
+        .with_meta(meta)
+        .build()
+        .await;
+
+    let mut job = test_job("vid_1");
+    job.source_key.clear();
+
+    ctx.orchestrator.process_job(job).await.unwrap();
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Ready
+    );
+}
+
+#[tokio::test]
+async fn worker_loop_respects_max_concurrent_jobs_semaphore() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let wcfg = WorkerConfig {
+        poll_interval: Duration::from_millis(10),
+        ..WorkerConfig::default()
+    };
+
+    let ctx = TestHarness::builder()
+        .with_max_concurrent(2)
+        .with_worker_config(wcfg)
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::TrackConcurrency {
+                in_flight: Arc::clone(&in_flight),
+                max_seen: Arc::clone(&max_seen),
+                delay: Duration::from_millis(45),
+                started: None,
+            },
+        }))
+        .build()
+        .await;
+
+    for i in 1..=4 {
+        let vid = format!("vid_{i}");
+        ctx.storage
+            .seed(&StorageKeys::raw_source(&vid, "mp4").unwrap(), b"raw");
+        ctx.meta.insert_video(test_video(&vid));
+        let mut job = test_job(&vid);
+        job.id = format!("job_{i}");
+        job.attempts = 0;
+        job.claimed_by = None;
+        ctx.queue.push_job(job);
+    }
+
+    let shutdown = CancellationToken::new();
+    let loop_handle = tokio::spawn({
+        let orch = ctx.orchestrator.clone();
+        let token = shutdown.clone();
+        async move { orch.run_worker_loop("loop-worker".into(), token).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if ctx.queue.completed_jobs().len() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for 4 jobs");
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), loop_handle)
+        .await
+        .expect("worker loop did not exit on shutdown")
+        .unwrap();
+
+    assert_eq!(max_seen.load(Ordering::SeqCst), 2);
+    for i in 1..=4 {
+        let vid = format!("vid_{i}");
+        assert_eq!(
+            ctx.meta.get_video(&vid).await.unwrap().status,
+            VideoStatus::Ready
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_loop_drains_active_tasks_on_graceful_shutdown() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let wcfg = WorkerConfig {
+        poll_interval: Duration::from_millis(10),
+        ..WorkerConfig::default()
+    };
+
+    let ctx = TestHarness::builder()
+        .with_max_concurrent(1)
+        .with_worker_config(wcfg)
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::TrackConcurrency {
+                in_flight: Arc::clone(&in_flight),
+                max_seen: Arc::clone(&max_seen),
+                delay: Duration::from_millis(60),
+                started: Some(Arc::clone(&started)),
+            },
+        }))
+        .build()
+        .await;
+
+    for i in 1..=2 {
+        let vid = format!("vid_{i}");
+        ctx.storage
+            .seed(&StorageKeys::raw_source(&vid, "mp4").unwrap(), b"raw");
+        ctx.meta.insert_video(test_video(&vid));
+        let mut job = test_job(&vid);
+        job.id = format!("job_{i}");
+        job.attempts = 0;
+        job.claimed_by = None;
+        ctx.queue.push_job(job);
+    }
+
+    let shutdown = CancellationToken::new();
+    let loop_handle = tokio::spawn({
+        let orch = ctx.orchestrator.clone();
+        let token = shutdown.clone();
+        async move { orch.run_worker_loop("loop-worker".into(), token).await }
+    });
+
+    started.notified().await;
+    shutdown.cancel();
+    loop_handle.await.unwrap();
+
+    // Job 1 finished gracefully; job 2 was never claimed after shutdown.
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Ready
+    );
+    assert_eq!(
+        ctx.meta.get_video("vid_2").await.unwrap().status,
+        VideoStatus::Queued
+    );
+    assert_eq!(ctx.queue.claimed_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cancellation_registry_ignores_stale_token_removal() {
+    let reg = CancellationRegistry::new();
+    let t1 = reg.register("vid_1");
+    let t2 = reg.register("vid_1");
+
+    reg.remove("vid_1", &t1);
+    assert!(reg.is_registered("vid_1"));
+
+    reg.cancel("vid_1");
+    assert!(!t1.is_cancelled());
+    assert!(t2.is_cancelled());
+    assert!(!reg.is_registered("vid_1"));
+
+    reg.cancel("nonexistent");
+}

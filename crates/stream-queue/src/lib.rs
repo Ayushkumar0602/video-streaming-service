@@ -1,0 +1,504 @@
+//! Durable SQLite-backed [`JobQueue`] implementation with timed worker leases and crash recovery.
+
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use sqlx::pool::PoolConnection;
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
+use stream_core::{CoreError, CoreResult, JobQueue, TranscodeJob, VideoStatus};
+use tracing::debug;
+
+/// Persistent SQLite transcode job queue implementing [`JobQueue`].
+#[derive(Debug, Clone)]
+pub struct SqliteJobQueue {
+    pool: SqlitePool,
+}
+
+impl SqliteJobQueue {
+    /// Creates a new [`SqliteJobQueue`] backed by the provided SQLite connection pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl JobQueue for SqliteJobQueue {
+    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+        validate_non_empty(video_id, "video_id")?;
+        if max_attempts == 0 {
+            return Err(CoreError::Validation(
+                "max_attempts must be at least 1".to_string(),
+            ));
+        }
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let video_row = sqlx::query("SELECT status, source_key FROM videos WHERE id = ?1")
+                .bind(video_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+
+            let status_raw: String = video_row.try_get("status").map_err(map_sqlx_err)?;
+            let status = VideoStatus::from_str(&status_raw)?;
+            if status == VideoStatus::Deleted {
+                return Err(CoreError::InvalidState {
+                    from: VideoStatus::Deleted.as_str().to_string(),
+                    to: VideoStatus::Queued.as_str().to_string(),
+                });
+            }
+
+            let video_source_key: Option<String> =
+                video_row.try_get("source_key").map_err(map_sqlx_err)?;
+            let source_key = match video_source_key.filter(|s| !s.trim().is_empty()) {
+                Some(key) => key,
+                None => sqlx::query_scalar::<_, String>(
+                    "SELECT target_key FROM upload_sessions
+                     WHERE video_id = ?1
+                     ORDER BY created_at DESC
+                     LIMIT 1",
+                )
+                .bind(video_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!("video '{video_id}' has no source_key"))
+                })?,
+            };
+
+            let job_id = stream_core::new_id();
+            let now_ts = to_sqlite_ts(Utc::now());
+
+            sqlx::query(
+                "INSERT INTO jobs (
+                    id, video_id, source_key, status, attempts, max_attempts,
+                    claimed_by, lease_expires_at, next_run_at, last_error,
+                    created_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, 'pending', 0, ?4,
+                    NULL, NULL, ?5, NULL,
+                    ?5, ?5
+                )",
+            )
+            .bind(&job_id)
+            .bind(video_id)
+            .bind(&source_key)
+            .bind(i64::from(max_attempts))
+            .bind(&now_ts)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            debug!(job_id = %job_id, video_id = %video_id, max_attempts, "enqueued transcode job");
+            Ok(job_id)
+        }
+        .await;
+
+        match res {
+            Ok(job_id) => {
+                tx.commit().await?;
+                Ok(job_id)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let now = Utc::now();
+            let now_ts = to_sqlite_ts(now);
+            let lease_expires_ts = to_sqlite_ts(compute_future_ts(now, lease_secs));
+
+            let candidate_id: Option<String> = sqlx::query_scalar(
+                "SELECT j.id
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE v.status != 'deleted'
+                   AND j.attempts < j.max_attempts
+                   AND (
+                       (j.status = 'pending' AND j.next_run_at <= ?1)
+                       OR (j.status = 'leased' AND j.lease_expires_at <= ?1)
+                   )
+                 ORDER BY j.created_at ASC, j.id ASC
+                 LIMIT 1",
+            )
+            .bind(&now_ts)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let Some(job_id) = candidate_id else {
+                return Ok(None);
+            };
+
+            let updated_row = sqlx::query(
+                "UPDATE jobs
+                 SET status = 'leased',
+                     attempts = attempts + 1,
+                     claimed_by = ?1,
+                     lease_expires_at = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4
+                 RETURNING id, video_id, source_key, attempts, max_attempts,
+                           claimed_by, lease_expires_at, next_run_at, last_error,
+                           created_at, updated_at",
+            )
+            .bind(worker_id)
+            .bind(&lease_expires_ts)
+            .bind(&now_ts)
+            .bind(&job_id)
+            .fetch_one(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let job = row_to_transcode_job(&updated_row)?;
+            debug!(
+                job_id = %job.id,
+                video_id = %job.video_id,
+                worker_id = %worker_id,
+                attempts = job.attempts,
+                "claimed transcode job"
+            );
+            Ok(Some(job))
+        }
+        .await;
+
+        match res {
+            Ok(job) => {
+                tx.commit().await?;
+                Ok(job)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let now = Utc::now();
+            let now_ts = to_sqlite_ts(now);
+            let lease_expires_ts = to_sqlite_ts(compute_future_ts(now, lease_secs));
+
+            let result = sqlx::query(
+                "UPDATE jobs
+                 SET lease_expires_at = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4",
+            )
+            .bind(&lease_expires_ts)
+            .bind(&now_ts)
+            .bind(job_id)
+            .bind(worker_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if result.rows_affected() == 1 {
+                Ok(())
+            } else {
+                Err(classify_lease_mismatch(tx.conn(), job_id, worker_id, "heartbeat").await)
+            }
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let now_ts = to_sqlite_ts(Utc::now());
+
+            let result = sqlx::query(
+                "UPDATE jobs
+                 SET status = 'completed',
+                     lease_expires_at = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2 AND status = 'leased' AND claimed_by = ?3",
+            )
+            .bind(&now_ts)
+            .bind(job_id)
+            .bind(worker_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if result.rows_affected() == 1 {
+                debug!(job_id = %job_id, worker_id = %worker_id, "completed transcode job");
+                Ok(())
+            } else {
+                Err(classify_lease_mismatch(tx.conn(), job_id, worker_id, "complete").await)
+            }
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn fail(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> CoreResult<()> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let row = sqlx::query(
+                "SELECT status, claimed_by, attempts, max_attempts FROM jobs WHERE id = ?1",
+            )
+            .bind(job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
+
+            let status: String = row.try_get("status").map_err(map_sqlx_err)?;
+            let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
+            if status != "leased" || claimed_by.as_deref() != Some(worker_id) {
+                return Err(CoreError::Conflict(format!(
+                    "job '{job_id}' cannot be failed by '{worker_id}' (status={status}, claimed_by={claimed_by:?})"
+                )));
+            }
+
+            let attempts: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+            let max_attempts: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+
+            let now = Utc::now();
+            let now_ts = to_sqlite_ts(now);
+            let (next_status, next_run_ts) = if attempts < max_attempts {
+                (
+                    "pending",
+                    to_sqlite_ts(compute_future_ts(now, retry_after_secs)),
+                )
+            } else {
+                ("dead", now_ts.clone())
+            };
+
+            sqlx::query(
+                "UPDATE jobs
+                 SET status = ?1,
+                     last_error = ?2,
+                     claimed_by = NULL,
+                     lease_expires_at = NULL,
+                     next_run_at = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5 AND status = 'leased' AND claimed_by = ?6",
+            )
+            .bind(next_status)
+            .bind(error)
+            .bind(&next_run_ts)
+            .bind(&now_ts)
+            .bind(job_id)
+            .bind(worker_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            debug!(
+                job_id = %job_id,
+                worker_id = %worker_id,
+                next_status,
+                attempts,
+                max_attempts,
+                "recorded transcode job failure"
+            );
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Write-lock-first SQLite transaction that rolls back if dropped before [`Self::commit`].
+struct ImmediateTx {
+    conn: Option<PoolConnection<Sqlite>>,
+}
+
+impl ImmediateTx {
+    async fn begin(pool: &SqlitePool) -> CoreResult<Self> {
+        let mut conn = pool.acquire().await.map_err(map_sqlx_err)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(Self { conn: Some(conn) })
+    }
+
+    fn conn(&mut self) -> &mut SqliteConnection {
+        self.conn.as_mut().expect("transaction already finalized")
+    }
+
+    async fn commit(mut self) -> CoreResult<()> {
+        let mut conn = self.conn.take().expect("transaction already finalized");
+        sqlx::query("COMMIT")
+            .execute(&mut *conn)
+            .await
+            .map(|_| ())
+            .map_err(map_sqlx_err)
+    }
+
+    async fn rollback(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        }
+    }
+}
+
+impl Drop for ImmediateTx {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                });
+            }
+        }
+    }
+}
+
+async fn classify_lease_mismatch(
+    conn: &mut SqliteConnection,
+    job_id: &str,
+    worker_id: &str,
+    action: &str,
+) -> CoreError {
+    match sqlx::query("SELECT status, claimed_by FROM jobs WHERE id = ?1")
+        .bind(job_id)
+        .fetch_optional(conn)
+        .await
+    {
+        Ok(Some(row)) => {
+            let status: String = row.try_get("status").unwrap_or_default();
+            let claimed_by: Option<String> = row.try_get("claimed_by").unwrap_or(None);
+            CoreError::Conflict(format!(
+                "job '{job_id}' cannot be {action} by '{worker_id}' (status={status}, claimed_by={claimed_by:?})"
+            ))
+        }
+        Ok(None) => CoreError::NotFound(format!("job '{job_id}'")),
+        Err(err) => map_sqlx_err(err),
+    }
+}
+
+fn validate_non_empty(value: &str, field: &str) -> CoreResult<()> {
+    if value.trim().is_empty() {
+        return Err(CoreError::Validation(format!("{field} must not be empty")));
+    }
+    Ok(())
+}
+
+fn compute_future_ts(now: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
+    if secs <= 0 {
+        now
+    } else {
+        now + Duration::seconds(secs)
+    }
+}
+
+fn to_sqlite_ts(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn from_sqlite_ts(raw: &str, field: &str) -> CoreResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| CoreError::Database(format!("invalid timestamp in '{field}': {err}")))
+}
+
+fn i64_to_u32(value: i64, field: &str) -> CoreResult<u32> {
+    u32::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u32 in '{field}': {value}")))
+}
+
+fn map_sqlx_err(err: sqlx::Error) -> CoreError {
+    match err {
+        sqlx::Error::RowNotFound => CoreError::NotFound("record not found".to_string()),
+        sqlx::Error::Database(db_err) => {
+            if db_err.is_unique_violation() {
+                CoreError::Conflict(db_err.message().to_string())
+            } else {
+                CoreError::Database(db_err.message().to_string())
+            }
+        }
+        other => CoreError::Database(other.to_string()),
+    }
+}
+
+fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {
+    let attempts_raw: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+    let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+    let lease_expires_at_raw: Option<String> =
+        row.try_get("lease_expires_at").map_err(map_sqlx_err)?;
+    let next_run_at_raw: String = row.try_get("next_run_at").map_err(map_sqlx_err)?;
+    let created_at_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let updated_at_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+
+    Ok(TranscodeJob {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        source_key: row.try_get("source_key").map_err(map_sqlx_err)?,
+        attempts: i64_to_u32(attempts_raw, "attempts")?,
+        max_attempts: i64_to_u32(max_attempts_raw, "max_attempts")?,
+        claimed_by: row.try_get("claimed_by").map_err(map_sqlx_err)?,
+        lease_expires_at: lease_expires_at_raw
+            .as_deref()
+            .map(|raw| from_sqlite_ts(raw, "lease_expires_at"))
+            .transpose()?,
+        next_run_at: from_sqlite_ts(&next_run_at_raw, "next_run_at")?,
+        last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
+        updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
+    })
+}

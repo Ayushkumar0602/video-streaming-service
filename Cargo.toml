@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/stream-core", "crates/stream-storage", "crates/stream-metadata"]
+members = ["crates/stream-core", "crates/stream-storage", "crates/stream-metadata", "crates/stream-queue"]
 
 [workspace.package]
 edition = "2021"

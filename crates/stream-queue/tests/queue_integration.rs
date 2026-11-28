@@ -1,0 +1,286 @@
+use std::collections::HashSet;
+
+use chrono::Utc;
+use sqlx::Row;
+use stream_core::{
+    CoreError, JobQueue, MetadataStore, StorageKeys, UploadSession, VideoAsset, VideoStatus,
+};
+use stream_metadata::SqliteMetadataStore;
+use stream_queue::SqliteJobQueue;
+use tempfile::tempdir;
+
+fn test_upload(upload_id: &str, video_id: &str, total_bytes: u64) -> UploadSession {
+    let now = Utc::now();
+    UploadSession {
+        id: upload_id.to_string(),
+        video_id: video_id.to_string(),
+        target_key: StorageKeys::raw_source(video_id, "mp4").unwrap(),
+        storage_upload_id: Some(format!("backend_{upload_id}")),
+        total_bytes,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn job_queue_reclaims_expired_lease_and_exhausts_max_attempts() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let asset = VideoAsset::new_vod("vid_1", None, Some("a.mp4".into()), None);
+    meta.create_video(&asset, &test_upload("up_1", "vid_1", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_1", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+    let job_id = queue.enqueue("vid_1", 2).await.unwrap();
+
+    let claimed = queue.claim_next("worker_a", 0).await.unwrap().unwrap();
+    assert_eq!(claimed.id, job_id);
+    assert_eq!(claimed.attempts, 1);
+
+    let reclaimed = queue.claim_next("worker_b", 60).await.unwrap().unwrap();
+    assert_eq!(reclaimed.attempts, 2);
+    queue
+        .fail(&job_id, "worker_b", "ffmpeg failed", 0)
+        .await
+        .unwrap();
+    assert!(queue.claim_next("worker_c", 60).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn job_queue_enqueue_validates_video_state_and_resolves_source_key() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    assert!(matches!(
+        queue.enqueue("missing_vid", 3).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        queue.enqueue("vid_1", 0).await,
+        Err(CoreError::Validation(_))
+    ));
+
+    let mut explicit_asset = VideoAsset::new_vod("vid_explicit", None, Some("v.mov".into()), None);
+    explicit_asset.source_key = Some("videos/vid_explicit/raw/custom.mov".into());
+    meta.create_video(&explicit_asset, &test_upload("up_exp", "vid_explicit", 100))
+        .await
+        .unwrap();
+
+    let job_id = queue.enqueue("vid_explicit", 3).await.unwrap();
+    let claimed = queue.claim_next("worker_1", 60).await.unwrap().unwrap();
+    assert_eq!(claimed.id, job_id);
+    assert_eq!(claimed.source_key, "videos/vid_explicit/raw/custom.mov");
+
+    let deleted_asset = VideoAsset::new_vod("vid_deleted", None, None, None);
+    meta.create_video(&deleted_asset, &test_upload("up_del", "vid_deleted", 50))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_deleted", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        queue.enqueue("vid_deleted", 3).await,
+        Err(CoreError::InvalidState { .. })
+    ));
+}
+
+#[tokio::test]
+async fn job_queue_complete_heartbeat_and_fail_enforce_lease_ownership() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let asset = VideoAsset::new_vod("vid_own", None, Some("own.mp4".into()), None);
+    meta.create_video(&asset, &test_upload("up_own", "vid_own", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_own", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    // NotFound on missing job IDs.
+    assert!(matches!(
+        queue.heartbeat("missing_job", "worker_a", 30).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        queue.complete("missing_job", "worker_a").await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        queue.fail("missing_job", "worker_a", "err", 0).await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    let job_id = queue.enqueue("vid_own", 3).await.unwrap();
+    // Claim with immediately expired lease, then extend via heartbeat so worker_b cannot steal it.
+    let claimed = queue.claim_next("worker_a", 0).await.unwrap().unwrap();
+    assert_eq!(claimed.claimed_by.as_deref(), Some("worker_a"));
+
+    queue.heartbeat(&job_id, "worker_a", 60).await.unwrap();
+    assert!(queue.claim_next("worker_b", 60).await.unwrap().is_none());
+
+    // Wrong worker cannot heartbeat, fail, or complete.
+    assert!(matches!(
+        queue.heartbeat(&job_id, "worker_b", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        queue.fail(&job_id, "worker_b", "hijack", 0).await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        queue.complete(&job_id, "worker_b").await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    queue.complete(&job_id, "worker_a").await.unwrap();
+    assert!(queue.claim_next("worker_b", 60).await.unwrap().is_none());
+    assert!(matches!(
+        queue.complete(&job_id, "worker_a").await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    let row = sqlx::query("SELECT status, lease_expires_at FROM jobs WHERE id = ?1")
+        .bind(&job_id)
+        .fetch_one(meta.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("status"), "completed");
+    assert_eq!(row.get::<Option<String>, _>("lease_expires_at"), None);
+}
+
+#[tokio::test]
+async fn job_queue_fail_requeues_with_retry_delay_and_preserves_last_error() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let asset = VideoAsset::new_vod("vid_retry", None, None, None);
+    meta.create_video(&asset, &test_upload("up_retry", "vid_retry", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_retry", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    let job_id = queue.enqueue("vid_retry", 3).await.unwrap();
+    let attempt1 = queue.claim_next("worker_a", 60).await.unwrap().unwrap();
+    assert_eq!(attempt1.attempts, 1);
+
+    // Immediate retry: available right away with last_error preserved.
+    queue
+        .fail(&job_id, "worker_a", "transient io error", 0)
+        .await
+        .unwrap();
+    let attempt2 = queue.claim_next("worker_b", 60).await.unwrap().unwrap();
+    assert_eq!(attempt2.attempts, 2);
+    assert_eq!(attempt2.last_error.as_deref(), Some("transient io error"));
+
+    // Delayed retry: not immediately claimable because next_run_at is in the future.
+    queue
+        .fail(&job_id, "worker_b", "rate limited", 120)
+        .await
+        .unwrap();
+    assert!(queue.claim_next("worker_c", 60).await.unwrap().is_none());
+
+    let row = sqlx::query(
+        "SELECT status, claimed_by, lease_expires_at, last_error FROM jobs WHERE id = ?1",
+    )
+    .bind(&job_id)
+    .fetch_one(meta.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("status"), "pending");
+    assert_eq!(row.get::<Option<String>, _>("claimed_by"), None);
+    assert_eq!(row.get::<Option<String>, _>("lease_expires_at"), None);
+    assert_eq!(
+        row.get::<Option<String>, _>("last_error").as_deref(),
+        Some("rate limited")
+    );
+}
+
+#[tokio::test]
+async fn job_queue_skips_deleted_videos_and_claims_oldest_first() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    for id in ["vid_1", "vid_2", "vid_3"] {
+        let asset = VideoAsset::new_vod(id, None, None, None);
+        meta.create_video(&asset, &test_upload(&format!("up_{id}"), id, 10))
+            .await
+            .unwrap();
+        meta.transition_video_status(id, VideoStatus::Queued, None, None)
+            .await
+            .unwrap();
+    }
+
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+    let _job_1 = queue.enqueue("vid_1", 2).await.unwrap();
+    let job_2 = queue.enqueue("vid_2", 2).await.unwrap();
+    let job_3 = queue.enqueue("vid_3", 2).await.unwrap();
+
+    // Soft-delete vid_1 before claiming; queue must skip job_1 and return job_2 then job_3.
+    meta.transition_video_status("vid_1", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+
+    let first = queue.claim_next("worker_1", 60).await.unwrap().unwrap();
+    assert_eq!(first.id, job_2);
+    let second = queue.claim_next("worker_1", 60).await.unwrap().unwrap();
+    assert_eq!(second.id, job_3);
+    assert!(queue.claim_next("worker_1", 60).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn job_queue_concurrent_workers_on_file_db_claim_each_job_once() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("queue_concurrent.sqlite");
+    let meta = SqliteMetadataStore::connect_and_migrate(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    let mut expected_ids = HashSet::new();
+    for i in 0..10 {
+        let vid = format!("vid_{i}");
+        let asset = VideoAsset::new_vod(&vid, None, None, None);
+        meta.create_video(&asset, &test_upload(&format!("up_{i}"), &vid, 10))
+            .await
+            .unwrap();
+        meta.transition_video_status(&vid, VideoStatus::Queued, None, None)
+            .await
+            .unwrap();
+        expected_ids.insert(queue.enqueue(&vid, 3).await.unwrap());
+    }
+
+    let mut handles = Vec::new();
+    for w in 0..6 {
+        let queue_clone = queue.clone();
+        handles.push(tokio::spawn(async move {
+            let worker_id = format!("worker_{w}");
+            let mut claimed_ids = Vec::new();
+            while let Some(job) = queue_clone.claim_next(&worker_id, 60).await.unwrap() {
+                claimed_ids.push(job.id);
+            }
+            claimed_ids
+        }));
+    }
+
+    let mut all_claimed = Vec::new();
+    for handle in handles {
+        all_claimed.extend(handle.await.unwrap());
+    }
+
+    assert_eq!(all_claimed.len(), 10);
+    let unique: HashSet<String> = all_claimed.into_iter().collect();
+    assert_eq!(unique, expected_ids);
+}

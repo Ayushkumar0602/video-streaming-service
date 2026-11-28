@@ -235,10 +235,17 @@ impl PipelineOrchestrator {
 
         let staging =
             TempDirGuard::create(Path::new(&self.config.transcoder.raw_staging_dir), &job.id).await;
+        let mut upload_started = false;
         let outcome = match staging {
             Ok(staging) => {
                 let res = self
-                    .execute_pipeline(&job, &worker_id, &cancel, staging.path())
+                    .execute_pipeline(
+                        &job,
+                        &worker_id,
+                        &cancel,
+                        staging.path(),
+                        &mut upload_started,
+                    )
                     .await;
                 staging.cleanup().await;
                 res
@@ -252,7 +259,7 @@ impl PipelineOrchestrator {
         heartbeat.stop();
 
         match outcome {
-            Ok(ready_event) => {
+            Ok(Some(ready_event)) => {
                 if let Err(err) = self.deps.webhook.notify(ready_event).await {
                     warn!(
                         job_id = %job.id,
@@ -263,8 +270,9 @@ impl PipelineOrchestrator {
                 }
                 Ok(())
             }
+            Ok(None) => Ok(()),
             Err(failure) => {
-                self.handle_pipeline_failure(&job, &worker_id, &cancel, failure)
+                self.handle_pipeline_failure(&job, &worker_id, &cancel, upload_started, failure)
                     .await
             }
         }
@@ -276,7 +284,8 @@ impl PipelineOrchestrator {
         worker_id: &str,
         cancel: &CancellationToken,
         staging_dir: &Path,
-    ) -> Result<WebhookEvent, PipelineFailure> {
+        upload_started: &mut bool,
+    ) -> Result<Option<WebhookEvent>, PipelineFailure> {
         let video = self
             .deps
             .metadata
@@ -293,12 +302,29 @@ impl PipelineOrchestrator {
         if video.status == VideoStatus::Deleted || cancel.is_cancelled() {
             return Err(wrap_err(CoreError::Cancelled));
         }
+        if video.status == VideoStatus::Ready {
+            self.complete_already_ready_job(job, worker_id).await;
+            return Ok(None);
+        }
 
-        self.deps
+        if let Err(err) = self
+            .deps
             .metadata
             .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
             .await
-            .map_err(&wrap_err)?;
+        {
+            if matches!(err, CoreError::InvalidState { .. }) {
+                match self
+                    .check_active_state(job, worker_id, cancel)
+                    .await
+                    .map_err(&wrap_err)?
+                {
+                    ActiveState::AlreadyReady => return Ok(None),
+                    ActiveState::Active => {}
+                }
+            }
+            return Err(wrap_err(err));
+        }
 
         let source_key = resolve_source_key(job, &video)?;
         let input_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
@@ -307,9 +333,14 @@ impl PipelineOrchestrator {
         self.stage_source(&source_key, &input_path, cancel)
             .await
             .map_err(&wrap_err)?;
-        self.ensure_active(&job.video_id, cancel)
-            .await
-            .map_err(&wrap_err)?;
+        if matches!(
+            self.check_active_state(job, worker_id, cancel)
+                .await
+                .map_err(&wrap_err)?,
+            ActiveState::AlreadyReady
+        ) {
+            return Ok(None);
+        }
 
         let probe = tokio::select! {
             biased;
@@ -342,9 +373,14 @@ impl PipelineOrchestrator {
             .await
             .map_err(&wrap_err)?;
 
-        self.ensure_active(&job.video_id, cancel)
-            .await
-            .map_err(&wrap_err)?;
+        if matches!(
+            self.check_active_state(job, worker_id, cancel)
+                .await
+                .map_err(&wrap_err)?,
+            ActiveState::AlreadyReady
+        ) {
+            return Ok(None);
+        }
 
         let cmaf_dir = staging_dir.join("cmaf");
         let pkg_artifacts = self
@@ -365,10 +401,16 @@ impl PipelineOrchestrator {
             .await
             .map_err(&wrap_err)?;
 
-        self.ensure_active(&job.video_id, cancel)
-            .await
-            .map_err(&wrap_err)?;
+        if matches!(
+            self.check_active_state(job, worker_id, cancel)
+                .await
+                .map_err(&wrap_err)?,
+            ActiveState::AlreadyReady
+        ) {
+            return Ok(None);
+        }
 
+        *upload_started = true;
         if job.attempts > 1 {
             let cmaf_prefix = StorageKeys::cmaf_prefix(&job.video_id).map_err(&wrap_err)?;
             let _ = self.deps.storage.delete_prefix(&cmaf_prefix).await;
@@ -383,20 +425,31 @@ impl PipelineOrchestrator {
             )
             .await
         {
-            self.cleanup_published_artifacts(&job.video_id).await;
+            self.cleanup_published_artifacts_unless_ready(&job.video_id)
+                .await;
             return Err(wrap_err(err));
         }
 
-        if let Err(err) = self.ensure_active(&job.video_id, cancel).await {
-            self.cleanup_published_artifacts(&job.video_id).await;
-            return Err(wrap_err(err));
+        match self.check_active_state(job, worker_id, cancel).await {
+            Ok(ActiveState::AlreadyReady) => return Ok(None),
+            Ok(ActiveState::Active) => {}
+            Err(err) => {
+                self.cleanup_published_artifacts_unless_ready(&job.video_id)
+                    .await;
+                return Err(wrap_err(err));
+            }
         }
 
         if let Err(err) = self
             .commit_ready_metadata(&job.video_id, &probe, &pkg_artifacts)
             .await
         {
-            self.cleanup_published_artifacts(&job.video_id).await;
+            if self.is_video_ready(&job.video_id).await.unwrap_or(false) {
+                self.complete_already_ready_job(job, worker_id).await;
+                return Ok(None);
+            }
+            self.cleanup_published_artifacts_unless_ready(&job.video_id)
+                .await;
             return Err(wrap_err(err));
         }
 
@@ -422,7 +475,7 @@ impl PipelineOrchestrator {
             );
         }
 
-        Ok(WebhookEvent::ready(&job.video_id, webhook_url))
+        Ok(Some(WebhookEvent::ready(&job.video_id, webhook_url)))
     }
 
     async fn stage_source(
@@ -618,16 +671,57 @@ impl PipelineOrchestrator {
         Ok(())
     }
 
-    async fn ensure_active(&self, video_id: &str, cancel: &CancellationToken) -> CoreResult<()> {
-        if cancel.is_cancelled() || self.is_video_deleted(video_id).await? {
+    async fn check_active_state(
+        &self,
+        job: &TranscodeJob,
+        worker_id: &str,
+        cancel: &CancellationToken,
+    ) -> CoreResult<ActiveState> {
+        if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        Ok(())
+        let video = self.deps.metadata.get_video(&job.video_id).await?;
+        match video.status {
+            VideoStatus::Deleted => Err(CoreError::Cancelled),
+            VideoStatus::Ready => {
+                self.complete_already_ready_job(job, worker_id).await;
+                Ok(ActiveState::AlreadyReady)
+            }
+            _ => Ok(ActiveState::Active),
+        }
+    }
+
+    async fn complete_already_ready_job(&self, job: &TranscodeJob, worker_id: &str) {
+        info!(
+            job_id = %job.id,
+            video_id = %job.video_id,
+            "video already ready; completing duplicate job idempotently"
+        );
+        if let Err(err) = self.deps.queue.complete(&job.id, worker_id).await {
+            warn!(
+                job_id = %job.id,
+                worker_id = %worker_id,
+                error = %err,
+                "failed to mark duplicate job complete for ready video"
+            );
+        }
     }
 
     async fn is_video_deleted(&self, video_id: &str) -> CoreResult<bool> {
         let video = self.deps.metadata.get_video(video_id).await?;
         Ok(video.status == VideoStatus::Deleted)
+    }
+
+    async fn is_video_ready(&self, video_id: &str) -> CoreResult<bool> {
+        let video = self.deps.metadata.get_video(video_id).await?;
+        Ok(video.status == VideoStatus::Ready)
+    }
+
+    async fn cleanup_published_artifacts_unless_ready(&self, video_id: &str) {
+        if self.is_video_ready(video_id).await.unwrap_or(true) {
+            return;
+        }
+        self.cleanup_published_artifacts(video_id).await;
     }
 
     async fn cleanup_published_artifacts(&self, video_id: &str) {
@@ -648,13 +742,30 @@ impl PipelineOrchestrator {
         job: &TranscodeJob,
         worker_id: &str,
         cancel: &CancellationToken,
+        upload_started: bool,
         failure: PipelineFailure,
     ) -> CoreResult<()> {
-        let deleted_in_db = self.is_video_deleted(&job.video_id).await.unwrap_or(false);
+        let video_status = self
+            .deps
+            .metadata
+            .get_video(&job.video_id)
+            .await
+            .ok()
+            .map(|v| v.status);
+        let deleted_in_db = video_status == Some(VideoStatus::Deleted);
+        let ready_in_db = video_status == Some(VideoStatus::Ready);
+
+        if ready_in_db {
+            self.complete_already_ready_job(job, worker_id).await;
+            return Ok(());
+        }
+
         let is_cancelled =
             matches!(failure.err, CoreError::Cancelled) || cancel.is_cancelled() || deleted_in_db;
 
-        self.cleanup_published_artifacts(&job.video_id).await;
+        if (upload_started || deleted_in_db) && video_status.is_some() {
+            self.cleanup_published_artifacts(&job.video_id).await;
+        }
 
         if is_cancelled {
             if let Err(err) = self.deps.queue.complete(&job.id, worker_id).await {
@@ -727,6 +838,11 @@ impl PipelineOrchestrator {
 
         Err(failure.err)
     }
+}
+
+enum ActiveState {
+    Active,
+    AlreadyReady,
 }
 
 struct PipelineFailure {

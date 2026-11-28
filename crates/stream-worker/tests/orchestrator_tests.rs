@@ -1314,3 +1314,125 @@ fn cancellation_registry_ignores_stale_token_removal() {
 
     reg.cancel("nonexistent");
 }
+
+#[tokio::test]
+async fn orchestrator_completes_duplicate_job_idempotently_when_video_already_ready() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw-bytes");
+    storage.seed("videos/vid_1/cmaf/master.m3u8", b"#EXTM3U\nlive-master\n");
+    storage.seed("videos/vid_1/cmaf/v_360p/seg_00001.m4s", b"live-seg");
+    storage.seed("videos/vid_1/thumbnails/poster.jpg", b"live-poster");
+
+    let meta = Arc::new(InMemoryMetadata::new());
+    let mut ready_video = test_video("vid_1");
+    ready_video.status = VideoStatus::Ready;
+    ready_video.progress_pct = 100;
+    ready_video.has_dash = true;
+    ready_video.hls_master_key = Some("videos/vid_1/cmaf/master.m3u8".into());
+    ready_video.dash_manifest_key = Some("videos/vid_1/cmaf/manifest.mpd".into());
+    ready_video.poster_key = Some("videos/vid_1/thumbnails/poster.jpg".into());
+    meta.insert_video(ready_video);
+
+    let ctx = TestHarness::builder()
+        .with_storage(storage)
+        .with_meta(meta)
+        .with_inspector(Arc::new(MockInspector::failing(
+            "inspector must not be called for ready video",
+        )))
+        .build()
+        .await;
+
+    let mut job = test_job("vid_1");
+    job.attempts = 2;
+    job.max_attempts = 3;
+
+    ctx.orchestrator.process_job(job).await.unwrap();
+
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Ready
+    );
+    assert_eq!(
+        ctx.storage.get("videos/vid_1/cmaf/master.m3u8").as_deref(),
+        Some(&b"#EXTM3U\nlive-master\n"[..])
+    );
+    assert_eq!(
+        ctx.storage
+            .get("videos/vid_1/cmaf/v_360p/seg_00001.m4s")
+            .as_deref(),
+        Some(&b"live-seg"[..])
+    );
+    assert_eq!(
+        ctx.storage
+            .get("videos/vid_1/thumbnails/poster.jpg")
+            .as_deref(),
+        Some(&b"live-poster"[..])
+    );
+    assert!(ctx.storage.delete_prefix_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        ctx.queue.completed_jobs(),
+        vec![("job_1".into(), "worker-test".into())]
+    );
+    assert!(ctx.queue.failed_jobs().is_empty());
+    assert!(ctx.webhook.events().is_empty());
+    assert!(!ctx.staging_exists("job_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_preserves_ready_artifacts_if_another_worker_marks_ready_mid_failure() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw-bytes");
+    storage.set_fail_put_stream_after(1);
+
+    let meta = Arc::new(InMemoryMetadata::new());
+    meta.insert_video(test_video("vid_1"));
+
+    let storage_hook = Arc::clone(&storage);
+    let meta_hook = Arc::clone(&meta);
+    storage.set_on_put_prefix_hook("videos/vid_1/thumbnails/poster.jpg", move || {
+        storage_hook.seed("videos/vid_1/cmaf/master.m3u8", b"#EXTM3U\nwinner\n");
+        let mut guard = meta_hook.videos.lock().unwrap();
+        if let Some(v) = guard.get_mut("vid_1") {
+            v.status = VideoStatus::Ready;
+            v.progress_pct = 100;
+        }
+    });
+
+    let ctx = TestHarness::builder()
+        .with_storage(storage)
+        .with_meta(meta)
+        .with_inspector(Arc::new(MockInspector::ok()))
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![50],
+                delay: Duration::ZERO,
+            },
+        }))
+        .build()
+        .await;
+
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Ready
+    );
+    assert_eq!(
+        ctx.storage.get("videos/vid_1/cmaf/master.m3u8").as_deref(),
+        Some(&b"#EXTM3U\nwinner\n"[..])
+    );
+    assert!(ctx
+        .storage
+        .get("videos/vid_1/thumbnails/poster.jpg")
+        .is_some());
+    assert!(ctx.storage.delete_prefix_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        ctx.queue.completed_jobs(),
+        vec![("job_1".into(), "worker-test".into())]
+    );
+    assert!(ctx.queue.failed_jobs().is_empty());
+    assert!(!ctx.staging_exists("job_1"));
+}

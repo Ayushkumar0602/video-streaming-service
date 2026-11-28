@@ -1,0 +1,381 @@
+//! SOLID port traits and DTOs decoupling `stream-core` from storage, DB, media, auth, and webhook adapters.
+
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures_core::Stream;
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncRead;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    AbrProfile, AccelMode, AudioCodec, Codec, CoreResult, ManifestMode, MediaProbe, PackagerMode,
+    Rendition, TranscodeJob, UploadSession, VideoAsset, VideoStatus,
+};
+
+/// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
+pub type BoxAsyncRead = Box<dyn AsyncRead + Send + Unpin>;
+
+/// Object-safe boxed stream of byte chunks returned when reading objects from storage.
+pub type ByteStream = Pin<Box<dyn Stream<Item = CoreResult<Bytes>> + Send>>;
+
+/// Thread-safe progress callback reporting integer completion percentage (`0..=100`).
+pub type ProgressSink = Arc<dyn Fn(u8) + Send + Sync>;
+
+/// Metadata describing a stored object returned by [`StorageBackend::stat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectMeta {
+    pub size: u64,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<DateTime<Utc>>,
+}
+
+/// Opaque handle representing an active resumable or multipart upload session in storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadHandle {
+    pub upload_id: String,
+    pub target_key: String,
+    pub backend_upload_id: Option<String>,
+}
+
+/// Reserved DRM/encryption configuration seam for future HLS/DASH encryption support.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptionSpec {
+    pub scheme: String,
+    pub key_id: Option<String>,
+    pub license_url: Option<String>,
+}
+
+/// Single transcoded ABR intermediate track emitted by [`TranscodeEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncodedTrack {
+    pub profile_name: String,
+    pub codec: Codec,
+    pub audio_codec: Option<AudioCodec>,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
+    pub audio_kbps: Option<u32>,
+    pub file_path: PathBuf,
+    pub size_bytes: Option<u64>,
+}
+
+/// Input specification for transcoding a staged source video into ABR ladder tracks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscodeRequest {
+    pub video_id: String,
+    pub input_path: PathBuf,
+    pub output_dir: PathBuf,
+    pub probe: MediaProbe,
+    pub profiles: Vec<AbrProfile>,
+    pub accel: AccelMode,
+    pub segment_duration_secs: u32,
+    pub keyframe_interval_secs: u32,
+    /// Reserved seam for future DRM encryption during transcoding.
+    pub encryption: Option<EncryptionSpec>,
+}
+
+/// Artifacts produced by [`TranscodeEngine::transcode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscodeArtifacts {
+    pub tracks: Vec<EncodedTrack>,
+    pub poster_path: Option<PathBuf>,
+}
+
+/// Input specification for packaging transcoded tracks into CMAF HLS/DASH outputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageRequest {
+    pub video_id: String,
+    pub tracks: Vec<EncodedTrack>,
+    pub output_dir: PathBuf,
+    pub manifest_mode: ManifestMode,
+    pub packager: PackagerMode,
+    pub segment_duration_secs: u32,
+    /// Reserved seam for future CPIX / Common Encryption packaging.
+    pub encryption: Option<EncryptionSpec>,
+}
+
+/// Packaged CMAF manifests and rendition descriptors emitted by [`Packager::package`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageArtifacts {
+    pub output_dir: PathBuf,
+    pub hls_master_rel_path: String,
+    pub dash_manifest_rel_path: Option<String>,
+    pub renditions: Vec<Rendition>,
+    pub has_dash: bool,
+}
+
+/// Lifecycle notification payload delivered by [`WebhookNotifier`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookEvent {
+    pub event_type: String,
+    pub video_id: String,
+    pub status: VideoStatus,
+    pub error_message: Option<String>,
+    pub override_url: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+impl WebhookEvent {
+    /// Creates a `video.ready` event for a video that finished packaging.
+    pub fn ready(video_id: impl Into<String>, override_url: Option<String>) -> Self {
+        Self {
+            event_type: "video.ready".to_string(),
+            video_id: video_id.into(),
+            status: VideoStatus::Ready,
+            error_message: None,
+            override_url,
+            timestamp: Utc::now(),
+        }
+    }
+
+    /// Creates a `video.failed` event describing why processing failed.
+    pub fn failed(
+        video_id: impl Into<String>,
+        error: impl Into<String>,
+        override_url: Option<String>,
+    ) -> Self {
+        Self {
+            event_type: "video.failed".to_string(),
+            video_id: video_id.into(),
+            status: VideoStatus::Failed,
+            error_message: Some(error.into()),
+            override_url,
+            timestamp: Utc::now(),
+        }
+    }
+}
+
+/// Request authentication context passed to [`AuthPolicy::authorize`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthContext {
+    pub bearer_token: Option<String>,
+    pub api_key: Option<String>,
+    pub tenant_hint: Option<String>,
+}
+
+/// Resolved caller/tenant identity returned by [`AuthPolicy::authorize`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantScope {
+    pub tenant_id: Option<String>,
+    pub subject: Option<String>,
+    pub roles: Vec<String>,
+}
+
+/// Port for object/filesystem storage operations and resumable chunked uploads.
+#[async_trait]
+pub trait StorageBackend: Send + Sync {
+    async fn put_stream(&self, key: &str, reader: BoxAsyncRead) -> CoreResult<u64>;
+    async fn put_bytes(&self, key: &str, bytes: Bytes) -> CoreResult<()>;
+    async fn open_read(
+        &self,
+        key: &str,
+        range: Option<RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream>;
+    async fn stat(&self, key: &str) -> CoreResult<ObjectMeta>;
+    async fn delete_prefix(&self, prefix: &str) -> CoreResult<()>;
+    async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle>;
+    async fn append_upload_chunk(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64>;
+    async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()>;
+    async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()>;
+    fn public_url(&self, key: &str) -> Option<String>;
+}
+
+/// Port for persistent video metadata, upload session state, and rendition records.
+#[async_trait]
+pub trait MetadataStore: Send + Sync {
+    async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()>;
+    async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset>;
+    async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>>;
+    async fn transition_video_status(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+    ) -> CoreResult<()>;
+    async fn set_video_metadata(
+        &self,
+        video_id: &str,
+        duration_secs: f64,
+        width: u32,
+        height: u32,
+        has_dash: bool,
+    ) -> CoreResult<()>;
+    async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()>;
+    async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>>;
+    async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession>;
+    async fn update_upload_offset(
+        &self,
+        upload_id: &str,
+        bytes_received: u64,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> CoreResult<()>;
+}
+
+/// Port for durable transcode job queueing and lease-based worker execution.
+#[async_trait]
+pub trait JobQueue: Send + Sync {
+    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String>;
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>>;
+    async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()>;
+    async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()>;
+    async fn fail(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> CoreResult<()>;
+}
+
+/// Port for inspecting source media streams and geometry (e.g., via `ffprobe`).
+#[async_trait]
+pub trait MediaInspector: Send + Sync {
+    async fn probe(&self, input_path: &Path) -> CoreResult<MediaProbe>;
+}
+
+/// Port for transcoding source media into an ABR ladder and poster thumbnail.
+#[async_trait]
+pub trait TranscodeEngine: Send + Sync {
+    async fn transcode(
+        &self,
+        req: TranscodeRequest,
+        progress: ProgressSink,
+        cancel: CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts>;
+}
+
+/// Port for packaging encoded tracks into CMAF HLS/DASH playlists and segments.
+#[async_trait]
+pub trait Packager: Send + Sync {
+    async fn package(
+        &self,
+        req: PackageRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<PackageArtifacts>;
+}
+
+/// Port for request authentication and tenant scoping.
+#[async_trait]
+pub trait AuthPolicy: Send + Sync {
+    async fn authorize(&self, ctx: AuthContext) -> CoreResult<TenantScope>;
+}
+
+/// Default permissive [`AuthPolicy`] allowing unauthenticated single-tenant MVP access.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AllowAllAuthPolicy;
+
+#[async_trait]
+impl AuthPolicy for AllowAllAuthPolicy {
+    async fn authorize(&self, _ctx: AuthContext) -> CoreResult<TenantScope> {
+        Ok(TenantScope::default())
+    }
+}
+
+/// Port for delivering asynchronous video lifecycle webhook events.
+#[async_trait]
+pub trait WebhookNotifier: Send + Sync {
+    async fn notify(&self, event: WebhookEvent) -> CoreResult<()>;
+}
+
+/// No-op [`WebhookNotifier`] used when webhook delivery is disabled.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopWebhookNotifier;
+
+#[async_trait]
+impl WebhookNotifier for NoopWebhookNotifier {
+    async fn notify(&self, _event: WebhookEvent) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn default_auth_and_noop_webhook_are_object_safe() {
+        let auth: Arc<dyn AuthPolicy> = Arc::new(AllowAllAuthPolicy);
+        let hook: Arc<dyn WebhookNotifier> = Arc::new(NoopWebhookNotifier);
+        assert!(auth.authorize(AuthContext::default()).await.is_ok());
+        assert!(hook
+            .notify(WebhookEvent::ready("vid_1", None))
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn all_port_traits_compile_as_trait_objects() {
+        let _storage: Option<Arc<dyn StorageBackend>> = None;
+        let _metadata: Option<Arc<dyn MetadataStore>> = None;
+        let _queue: Option<Arc<dyn JobQueue>> = None;
+        let _inspector: Option<Arc<dyn MediaInspector>> = None;
+        let _transcoder: Option<Arc<dyn TranscodeEngine>> = None;
+        let _packager: Option<Arc<dyn Packager>> = None;
+        let _auth: Option<Arc<dyn AuthPolicy>> = None;
+        let _webhook: Option<Arc<dyn WebhookNotifier>> = None;
+    }
+
+    #[test]
+    fn webhook_event_constructors_populate_expected_fields() {
+        let ready = WebhookEvent::ready("vid_123", Some("https://example.com/hook".into()));
+        assert_eq!(ready.event_type, "video.ready");
+        assert_eq!(ready.video_id, "vid_123");
+        assert_eq!(ready.status, VideoStatus::Ready);
+        assert_eq!(ready.error_message, None);
+        assert_eq!(
+            ready.override_url.as_deref(),
+            Some("https://example.com/hook")
+        );
+
+        let failed = WebhookEvent::failed("vid_456", "ffprobe failed", None);
+        assert_eq!(failed.event_type, "video.failed");
+        assert_eq!(failed.video_id, "vid_456");
+        assert_eq!(failed.status, VideoStatus::Failed);
+        assert_eq!(failed.error_message.as_deref(), Some("ffprobe failed"));
+        assert_eq!(failed.override_url, None);
+    }
+
+    #[test]
+    fn progress_sink_invokes_thread_safe_callback() {
+        let latest = Arc::new(AtomicU8::new(0));
+        let latest_clone = Arc::clone(&latest);
+        let sink: ProgressSink = Arc::new(move |pct| {
+            latest_clone.store(pct, Ordering::SeqCst);
+        });
+        sink(75);
+        assert_eq!(latest.load(Ordering::SeqCst), 75);
+    }
+
+    #[test]
+    fn auth_context_and_tenant_scope_support_default_debug_clone() {
+        let ctx = AuthContext::default();
+        let cloned_ctx = ctx.clone();
+        assert_eq!(ctx, cloned_ctx);
+        assert!(!format!("{ctx:?}").is_empty());
+
+        let scope = TenantScope::default();
+        let cloned_scope = scope.clone();
+        assert_eq!(scope, cloned_scope);
+        assert!(!format!("{scope:?}").is_empty());
+    }
+}

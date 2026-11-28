@@ -1,0 +1,333 @@
+//! HLS and MPEG-DASH manifest filtering and CDN base-URL rewriting.
+
+use stream_core::{CoreError, CoreResult};
+
+/// Filters an HLS multivariant master playlist by profile name and optionally rewrites relative
+/// URIs to point at `public_base_url`.
+pub fn filter_and_rewrite_m3u8(
+    raw: &str,
+    profiles_filter: Option<&[String]>,
+    public_base_url: Option<&str>,
+    video_id: &str,
+) -> CoreResult<String> {
+    let base = normalize_base_url(public_base_url);
+    let active_filter: Option<Vec<&str>> = profiles_filter
+        .filter(|list| !list.is_empty())
+        .map(|list| list.iter().map(|s| s.trim()).collect());
+
+    let mut out = String::with_capacity(raw.len());
+    let mut available_profiles: Vec<String> = Vec::new();
+    let mut kept_variants: usize = 0;
+
+    let mut lines = raw.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with("#EXT-X-STREAM-INF:") {
+            // Pair #EXT-X-STREAM-INF with its following variant URI line.
+            let mut variant_uri: Option<&str> = None;
+            for next_line in lines.by_ref() {
+                let next_trimmed = next_line.trim();
+                if next_trimmed.is_empty() {
+                    continue;
+                }
+                if !next_trimmed.starts_with('#') {
+                    variant_uri = Some(next_trimmed);
+                    break;
+                }
+            }
+
+            let Some(uri) = variant_uri else {
+                continue;
+            };
+
+            let profile = extract_variant_profile(uri);
+            if let Some(p) = profile {
+                if !available_profiles.iter().any(|existing| existing == p) {
+                    available_profiles.push(p.to_string());
+                }
+            }
+
+            let keep = match &active_filter {
+                Some(allowed) => profile.is_some_and(|p| allowed.contains(&p)),
+                None => true,
+            };
+
+            if keep {
+                kept_variants += 1;
+                out.push_str(trimmed);
+                out.push('\n');
+                out.push_str(&rewrite_relative_uri(uri, base, video_id, None));
+                out.push('\n');
+            }
+        } else if trimmed.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
+            let keep = match &active_filter {
+                Some(allowed) => find_uri_attr_span(trimmed)
+                    .and_then(|(start, end)| extract_variant_profile(&trimmed[start..end]))
+                    .is_some_and(|p| allowed.contains(&p)),
+                None => true,
+            };
+
+            if keep {
+                out.push_str(&rewrite_uri_attr(trimmed, base, video_id, None));
+                out.push('\n');
+            }
+        } else if trimmed.starts_with("#EXT-X-MEDIA:") {
+            out.push_str(&rewrite_uri_attr(trimmed, base, video_id, None));
+            out.push('\n');
+        } else {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+
+    if let Some(allowed) = active_filter {
+        if kept_variants == 0 {
+            return Err(CoreError::Validation(format!(
+                "no matching HLS profiles for [{}]; available profiles: [{}]",
+                allowed.join(", "),
+                available_profiles.join(", ")
+            )));
+        }
+    }
+
+    Ok(out)
+}
+
+/// Rewrites segment and init map URIs inside an HLS media playlist to `public_base_url`.
+pub fn rewrite_media_playlist_m3u8(
+    raw: &str,
+    public_base_url: Option<&str>,
+    video_id: &str,
+    playlist_rel_dir: &str,
+) -> String {
+    let Some(base) = normalize_base_url(public_base_url) else {
+        return raw.to_string();
+    };
+
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(&rewrite_uri_attr(
+                trimmed,
+                Some(base),
+                video_id,
+                Some(playlist_rel_dir),
+            ));
+        } else {
+            out.push_str(&rewrite_relative_uri(
+                trimmed,
+                Some(base),
+                video_id,
+                Some(playlist_rel_dir),
+            ));
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Injects or replaces `<BaseURL>` inside a DASH MPD manifest when `public_base_url` is set.
+pub fn rewrite_mpd_base_url(raw: &str, public_base_url: Option<&str>, video_id: &str) -> String {
+    let Some(base) = normalize_base_url(public_base_url) else {
+        return raw.to_string();
+    };
+
+    let Some((_mpd_start, mpd_end, self_closing)) = find_mpd_open_tag(raw) else {
+        return raw.to_string();
+    };
+
+    let target_url = format!("{base}/videos/{video_id}/cmaf/");
+    let base_tag = format!("<BaseURL>{}</BaseURL>", escape_xml_text(&target_url));
+
+    if self_closing {
+        let before_slash = raw[..mpd_end - 2].trim_end();
+        let after = &raw[mpd_end..];
+        return format!("{before_slash}>{base_tag}</MPD>{after}");
+    }
+
+    let after_open = mpd_end;
+    let header_end = raw[after_open..]
+        .find("<Period")
+        .or_else(|| raw[after_open..].find("</MPD>"))
+        .map_or(raw.len(), |rel| after_open + rel);
+    let header_slice = &raw[after_open..header_end];
+
+    if let Some((rel_start, rel_end)) = find_element_span(header_slice, "BaseURL") {
+        let abs_start = after_open + rel_start;
+        let abs_end = after_open + rel_end;
+        return format!("{}{}{}", &raw[..abs_start], base_tag, &raw[abs_end..]);
+    }
+
+    let indent = if raw[after_open..].starts_with('\n') || raw[after_open..].starts_with("\r\n") {
+        "\n  "
+    } else {
+        ""
+    };
+    format!(
+        "{}{}{}{}",
+        &raw[..after_open],
+        indent,
+        base_tag,
+        &raw[after_open..]
+    )
+}
+
+fn normalize_base_url(public_base_url: Option<&str>) -> Option<&str> {
+    public_base_url
+        .map(|b| b.trim().trim_end_matches('/'))
+        .filter(|b| !b.is_empty())
+}
+
+fn is_absolute_http_uri(uri: &str) -> bool {
+    uri.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || uri
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn rewrite_relative_uri(
+    uri: &str,
+    base: Option<&str>,
+    video_id: &str,
+    sub_dir: Option<&str>,
+) -> String {
+    let Some(base) = base else {
+        return uri.to_string();
+    };
+    if is_absolute_http_uri(uri) {
+        return uri.to_string();
+    }
+
+    let clean_uri = uri.trim_start_matches("./");
+    match sub_dir
+        .map(|d| d.trim().trim_matches('/'))
+        .filter(|d| !d.is_empty())
+    {
+        Some(dir) => format!("{base}/videos/{video_id}/cmaf/{dir}/{clean_uri}"),
+        None => format!("{base}/videos/{video_id}/cmaf/{clean_uri}"),
+    }
+}
+
+fn extract_variant_profile(uri: &str) -> Option<&str> {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let mut parts = path.rsplit('/');
+    let _filename = parts.next()?;
+    for dir in parts {
+        if let Some(profile) = dir.strip_prefix("v_") {
+            if !profile.is_empty() {
+                return Some(profile);
+            }
+        }
+    }
+    None
+}
+
+fn find_uri_attr_span(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && i + 5 <= bytes.len() && &bytes[i..i + 5] == b"URI=\"" {
+            let valid_boundary = i == 0 || matches!(bytes[i - 1], b':' | b',' | b' ' | b'\t');
+            if valid_boundary {
+                let val_start = i + 5;
+                if let Some(rel_end) = line[val_start..].find('"') {
+                    return Some((val_start, val_start + rel_end));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_uri_attr(
+    line: &str,
+    base: Option<&str>,
+    video_id: &str,
+    sub_dir: Option<&str>,
+) -> String {
+    if base.is_none() {
+        return line.to_string();
+    }
+    if let Some((start, end)) = find_uri_attr_span(line) {
+        let rewritten = rewrite_relative_uri(&line[start..end], base, video_id, sub_dir);
+        format!("{}{}{}", &line[..start], rewritten, &line[end..])
+    } else {
+        line.to_string()
+    }
+}
+
+fn find_mpd_open_tag(xml: &str) -> Option<(usize, usize, bool)> {
+    let bytes = xml.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find("<MPD") {
+        let start = pos + rel;
+        let after = start + 4;
+        if after < bytes.len()
+            && (bytes[after].is_ascii_whitespace() || matches!(bytes[after], b'>' | b'/'))
+        {
+            let mut i = after;
+            let mut quote: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    let self_closing = i > after && bytes[i - 1] == b'/';
+                    return Some((start, i + 1, self_closing));
+                }
+                i += 1;
+            }
+            return None;
+        }
+        pos = after;
+    }
+    None
+}
+
+fn find_element_span(slice: &str, tag_name: &str) -> Option<(usize, usize)> {
+    let open_prefix = format!("<{tag_name}");
+    let close_tag = format!("</{tag_name}>");
+    let start = slice.find(&open_prefix)?;
+    let after_name = start + open_prefix.len();
+    let next_byte = slice.as_bytes().get(after_name).copied()?;
+    if !next_byte.is_ascii_whitespace() && next_byte != b'>' {
+        return None;
+    }
+    let close_rel = slice[after_name..].find(&close_tag)?;
+    let end = after_name + close_rel + close_tag.len();
+    Some((start, end))
+}
+
+fn escape_xml_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}

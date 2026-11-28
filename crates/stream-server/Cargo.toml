@@ -1,0 +1,26 @@
+[package]
+name = "stream-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+clap = { workspace = true }
+stream-api = { path = "../stream-api" }
+stream-core = { path = "../stream-core" }
+stream-media = { path = "../stream-media" }
+stream-metadata = { path = "../stream-metadata" }
+stream-queue = { path = "../stream-queue" }
+stream-storage = { path = "../stream-storage" }
+stream-worker = { path = "../stream-worker" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+serde_json = { workspace = true }
+tempfile = "3"
+tower = { workspace = true }

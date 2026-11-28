@@ -1,12 +1,19 @@
-//! HTTP route registration for `/healthz`, `/v1/videos`, and `/v1/uploads`.
+//! HTTP route registration for `/healthz`, `/v1/videos`, `/v1/uploads`, and `/streams`.
 
 pub mod health;
+pub mod streams;
 pub mod uploads;
 pub mod videos;
 
+use std::path::PathBuf;
+
 use axum::extract::DefaultBodyLimit;
+use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::routing::{get, options};
 use axum::Router;
+use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
+use tower_http::services::ServeDir;
+use tower_http::trace::TraceLayer;
 
 use crate::AppState;
 
@@ -38,4 +45,67 @@ pub fn base_api_router(state: AppState) -> Router {
         )
         .merge(upload_routes)
         .with_state(state)
+}
+
+/// Builds the full HTTP router combining API routes, `/streams/*` delivery routes,
+/// CORS and tracing middleware, and optional static web UI serving.
+pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
+    let cors = build_cors_layer(&state.config.server.cors_allowed_origins);
+
+    let stream_routes = Router::new()
+        .route("/streams/{id}/master.m3u8", get(streams::get_master_m3u8))
+        .route("/streams/{id}/manifest.mpd", get(streams::get_manifest_mpd))
+        .route("/streams/{id}/{*path}", get(streams::get_stream_artifact))
+        .with_state(state.clone());
+
+    let mut router = base_api_router(state).merge(stream_routes);
+
+    if let Some(dir) = web_dir {
+        if dir.exists() {
+            router = router.fallback_service(ServeDir::new(dir));
+        }
+    }
+
+    router.layer(TraceLayer::new_for_http()).layer(cors)
+}
+
+fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    let allow_origin =
+        if allowed_origins.is_empty() || allowed_origins.iter().any(|o| o.trim() == "*") {
+            AllowOrigin::any()
+        } else {
+            let origins: Vec<HeaderValue> = allowed_origins
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| HeaderValue::from_str(s).ok())
+                .collect();
+            if origins.is_empty() {
+                AllowOrigin::any()
+            } else {
+                AllowOrigin::list(origins)
+            }
+        };
+
+    CorsLayer::new()
+        .allow_origin(allow_origin)
+        .allow_methods([
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers([
+            HeaderName::from_static("tus-resumable"),
+            HeaderName::from_static("upload-offset"),
+            HeaderName::from_static("upload-length"),
+            header::LOCATION,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::CONTENT_LENGTH,
+        ])
 }

@@ -1,0 +1,207 @@
+//! Runtime composition root and lifecycle management for `stream-server`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Router;
+use stream_api::{build_router, AppState};
+use stream_core::{
+    new_id, AllowAllAuthPolicy, AppConfig, AuthPolicy, CoreError, CoreResult, JobQueue,
+    MediaInspector, MetadataStore, Packager, ServerMode, StorageBackend, TranscodeEngine,
+    WebhookNotifier,
+};
+use stream_media::{
+    detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
+};
+use stream_metadata::SqliteMetadataStore;
+use stream_queue::SqliteJobQueue;
+use stream_storage::OpenDalStorage;
+use stream_worker::{
+    CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps, PipelineOrchestrator,
+};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+/// Fully wired application state, HTTP router, media capabilities, and worker orchestrator.
+pub struct ServerRuntime {
+    pub config: AppConfig,
+    pub state: AppState,
+    pub router: Router,
+    pub orchestrator: PipelineOrchestrator,
+    pub capabilities: MediaCapabilities,
+}
+
+/// Initializes storage, database, queue, media capabilities, worker orchestrator, and Axum router.
+pub async fn build_runtime(cfg: AppConfig, web_dir: Option<PathBuf>) -> CoreResult<ServerRuntime> {
+    cfg.validate()?;
+
+    let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
+    let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
+
+    let metadata_store = SqliteMetadataStore::connect_and_migrate(&cfg.database.url).await?;
+    let queue: Arc<dyn JobQueue> = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+
+    let auth: Arc<dyn AuthPolicy> = Arc::new(AllowAllAuthPolicy);
+    let cancellations = Arc::new(CancellationRegistry::new());
+    let capabilities = detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
+
+    let inspector: Arc<dyn MediaInspector> = Arc::new(FfprobeInspector::new());
+    let transcoder: Arc<dyn TranscodeEngine> =
+        Arc::new(FfmpegTranscoder::with_encoder(capabilities.encoder));
+    let packager: Arc<dyn Packager> = Arc::new(AutoPackager::new());
+    let webhook: Arc<dyn WebhookNotifier> =
+        Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
+
+    let orchestrator = PipelineOrchestrator::new(
+        OrchestratorDeps {
+            storage: Arc::clone(&storage),
+            metadata: Arc::clone(&metadata),
+            queue: Arc::clone(&queue),
+            inspector,
+            transcoder,
+            packager,
+            webhook,
+            cancellation: Arc::clone(&cancellations),
+        },
+        cfg.clone(),
+    );
+
+    let state = AppState {
+        config: cfg.clone(),
+        storage,
+        metadata,
+        queue,
+        auth,
+        cancellations,
+        capabilities: capabilities.clone(),
+    };
+
+    let router = build_router(state.clone(), web_dir);
+
+    Ok(ServerRuntime {
+        config: cfg,
+        state,
+        router,
+        orchestrator,
+        capabilities,
+    })
+}
+
+/// Runs the configured server mode (`all`, `api`, or `worker`) until `shutdown` is cancelled.
+pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) -> CoreResult<()> {
+    let mode = runtime.config.server.mode;
+    info!(
+        mode = mode.as_str(),
+        host = %runtime.config.server.host,
+        port = runtime.config.server.port,
+        ffmpeg_available = runtime.capabilities.ffmpeg_available,
+        ffprobe_available = runtime.capabilities.ffprobe_available,
+        shaka_available = runtime.capabilities.shaka_available,
+        encoder = runtime.capabilities.encoder.as_str(),
+        "starting stream-server"
+    );
+
+    match mode {
+        ServerMode::Api => {
+            let listener = bind_http_listener(&runtime.config).await?;
+            serve_http(listener, runtime.router, shutdown).await
+        }
+        ServerMode::Worker => {
+            let worker_id = format!("worker-{}", new_id());
+            runtime
+                .orchestrator
+                .run_worker_loop(worker_id, shutdown)
+                .await;
+            Ok(())
+        }
+        ServerMode::All => {
+            let listener = bind_http_listener(&runtime.config).await?;
+            let worker_id = format!("worker-{}", new_id());
+            let worker_shutdown = shutdown.clone();
+            let orchestrator = runtime.orchestrator.clone();
+            let worker_handle = tokio::spawn(async move {
+                orchestrator
+                    .run_worker_loop(worker_id, worker_shutdown)
+                    .await;
+            });
+
+            let api_res = serve_http(listener, runtime.router, shutdown.clone()).await;
+            shutdown.cancel();
+            let _ = worker_handle.await;
+            api_res
+        }
+    }
+}
+
+async fn bind_http_listener(cfg: &AppConfig) -> CoreResult<TcpListener> {
+    let bind_addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
+        CoreError::External(format!(
+            "failed to bind HTTP listener on '{bind_addr}': {err}"
+        ))
+    })?;
+    let local_addr: SocketAddr = listener
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], cfg.server.port)));
+    info!(address = %local_addr, "HTTP server listening");
+    Ok(listener)
+}
+
+async fn serve_http(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .map_err(|err| CoreError::External(format!("HTTP server exited with error: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use stream_core::StorageBackendKind;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn build_runtime_wires_dependencies_and_serves_healthz() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.storage.backend = StorageBackendKind::Local;
+        cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+        cfg.database.url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("stream.db").display()
+        );
+        cfg.transcoder.raw_staging_dir = dir.path().join("tmp").to_string_lossy().into_owned();
+
+        let runtime = build_runtime(cfg, None).await.unwrap();
+        let res = runtime
+            .router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["mode"], "all");
+        assert_eq!(body["storage_backend"], "local");
+    }
+}

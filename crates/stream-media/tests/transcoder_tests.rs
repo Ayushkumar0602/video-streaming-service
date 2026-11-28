@@ -1,0 +1,380 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use stream_core::{
+    built_in_profiles, AccelMode, AudioCodec, Codec, CoreError, MediaInspector, MediaProbe,
+    ProgressSink, TranscodeEngine, TranscodeRequest,
+};
+use stream_media::{
+    build_ffmpeg_args, build_thumbnail_args, parse_progress_line, AbrPlan, DetectedEncoder,
+    FfmpegTranscoder, FfprobeInspector, PlannedRung,
+};
+use tokio_util::sync::CancellationToken;
+
+fn test_plan_two_rungs_no_audio() -> AbrPlan {
+    let profiles = built_in_profiles();
+    AbrPlan {
+        rungs: vec![
+            PlannedRung {
+                profile: profiles[2].clone(), // 720p
+                target_width: 1280,
+                target_height: 720,
+                gop_frames: 60,
+            },
+            PlannedRung {
+                profile: profiles[0].clone(), // 360p
+                target_width: 640,
+                target_height: 360,
+                gop_frames: 60,
+            },
+        ],
+        target_fps: 30,
+        include_audio: false,
+        segment_duration_secs: 6,
+    }
+}
+
+fn test_plan_single_rung_with_audio() -> AbrPlan {
+    let profiles = built_in_profiles();
+    AbrPlan {
+        rungs: vec![PlannedRung {
+            profile: profiles[0].clone(), // 360p
+            target_width: 640,
+            target_height: 360,
+            gop_frames: 48,
+        }],
+        target_fps: 24,
+        include_audio: true,
+        segment_duration_secs: 6,
+    }
+}
+
+#[test]
+fn ffmpeg_args_enforce_single_decode_cfr_gop_and_omit_audio_when_absent() {
+    let plan = test_plan_two_rungs_no_audio();
+    let args = build_ffmpeg_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Libx264,
+    );
+    let joined = args.join(" ");
+    assert!(joined.contains("-filter_complex"));
+    assert!(joined.contains("[0:v]format=yuv420p,split=2[v0_in][v1_in]"));
+    assert!(joined.contains("[v0_in]scale=1280:720:flags=lanczos[v0]"));
+    assert!(joined.contains("[v1_in]scale=640:360:flags=lanczos[v1]"));
+    assert!(joined.contains("-sc_threshold 0"));
+    assert!(joined.contains("-fps_mode cfr"));
+    assert!(joined.contains("-r 30"));
+    assert!(joined.contains("-g 60"));
+    assert!(joined.contains("-keyint_min 60"));
+    assert!(joined.contains("-flags +cgop"));
+    assert!(joined.contains("-pix_fmt yuv420p"));
+    assert!(joined.contains("-movflags +faststart"));
+    assert!(joined.contains("-fflags +genpts"));
+    assert!(joined.contains("-avoid_negative_ts make_zero"));
+    assert!(joined.contains("-progress pipe:1"));
+    assert!(joined.contains("-nostats"));
+    assert!(joined.contains("-metadata:s:v rotate="));
+    assert!(joined.contains("/tmp/work/video_720p.mp4"));
+    assert!(joined.contains("/tmp/work/video_360p.mp4"));
+    assert!(!joined.contains("-c:a"));
+    assert!(!joined.contains("audio.m4a"));
+}
+
+#[test]
+fn ffmpeg_args_handle_single_rung_without_split_and_emit_audio_when_present() {
+    let plan = test_plan_single_rung_with_audio();
+    let args = build_ffmpeg_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Libx264,
+    );
+    let joined = args.join(" ");
+    assert!(!joined.contains("split="));
+    assert!(joined.contains("[0:v]format=yuv420p,scale=640:360:flags=lanczos[v0]"));
+    assert!(joined.contains("-map [v0]"));
+    assert!(joined.contains("-map 0:a:0 -c:a aac -b:a 128k -ac 2 -ar 48000"));
+    assert!(joined.contains("/tmp/work/audio.m4a"));
+}
+
+#[test]
+fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
+    let plan = test_plan_single_rung_with_audio();
+
+    let vt = build_ffmpeg_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::VideoToolbox,
+    )
+    .join(" ");
+    assert!(vt.contains("-c:v h264_videotoolbox -b:v 640k -maxrate 800k -bufsize 1600k"));
+
+    let nvenc = build_ffmpeg_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Nvenc,
+    )
+    .join(" ");
+    assert!(nvenc.contains("-c:v h264_nvenc -preset p4 -cq 24 -maxrate 800k -bufsize 1600k"));
+
+    let x264 = build_ffmpeg_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Libx264,
+    )
+    .join(" ");
+    assert!(x264.contains("-c:v libx264 -preset veryfast -crf 24 -maxrate 800k -bufsize 1600k"));
+}
+
+#[test]
+fn thumbnail_args_seek_to_ten_percent_and_emit_single_jpeg() {
+    let args = build_thumbnail_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work/poster.jpg"),
+        42.0,
+    );
+    let joined = args.join(" ");
+    assert!(joined.contains("-ss 4.200"));
+    assert!(joined.contains("-i /tmp/in.mp4"));
+    assert!(joined.contains("-frames:v 1"));
+    assert!(joined.contains("-q:v 3"));
+    assert!(joined.contains("/tmp/work/poster.jpg"));
+
+    let zero_args = build_thumbnail_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work/poster.jpg"),
+        0.0,
+    );
+    assert!(zero_args.join(" ").contains("-ss 0.000"));
+}
+
+#[test]
+fn progress_parser_computes_percentage_from_out_time_us() {
+    assert_eq!(parse_progress_line("out_time_us=5000000", 10.0), Some(50));
+    assert_eq!(parse_progress_line("out_time_us=0", 10.0), Some(0));
+    assert_eq!(parse_progress_line("out_time_us=15000000", 10.0), Some(100));
+    assert_eq!(parse_progress_line("out_time_us=N/A", 10.0), None);
+    assert_eq!(parse_progress_line("out_time_ms=5000000", 10.0), None);
+    assert_eq!(parse_progress_line("progress=continue", 10.0), None);
+    assert_eq!(parse_progress_line("progress=end", 10.0), Some(100));
+    assert_eq!(parse_progress_line("out_time_us=5000000", 0.0), None);
+}
+
+#[tokio::test]
+async fn transcoder_returns_cancelled_when_token_pre_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = TranscodeRequest {
+        video_id: "vid_cancel".to_string(),
+        input_path: dir.path().join("missing.mp4"),
+        output_dir: dir.path().join("out"),
+        probe: MediaProbe {
+            width: 640,
+            height: 360,
+            rotation_deg: 0,
+            display_width: 640,
+            display_height: 360,
+            fps: 30.0,
+            duration_secs: 4.0,
+            has_audio: false,
+            video_codec: "h264".to_string(),
+            audio_codec: None,
+        },
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 6,
+        keyframe_interval_secs: 2,
+        encryption: None,
+    };
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let progress: ProgressSink = Arc::new(|_| {});
+    let err = FfmpegTranscoder::new()
+        .transcode(req, progress, cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, CoreError::Cancelled);
+}
+
+#[tokio::test]
+async fn transcoder_reports_media_error_with_stderr_for_missing_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = TranscodeRequest {
+        video_id: "vid_missing".to_string(),
+        input_path: dir.path().join("does_not_exist.mp4"),
+        output_dir: dir.path().join("out"),
+        probe: MediaProbe {
+            width: 640,
+            height: 360,
+            rotation_deg: 0,
+            display_width: 640,
+            display_height: 360,
+            fps: 30.0,
+            duration_secs: 4.0,
+            has_audio: false,
+            video_codec: "h264".to_string(),
+            audio_codec: None,
+        },
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 6,
+        keyframe_interval_secs: 2,
+        encryption: None,
+    };
+
+    let progress: ProgressSink = Arc::new(|_| {});
+    let err = FfmpegTranscoder::new()
+        .transcode(req, progress, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Media(msg) if !msg.is_empty()));
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg/ffprobe installed locally"]
+async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source.mp4");
+    let work_dir = dir.path().join("work");
+
+    let gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=4:size=1280x720:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&source_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        gen.status.success(),
+        "failed to generate fixture: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&source_path).await.unwrap();
+
+    let recorded_progress = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let recorded_clone = Arc::clone(&recorded_progress);
+    let sink: ProgressSink = Arc::new(move |pct| {
+        recorded_clone.lock().unwrap().push(pct);
+    });
+
+    let req = TranscodeRequest {
+        video_id: "vid_live".to_string(),
+        input_path: source_path.clone(),
+        output_dir: work_dir.clone(),
+        probe: probe.clone(),
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 6,
+        keyframe_interval_secs: 2,
+        encryption: None,
+    };
+
+    let artifacts = FfmpegTranscoder::new()
+        .transcode(req, sink, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let names: Vec<_> = artifacts
+        .tracks
+        .iter()
+        .map(|t| t.profile_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["720p", "480p", "360p"]);
+
+    for track in &artifacts.tracks {
+        assert_eq!(track.codec, Codec::H264);
+        assert_eq!(track.audio_codec, Some(AudioCodec::Aac));
+        assert_eq!(track.audio_kbps, Some(128));
+        assert!(track.size_bytes.unwrap_or(0) > 0);
+        assert!(track.file_path.is_file());
+        let probed_track = inspector.probe(&track.file_path).await.unwrap();
+        assert_eq!(probed_track.width, track.width);
+        assert_eq!(probed_track.height, track.height);
+        assert_eq!(probed_track.video_codec, "h264");
+    }
+
+    let audio_path = work_dir.join("audio.m4a");
+    assert!(audio_path.is_file());
+    assert!(std::fs::metadata(&audio_path).unwrap().len() > 0);
+
+    let poster_path = artifacts.poster_path.expect("poster_path should be set");
+    assert!(poster_path.is_file());
+    assert!(std::fs::metadata(&poster_path).unwrap().len() > 0);
+
+    {
+        let pcts = recorded_progress.lock().unwrap();
+        assert_eq!(pcts.last().copied(), Some(100));
+        assert!(pcts.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    // Verify in-flight cancellation kills subprocess promptly
+    let long_source = dir.path().join("long_source.mp4");
+    let gen_long = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=20:size=1280x720:rate=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&long_source)
+        .output()
+        .await
+        .unwrap();
+    assert!(gen_long.status.success());
+
+    let long_probe = inspector.probe(&long_source).await.unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cancel_trigger.cancel();
+    });
+
+    let cancel_req = TranscodeRequest {
+        video_id: "vid_live_cancel".to_string(),
+        input_path: long_source,
+        output_dir: dir.path().join("work_cancel"),
+        probe: long_probe,
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 6,
+        keyframe_interval_secs: 2,
+        encryption: None,
+    };
+
+    let res = FfmpegTranscoder::new()
+        .transcode(cancel_req, Arc::new(|_| {}), cancel)
+        .await;
+    assert_eq!(res, Err(CoreError::Cancelled));
+}

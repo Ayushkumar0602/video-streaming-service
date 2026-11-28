@@ -70,22 +70,35 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
 }
 
 fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
-    let allow_origin =
-        if allowed_origins.is_empty() || allowed_origins.iter().any(|o| o.trim() == "*") {
-            AllowOrigin::any()
-        } else {
-            let origins: Vec<HeaderValue> = allowed_origins
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| HeaderValue::from_str(s).ok())
-                .collect();
-            if origins.is_empty() {
-                AllowOrigin::any()
-            } else {
-                AllowOrigin::list(origins)
+    let allow_origin = if allowed_origins.is_empty()
+        || allowed_origins.iter().any(|o| o.trim() == "*")
+    {
+        AllowOrigin::any()
+    } else {
+        let mut origins = Vec::new();
+        for raw in allowed_origins {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        };
+            match HeaderValue::from_str(trimmed) {
+                Ok(val) => origins.push(val),
+                Err(err) => {
+                    tracing::warn!(
+                        origin = trimmed,
+                        error = %err,
+                        "ignoring invalid CORS allowed origin"
+                    );
+                }
+            }
+        }
+        if origins.is_empty() {
+            tracing::warn!(
+                    "all configured cors_allowed_origins entries were invalid; denying cross-origin requests"
+                );
+        }
+        AllowOrigin::list(origins)
+    };
 
     CorsLayer::new()
         .allow_origin(allow_origin)

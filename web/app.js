@@ -864,7 +864,7 @@
     const file = state.upload.file;
     const chunkSize = Number.parseInt(dom.chunkSizeSelect.value, 10) || 8388608;
 
-    while (state.upload.offset < file.size) {
+    do {
       if (state.upload.paused) {
         state.upload.inFlight = false;
         updateUploadProgress(state.upload.offset, file.size, 'Paused');
@@ -895,7 +895,7 @@
 
       if (patchRes.status === 409) {
         const serverOffset = Number.parseInt(patchRes.headers.get('upload-offset') || '', 10);
-        if (Number.isFinite(serverOffset)) {
+        if (Number.isFinite(serverOffset) && serverOffset !== start) {
           logEvent('warn', `PATCH 409 Conflict — recovering server offset ${serverOffset}`);
           state.upload.offset = serverOffset;
           continue;
@@ -918,7 +918,7 @@
         state.upload.offset >= file.size ? 'Upload complete (queued)' : 'Uploading tus chunks…',
       );
       logEvent('info', `PATCH ${state.upload.uploadUrl} -> ${patchRes.status} (offset=${state.upload.offset}/${file.size})`);
-    }
+    } while (state.upload.offset < file.size);
 
     state.upload.inFlight = false;
     state.upload.paused = false;

@@ -1,10 +1,32 @@
 //! Hardware encoder and external media binary capability detection.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use stream_core::{AccelMode, PackagerMode};
 use tokio::process::Command;
+
+/// Default Linux VAAPI render node device path.
+pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+
+/// Priority order of hardware H.264 encoders evaluated in [`AccelMode::Auto`].
+pub const AUTO_ENCODER_PRIORITY: [DetectedEncoder; 4] = [
+    DetectedEncoder::VideoToolbox,
+    DetectedEncoder::Nvenc,
+    DetectedEncoder::Qsv,
+    DetectedEncoder::Vaapi,
+];
+
+/// Returns the configured VAAPI device path (`VAAPI_DEVICE` env var or [`DEFAULT_VAAPI_DEVICE`]).
+pub fn vaapi_device() -> String {
+    std::env::var("VAAPI_DEVICE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_VAAPI_DEVICE.to_string())
+}
 
 /// Selected H.264 video encoder backend for FFmpeg transcoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,8 +71,13 @@ pub struct MediaCapabilities {
     pub encoder: DetectedEncoder,
 }
 
-/// Selects the best H.264 encoder from `ffmpeg -hide_banner -encoders` output and `AccelMode`.
-pub fn select_encoder(encoders_output: &str, accel: AccelMode) -> DetectedEncoder {
+/// Selects the best H.264 encoder from `ffmpeg -hide_banner -encoders` output, `AccelMode`,
+/// and an optional set of encoders verified to initialize on this host.
+pub fn select_encoder(
+    encoders_output: &str,
+    accel: AccelMode,
+    usable_encoders: Option<&HashSet<DetectedEncoder>>,
+) -> DetectedEncoder {
     match accel {
         AccelMode::Cpu => DetectedEncoder::Libx264,
         AccelMode::VideoToolbox => select_or_fallback(
@@ -66,14 +93,10 @@ pub fn select_encoder(encoders_output: &str, accel: AccelMode) -> DetectedEncode
             select_or_fallback(encoders_output, "h264_vaapi", DetectedEncoder::Vaapi)
         }
         AccelMode::Auto => {
-            const PRIORITY: [(&str, DetectedEncoder); 4] = [
-                ("h264_videotoolbox", DetectedEncoder::VideoToolbox),
-                ("h264_nvenc", DetectedEncoder::Nvenc),
-                ("h264_qsv", DetectedEncoder::Qsv),
-                ("h264_vaapi", DetectedEncoder::Vaapi),
-            ];
-            for (name, encoder) in PRIORITY {
-                if has_encoder(encoders_output, name) {
+            for encoder in AUTO_ENCODER_PRIORITY {
+                let is_reported = has_encoder(encoders_output, encoder.as_str());
+                let is_usable = usable_encoders.is_none_or(|usable| usable.contains(&encoder));
+                if is_reported && is_usable {
                     return encoder;
                 }
             }
@@ -98,7 +121,7 @@ fn select_or_fallback(
     }
 }
 
-fn has_encoder(encoders_output: &str, name: &str) -> bool {
+pub(crate) fn has_encoder(encoders_output: &str, name: &str) -> bool {
     encoders_output.lines().any(|line| {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('-') {
@@ -111,6 +134,66 @@ fn has_encoder(encoders_output: &str, name: &str) -> bool {
             _ => false,
         }
     })
+}
+
+/// Builds the `ffmpeg` 1-frame null-sink arguments used to verify encoder initialization.
+pub fn build_encoder_probe_args(enc: DetectedEncoder) -> Vec<String> {
+    let mut args = vec!["-v".to_string(), "error".to_string()];
+    if enc == DetectedEncoder::Vaapi {
+        args.extend(["-vaapi_device".to_string(), vaapi_device()]);
+    }
+    args.extend([
+        "-f".to_string(),
+        "lavfi".to_string(),
+        "-i".to_string(),
+        "nullsrc=s=64x64:d=0.1".to_string(),
+    ]);
+    if enc == DetectedEncoder::Vaapi {
+        args.extend(["-vf".to_string(), "format=nv12,hwupload".to_string()]);
+    }
+    args.extend([
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-c:v".to_string(),
+        enc.as_str().to_string(),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ]);
+    args
+}
+
+/// Probes whether `enc` can initialize and encode a single null frame via `ffmpeg`.
+pub async fn probe_encoder_usable(enc: DetectedEncoder) -> bool {
+    let args = build_encoder_probe_args(enc);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    match cmd.output().await {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::debug!(
+                encoder = enc.as_str(),
+                status = %out.status,
+                stderr = stderr.trim(),
+                "hardware encoder probe failed; encoder is unusable on this host"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::debug!(
+                encoder = enc.as_str(),
+                error = %err,
+                "failed to spawn ffmpeg for encoder probe"
+            );
+            false
+        }
+    }
 }
 
 /// Probes local binaries (`ffmpeg`, `ffprobe`, `packager`) and selects the H.264 encoder.
@@ -132,10 +215,21 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
 
     let ffprobe_available = matches!(ffprobe_res, Ok(out) if out.status.success());
     let shaka_available = matches!(shaka_res, Ok(out) if out.status.success());
-    let encoder = if ffmpeg_available {
-        select_encoder(&encoders_output, accel)
-    } else {
+    let encoder = if !ffmpeg_available {
         DetectedEncoder::Libx264
+    } else if accel == AccelMode::Auto {
+        let mut usable = HashSet::new();
+        for candidate in AUTO_ENCODER_PRIORITY {
+            if has_encoder(&encoders_output, candidate.as_str())
+                && probe_encoder_usable(candidate).await
+            {
+                usable.insert(candidate);
+                break;
+            }
+        }
+        select_encoder(&encoders_output, accel, Some(&usable))
+    } else {
+        select_encoder(&encoders_output, accel, None)
     };
 
     MediaCapabilities {

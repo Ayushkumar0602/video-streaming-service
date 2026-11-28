@@ -179,6 +179,10 @@ async fn metadata_tracks_upload_session_progress_and_completion() {
     let finished = store.get_upload_session("up_track").await.unwrap();
     assert_eq!(finished.received_bytes, 500);
     assert!(finished.completed);
+
+    let by_video = store.get_upload_by_video("vid_up").await.unwrap();
+    assert_eq!(by_video.map(|u| u.id), Some("up_track".to_string()));
+    assert_eq!(store.get_upload_by_video("missing").await.unwrap(), None);
 }
 
 #[tokio::test]

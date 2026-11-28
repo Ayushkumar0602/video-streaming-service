@@ -830,3 +830,29 @@ async fn build_router_serves_real_web_dashboard_and_handles_cors_preflight() {
         "http://127.0.0.1:5173"
     );
 }
+
+#[tokio::test]
+async fn build_cors_layer_fails_closed_when_all_configured_origins_are_invalid() {
+    let h = test_harness(None, vec!["invalid\norigin".into()], None, None).await;
+
+    let res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .header(header::ORIGIN, "https://evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "invalid CORS origins must fail closed, not widen to AllowOrigin::any()"
+    );
+}

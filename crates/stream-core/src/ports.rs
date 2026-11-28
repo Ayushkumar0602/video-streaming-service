@@ -216,6 +216,7 @@ pub trait MetadataStore: Send + Sync {
     async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()>;
     async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>>;
     async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession>;
+    async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>>;
     async fn update_upload_offset(
         &self,
         upload_id: &str,

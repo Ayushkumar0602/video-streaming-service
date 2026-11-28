@@ -30,6 +30,7 @@ RUN groupadd --system stream \
 WORKDIR /app
 
 COPY --from=shaka /usr/bin/packager /usr/local/bin/packager
+RUN ffmpeg -version && ffprobe -version && packager --version
 COPY --from=builder /build/target/release/stream-server /usr/local/bin/stream-server
 COPY stream.example.toml /etc/stream/stream.toml
 COPY web/ /app/web/

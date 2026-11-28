@@ -14,7 +14,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::{select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder};
+use crate::hw::{has_encoder, vaapi_device, AUTO_ENCODER_PRIORITY};
+use crate::{probe_encoder_usable, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder};
 
 const STDERR_TAIL_LINES: usize = 30;
 const DEFAULT_AUDIO_KBPS: u32 = 128;
@@ -86,7 +87,26 @@ impl FfmpegTranscoder {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(select_encoder(&stdout, accel))
+        if accel == AccelMode::Auto {
+            for candidate in AUTO_ENCODER_PRIORITY {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if has_encoder(&stdout, candidate.as_str()) {
+                    let usable = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                        ok = probe_encoder_usable(candidate) => ok,
+                    };
+                    if usable {
+                        return Ok(candidate);
+                    }
+                }
+            }
+            return Ok(DetectedEncoder::Libx264);
+        }
+
+        Ok(select_encoder(&stdout, accel, None))
     }
 }
 
@@ -185,13 +205,17 @@ pub fn build_ffmpeg_args(
         "pipe:1".to_string(),
         "-nostats".to_string(),
         "-y".to_string(),
-        "-i".to_string(),
-        input_path.to_string_lossy().into_owned(),
     ];
+
+    if encoder == DetectedEncoder::Vaapi {
+        args.extend(["-vaapi_device".to_string(), vaapi_device()]);
+    }
+
+    args.extend(["-i".to_string(), input_path.to_string_lossy().into_owned()]);
 
     if !plan.rungs.is_empty() {
         args.push("-filter_complex".to_string());
-        args.push(build_filter_complex(plan));
+        args.push(build_filter_complex(plan, encoder));
     }
 
     let fps_str = plan.target_fps.to_string();
@@ -217,8 +241,11 @@ pub fn build_ffmpeg_args(
             "0".to_string(),
             "-flags".to_string(),
             "+cgop".to_string(),
-            "-pix_fmt".to_string(),
-            "yuv420p".to_string(),
+        ]);
+        if encoder != DetectedEncoder::Vaapi {
+            args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+        }
+        args.extend([
             "-metadata:s:v".to_string(),
             "rotate=".to_string(),
             "-avoid_negative_ts".to_string(),
@@ -308,11 +335,17 @@ pub fn parse_progress_line(line: &str, total_duration_secs: f64) -> Option<u8> {
     Some(pct)
 }
 
-fn build_filter_complex(plan: &AbrPlan) -> String {
+fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder) -> String {
+    let vaapi_upload = if encoder == DetectedEncoder::Vaapi {
+        ",format=nv12,hwupload"
+    } else {
+        ""
+    };
+
     if plan.rungs.len() == 1 {
         let rung = &plan.rungs[0];
         return format!(
-            "[0:v]format=yuv420p,scale={}:{}:flags=lanczos[v0]",
+            "[0:v]format=yuv420p,scale={}:{}:flags=lanczos{vaapi_upload}[v0]",
             rung.target_width, rung.target_height
         );
     }
@@ -326,7 +359,7 @@ fn build_filter_complex(plan: &AbrPlan) -> String {
     );
     for (idx, rung) in plan.rungs.iter().enumerate() {
         graph.push_str(&format!(
-            ";[v{idx}_in]scale={}:{}:flags=lanczos[v{idx}]",
+            ";[v{idx}_in]scale={}:{}:flags=lanczos{vaapi_upload}[v{idx}]",
             rung.target_width, rung.target_height
         ));
     }

@@ -17,8 +17,8 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    new_id, BoxAsyncRead, CoreError, StorageKeys, UploadHandle, UploadSession, VideoAsset,
-    VideoStatus,
+    new_id, BoxAsyncRead, CoreError, StorageKeys, TenantScope, UploadHandle, UploadSession,
+    VideoAsset, VideoStatus,
 };
 use tokio_util::io::StreamReader;
 
@@ -78,7 +78,22 @@ pub async fn create_video(
     if let Some(resp) = validate_tus_resumable_optional(&headers) {
         return Ok(resp);
     }
+    let is_tus = headers.contains_key("tus-resumable");
 
+    match create_video_inner(&state, &headers, body, scope, is_tus).await {
+        Ok(resp) => Ok(resp),
+        Err(err) if is_tus => Ok(with_tus_resumable(err.into_response())),
+        Err(err) => Err(err),
+    }
+}
+
+async fn create_video_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Bytes,
+    scope: TenantScope,
+    is_tus: bool,
+) -> Result<Response, ApiError> {
     let json_req = if body.iter().any(|b| !b.is_ascii_whitespace()) {
         serde_json::from_slice::<CreateVideoRequest>(&body)
             .map_err(|err| ApiError(CoreError::Validation(format!("invalid JSON body: {err}"))))?
@@ -126,7 +141,11 @@ pub async fn create_video(
         validate_webhook_url(url)?;
     }
 
-    let total_bytes = parse_optional_upload_length(&headers, state.config.server.max_upload_bytes)?;
+    let total_bytes = if is_tus {
+        parse_required_upload_length(headers, state.config.server.max_upload_bytes)?
+    } else {
+        parse_optional_upload_length(headers, state.config.server.max_upload_bytes)?
+    };
 
     let video_id = new_id();
     let upload_id = new_id();
@@ -191,8 +210,15 @@ pub async fn head_upload(
         return Ok(resp);
     }
 
-    StorageKeys::upload_staging(&upload_id)?;
-    let session = state.metadata.get_upload_session(&upload_id).await?;
+    match head_upload_inner(&state, &upload_id).await {
+        Ok(resp) => Ok(resp),
+        Err(err) => Ok(with_tus_resumable(err.into_response())),
+    }
+}
+
+async fn head_upload_inner(state: &AppState, upload_id: &str) -> Result<Response, ApiError> {
+    StorageKeys::upload_staging(upload_id)?;
+    let session = state.metadata.get_upload_session(upload_id).await?;
     let video = state.metadata.get_video(&session.video_id).await?;
     if video.status == VideoStatus::Deleted {
         return Err(ApiError(CoreError::NotFound(format!(
@@ -225,18 +251,30 @@ pub async fn patch_upload(
         return Ok(resp);
     }
 
-    if !is_tus_patch_content_type(&headers) {
-        return Ok(json_error_response(
+    match patch_upload_inner(&state, &upload_id, &headers, body).await {
+        Ok(resp) => Ok(resp),
+        Err(err) => Ok(with_tus_resumable(err.into_response())),
+    }
+}
+
+async fn patch_upload_inner(
+    state: &AppState,
+    upload_id: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    if !is_tus_patch_content_type(headers) {
+        return Ok(with_tus_resumable(json_error_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",
             format!("Content-Type must be '{TUS_PATCH_CONTENT_TYPE}'"),
-        ));
+        )));
     }
 
-    let offset = parse_required_u64_header(&headers, "upload-offset")?;
+    let offset = parse_required_u64_header(headers, "upload-offset")?;
 
-    StorageKeys::upload_staging(&upload_id)?;
-    let session = state.metadata.get_upload_session(&upload_id).await?;
+    StorageKeys::upload_staging(upload_id)?;
+    let session = state.metadata.get_upload_session(upload_id).await?;
     let video = state.metadata.get_video(&session.video_id).await?;
     if video.status == VideoStatus::Deleted {
         return Err(ApiError(CoreError::NotFound(format!(
@@ -255,7 +293,7 @@ pub async fn patch_upload(
     }
 
     let remaining = session.total_bytes.saturating_sub(offset);
-    if let Some(content_len) = parse_optional_u64_header(&headers, header::CONTENT_LENGTH.as_str())?
+    if let Some(content_len) = parse_optional_u64_header(headers, header::CONTENT_LENGTH.as_str())?
     {
         if content_len > remaining {
             return Err(ApiError(CoreError::PayloadTooLarge(format!(
@@ -286,7 +324,7 @@ pub async fn patch_upload(
         Err(CoreError::Conflict(msg)) => {
             let latest = state
                 .metadata
-                .get_upload_session(&upload_id)
+                .get_upload_session(upload_id)
                 .await
                 .map(|s| s.received_bytes)
                 .unwrap_or(session.received_bytes);
@@ -296,7 +334,7 @@ pub async fn patch_upload(
     };
 
     let is_complete = new_offset == session.total_bytes;
-    finalize_or_advance(&state, &session, &handle, new_offset, is_complete).await?;
+    finalize_or_advance(state, &session, &handle, new_offset, is_complete).await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
@@ -378,6 +416,15 @@ async fn finalize_or_advance(
     new_offset: u64,
     is_complete: bool,
 ) -> Result<(), ApiError> {
+    let video = state.metadata.get_video(&session.video_id).await?;
+    if video.status == VideoStatus::Deleted {
+        cleanup_deleted_upload(state, session).await;
+        return Err(ApiError(CoreError::NotFound(format!(
+            "upload session '{}'",
+            session.id
+        ))));
+    }
+
     let completed_at = is_complete.then(Utc::now);
     state
         .metadata
@@ -385,14 +432,39 @@ async fn finalize_or_advance(
         .await?;
 
     if is_complete {
+        let latest_video = state.metadata.get_video(&session.video_id).await?;
+        if latest_video.status == VideoStatus::Deleted {
+            cleanup_deleted_upload(state, session).await;
+            return Err(ApiError(CoreError::NotFound(format!(
+                "video '{}'",
+                session.video_id
+            ))));
+        }
+
         state
             .storage
             .finalize_upload(handle, &session.target_key)
             .await?;
-        state
+
+        if let Err(err) = state
             .metadata
             .transition_video_status(&session.video_id, VideoStatus::Queued, Some(0), None)
-            .await?;
+            .await
+        {
+            if matches!(err, CoreError::InvalidState { .. }) {
+                cleanup_deleted_upload(state, session).await;
+                if let Ok(latest) = state.metadata.get_video(&session.video_id).await {
+                    if latest.status == VideoStatus::Deleted {
+                        return Err(ApiError(CoreError::NotFound(format!(
+                            "video '{}'",
+                            session.video_id
+                        ))));
+                    }
+                }
+            }
+            return Err(ApiError(err));
+        }
+
         state
             .queue
             .enqueue(&session.video_id, DEFAULT_JOB_MAX_ATTEMPTS)
@@ -400,6 +472,15 @@ async fn finalize_or_advance(
     }
 
     Ok(())
+}
+
+async fn cleanup_deleted_upload(state: &AppState, session: &UploadSession) {
+    if let Ok(root_prefix) = StorageKeys::video_root(&session.video_id) {
+        let _ = state.storage.delete_prefix(&root_prefix).await;
+    }
+    if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
+        let _ = state.storage.delete_prefix(&upload_prefix).await;
+    }
 }
 
 fn bounded_body_reader(body: Body, max_bytes: u64) -> (BoxAsyncRead, Arc<AtomicBool>) {
@@ -444,6 +525,12 @@ fn validate_tus_resumable_optional(headers: &HeaderMap) -> Option<Response> {
     }
 }
 
+fn with_tus_resumable(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
+    resp
+}
+
 fn tus_precondition_failed_response() -> Response {
     let mut resp = json_error_response(
         StatusCode::PRECONDITION_FAILED,
@@ -484,6 +571,18 @@ fn parse_optional_upload_length(
     let Some(len) = parse_optional_u64_header(headers, "upload-length")? else {
         return Ok(0);
     };
+    validate_upload_length(len, max_upload_bytes)
+}
+
+fn parse_required_upload_length(
+    headers: &HeaderMap,
+    max_upload_bytes: u64,
+) -> Result<u64, ApiError> {
+    let len = parse_required_u64_header(headers, "upload-length")?;
+    validate_upload_length(len, max_upload_bytes)
+}
+
+fn validate_upload_length(len: u64, max_upload_bytes: u64) -> Result<u64, ApiError> {
     if len > max_upload_bytes {
         return Err(ApiError(CoreError::PayloadTooLarge(format!(
             "Upload-Length {len} exceeds max_upload_bytes {max_upload_bytes}"

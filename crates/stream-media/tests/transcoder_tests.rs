@@ -129,6 +129,31 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
     )
     .join(" ");
     assert!(x264.contains("-c:v libx264 -preset veryfast -crf 24 -maxrate 800k -bufsize 1600k"));
+
+    let vaapi_single = build_ffmpeg_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Vaapi,
+    )
+    .join(" ");
+    assert!(vaapi_single.contains("-vaapi_device /dev/dri/renderD128 -i /tmp/in.mp4"));
+    assert!(vaapi_single
+        .contains("[0:v]format=yuv420p,scale=640:360:flags=lanczos,format=nv12,hwupload[v0]"));
+    assert!(vaapi_single.contains("-c:v h264_vaapi -qp 24 -maxrate 800k -bufsize 1600k"));
+    assert!(!vaapi_single.contains("-pix_fmt yuv420p"));
+
+    let two_rung_plan = test_plan_two_rungs_no_audio();
+    let vaapi_multi = build_ffmpeg_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &two_rung_plan,
+        DetectedEncoder::Vaapi,
+    )
+    .join(" ");
+    assert!(vaapi_multi.contains("-vaapi_device /dev/dri/renderD128 -i /tmp/in.mp4"));
+    assert!(vaapi_multi.contains("[v0_in]scale=1280:720:flags=lanczos,format=nv12,hwupload[v0]"));
+    assert!(vaapi_multi.contains("[v1_in]scale=640:360:flags=lanczos,format=nv12,hwupload[v1]"));
 }
 
 #[test]

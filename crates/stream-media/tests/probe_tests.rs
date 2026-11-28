@@ -1,5 +1,10 @@
+use std::collections::HashSet;
+
 use stream_core::{AccelMode, CoreError, MediaInspector, PackagerMode};
-use stream_media::{detect_capabilities, select_encoder, DetectedEncoder, FfprobeInspector};
+use stream_media::{
+    build_encoder_probe_args, detect_capabilities, probe_encoder_usable, select_encoder,
+    DetectedEncoder, FfprobeInspector, DEFAULT_VAAPI_DEVICE,
+};
 
 #[test]
 fn parse_ffprobe_detects_portrait_display_matrix_and_missing_audio() {
@@ -182,23 +187,23 @@ fn select_encoder_follows_priority_and_respects_accel_override() {
  V..... h264_videotoolbox    VideoToolbox H.264\n";
 
     assert_eq!(
-        select_encoder(all_encoders, AccelMode::Auto),
+        select_encoder(all_encoders, AccelMode::Auto, None),
         DetectedEncoder::VideoToolbox
     );
     assert_eq!(
-        select_encoder(all_encoders, AccelMode::Nvenc),
+        select_encoder(all_encoders, AccelMode::Nvenc, None),
         DetectedEncoder::Nvenc
     );
     assert_eq!(
-        select_encoder(all_encoders, AccelMode::Qsv),
+        select_encoder(all_encoders, AccelMode::Qsv, None),
         DetectedEncoder::Qsv
     );
     assert_eq!(
-        select_encoder(all_encoders, AccelMode::Vaapi),
+        select_encoder(all_encoders, AccelMode::Vaapi, None),
         DetectedEncoder::Vaapi
     );
     assert_eq!(
-        select_encoder(all_encoders, AccelMode::Cpu),
+        select_encoder(all_encoders, AccelMode::Cpu, None),
         DetectedEncoder::Libx264
     );
 
@@ -206,21 +211,52 @@ fn select_encoder_follows_priority_and_respects_accel_override() {
  V..... libx264              libx264 H.264\n\
  V..... h264_nvenc           NVIDIA NVENC H.264\n";
     assert_eq!(
-        select_encoder(nvenc_only, AccelMode::Auto),
+        select_encoder(nvenc_only, AccelMode::Auto, None),
         DetectedEncoder::Nvenc
     );
     assert_eq!(
-        select_encoder(nvenc_only, AccelMode::VideoToolbox),
+        select_encoder(nvenc_only, AccelMode::VideoToolbox, None),
         DetectedEncoder::Libx264
     );
 
     let cpu_only = " V..... libx264              libx264 H.264\n";
     assert_eq!(
-        select_encoder(cpu_only, AccelMode::Auto),
+        select_encoder(cpu_only, AccelMode::Auto, None),
         DetectedEncoder::Libx264
     );
+
+    // When ffmpeg reports HW encoders in -encoders (e.g. Debian), Auto falls back to Libx264
+    // if none are in the verified usable set, or picks the highest-priority usable one.
+    let empty_usable = HashSet::new();
+    assert_eq!(
+        select_encoder(all_encoders, AccelMode::Auto, Some(&empty_usable)),
+        DetectedEncoder::Libx264
+    );
+
+    let vaapi_only_usable = HashSet::from([DetectedEncoder::Vaapi]);
+    assert_eq!(
+        select_encoder(all_encoders, AccelMode::Auto, Some(&vaapi_only_usable)),
+        DetectedEncoder::Vaapi
+    );
+
     assert_eq!(DetectedEncoder::VideoToolbox.as_str(), "h264_videotoolbox");
     assert_eq!(DetectedEncoder::Libx264.to_string(), "libx264");
+}
+
+#[test]
+fn build_encoder_probe_args_includes_vaapi_device_and_hwupload() {
+    let vaapi_args = build_encoder_probe_args(DetectedEncoder::Vaapi);
+    let vaapi_joined = vaapi_args.join(" ");
+    assert!(vaapi_joined.contains(&format!("-vaapi_device {DEFAULT_VAAPI_DEVICE}")));
+    assert!(vaapi_joined.contains("-vf format=nv12,hwupload"));
+    assert!(vaapi_joined.contains("-frames:v 1 -c:v h264_vaapi -f null -"));
+
+    let vt_args = build_encoder_probe_args(DetectedEncoder::VideoToolbox).join(" ");
+    assert!(!vt_args.contains("-vaapi_device"));
+    assert!(!vt_args.contains("hwupload"));
+    assert!(vt_args.contains(
+        "-f lavfi -i nullsrc=s=64x64:d=0.1 -frames:v 1 -c:v h264_videotoolbox -f null -"
+    ));
 }
 
 #[tokio::test]
@@ -228,6 +264,20 @@ async fn detect_capabilities_probes_local_toolchain() {
     let caps = detect_capabilities(AccelMode::Auto, PackagerMode::Auto).await;
     assert!(caps.ffmpeg_available);
     assert!(caps.ffprobe_available);
+    assert!(
+        probe_encoder_usable(caps.encoder).await,
+        "selected encoder {:?} should pass 1-frame null probe",
+        caps.encoder
+    );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert!(
+        matches!(
+            caps.encoder,
+            DetectedEncoder::VideoToolbox | DetectedEncoder::Libx264
+        ),
+        "unexpected encoder on macOS arm64: {:?}",
+        caps.encoder
+    );
 
     let cpu_caps = detect_capabilities(AccelMode::Cpu, PackagerMode::Ffmpeg).await;
     assert_eq!(cpu_caps.encoder, DetectedEncoder::Libx264);

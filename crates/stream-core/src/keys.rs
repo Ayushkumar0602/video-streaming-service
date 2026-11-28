@@ -64,6 +64,12 @@ impl StorageKeys {
         validate_id(upload_id, "upload_id")?;
         Ok(format!("uploads/{upload_id}/staging"))
     }
+
+    /// Returns the staging root prefix for a resumable upload (`uploads/{upload_id}/`).
+    pub fn upload_prefix(upload_id: &str) -> CoreResult<String> {
+        validate_id(upload_id, "upload_id")?;
+        Ok(format!("uploads/{upload_id}/"))
+    }
 }
 
 fn validate_id(value: &str, field: &str) -> CoreResult<()> {
@@ -198,6 +204,7 @@ mod tests {
             StorageKeys::upload_staging("up_1").unwrap(),
             "uploads/up_1/staging"
         );
+        assert_eq!(StorageKeys::upload_prefix("up_1").unwrap(), "uploads/up_1/");
     }
 
     #[test]

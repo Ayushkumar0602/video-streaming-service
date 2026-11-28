@@ -185,6 +185,10 @@ pub async fn delete_video(
         .transition_video_status(&id, VideoStatus::Deleted, None, None)
         .await?;
     state.storage.delete_prefix(&root_prefix).await?;
+    if let Some(session) = state.metadata.get_upload_by_video(&id).await? {
+        let upload_prefix = StorageKeys::upload_prefix(&session.id)?;
+        state.storage.delete_prefix(&upload_prefix).await?;
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }

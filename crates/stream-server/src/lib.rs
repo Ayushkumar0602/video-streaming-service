@@ -51,7 +51,9 @@ pub async fn build_runtime(cfg: AppConfig, web_dir: Option<PathBuf>) -> CoreResu
     let inspector: Arc<dyn MediaInspector> = Arc::new(FfprobeInspector::new());
     let transcoder: Arc<dyn TranscodeEngine> =
         Arc::new(FfmpegTranscoder::with_encoder(capabilities.encoder));
-    let packager: Arc<dyn Packager> = Arc::new(AutoPackager::new());
+    let packager: Arc<dyn Packager> = Arc::new(AutoPackager::with_shaka_available(
+        capabilities.shaka_available,
+    ));
     let webhook: Arc<dyn WebhookNotifier> =
         Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
 

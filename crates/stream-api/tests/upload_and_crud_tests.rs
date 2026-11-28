@@ -1004,3 +1004,205 @@ async fn list_videos_pagination_ignores_deleted_middle_rows() {
         .clone();
     assert!(page3_videos.is_empty());
 }
+
+#[tokio::test]
+async fn tus_requires_upload_length_on_post_supports_zero_byte_and_attaches_tus_header_on_errors() {
+    let h = test_harness(1024, None, None).await;
+
+    // POST /v1/videos with Tus-Resumable: 1.0.0 but missing Upload-Length -> 400 + Tus-Resumable
+    let missing_len = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "filename": "empty.mp4" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_len.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(missing_len.headers().get("tus-resumable").unwrap(), "1.0.0");
+
+    // 0-byte tus upload: POST with Upload-Length: 0 then empty PATCH at offset 0 -> queued
+    let zero_create = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "filename": "zero.mp4" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_create.status(), StatusCode::CREATED);
+    let zero_json = read_json(zero_create).await;
+    let zero_vid = zero_json["video_id"].as_str().unwrap().to_string();
+    let zero_url = zero_json["upload_url"].as_str().unwrap().to_string();
+
+    let zero_patch = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&zero_url)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_patch.status(), StatusCode::NO_CONTENT);
+    assert_eq!(zero_patch.headers().get("tus-resumable").unwrap(), "1.0.0");
+    assert_eq!(zero_patch.headers().get("upload-offset").unwrap(), "0");
+
+    let zero_video = h.state.metadata.get_video(&zero_vid).await.unwrap();
+    assert_eq!(zero_video.status, VideoStatus::Queued);
+
+    // tus error responses attach Tus-Resumable: 1.0.0 (404 / 415)
+    let missing_head = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/v1/uploads/does-not-exist")
+                .header("tus-resumable", "1.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_head.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_head.headers().get("tus-resumable").unwrap(),
+        "1.0.0"
+    );
+
+    let wrong_ct = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&zero_url)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(wrong_ct.headers().get("tus-resumable").unwrap(), "1.0.0");
+}
+
+#[tokio::test]
+async fn delete_while_uploading_purges_staging_directory_and_blocks_late_patch() {
+    let h = test_harness(1024, None, None).await;
+
+    let create_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "10")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "filename": "partial.mp4" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = read_json(create_res).await;
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+    let upload_url = created["upload_url"].as_str().unwrap().to_string();
+
+    // Upload partial 4 bytes out of 10
+    let patch_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&upload_url)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::from("abcd"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::NO_CONTENT);
+
+    let staging_part_key = format!("uploads/{upload_id}/part.bin");
+    assert!(h.state.storage.stat(&staging_part_key).await.is_ok());
+
+    // DELETE while Uploading -> staging bytes must be removed
+    let del_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/videos/{video_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    assert!(matches!(
+        h.state.storage.stat(&staging_part_key).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(!h
+        ._dir
+        .path()
+        .join("storage/uploads")
+        .join(&upload_id)
+        .exists());
+
+    // Late PATCH for remaining bytes -> 404 with Tus-Resumable: 1.0.0 and no orphaned raw source
+    let late_patch = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&upload_url)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "4")
+                .body(Body::from("efghij"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(late_patch.status(), StatusCode::NOT_FOUND);
+    assert_eq!(late_patch.headers().get("tus-resumable").unwrap(), "1.0.0");
+    assert!(matches!(
+        h.state
+            .storage
+            .stat(&StorageKeys::raw_source(&video_id, "mp4").unwrap())
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+}

@@ -306,6 +306,10 @@ impl MetadataStore for InMemoryMetadata {
         Err(CoreError::NotFound(upload_id.to_string()))
     }
 
+    async fn get_upload_by_video(&self, _video_id: &str) -> CoreResult<Option<UploadSession>> {
+        Ok(None)
+    }
+
     async fn update_upload_offset(
         &self,
         _upload_id: &str,

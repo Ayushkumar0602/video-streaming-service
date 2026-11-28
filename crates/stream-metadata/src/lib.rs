@@ -449,6 +449,24 @@ impl MetadataStore for SqliteMetadataStore {
         }
     }
 
+    async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>> {
+        let row = sqlx::query(
+            "SELECT
+                id, video_id, target_key, storage_upload_id, total_bytes,
+                received_bytes, completed, created_at, updated_at
+            FROM upload_sessions
+            WHERE video_id = ?1
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1",
+        )
+        .bind(video_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(row_to_upload_session).transpose()
+    }
+
     async fn update_upload_offset(
         &self,
         upload_id: &str,

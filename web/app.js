@@ -3,15 +3,20 @@
 
   const TUS_VERSION = '1.0.0';
   const MAX_LOG_ENTRIES = 250;
-  const ABR_BANDWIDTH_STORAGE_KEY = 'vss_abr_bandwidth_bps';
-  const DEFAULT_ABR_BANDWIDTH_BPS = 5_000_000;
+  const ABR_BANDWIDTH_STORAGE_KEY = 'vss_abr_bandwidth_v2';
+  const ABR_BANDWIDTH_TTL_MS = 10 * 60 * 1000;
+  const DEFAULT_OPTIMISTIC_BW_BPS = 6_000_000;
   const MIN_ABR_BANDWIDTH_BPS = 350_000;
   const MAX_ABR_BANDWIDTH_BPS = 50_000_000;
-  const ABR_EWMA_ALPHA = 0.3;
+  const ABR_EWMA_UP_ALPHA = 0.28;
+  const ABR_EWMA_DOWN_ALPHA = 0.55;
 
   const state = {
     apiBase: defaultApiBase(),
     authToken: '',
+    activeTab: 'watch', // 'watch' | 'library' | 'lab'
+    theaterMode: false,
+    statsVisible: false,
     autoRefresh: true,
     pollTimer: null,
     telemetryTimer: null,
@@ -30,12 +35,24 @@
     selectedQualityValue: '-1',
     activeQualityValue: null,
     pendingSwitchReason: 'initial',
+    restoreAutoAfterSwitch: false,
     hlsPrevLevelIndex: -1,
     shakaPrevTrackId: null,
     lastShakaBandwidthPersistedAt: 0,
+    prefetchedManifests: new Set(),
+    fragGuard: {
+      timer: null,
+      sn: null,
+      level: -1,
+      durationSecs: 4,
+      startedAt: 0,
+      bytesLoaded: 0,
+      bytesTotal: 0,
+      trippedForSn: null,
+    },
     clientLogs: [],
     serverLogs: [],
-    logFilter: 'all', // 'all' | 'abr' | 'network' | 'server' | 'error'
+    logFilter: 'all',
     nextLogId: 1,
     upload: {
       file: null,
@@ -91,41 +108,287 @@
     return headers;
   }
 
+  // ---------------- Device, Connection & Optimistic ABR Strategy ----------------
+
   function clampBandwidthBps(bps) {
-    if (!Number.isFinite(bps) || bps <= 0) return DEFAULT_ABR_BANDWIDTH_BPS;
+    if (!Number.isFinite(bps) || bps <= 0) return DEFAULT_OPTIMISTIC_BW_BPS;
     return Math.min(MAX_ABR_BANDWIDTH_BPS, Math.max(MIN_ABR_BANDWIDTH_BPS, Math.round(bps)));
   }
 
-  function getInitialBandwidthBps() {
+  function readMeasuredBandwidthRecord() {
     try {
       const raw = window.localStorage.getItem(ABR_BANDWIDTH_STORAGE_KEY);
-      if (raw !== null) {
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          return clampBandwidthBps(parsed);
-        }
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        parsed
+        && Number.isFinite(parsed.bps)
+        && parsed.bps > 0
+        && Number.isFinite(parsed.measuredAt)
+        && (Date.now() - parsed.measuredAt) < ABR_BANDWIDTH_TTL_MS
+      ) {
+        return { bps: clampBandwidthBps(parsed.bps), measuredAt: parsed.measuredAt };
       }
     } catch {
-      // Ignore storage access errors in private browsing or restricted contexts.
+      // Ignore malformed or restricted storage.
     }
-    return DEFAULT_ABR_BANDWIDTH_BPS;
+    return null;
   }
 
-  function persistBandwidthBps(measuredBps) {
+  function getInitialBandwidthBps() {
+    const recent = readMeasuredBandwidthRecord();
+    if (recent) return recent.bps;
+    const conn = getConnectionHint();
+    if (conn.saveData || conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g') {
+      return 500_000;
+    }
+    if (conn.effectiveType === '3g') {
+      return 1_400_000;
+    }
+    if (conn.downlinkBps > 0) {
+      return clampBandwidthBps(Math.max(conn.downlinkBps, DEFAULT_OPTIMISTIC_BW_BPS));
+    }
+    return DEFAULT_OPTIMISTIC_BW_BPS;
+  }
+
+  function persistBandwidthBps(measuredBps, { forceDrop = false } = {}) {
     if (!Number.isFinite(measuredBps) || measuredBps <= 0) {
       return getInitialBandwidthBps();
     }
     const prev = getInitialBandwidthBps();
     const clampedMeasured = clampBandwidthBps(measuredBps);
-    const ewma = prev * (1 - ABR_EWMA_ALPHA) + clampedMeasured * ABR_EWMA_ALPHA;
-    const next = clampBandwidthBps(ewma);
+    let next;
+    if (forceDrop) {
+      next = clampBandwidthBps(Math.min(prev * 0.65, clampedMeasured));
+    } else {
+      const alpha = clampedMeasured < prev ? ABR_EWMA_DOWN_ALPHA : ABR_EWMA_UP_ALPHA;
+      next = clampBandwidthBps(prev * (1 - alpha) + clampedMeasured * alpha);
+    }
     try {
-      window.localStorage.setItem(ABR_BANDWIDTH_STORAGE_KEY, String(next));
+      window.localStorage.setItem(
+        ABR_BANDWIDTH_STORAGE_KEY,
+        JSON.stringify({ bps: next, measuredAt: Date.now() }),
+      );
     } catch {
-      // Ignore storage access errors.
+      // Ignore storage access errors in private browsing.
     }
     return next;
   }
+
+  function getConnectionHint() {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (!conn) {
+      return { saveData: false, effectiveType: 'unknown', downlinkBps: 0 };
+    }
+    const downlinkMbps = Number(conn.downlink);
+    return {
+      saveData: Boolean(conn.saveData),
+      effectiveType: String(conn.effectiveType || 'unknown').toLowerCase(),
+      downlinkBps: Number.isFinite(downlinkMbps) && downlinkMbps > 0 ? downlinkMbps * 1_000_000 : 0,
+    };
+  }
+
+  function getDeviceViewportCapHeight(videoEl) {
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+    const viewportWidth = window.innerWidth || 1280;
+    if (viewportWidth < 640) {
+      const mobilePhysicalHeight = Math.round((viewportWidth * 9 / 16) * dpr);
+      return mobilePhysicalHeight >= 700 ? 720 : 480;
+    }
+    const playerWidth = Math.max(videoEl?.clientWidth || 0, Math.round(viewportWidth * 0.62), 720);
+    const playerHeight = Math.max(videoEl?.clientHeight || 0, Math.round((playerWidth * 9) / 16));
+    const screenBudget = Math.max(playerHeight * dpr, 1080);
+    return screenBudget;
+  }
+
+  function resolveOptimisticStartLevel(levels, videoEl) {
+    if (!Array.isArray(levels) || levels.length === 0) {
+      return { startIndex: -1, capHeight: 1080, seededBwBps: DEFAULT_OPTIMISTIC_BW_BPS, reason: 'none' };
+    }
+
+    const deviceCapHeight = getDeviceViewportCapHeight(videoEl);
+    const conn = getConnectionHint();
+    const recentBw = readMeasuredBandwidthRecord();
+
+    // Find highest index fitting device display budget (levels are sorted low -> high bitrate in hls.js).
+    let highestDeviceIdx = 0;
+    for (let i = 0; i < levels.length; i += 1) {
+      const h = Number(levels[i].height) || 0;
+      if (h === 0 || h <= deviceCapHeight) {
+        highestDeviceIdx = i;
+      }
+    }
+
+    // Explicit network constraints override optimistic high-start cleanly.
+    if (conn.saveData || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g') {
+      return {
+        startIndex: 0,
+        capHeight: deviceCapHeight,
+        seededBwBps: Math.max(MIN_ABR_BANDWIDTH_BPS, levels[0].bitrate || 500_000),
+        reason: `constrained-${conn.saveData ? 'saveData' : conn.effectiveType}`,
+      };
+    }
+
+    if (conn.effectiveType === '3g') {
+      let idx3g = 0;
+      for (let i = 0; i <= highestDeviceIdx; i += 1) {
+        if ((Number(levels[i].height) || 0) <= 480 && (Number(levels[i].bitrate) || 0) <= 1_800_000) {
+          idx3g = i;
+        }
+      }
+      return {
+        startIndex: idx3g,
+        capHeight: deviceCapHeight,
+        seededBwBps: Math.max(1_200_000, (levels[idx3g].bitrate || 900_000) * 1.25),
+        reason: 'network-3g',
+      };
+    }
+
+    // Only start below top device rung if a *recent* real bottleneck (< 1.5 Mbps) was measured.
+    if (recentBw && recentBw.bps < 1_500_000) {
+      let fitIdx = 0;
+      for (let i = 0; i <= highestDeviceIdx; i += 1) {
+        if ((Number(levels[i].bitrate) || 0) <= recentBw.bps * 1.15) {
+          fitIdx = i;
+        }
+      }
+      return {
+        startIndex: fitIdx,
+        capHeight: deviceCapHeight,
+        seededBwBps: recentBw.bps,
+        reason: 'recent-bw-history',
+      };
+    }
+
+    // Optimistic High Start: begin directly at the highest device-capable rung (e.g. 1080p)
+    // and let the bottleneck guard + fast EWMA downgrade immediately if the link cannot sustain it.
+    const chosenLvl = levels[highestDeviceIdx];
+    const seededBwBps = clampBandwidthBps(
+      Math.max(
+        getInitialBandwidthBps(),
+        (Number(chosenLvl?.bitrate) || 2_800_000) * 1.4,
+      ),
+    );
+    return {
+      startIndex: highestDeviceIdx,
+      capHeight: deviceCapHeight,
+      seededBwBps,
+      reason: 'optimistic-high',
+    };
+  }
+
+  function stopFragBottleneckWatchdog() {
+    if (state.fragGuard.timer) {
+      clearInterval(state.fragGuard.timer);
+      state.fragGuard.timer = null;
+    }
+  }
+
+  function startFragBottleneckWatchdog(hls, frag) {
+    stopFragBottleneckWatchdog();
+    if (!hls || !frag || state.selectedQualityValue !== '-1') return;
+
+    const lvlIdx = Number(frag.level);
+    if (!Number.isFinite(lvlIdx) || lvlIdx <= 0) return;
+
+    const lvl = hls.levels?.[lvlIdx];
+    const lvlBitrate = Number(lvl?.bitrate) || 1_500_000;
+    const fragDurSecs = Number.isFinite(frag.duration) && frag.duration > 0 ? frag.duration : 4;
+
+    state.fragGuard = {
+      timer: null,
+      sn: frag.sn,
+      level: lvlIdx,
+      durationSecs: fragDurSecs,
+      startedAt: performance.now(),
+      bytesLoaded: 0,
+      bytesTotal: 0,
+      trippedForSn: null,
+    };
+
+    state.fragGuard.timer = setInterval(() => {
+      if (!state.hls || state.hls !== hls || state.selectedQualityValue !== '-1') {
+        stopFragBottleneckWatchdog();
+        return;
+      }
+      if (state.fragGuard.trippedForSn === frag.sn) {
+        stopFragBottleneckWatchdog();
+        return;
+      }
+
+      const elapsedMs = performance.now() - state.fragGuard.startedAt;
+      const bytesLoaded = state.fragGuard.bytesLoaded;
+      const bytesTotal = state.fragGuard.bytesTotal;
+      const bufAhead = getBufferedAheadSeconds(dom.videoPlayer);
+      const isColdStart = !dom.videoPlayer || dom.videoPlayer.readyState < 2 || bufAhead < 1.2;
+
+      const partialBps = (bytesLoaded > 8192 && elapsedMs > 250)
+        ? (bytesLoaded * 8 * 1000) / elapsedMs
+        : null;
+
+      let bottleneckTriggered = false;
+      if (isColdStart) {
+        if (elapsedMs >= 1800 && bytesLoaded < 16384) {
+          bottleneckTriggered = true;
+        } else if (elapsedMs >= 1500 && partialBps !== null && partialBps < lvlBitrate * 0.72) {
+          const remainingBytes = bytesTotal > bytesLoaded
+            ? (bytesTotal - bytesLoaded)
+            : Math.max(0, (lvlBitrate * fragDurSecs) / 8 - bytesLoaded);
+          const projectedRemainingMs = (remainingBytes * 8 * 1000) / Math.max(partialBps, 64_000);
+          if (elapsedMs + projectedRemainingMs > 2800) {
+            bottleneckTriggered = true;
+          }
+        }
+      } else if (bufAhead < 4.0 && elapsedMs >= 1200 && partialBps !== null && partialBps < lvlBitrate * 0.62) {
+        bottleneckTriggered = true;
+      }
+
+      if (!bottleneckTriggered) return;
+
+      state.fragGuard.trippedForSn = frag.sn;
+      stopFragBottleneckWatchdog();
+
+      const fallbackCapBps = partialBps !== null ? partialBps * 0.85 : lvlBitrate * 0.42;
+      let targetIdx = 0;
+      for (let i = 0; i < lvlIdx; i += 1) {
+        const candidateBitrate = Number(hls.levels?.[i]?.bitrate) || 0;
+        if (candidateBitrate <= fallbackCapBps) {
+          targetIdx = i;
+        }
+      }
+      if (targetIdx >= lvlIdx) {
+        targetIdx = Math.max(0, lvlIdx - 1);
+      }
+
+      const prevRung = formatRungShort(lvl, lvlIdx);
+      const nextLvl = hls.levels?.[targetIdx];
+      const nextRung = formatRungShort(nextLvl, targetIdx);
+      const tpDesc = partialBps ? formatBitrate(partialBps) : 'TTFB stall';
+
+      persistBandwidthBps(partialBps || Math.max(MIN_ABR_BANDWIDTH_BPS, (nextLvl?.bitrate || 700_000) * 0.85), {
+        forceDrop: true,
+      });
+
+      state.pendingSwitchReason = 'bottleneck';
+      logEvent(
+        'warn',
+        `Bottleneck guard (${Math.round(elapsedMs)}ms on ${prevRung}, ${tpDesc}) -> immediate switch to ${nextRung}`,
+        'abr',
+      );
+
+      if (isColdStart) {
+        state.restoreAutoAfterSwitch = true;
+        hls.nextLevel = targetIdx;
+        hls.loadLevel = targetIdx;
+        hls.startLoad(dom.videoPlayer.currentTime || 0);
+      } else {
+        hls.nextLoadLevel = targetIdx;
+        hls.loadLevel = targetIdx;
+      }
+    }, 200);
+  }
+
+  // ---------------- Shared UI & Format Helpers ----------------
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -202,30 +465,50 @@
   }
 
   function renderDiagnosticsLogs() {
-    if (!dom.eventLog) return;
     const merged = [...state.clientLogs, ...state.serverLogs]
-      .filter((entry) => matchesLogFilter(entry, state.logFilter))
-      .sort((a, b) => b.timestampMs - a.timestampMs)
-      .slice(0, MAX_LOG_ENTRIES);
+      .sort((a, b) => b.timestampMs - a.timestampMs);
 
-    if (merged.length === 0) {
-      dom.eventLog.replaceChildren(
-        el('div', 'muted', 'No diagnostic entries match the current filter.'),
-      );
-      return;
+    if (dom.eventLog) {
+      const filtered = merged
+        .filter((entry) => matchesLogFilter(entry, state.logFilter))
+        .slice(0, MAX_LOG_ENTRIES);
+
+      if (filtered.length === 0) {
+        dom.eventLog.replaceChildren(
+          el('div', 'muted', 'No diagnostic entries match the current filter.'),
+        );
+      } else {
+        const fragment = document.createDocumentFragment();
+        for (const entry of filtered) {
+          const row = el('div', 'log-entry');
+          row.appendChild(el('span', 'log-time', entry.timeLabel));
+          const badge = categoryBadgeInfo(entry);
+          row.appendChild(el('span', `log-cat-badge log-cat-${badge.cls}`, badge.label));
+          const text = entry.target ? `[${entry.target}] ${entry.message}` : entry.message;
+          row.appendChild(el('span', `log-level-${entry.level}`, text));
+          fragment.appendChild(row);
+        }
+        dom.eventLog.replaceChildren(fragment);
+      }
     }
 
-    const fragment = document.createDocumentFragment();
-    for (const entry of merged) {
-      const row = el('div', 'log-entry');
-      row.appendChild(el('span', 'log-time', entry.timeLabel));
-      const badge = categoryBadgeInfo(entry);
-      row.appendChild(el('span', `log-cat-badge log-cat-${badge.cls}`, badge.label));
-      const text = entry.target ? `[${entry.target}] ${entry.message}` : entry.message;
-      row.appendChild(el('span', `log-level-${entry.level}`, text));
-      fragment.appendChild(row);
+    if (dom.watchMiniLog) {
+      const recentWatchEvents = state.clientLogs
+        .filter((e) => e.category === 'abr' || e.category === 'network' || e.category === 'error')
+        .slice(0, 7);
+      if (recentWatchEvents.length === 0) {
+        dom.watchMiniLog.replaceChildren(el('div', 'muted', 'Waiting for stream playback…'));
+      } else {
+        const miniFrag = document.createDocumentFragment();
+        for (const entry of recentWatchEvents) {
+          const badge = categoryBadgeInfo(entry);
+          const row = el('div', `mini-log-row log-level-${entry.level}`);
+          row.textContent = `[${entry.timeLabel} ${badge.label}] ${entry.message}`;
+          miniFrag.appendChild(row);
+        }
+        dom.watchMiniLog.replaceChildren(miniFrag);
+      }
     }
-    dom.eventLog.replaceChildren(fragment);
   }
 
   function logEvent(level, message, category = 'general', details = null) {
@@ -294,6 +577,7 @@
       custom_stream_url: state.customStreamUrl || null,
       protocol: state.protocol,
       abr_bandwidth_bps: getInitialBandwidthBps(),
+      connection_hint: getConnectionHint(),
       client_logs: state.clientLogs,
       server_logs: state.serverLogs,
     };
@@ -310,12 +594,68 @@
   }
 
   function setConnectionPill(kind, text) {
+    if (!dom.connectionPill) return;
     dom.connectionPill.className = `status-pill status-${kind}`;
     dom.connectionPill.textContent = text;
   }
 
+  function switchTab(tabName) {
+    if (!['watch', 'library', 'lab'].includes(tabName)) return;
+    state.activeTab = tabName;
+
+    const map = [
+      { key: 'watch', btn: dom.navTabWatch, panel: dom.tabPanelWatch },
+      { key: 'library', btn: dom.navTabLibrary, panel: dom.tabPanelLibrary },
+      { key: 'lab', btn: dom.navTabLab, panel: dom.tabPanelLab },
+    ];
+    for (const item of map) {
+      const active = item.key === tabName;
+      if (item.btn) {
+        item.btn.classList.toggle('active', active);
+        item.btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+      if (item.panel) {
+        item.panel.classList.toggle('hidden', !active);
+      }
+    }
+  }
+
+  function toggleSettingsDrawer(forceState = null) {
+    if (!dom.connectionDrawer || !dom.toggleSettingsBtn) return;
+    const isHidden = dom.connectionDrawer.classList.contains('hidden');
+    const shouldShow = forceState !== null ? Boolean(forceState) : isHidden;
+    dom.connectionDrawer.classList.toggle('hidden', !shouldShow);
+    dom.toggleSettingsBtn.setAttribute('aria-expanded', shouldShow ? 'true' : 'false');
+  }
+
+  function toggleStatsOverlay(forceState = null) {
+    state.statsVisible = forceState !== null ? Boolean(forceState) : !state.statsVisible;
+    if (dom.statsOverlay) {
+      dom.statsOverlay.classList.toggle('hidden', !state.statsVisible);
+    }
+    if (dom.toggleStatsBtn) {
+      dom.toggleStatsBtn.classList.toggle('btn-primary', state.statsVisible);
+      dom.toggleStatsBtn.classList.toggle('btn-secondary', !state.statsVisible);
+    }
+    updateTelemetry();
+  }
+
+  function toggleTheaterMode(forceState = null) {
+    state.theaterMode = forceState !== null ? Boolean(forceState) : !state.theaterMode;
+    if (dom.watchLayout) {
+      dom.watchLayout.classList.toggle('theater-mode', state.theaterMode);
+    }
+    if (dom.theaterModeBtn) {
+      dom.theaterModeBtn.classList.toggle('btn-primary', state.theaterMode);
+      dom.theaterModeBtn.classList.toggle('btn-secondary', !state.theaterMode);
+    }
+  }
+
   function cacheDom() {
     const ids = [
+      'nav-tab-watch', 'nav-tab-library', 'nav-tab-lab', 'nav-library-badge',
+      'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab',
+      'toggle-settings-btn', 'connection-drawer',
       'api-base-input', 'auth-token-input', 'apply-config-btn', 'auto-refresh-toggle',
       'refresh-now-btn', 'connection-pill', 'health-updated-at', 'health-mode',
       'health-storage', 'health-encoder', 'health-concurrency', 'health-tools',
@@ -326,17 +666,22 @@
       'pause-upload-btn', 'resume-upload-btn', 'reset-upload-btn', 'upload-stage-label',
       'upload-bytes-label', 'upload-progress-bar', 'transcode-stage-label',
       'transcode-pct-label', 'transcode-progress-bar', 'library-count',
-      'video-library-list', 'active-video-summary', 'selected-video-links',
+      'video-library-list', 'watch-layout', 'watch-queue-list', 'watch-mini-log',
+      'jump-to-upload-btn', 'jump-to-lab-btn',
+      'active-video-title', 'active-video-summary', 'selected-video-links',
       'selected-copy-watch-btn', 'selected-open-watch-btn', 'selected-copy-hls-btn',
-      'selected-copy-dash-btn', 'proto-hls-btn', 'proto-dash-btn',
-      'reload-player-btn', 'video-player', 'quality-hud', 'quality-hud-primary',
-      'quality-hud-secondary', 'custom-stream-url', 'play-custom-url-btn',
-      'quality-select', 'quality-pills', 'profile-checkboxes',
-      'profiles-custom-input', 'apply-profiles-btn', 'test-invalid-profiles-btn',
-      'profiles-feedback', 'tel-engine', 'tel-resolution', 'tel-bitrate', 'tel-buffer',
-      'tel-frames', 'tel-renditions', 'selected-renditions-panel', 'probe-master-btn',
-      'probe-mpd-btn', 'probe-init-btn', 'probe-seg-btn', 'probe-url', 'probe-status',
-      'probe-ctype', 'probe-crange', 'probe-cache', 'probe-clen', 'probe-preview',
+      'selected-copy-dash-btn', 'toggle-stats-btn', 'theater-mode-btn',
+      'proto-hls-btn', 'proto-dash-btn', 'reload-player-btn', 'video-player',
+      'quality-hud', 'quality-hud-primary', 'quality-hud-secondary',
+      'stats-overlay', 'close-stats-btn', 'nerd-video-id', 'nerd-viewport',
+      'nerd-quality', 'nerd-connection', 'nerd-bandwidth', 'nerd-buffer', 'nerd-frames',
+      'custom-stream-url', 'play-custom-url-btn', 'quality-select', 'quality-pills',
+      'profile-checkboxes', 'profiles-custom-input', 'apply-profiles-btn',
+      'test-invalid-profiles-btn', 'profiles-feedback', 'tel-engine', 'tel-resolution',
+      'tel-bitrate', 'tel-buffer', 'tel-frames', 'tel-renditions',
+      'selected-renditions-panel', 'probe-master-btn', 'probe-mpd-btn',
+      'probe-init-btn', 'probe-seg-btn', 'probe-url', 'probe-status', 'probe-ctype',
+      'probe-crange', 'probe-cache', 'probe-clen', 'probe-preview',
       'server-logs-auto-toggle', 'refresh-server-logs-btn', 'export-logs-btn',
       'clear-log-btn', 'log-filter-pills', 'event-log',
     ];
@@ -349,6 +694,13 @@
   async function apiFetch(path, options = {}) {
     const headers = authHeaders(options.headers || {});
     return fetch(apiUrl(path), { ...options, headers });
+  }
+
+  function prefetchVideoManifest(video) {
+    if (!video || video.status !== 'ready' || !video.hls_url) return;
+    if (state.prefetchedManifests.has(video.id)) return;
+    state.prefetchedManifests.add(video.id);
+    apiFetch(video.hls_url).catch(() => {});
   }
 
   async function pollSystemState(manual = false) {
@@ -370,20 +722,23 @@
         state.videos = Array.isArray(data.videos) ? data.videos : [];
         renderCounts(state.videos);
         renderVideoLibrary(state.videos);
+        renderWatchQueue(state.videos);
         syncSelectedVideoFromList();
       } else {
         const errText = await safeReadErrorMessage(videosRes);
-        logEvent('warn', `GET /v1/videos -> ${videosRes.status}: ${errText}`);
+        logEvent('warn', `GET /v1/videos -> ${videosRes.status}: ${errText}`, 'network');
       }
 
       setConnectionPill('ready', `Connected (${health.mode})`);
-      dom.healthUpdatedAt.textContent = `Last poll: ${new Date().toLocaleTimeString('en-GB', { hour12: false })}`;
+      if (dom.healthUpdatedAt) {
+        dom.healthUpdatedAt.textContent = `Last poll: ${new Date().toLocaleTimeString('en-GB', { hour12: false })}`;
+      }
       if (manual) {
-        logEvent('ok', `Refreshed /healthz & /v1/videos (${state.videos.length} videos)`);
+        logEvent('ok', `Refreshed /healthz & /v1/videos (${state.videos.length} videos)`, 'network');
       }
     } catch (err) {
       setConnectionPill('failed', 'Disconnected');
-      logEvent('err', `Poll failed: ${err.message}`);
+      logEvent('err', `Poll failed: ${err.message}`, 'error');
     }
   }
 
@@ -425,13 +780,71 @@
     dom.countProcessing.textContent = String(counts.processing);
     dom.countReady.textContent = String(counts.ready);
     dom.countFailed.textContent = String(counts.failed);
+
+    if (dom.navLibraryBadge) {
+      const inFlight = counts.uploading + counts.queued + counts.processing;
+      dom.navLibraryBadge.textContent = inFlight > 0
+        ? `${videos.length} (${inFlight} active)`
+        : String(videos.length);
+    }
+  }
+
+  function renderWatchQueue(videos) {
+    if (!dom.watchQueueList) return;
+    if (videos.length === 0) {
+      dom.watchQueueList.replaceChildren(
+        el('p', 'empty-state', 'No videos yet. Upload one in Library & Upload.'),
+      );
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const video of videos) {
+      const isSelected = state.selectedVideo && state.selectedVideo.id === video.id;
+      const item = el('article', `queue-item${isSelected ? ' selected' : ''}`);
+      item.addEventListener('mouseenter', () => prefetchVideoManifest(video));
+      item.addEventListener('click', () => selectVideo(video.id));
+
+      const thumb = el('div', 'queue-thumb');
+      if (video.poster_url && video.status === 'ready') {
+        const img = document.createElement('img');
+        img.src = apiUrl(video.poster_url);
+        img.alt = 'Poster';
+        img.loading = 'lazy';
+        img.addEventListener('error', () => thumb.replaceChildren(el('span', null, 'READY')));
+        thumb.appendChild(img);
+      } else {
+        thumb.appendChild(el('span', null, video.status.toUpperCase()));
+      }
+
+      const meta = el('div', 'queue-meta');
+      const displayName = video.title || video.original_filename || video.id;
+      meta.appendChild(el('div', 'queue-title', displayName));
+
+      const sub = el('div', 'queue-sub');
+      const statusText = video.status === 'processing'
+        ? `${video.status} ${video.progress_pct}%`
+        : video.status;
+      sub.appendChild(el('span', `status-pill status-${video.status}`, statusText));
+      sub.appendChild(el('span', null, formatDuration(video.duration_secs)));
+      if (video.source_width && video.source_height) {
+        sub.appendChild(el('span', null, `${video.source_height}p`));
+      }
+      meta.appendChild(sub);
+
+      item.appendChild(thumb);
+      item.appendChild(meta);
+      fragment.appendChild(item);
+    }
+
+    dom.watchQueueList.replaceChildren(fragment);
   }
 
   function renderVideoLibrary(videos) {
     dom.libraryCount.textContent = `${videos.length} video${videos.length === 1 ? '' : 's'}`;
     if (videos.length === 0) {
       dom.videoLibraryList.replaceChildren(
-        el('p', 'empty-state', 'No videos yet. Drop a file in the Upload Tester to begin.'),
+        el('p', 'empty-state', 'No videos yet. Drop a file in the Uploader to begin.'),
       );
       return;
     }
@@ -440,6 +853,7 @@
     for (const video of videos) {
       const isSelected = state.selectedVideo && state.selectedVideo.id === video.id;
       const card = el('article', `video-card${isSelected ? ' selected' : ''}`);
+      card.addEventListener('mouseenter', () => prefetchVideoManifest(video));
 
       const posterBox = el('div', 'poster-box');
       if (video.poster_url && video.status === 'ready') {
@@ -483,37 +897,34 @@
       const actions = el('div', 'btn-row');
       const inspectBtn = el(
         'button',
-        'btn btn-secondary btn-sm',
-        video.status === 'ready' ? 'Play / Inspect' : 'Inspect',
+        'btn btn-primary btn-sm',
+        video.status === 'ready' ? 'Watch Now' : 'Inspect',
       );
       inspectBtn.type = 'button';
-      inspectBtn.addEventListener('click', () => selectVideo(video.id));
+      inspectBtn.addEventListener('click', () => {
+        switchTab('watch');
+        selectVideo(video.id);
+      });
       actions.appendChild(inspectBtn);
+
+      const copyWatchBtn = el('button', 'btn btn-secondary btn-sm', 'Copy Watch Link');
+      copyWatchBtn.type = 'button';
+      copyWatchBtn.addEventListener('click', () => copyWatchLink(video));
+      actions.appendChild(copyWatchBtn);
 
       const copyHlsBtn = el('button', 'btn btn-ghost btn-sm', 'Copy HLS URL');
       copyHlsBtn.type = 'button';
       copyHlsBtn.addEventListener('click', () => copyUrlToClipboard(video.hls_url, 'HLS URL'));
       actions.appendChild(copyHlsBtn);
 
-      const copyDashBtn = el('button', 'btn btn-ghost btn-sm', 'Copy DASH URL');
-      copyDashBtn.type = 'button';
-      copyDashBtn.disabled = !video.has_dash || !video.dash_url;
-      copyDashBtn.addEventListener('click', () => {
-        if (video.dash_url) copyUrlToClipboard(video.dash_url, 'DASH URL');
-      });
-      actions.appendChild(copyDashBtn);
+      if (video.has_dash && video.dash_url) {
+        const copyDashBtn = el('button', 'btn btn-ghost btn-sm', 'Copy DASH');
+        copyDashBtn.type = 'button';
+        copyDashBtn.addEventListener('click', () => copyUrlToClipboard(video.dash_url, 'DASH URL'));
+        actions.appendChild(copyDashBtn);
+      }
 
-      const copyWatchBtn = el('button', 'btn btn-ghost btn-sm', 'Copy Watch Link');
-      copyWatchBtn.type = 'button';
-      copyWatchBtn.addEventListener('click', () => copyWatchLink(video));
-      actions.appendChild(copyWatchBtn);
-
-      const openWatchBtn = el('button', 'btn btn-ghost btn-sm', 'Open Watch Tab');
-      openWatchBtn.type = 'button';
-      openWatchBtn.addEventListener('click', () => openWatchTab(video.id));
-      actions.appendChild(openWatchBtn);
-
-      const deleteBtn = el('button', 'btn btn-danger btn-sm', 'Delete (Cancel)');
+      const deleteBtn = el('button', 'btn btn-danger btn-sm', 'Delete');
       deleteBtn.type = 'button';
       deleteBtn.addEventListener('click', () => deleteVideo(video.id));
       actions.appendChild(deleteBtn);
@@ -611,6 +1022,7 @@
       );
       renderSelectedVideoDetails(video);
       renderVideoLibrary(state.videos);
+      renderWatchQueue(state.videos);
 
       if (video.status === 'ready') {
         if (state.protocol === 'dash' && !video.has_dash) {
@@ -629,7 +1041,10 @@
 
   function renderSelectedVideoDetails(video) {
     const title = video.title || video.original_filename || video.id;
-    dom.activeVideoSummary.textContent = `${title} · ${video.id} · status=${video.status}`;
+    if (dom.activeVideoTitle) {
+      dom.activeVideoTitle.textContent = title;
+    }
+    dom.activeVideoSummary.textContent = `${video.id} · status=${video.status} · ${video.source_width || '?'}x${video.source_height || '?'} · ${formatDuration(video.duration_secs)}`;
     dom.selectedVideoLinks.hidden = false;
     dom.selectedCopyDashBtn.disabled = !video.has_dash || !video.dash_url;
 
@@ -686,7 +1101,10 @@
     if (window.history && typeof window.history.replaceState === 'function' && window.location.search) {
       window.history.replaceState(null, '', window.location.pathname);
     }
-    dom.activeVideoSummary.textContent = 'Select a ready video from the library to play and inspect';
+    if (dom.activeVideoTitle) {
+      dom.activeVideoTitle.textContent = 'Ready to Stream';
+    }
+    dom.activeVideoSummary.textContent = 'Select a ready video from the queue or paste a stream URL below';
     dom.selectedVideoLinks.hidden = true;
     dom.protoHlsBtn.disabled = true;
     dom.protoDashBtn.disabled = true;
@@ -708,6 +1126,7 @@
   }
 
   async function destroyPlayers() {
+    stopFragBottleneckWatchdog();
     if (state.hls) {
       state.hls.destroy();
       state.hls = null;
@@ -724,6 +1143,7 @@
     state.selectedQualityValue = '-1';
     state.activeQualityValue = null;
     state.pendingSwitchReason = 'initial';
+    state.restoreAutoAfterSwitch = false;
     state.hlsPrevLevelIndex = -1;
     state.shakaPrevTrackId = null;
 
@@ -811,9 +1231,13 @@
       window.history.replaceState(null, '', window.location.pathname);
     }
     renderVideoLibrary(state.videos);
+    renderWatchQueue(state.videos);
 
     dom.selectedVideoLinks.hidden = true;
-    dom.activeVideoSummary.textContent = `Custom stream · ${resolvedUrl}`;
+    if (dom.activeVideoTitle) {
+      dom.activeVideoTitle.textContent = 'Custom Stream';
+    }
+    dom.activeVideoSummary.textContent = resolvedUrl;
     dom.protoHlsBtn.disabled = false;
     dom.protoDashBtn.disabled = false;
     dom.protoHlsBtn.classList.toggle('active', state.protocol === 'hls');
@@ -830,6 +1254,7 @@
     dom.telRenditions.textContent = '—';
 
     await destroyPlayers();
+    switchTab('watch');
     logEvent('info', `Loading custom ${state.protocol.toUpperCase()} stream: ${resolvedUrl}`, 'network');
     if (state.protocol === 'dash') {
       await attachShakaDash(resolvedUrl);
@@ -854,20 +1279,25 @@
   }
 
   async function attachHls(streamUrl) {
-    dom.profilesFeedback.textContent = '';
+    if (dom.profilesFeedback) {
+      dom.profilesFeedback.textContent = '';
+    }
 
-    // Pre-flight manifest fetch for API-hosted streams to surface 202/400/404 cleanly.
     if (isApiOriginUrl(streamUrl)) {
       try {
         const probeRes = await fetch(streamUrl, { headers: authHeaders() });
         if (!probeRes.ok) {
           const msg = await safeReadErrorMessage(probeRes);
-          dom.profilesFeedback.textContent = `HTTP ${probeRes.status}: ${msg}`;
+          if (dom.profilesFeedback) {
+            dom.profilesFeedback.textContent = `HTTP ${probeRes.status}: ${msg}`;
+          }
           logEvent('err', `HLS manifest ${streamUrl} -> ${probeRes.status}: ${msg}`, 'error');
           return;
         }
       } catch (err) {
-        dom.profilesFeedback.textContent = `Fetch error: ${err.message}`;
+        if (dom.profilesFeedback) {
+          dom.profilesFeedback.textContent = `Fetch error: ${err.message}`;
+        }
         logEvent('err', `HLS manifest check failed: ${err.message}`, 'error');
         return;
       }
@@ -878,11 +1308,18 @@
       const sendAuth = Boolean(state.authToken && isApiOriginUrl(streamUrl));
       const hls = new window.Hls({
         enableWorker: true,
+        autoStartLoad: false,
         startLevel: -1,
-        testBandwidth: true,
+        testBandwidth: false,
         abrEwmaDefaultEstimate: initialBandwidthBps,
-        abrBandWidthFactor: 0.9,
-        abrBandWidthUpFactor: 0.7,
+        abrEwmaFastVoD: 1.5,
+        abrEwmaSlowVoD: 4.0,
+        abrEwmaFastLive: 1.5,
+        abrEwmaSlowLive: 4.0,
+        abrBandWidthFactor: 0.85,
+        abrBandWidthUpFactor: 0.78,
+        abrMaxWithRealBitrate: true,
+        capLevelToPlayerSize: false,
         maxBufferLength: 18,
         maxMaxBufferLength: 30,
         backBufferLength: 30,
@@ -896,6 +1333,7 @@
       });
       state.hls = hls;
       state.pendingSwitchReason = 'initial';
+      state.restoreAutoAfterSwitch = false;
       state.hlsPrevLevelIndex = -1;
       dom.telEngine.textContent = 'hls.js';
       dom.qualityHud.classList.remove('hidden');
@@ -903,13 +1341,29 @@
       hls.on(window.Hls.Events.MANIFEST_PARSED, (_evt, data) => {
         const levels = data.levels || hls.levels || [];
         populateHlsQualitySelector(levels);
+
+        const plan = resolveOptimisticStartLevel(levels, dom.videoPlayer);
+        if (plan.startIndex >= 0 && levels[plan.startIndex]) {
+          if (hls.config) {
+            hls.config.abrEwmaDefaultEstimate = plan.seededBwBps;
+          }
+          hls.startLevel = plan.startIndex;
+          hls.nextLevel = plan.startIndex;
+          hls.loadLevel = plan.startIndex;
+          state.restoreAutoAfterSwitch = true;
+          state.activeQualityValue = String(plan.startIndex);
+          state.pendingSwitchReason = `start-${plan.reason}`;
+        }
+
+        const chosenRung = formatRungShort(levels[plan.startIndex], plan.startIndex);
         const rungsDesc = levels.map((l, i) => formatRungShort(l, i)).join(', ') || 'none';
         logEvent(
           'ok',
-          `MANIFEST_PARSED (${levels.length} rungs: ${rungsDesc}; initial bw=${formatBitrate(initialBandwidthBps)})`,
+          `MANIFEST_PARSED (${levels.length} rungs: ${rungsDesc}; deviceCap<=${plan.capHeight}p, strategy=${plan.reason}, start=${chosenRung}, seedBw=${formatBitrate(plan.seededBwBps)})`,
           'abr',
         );
         updateQualityUi();
+        hls.startLoad(-1);
       });
 
       hls.on(window.Hls.Events.LEVEL_SWITCHING, (_evt, data) => {
@@ -942,6 +1396,12 @@
         state.activeQualityValue = String(nextIdx);
         state.pendingSwitchReason = state.selectedQualityValue === '-1' ? 'abr' : 'manual';
 
+        // Re-arm automatic bidirectional switching once optimistic start or bottleneck rescue locks fragment 0.
+        if (state.restoreAutoAfterSwitch && state.selectedQualityValue === '-1') {
+          state.restoreAutoAfterSwitch = false;
+          hls.nextLevel = -1;
+        }
+
         logEvent(
           'ok',
           `LEVEL_SWITCHED [${reason}] ${prevDesc} -> ${nextDesc} (${resStr}, ${kbpsStr})`,
@@ -956,10 +1416,22 @@
         const rung = formatRungShort(lvl, frag.level);
         const sn = frag.sn ?? '?';
         const filename = extractFragFilename(frag);
+        startFragBottleneckWatchdog(hls, frag);
         logEvent('info', `FRAG_LOADING ${rung} sn=${sn} (${filename})`, 'network');
       });
 
+      hls.on(window.Hls.Events.FRAG_LOAD_PROGRESS, (_evt, data) => {
+        const stats = data?.stats || {};
+        if (Number.isFinite(stats.loaded)) {
+          state.fragGuard.bytesLoaded = stats.loaded;
+        }
+        if (Number.isFinite(stats.total) && stats.total > 0) {
+          state.fragGuard.bytesTotal = stats.total;
+        }
+      });
+
       hls.on(window.Hls.Events.FRAG_BUFFERED, (_evt, data) => {
+        stopFragBottleneckWatchdog();
         const frag = data.frag || {};
         const stats = data.stats || frag.stats || {};
         const bytes = stats.total || stats.loaded || 0;
@@ -978,8 +1450,8 @@
         const rung = formatRungShort(lvl, frag.level);
         const sn = frag.sn ?? '?';
         const kb = (bytes / 1024).toFixed(1);
-        const tpMbps = throughputBps > 0 ? `${(throughputBps / 1_000_000).toFixed(2)} Mbps` : '—';
-        const ewmaMbps = `${(updatedEwmaBps / 1_000_000).toFixed(2)} Mbps`;
+        const tpMbps = throughputBps > 0 ? formatBitrate(throughputBps) : '—';
+        const ewmaMbps = formatBitrate(updatedEwmaBps);
 
         logEvent(
           'ok',
@@ -996,6 +1468,7 @@
       });
 
       hls.on(window.Hls.Events.ERROR, (_evt, data) => {
+        stopFragBottleneckWatchdog();
         const code = data.response?.code ? ` HTTP ${data.response.code}` : '';
         if (data.fatal) {
           logEvent('err', `hls.js fatal ERROR (${data.type}): ${data.details}${code}`, 'error');
@@ -1059,6 +1532,7 @@
       return;
     }
 
+    const deviceCapHeight = getDeviceViewportCapHeight(dom.videoPlayer);
     const initialBandwidthBps = getInitialBandwidthBps();
     const player = new window.shaka.Player();
     await player.attach(dom.videoPlayer);
@@ -1071,7 +1545,12 @@
       abr: {
         enabled: true,
         defaultBandwidthEstimate: initialBandwidthBps,
-        switchInterval: 4,
+        switchInterval: 2,
+        bandwidthDowngradeTarget: 0.90,
+        bandwidthUpgradeTarget: 0.80,
+      },
+      restrictions: {
+        maxHeight: deviceCapHeight,
       },
     });
     state.shaka = player;
@@ -1141,7 +1620,7 @@
       }
       logEvent(
         'ok',
-        `Loaded DASH MPD (${tracks.length} tracks; initial bw=${formatBitrate(initialBandwidthBps)})`,
+        `Loaded DASH MPD (${tracks.length} tracks; deviceCap<=${deviceCapHeight}p, seedBw=${formatBitrate(initialBandwidthBps)})`,
         'abr',
       );
       updateQualityUi();
@@ -1206,11 +1685,13 @@
     const normalizedVal = String(val);
     state.selectedQualityValue = normalizedVal;
     dom.qualitySelect.value = normalizedVal;
+    stopFragBottleneckWatchdog();
 
     if (state.hls) {
       const level = Number.parseInt(normalizedVal, 10);
       if (Number.isNaN(level) || level === -1) {
         state.pendingSwitchReason = 'abr';
+        state.restoreAutoAfterSwitch = false;
         state.hls.currentLevel = -1;
         state.hls.nextLevel = -1;
         logEvent('info', '[ABR] Switched to Auto (ABR)', 'abr');
@@ -1218,6 +1699,7 @@
         const lvl = state.hls.levels[level];
         const rungLabel = formatRungShort(lvl, level);
         state.pendingSwitchReason = 'manual';
+        state.restoreAutoAfterSwitch = false;
         state.hls.currentLevel = level;
         state.hls.nextLevel = level;
         logEvent('info', `[ABR] Manual switch -> ${rungLabel}`, 'abr');
@@ -1225,14 +1707,20 @@
     } else if (state.shaka) {
       if (normalizedVal === '-1') {
         state.pendingSwitchReason = 'abr';
-        state.shaka.configure({ abr: { enabled: true } });
+        state.shaka.configure({
+          abr: { enabled: true },
+          restrictions: { maxHeight: getDeviceViewportCapHeight(dom.videoPlayer) },
+        });
         logEvent('info', '[ABR] Switched to Auto (ABR)', 'abr');
       } else {
         const trackId = Number.parseInt(normalizedVal, 10);
         const track = state.shaka.getVariantTracks().find((t) => t.id === trackId);
         if (track) {
           state.pendingSwitchReason = 'manual';
-          state.shaka.configure({ abr: { enabled: false } });
+          state.shaka.configure({
+            abr: { enabled: false },
+            restrictions: { maxHeight: Infinity },
+          });
           state.shaka.selectVariantTrack(track, true);
           state.activeQualityValue = String(track.id);
           logEvent('info', `[ABR] Manual switch -> ${formatRungShort(track, track.id)}`, 'abr');
@@ -1251,6 +1739,7 @@
     const isAuto = state.selectedQualityValue === '-1';
     let activeValue = state.activeQualityValue;
     let height = 0;
+    let width = 0;
     let bitrate = 0;
 
     if (state.hls) {
@@ -1260,6 +1749,7 @@
         const lvl = state.hls.levels[idx];
         if (lvl) {
           height = Number(lvl.height) || 0;
+          width = Number(lvl.width) || 0;
           bitrate = Number(lvl.bitrate) || 0;
         }
       }
@@ -1268,19 +1758,21 @@
       if (active) {
         activeValue = String(active.id);
         height = Number(active.height) || 0;
+        width = Number(active.width) || 0;
         bitrate = Number(active.bandwidth) || 0;
       }
     }
 
     if (!height && dom.videoPlayer?.videoHeight) {
       height = dom.videoPlayer.videoHeight;
+      width = dom.videoPlayer.videoWidth || 0;
     }
 
-    return { isAuto, activeValue, height, bitrate };
+    return { isAuto, activeValue, height, width, bitrate };
   }
 
   function updateQualityUi() {
-    const { isAuto, activeValue, height, bitrate } = getActiveStreamMetrics();
+    const { isAuto, activeValue, height, width, bitrate } = getActiveStreamMetrics();
 
     if (dom.qualitySelect && dom.qualitySelect.options.length > 0) {
       const autoOption = dom.qualitySelect.options[0];
@@ -1298,13 +1790,30 @@
       });
     }
 
+    const bufferedAhead = getBufferedAheadSeconds(dom.videoPlayer);
     if (dom.qualityHud && !dom.qualityHud.classList.contains('hidden')) {
       const resLabel = height > 0 ? `${height}p` : 'ABR';
       const modeLabel = isAuto ? 'Auto' : 'Manual';
-      const bufferedAhead = getBufferedAheadSeconds(dom.videoPlayer);
       const brLabel = bitrate > 0 ? formatBitrate(bitrate) : '—';
       dom.qualityHudPrimary.textContent = `${resLabel} · ${modeLabel}`;
       dom.qualityHudSecondary.textContent = `${brLabel} · Buf ${bufferedAhead.toFixed(1)}s`;
+    }
+
+    if (state.statsVisible && dom.nerdVideoId) {
+      const conn = getConnectionHint();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const vpW = dom.videoPlayer?.clientWidth || 0;
+      const vpH = dom.videoPlayer?.clientHeight || 0;
+      dom.nerdVideoId.textContent = state.selectedVideo?.id || (state.customStreamUrl ? 'custom' : '—');
+      dom.nerdViewport.textContent = `${vpW}x${vpH} @${dpr}x / stream ${width || '?'}x${height || '?'}`;
+      dom.nerdQuality.textContent = `${height ? `${height}p` : '—'} (${isAuto ? 'Auto' : 'Manual'}) · ${formatBitrate(bitrate)}`;
+      dom.nerdConnection.textContent = `${conn.effectiveType}${conn.saveData ? ' (saveData)' : ''}`;
+      dom.nerdBandwidth.textContent = `${formatBitrate(getInitialBandwidthBps())} (seed/EWMA)`;
+      dom.nerdBuffer.textContent = `${bufferedAhead.toFixed(2)} s`;
+      if (typeof dom.videoPlayer?.getVideoPlaybackQuality === 'function') {
+        const q = dom.videoPlayer.getVideoPlaybackQuality();
+        dom.nerdFrames.textContent = `${q.droppedVideoFrames} / ${q.totalVideoFrames}`;
+      }
     }
   }
 
@@ -1397,9 +1906,9 @@
       const tusVer = res.headers.get('tus-version') || '—';
       const tusExt = res.headers.get('tus-extension') || '—';
       const tusMax = res.headers.get('tus-max-size') || '—';
-      logEvent('ok', `OPTIONS /v1/videos -> ${res.status} (tus-version=${tusVer}, ext=${tusExt}, max=${tusMax})`);
+      logEvent('ok', `OPTIONS /v1/videos -> ${res.status} (tus-version=${tusVer}, ext=${tusExt}, max=${tusMax})`, 'network');
     } catch (err) {
-      logEvent('err', `OPTIONS /v1/videos failed: ${err.message}`);
+      logEvent('err', `OPTIONS /v1/videos failed: ${err.message}`, 'error');
     }
   }
 
@@ -1445,7 +1954,7 @@
       state.upload.offset = 0;
       state.upload.totalBytes = file.size;
 
-      logEvent('ok', `Created video ${created.video_id} (upload ${created.upload_id}, method=${mode})`);
+      logEvent('ok', `Created video ${created.video_id} (upload ${created.upload_id}, method=${mode})`, 'network');
 
       if (mode === 'put') {
         await uploadViaSinglePut(state.upload.uploadUrl, file, created.video_id);
@@ -1455,10 +1964,10 @@
     } catch (err) {
       if (err.name === 'AbortError' || state.upload.paused) {
         updateUploadProgress(state.upload.offset, file.size, 'Paused');
-        logEvent('warn', `Upload paused at offset ${state.upload.offset} bytes`);
+        logEvent('warn', `Upload paused at offset ${state.upload.offset} bytes`, 'network');
       } else {
         updateUploadProgress(state.upload.offset, file.size, `Error: ${err.message}`);
-        logEvent('err', `Upload failed: ${err.message}`);
+        logEvent('err', `Upload failed: ${err.message}`, 'error');
       }
       state.upload.inFlight = false;
       updateUploadButtons();
@@ -1486,7 +1995,7 @@
         state.upload.inFlight = false;
         if (xhr.status >= 200 && xhr.status < 300) {
           updateUploadProgress(file.size, file.size, 'Upload complete (queued)');
-          logEvent('ok', `PUT ${uploadUrl} -> ${xhr.status} OK`);
+          logEvent('ok', `PUT ${uploadUrl} -> ${xhr.status} OK`, 'network');
           updateUploadButtons();
           beginTranscodeTracking(videoId);
           resolve();
@@ -1547,7 +2056,7 @@
       if (patchRes.status === 409) {
         const serverOffset = Number.parseInt(patchRes.headers.get('upload-offset') || '', 10);
         if (Number.isFinite(serverOffset) && serverOffset !== start) {
-          logEvent('warn', `PATCH 409 Conflict — recovering server offset ${serverOffset}`);
+          logEvent('warn', `PATCH 409 Conflict — recovering server offset ${serverOffset}`, 'network');
           state.upload.offset = serverOffset;
           continue;
         }
@@ -1568,13 +2077,13 @@
         file.size,
         state.upload.offset >= file.size ? 'Upload complete (queued)' : 'Uploading tus chunks…',
       );
-      logEvent('info', `PATCH ${state.upload.uploadUrl} -> ${patchRes.status} (offset=${state.upload.offset}/${file.size})`);
+      logEvent('info', `PATCH ${state.upload.uploadUrl} -> ${patchRes.status} (offset=${state.upload.offset}/${file.size})`, 'network');
     } while (state.upload.offset < file.size);
 
     state.upload.inFlight = false;
     state.upload.paused = false;
     updateUploadButtons();
-    logEvent('ok', `tus upload finished for video ${state.upload.videoId}`);
+    logEvent('ok', `tus upload finished for video ${state.upload.videoId}`, 'network');
     beginTranscodeTracking(state.upload.videoId);
   }
 
@@ -1606,7 +2115,7 @@
       const lenHdr = Number.parseInt(headRes.headers.get('upload-length') || String(state.upload.file.size), 10);
       state.upload.offset = Number.isFinite(offsetHdr) ? offsetHdr : 0;
       updateUploadProgress(state.upload.offset, lenHdr, 'Resuming from HEAD offset…');
-      logEvent('ok', `HEAD ${state.upload.uploadUrl} -> offset=${state.upload.offset}/${lenHdr}`);
+      logEvent('ok', `HEAD ${state.upload.uploadUrl} -> offset=${state.upload.offset}/${lenHdr}`, 'network');
 
       if (state.upload.offset >= state.upload.file.size) {
         state.upload.inFlight = false;
@@ -1620,7 +2129,7 @@
       state.upload.inFlight = false;
       state.upload.paused = true;
       updateUploadButtons();
-      logEvent('err', `Resume failed: ${err.message}`);
+      logEvent('err', `Resume failed: ${err.message}`, 'error');
     }
   }
 
@@ -1673,21 +2182,22 @@
           const retryAfter = streamRes.headers.get('retry-after') || '2';
           const pct = accepted.progress_pct ?? 0;
           updateTranscodeProgress(`${accepted.status || 'processing'} (202 Retry-After: ${retryAfter}s)`, pct);
-          logEvent('info', `GET /streams/${videoId}/master.m3u8 -> 202 (${accepted.status}, ${pct}%)`);
+          logEvent('info', `GET /streams/${videoId}/master.m3u8 -> 202 (${accepted.status}, ${pct}%)`, 'network');
         }
 
         if (metaRes.ok) {
           const video = await metaRes.json();
           if (video.status === 'ready') {
             updateTranscodeProgress('ready', 100);
-            logEvent('ok', `Video ${videoId} is READY — loading player`);
+            logEvent('ok', `Video ${videoId} is READY — loading player`, 'general');
             await pollSystemState(false);
+            switchTab('watch');
             await selectVideo(videoId);
             return;
           }
           if (video.status === 'failed') {
             updateTranscodeProgress(`failed: ${video.error_message || 'unknown error'}`, video.progress_pct);
-            logEvent('err', `Video ${videoId} transcode FAILED: ${video.error_message || 'unknown'}`);
+            logEvent('err', `Video ${videoId} transcode FAILED: ${video.error_message || 'unknown'}`, 'error');
             await pollSystemState(false);
             return;
           }
@@ -1697,7 +2207,7 @@
           return;
         }
       } catch (err) {
-        logEvent('warn', `Transcode poll error: ${err.message}`);
+        logEvent('warn', `Transcode poll error: ${err.message}`, 'network');
       }
 
       state.transcodePollTimer = setTimeout(tick, 1500);
@@ -1766,7 +2276,6 @@
     const video = state.selectedVideo;
     if (!video) return null;
 
-    // Derive media playlist directory from renditions or master.m3u8.
     let playlistRel = video.renditions?.[0]?.playlist_key
       ? video.renditions[0].playlist_key.replace(/^videos\/[^/]+\/cmaf\//, '')
       : null;
@@ -1868,6 +2377,19 @@
   }
 
   function bindEvents() {
+    // Workspace navigation tabs
+    dom.navTabWatch.addEventListener('click', () => switchTab('watch'));
+    dom.navTabLibrary.addEventListener('click', () => switchTab('library'));
+    dom.navTabLab.addEventListener('click', () => switchTab('lab'));
+    dom.jumpToUploadBtn.addEventListener('click', () => switchTab('library'));
+    dom.jumpToLabBtn.addEventListener('click', () => switchTab('lab'));
+
+    // Header actions & collapsible settings drawer
+    dom.toggleSettingsBtn.addEventListener('click', () => toggleSettingsDrawer());
+    dom.toggleStatsBtn.addEventListener('click', () => toggleStatsOverlay());
+    dom.closeStatsBtn.addEventListener('click', () => toggleStatsOverlay(false));
+    dom.theaterModeBtn.addEventListener('click', () => toggleTheaterMode());
+
     dom.applyConfigBtn.addEventListener('click', () => {
       state.apiBase = normalizeBaseUrl(dom.apiBaseInput.value);
       dom.apiBaseInput.value = state.apiBase;
@@ -1877,6 +2399,7 @@
       if (state.serverLogsAutoPoll) {
         fetchServerLogs(false);
       }
+      toggleSettingsDrawer(false);
     });
 
     dom.autoRefreshToggle.addEventListener('change', () => {
@@ -1967,6 +2490,7 @@
     dom.applyProfilesBtn.addEventListener('click', () => {
       state.activeProfilesFilter = dom.profilesCustomInput.value.trim();
       state.protocol = 'hls';
+      switchTab('watch');
       loadActiveStream();
     });
     dom.testInvalidProfilesBtn.addEventListener('click', async () => {
@@ -2030,19 +2554,26 @@
     });
   }
 
-  function init() {
+  async function init() {
     cacheDom();
     dom.apiBaseInput.value = state.apiBase;
     bindEvents();
+    switchTab('watch');
     updateUploadButtons();
     renderDiagnosticsLogs();
-    pollSystemState(false);
     startAutoPolling();
     state.telemetryTimer = setInterval(updateTelemetry, 500);
 
+    await pollSystemState(false);
+
     const videoId = new URLSearchParams(window.location.search).get('video');
     if (videoId && videoId.trim()) {
-      selectVideo(videoId.trim(), { updateHistory: false });
+      await selectVideo(videoId.trim(), { updateHistory: false });
+    } else if (Array.isArray(state.videos)) {
+      const firstReady = state.videos.find((v) => v.status === 'ready');
+      if (firstReady) {
+        await selectVideo(firstReady.id, { updateHistory: false });
+      }
     }
   }
 

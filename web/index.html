@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Stream Studio — Monitor, Upload &amp; ABR Diagnostics</title>
+  <title>Stream Studio — Watch, Pipeline &amp; ABR Diagnostics</title>
   <link rel="stylesheet" href="styles.css">
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.min.js" defer></script>
@@ -11,231 +11,119 @@
 </head>
 <body>
   <header class="studio-header">
-    <div class="brand">
-      <div class="brand-mark" aria-hidden="true"></div>
-      <div>
-        <h1>Stream Studio</h1>
-        <p class="brand-sub">Decoupled VOD Ingestion, Pipeline Monitor &amp; CMAF/ABR Lab</p>
+    <div class="header-row">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-text">
+          <h1>Stream Studio</h1>
+          <p class="brand-sub">CMAF VOD Streaming &amp; Adaptive Bitrate Lab</p>
+        </div>
+      </div>
+
+      <nav class="studio-nav" role="tablist" aria-label="Workspace sections">
+        <button id="nav-tab-watch" class="nav-tab active" type="button" role="tab" aria-selected="true" data-tab="watch">
+          <span>Watch &amp; Player</span>
+        </button>
+        <button id="nav-tab-library" class="nav-tab" type="button" role="tab" aria-selected="false" data-tab="library">
+          <span>Library &amp; Upload</span>
+          <span id="nav-library-badge" class="nav-badge mono">0</span>
+        </button>
+        <button id="nav-tab-lab" class="nav-tab" type="button" role="tab" aria-selected="false" data-tab="lab">
+          <span>ABR &amp; HTTP Lab</span>
+        </button>
+      </nav>
+
+      <div class="header-actions">
+        <div id="connection-pill" class="status-pill status-neutral">Connecting…</div>
+        <button id="refresh-now-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+        <button id="toggle-settings-btn" class="btn btn-ghost btn-sm" type="button" aria-expanded="false" aria-controls="connection-drawer">
+          Settings
+        </button>
       </div>
     </div>
 
-    <div class="header-controls">
-      <label class="field-inline" title="stream-server base URL">
-        <span>API Base</span>
-        <input id="api-base-input" type="url" spellcheck="false" placeholder="http://127.0.0.1:8080">
-      </label>
-      <label class="field-inline" title="Optional Bearer token when auth is enabled">
-        <span>Bearer</span>
-        <input id="auth-token-input" type="password" autocomplete="off" placeholder="optional">
-      </label>
-      <button id="apply-config-btn" class="btn btn-primary" type="button">Connect</button>
-
-      <label class="toggle-pill" title="Poll /healthz and /v1/videos every 2 seconds">
-        <input id="auto-refresh-toggle" type="checkbox" checked>
-        <span>Auto 2s</span>
-      </label>
-      <button id="refresh-now-btn" class="btn btn-secondary" type="button">Refresh</button>
-
-      <div id="connection-pill" class="status-pill status-neutral">Connecting…</div>
+    <div id="connection-drawer" class="connection-drawer hidden">
+      <div class="drawer-inner">
+        <label class="field-inline drawer-url" title="stream-server base URL">
+          <span>API Base</span>
+          <input id="api-base-input" type="url" spellcheck="false" placeholder="http://127.0.0.1:8080">
+        </label>
+        <label class="field-inline drawer-token" title="Optional Bearer token when auth is enabled">
+          <span>Bearer</span>
+          <input id="auth-token-input" type="password" autocomplete="off" placeholder="optional">
+        </label>
+        <button id="apply-config-btn" class="btn btn-primary btn-sm" type="button">Connect</button>
+        <label class="toggle-pill" title="Poll /healthz and /v1/videos every 2 seconds">
+          <input id="auto-refresh-toggle" type="checkbox" checked>
+          <span>Auto 2s</span>
+        </label>
+        <div id="health-updated-at" class="mono muted">Last poll: —</div>
+      </div>
     </div>
   </header>
 
-  <main class="studio-grid">
-    <!-- 1. System & Pipeline Monitor -->
-    <section class="card span-full" aria-labelledby="monitor-heading">
-      <div class="card-header">
-        <div>
-          <h2 id="monitor-heading">System &amp; Pipeline Monitor</h2>
-          <p class="card-sub">Live runtime diagnostics from <code>GET /healthz</code> and <code>GET /v1/videos</code></p>
-        </div>
-        <div id="health-updated-at" class="mono muted">Last poll: —</div>
-      </div>
-
-      <div class="monitor-layout">
-        <div class="diag-grid">
-          <div class="diag-item">
-            <span class="diag-label">Server Status / Mode</span>
-            <strong id="health-mode" class="mono">—</strong>
-          </div>
-          <div class="diag-item">
-            <span class="diag-label">Storage Backend</span>
-            <strong id="health-storage" class="mono">—</strong>
-          </div>
-          <div class="diag-item">
-            <span class="diag-label">Video Encoder</span>
-            <strong id="health-encoder" class="mono">—</strong>
-          </div>
-          <div class="diag-item">
-            <span class="diag-label">Max Concurrent Jobs</span>
-            <strong id="health-concurrency" class="mono">—</strong>
-          </div>
-          <div class="diag-item diag-wide">
-            <span class="diag-label">Media Tooling</span>
-            <div id="health-tools" class="badge-row"></div>
-          </div>
-          <div class="diag-item diag-wide">
-            <span class="diag-label">Configured ABR Profiles</span>
-            <div id="health-profiles" class="badge-row"></div>
-          </div>
-        </div>
-
-        <div class="counts-grid" aria-label="Video lifecycle counts">
-          <div class="count-tile">
-            <span class="count-value mono" id="count-uploading">0</span>
-            <span class="status-pill status-uploading">Uploading</span>
-          </div>
-          <div class="count-tile">
-            <span class="count-value mono" id="count-queued">0</span>
-            <span class="status-pill status-queued">Queued</span>
-          </div>
-          <div class="count-tile">
-            <span class="count-value mono" id="count-processing">0</span>
-            <span class="status-pill status-processing">Processing</span>
-          </div>
-          <div class="count-tile">
-            <span class="count-value mono" id="count-ready">0</span>
-            <span class="status-pill status-ready">Ready</span>
-          </div>
-          <div class="count-tile">
-            <span class="count-value mono" id="count-failed">0</span>
-            <span class="status-pill status-failed">Failed</span>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 2. Upload & Ingestion Tester -->
-    <section class="card" aria-labelledby="upload-heading">
-      <div class="card-header">
-        <div>
-          <h2 id="upload-heading">Upload &amp; Ingestion Tester</h2>
-          <p class="card-sub">Resumable <code>tus</code> v1.0.0 chunks (<code>POST</code>/<code>HEAD</code>/<code>PATCH</code>) or single <code>PUT</code></p>
-        </div>
-        <button id="probe-tus-options-btn" class="btn btn-ghost btn-sm" type="button">OPTIONS /v1/videos</button>
-      </div>
-
-      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop a video file">
-        <input id="file-input" type="file" accept="video/*,.mp4,.mov,.mkv,.webm,.ts" hidden>
-        <div class="dropzone-content">
-          <p class="dropzone-title">Drop video file here or <span class="accent-link">browse</span></p>
-          <p id="selected-file-label" class="mono muted">No file selected</p>
-        </div>
-      </div>
-
-      <div class="form-row">
-        <label class="field">
-          <span>Title (optional)</span>
-          <input id="upload-title-input" type="text" placeholder="e.g. Big Buck Bunny 1080p">
-        </label>
-        <label class="field">
-          <span>Webhook URL (optional)</span>
-          <input id="upload-webhook-input" type="url" placeholder="https://example.com/hook">
-        </label>
-      </div>
-
-      <div class="form-row">
-        <label class="field">
-          <span>Upload Mode</span>
-          <select id="upload-mode-select">
-            <option value="tus" selected>tus v1.0.0 Resumable Chunks</option>
-            <option value="put">Single PUT Shortcut</option>
-          </select>
-        </label>
-        <label id="chunk-size-field" class="field">
-          <span>Chunk Size</span>
-          <select id="chunk-size-select">
-            <option value="524288">512 KiB</option>
-            <option value="2097152">2 MiB</option>
-            <option value="8388608" selected>8 MiB</option>
-          </select>
-        </label>
-      </div>
-
-      <div class="btn-row">
-        <button id="start-upload-btn" class="btn btn-primary" type="button" disabled>Start Upload</button>
-        <button id="pause-upload-btn" class="btn btn-secondary" type="button" disabled>Pause</button>
-        <button id="resume-upload-btn" class="btn btn-secondary" type="button" disabled>Resume (HEAD)</button>
-        <button id="reset-upload-btn" class="btn btn-ghost" type="button">Reset</button>
-      </div>
-
-      <div class="progress-panel">
-        <div class="progress-meta">
-          <span id="upload-stage-label" class="mono">Idle</span>
-          <span id="upload-bytes-label" class="mono muted">0 / 0 B (0%)</span>
-        </div>
-        <div class="progress-track">
-          <div id="upload-progress-bar" class="progress-fill" style="width: 0%"></div>
-        </div>
-
-        <div class="progress-meta">
-          <span id="transcode-stage-label" class="mono">Transcode Pipeline: —</span>
-          <span id="transcode-pct-label" class="mono muted">0%</span>
-        </div>
-        <div class="progress-track">
-          <div id="transcode-progress-bar" class="progress-fill progress-fill-transcode" style="width: 0%"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 3. Video Library & Diagnostics -->
-    <section class="card" aria-labelledby="library-heading">
-      <div class="card-header">
-        <div>
-          <h2 id="library-heading">Video Library &amp; Diagnostics</h2>
-          <p class="card-sub">Select an asset to inspect renditions, play HLS/DASH, and probe HTTP ranges</p>
-        </div>
-        <span id="library-count" class="mono muted">0 videos</span>
-      </div>
-
-      <div id="video-library-list" class="video-list">
-        <p class="empty-state">No videos loaded yet.</p>
-      </div>
-    </section>
-
-    <!-- 4. Interactive ABR Player & Protocol / Range Tester -->
-    <section class="card span-full" aria-labelledby="player-heading">
-      <div class="card-header">
-        <div>
-          <h2 id="player-heading">Interactive ABR Player &amp; Protocol / Range Tester</h2>
-          <p id="active-video-summary" class="card-sub">Select a ready video from the library to play and inspect</p>
-          <div id="selected-video-links" class="btn-row selected-video-links" hidden>
-            <button id="selected-copy-watch-btn" class="btn btn-ghost btn-sm" type="button">Copy Watch Link</button>
-            <button id="selected-open-watch-btn" class="btn btn-ghost btn-sm" type="button">Open Watch Tab</button>
-            <button id="selected-copy-hls-btn" class="btn btn-ghost btn-sm" type="button">Copy HLS URL</button>
-            <button id="selected-copy-dash-btn" class="btn btn-ghost btn-sm" type="button" disabled>Copy DASH URL</button>
-          </div>
-        </div>
-        <div class="btn-row">
-          <div class="segmented" role="group" aria-label="Streaming protocol">
-            <button id="proto-hls-btn" class="seg-btn active" type="button" disabled>HLS (.m3u8)</button>
-            <button id="proto-dash-btn" class="seg-btn" type="button" disabled>DASH (.mpd)</button>
-          </div>
-          <button id="reload-player-btn" class="btn btn-secondary btn-sm" type="button" disabled>Reload Stream</button>
-        </div>
-      </div>
-
-      <div class="player-workspace">
-        <div class="player-column">
+  <main class="studio-main">
+    <!-- TAB 1: WATCH & PLAYER (YouTube-like clean layout) -->
+    <section id="tab-panel-watch" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-watch">
+      <div id="watch-layout" class="watch-layout">
+        <!-- Primary Video Column -->
+        <div class="watch-primary">
           <div class="video-stage">
             <video id="video-player" controls playsinline preload="metadata"></video>
+
+            <!-- Top-right non-intrusive Live Quality HUD -->
             <div id="quality-hud" class="quality-hud hidden" aria-hidden="true">
               <div id="quality-hud-primary" class="quality-hud-primary">— · Auto</div>
               <div id="quality-hud-secondary" class="quality-hud-secondary">— · Buf 0.0s</div>
             </div>
+
+            <!-- Top-left toggleable Stats for Nerds overlay -->
+            <aside id="stats-overlay" class="stats-overlay hidden" aria-label="Stats for Nerds">
+              <div class="stats-overlay-header">
+                <strong>Stats for Nerds</strong>
+                <button id="close-stats-btn" class="stats-close-btn" type="button" aria-label="Close stats">×</button>
+              </div>
+              <dl class="stats-dl mono">
+                <dt>Video ID</dt><dd id="nerd-video-id">—</dd>
+                <dt>Viewport / Res</dt><dd id="nerd-viewport">—</dd>
+                <dt>Quality / Mode</dt><dd id="nerd-quality">—</dd>
+                <dt>Connection Hint</dt><dd id="nerd-connection">—</dd>
+                <dt>Est. Bandwidth</dt><dd id="nerd-bandwidth">—</dd>
+                <dt>Buffer Health</dt><dd id="nerd-buffer">—</dd>
+                <dt>Dropped Frames</dt><dd id="nerd-frames">—</dd>
+              </dl>
+            </aside>
           </div>
 
-          <div class="custom-stream-row">
-            <label class="field-inline custom-stream-field" title="Play any external or local HLS (.m3u8) or DASH (.mpd) manifest URL">
-              <span>Custom URL</span>
-              <input id="custom-stream-url" type="url" spellcheck="false" placeholder="Paste any .m3u8 or .mpd stream URL…">
-            </label>
-            <button id="play-custom-url-btn" class="btn btn-secondary btn-sm" type="button">Play Custom URL</button>
-          </div>
+          <!-- Video Header + Action Strip -->
+          <div class="card watch-header-card">
+            <div class="watch-title-row">
+              <div class="watch-title-meta">
+                <h2 id="active-video-title">Ready to Stream</h2>
+                <p id="active-video-summary" class="card-sub wrap-anywhere">Select a video from the queue or paste a stream URL below</p>
+              </div>
+              <div class="btn-row watch-utility-actions">
+                <div class="segmented" role="group" aria-label="Streaming protocol">
+                  <button id="proto-hls-btn" class="seg-btn active" type="button" disabled>HLS (.m3u8)</button>
+                  <button id="proto-dash-btn" class="seg-btn" type="button" disabled>DASH (.mpd)</button>
+                </div>
+                <button id="toggle-stats-btn" class="btn btn-secondary btn-sm" type="button">Stats</button>
+                <button id="theater-mode-btn" class="btn btn-secondary btn-sm" type="button">Theater</button>
+                <button id="reload-player-btn" class="btn btn-secondary btn-sm" type="button" disabled>Reload</button>
+              </div>
+            </div>
 
-          <div class="controls-strip">
-            <div class="quality-controls-row">
-              <label class="field-inline">
-                <span>Quality Level</span>
+            <div id="selected-video-links" class="btn-row selected-video-links" hidden>
+              <button id="selected-copy-watch-btn" class="btn btn-primary btn-sm" type="button">Copy Watch Link</button>
+              <button id="selected-open-watch-btn" class="btn btn-secondary btn-sm" type="button">Open Watch Tab</button>
+              <button id="selected-copy-hls-btn" class="btn btn-ghost btn-sm" type="button">Copy HLS URL</button>
+              <button id="selected-copy-dash-btn" class="btn btn-ghost btn-sm" type="button" disabled>Copy DASH URL</button>
+            </div>
+
+            <!-- Quality Selector Bar -->
+            <div class="quality-controls-bar">
+              <label class="field-inline quality-select-wrap">
+                <span>Quality</span>
                 <select id="quality-select" disabled>
                   <option value="-1">Auto (ABR)</option>
                 </select>
@@ -243,18 +131,17 @@
               <div id="quality-pills" class="quality-pills" role="group" aria-label="1-click quality selector"></div>
             </div>
 
-            <div class="profile-filter-box">
-              <span class="diag-label">?profiles= Filter Tester</span>
-              <div id="profile-checkboxes" class="badge-row"></div>
-              <div class="filter-actions">
-                <input id="profiles-custom-input" type="text" placeholder="e.g. 360p,720p or 4k">
-                <button id="apply-profiles-btn" class="btn btn-secondary btn-sm" type="button" disabled>Apply Filter</button>
-                <button id="test-invalid-profiles-btn" class="btn btn-ghost btn-sm" type="button" disabled>Test 400 (4k)</button>
-              </div>
-              <div id="profiles-feedback" class="mono muted"></div>
+            <!-- Custom Stream URL Loader -->
+            <div class="custom-stream-row">
+              <label class="field-inline custom-stream-field" title="Play any external or local HLS (.m3u8) or DASH (.mpd) manifest URL">
+                <span>Stream URL</span>
+                <input id="custom-stream-url" type="url" spellcheck="false" placeholder="Paste any .m3u8 or .mpd manifest URL…">
+              </label>
+              <button id="play-custom-url-btn" class="btn btn-secondary btn-sm" type="button">Load Stream</button>
             </div>
           </div>
 
+          <!-- Telemetry Summary Strip -->
           <div class="telemetry-grid">
             <div class="diag-item">
               <span class="diag-label">Engine</span>
@@ -285,9 +172,216 @@
           <div id="selected-renditions-panel" class="renditions-panel"></div>
         </div>
 
-        <div class="probe-column">
+        <!-- Secondary Right Rail: Up Next Queue + Mini ABR Feed -->
+        <aside class="watch-sidebar">
+          <section class="card queue-card" aria-labelledby="queue-heading">
+            <div class="card-header">
+              <div>
+                <h3 id="queue-heading">Up Next &amp; Library Queue</h3>
+                <p class="card-sub">Click any video to stream immediately</p>
+              </div>
+              <button id="jump-to-upload-btn" class="btn btn-primary btn-sm" type="button">+ Upload</button>
+            </div>
+            <div id="watch-queue-list" class="queue-list">
+              <p class="empty-state">No videos loaded yet.</p>
+            </div>
+          </section>
+
+          <section class="card mini-log-card" aria-labelledby="mini-abr-heading">
+            <div class="card-header">
+              <div>
+                <h3 id="mini-abr-heading">Recent ABR &amp; Network</h3>
+                <p class="card-sub">Live startup &amp; quality switches</p>
+              </div>
+              <button id="jump-to-lab-btn" class="btn btn-ghost btn-sm" type="button">Full Logs →</button>
+            </div>
+            <div id="watch-mini-log" class="mini-log-list mono">
+              <div class="muted">Waiting for stream playback…</div>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: LIBRARY & UPLOAD -->
+    <section id="tab-panel-library" class="tab-panel hidden" role="tabpanel" aria-labelledby="nav-tab-library">
+      <!-- Pipeline Health Monitor -->
+      <section class="card" aria-labelledby="monitor-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="monitor-heading">System &amp; Pipeline Monitor</h2>
+            <p class="card-sub">Live runtime diagnostics from <code>GET /healthz</code> and <code>GET /v1/videos</code></p>
+          </div>
+          <button id="probe-tus-options-btn" class="btn btn-ghost btn-sm" type="button">OPTIONS /v1/videos</button>
+        </div>
+
+        <div class="monitor-layout">
+          <div class="diag-grid">
+            <div class="diag-item">
+              <span class="diag-label">Server Status / Mode</span>
+              <strong id="health-mode" class="mono">—</strong>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Storage Backend</span>
+              <strong id="health-storage" class="mono">—</strong>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Video Encoder</span>
+              <strong id="health-encoder" class="mono">—</strong>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Max Concurrent Jobs</span>
+              <strong id="health-concurrency" class="mono">—</strong>
+            </div>
+            <div class="diag-item diag-wide">
+              <span class="diag-label">Media Tooling</span>
+              <div id="health-tools" class="badge-row"></div>
+            </div>
+            <div class="diag-item diag-wide">
+              <span class="diag-label">Configured ABR Profiles</span>
+              <div id="health-profiles" class="badge-row"></div>
+            </div>
+          </div>
+
+          <div class="counts-grid" aria-label="Video lifecycle counts">
+            <div class="count-tile">
+              <span class="count-value mono" id="count-uploading">0</span>
+              <span class="status-pill status-uploading">Uploading</span>
+            </div>
+            <div class="count-tile">
+              <span class="count-value mono" id="count-queued">0</span>
+              <span class="status-pill status-queued">Queued</span>
+            </div>
+            <div class="count-tile">
+              <span class="count-value mono" id="count-processing">0</span>
+              <span class="status-pill status-processing">Processing</span>
+            </div>
+            <div class="count-tile">
+              <span class="count-value mono" id="count-ready">0</span>
+              <span class="status-pill status-ready">Ready</span>
+            </div>
+            <div class="count-tile">
+              <span class="count-value mono" id="count-failed">0</span>
+              <span class="status-pill status-failed">Failed</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="library-upload-grid">
+        <!-- Upload Card -->
+        <section class="card" aria-labelledby="upload-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="upload-heading">Upload &amp; Ingestion</h2>
+              <p class="card-sub">Resumable <code>tus</code> v1.0.0 chunks (<code>POST</code>/<code>HEAD</code>/<code>PATCH</code>) or single <code>PUT</code></p>
+            </div>
+          </div>
+
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop a video file">
+            <input id="file-input" type="file" accept="video/*,.mp4,.mov,.mkv,.webm,.ts" hidden>
+            <div class="dropzone-content">
+              <p class="dropzone-title">Drop video file here or <span class="accent-link">browse</span></p>
+              <p id="selected-file-label" class="mono muted wrap-anywhere">No file selected</p>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="field">
+              <span>Title (optional)</span>
+              <input id="upload-title-input" type="text" placeholder="e.g. Big Buck Bunny 1080p">
+            </label>
+            <label class="field">
+              <span>Webhook URL (optional)</span>
+              <input id="upload-webhook-input" type="url" placeholder="https://example.com/hook">
+            </label>
+          </div>
+
+          <div class="form-row">
+            <label class="field">
+              <span>Upload Mode</span>
+              <select id="upload-mode-select">
+                <option value="tus" selected>tus v1.0.0 Resumable Chunks</option>
+                <option value="put">Single PUT Shortcut</option>
+              </select>
+            </label>
+            <label id="chunk-size-field" class="field">
+              <span>Chunk Size</span>
+              <select id="chunk-size-select">
+                <option value="524288">512 KiB</option>
+                <option value="2097152">2 MiB</option>
+                <option value="8388608" selected>8 MiB</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="btn-row">
+            <button id="start-upload-btn" class="btn btn-primary" type="button" disabled>Start Upload</button>
+            <button id="pause-upload-btn" class="btn btn-secondary" type="button" disabled>Pause</button>
+            <button id="resume-upload-btn" class="btn btn-secondary" type="button" disabled>Resume (HEAD)</button>
+            <button id="reset-upload-btn" class="btn btn-ghost" type="button">Reset</button>
+          </div>
+
+          <div class="progress-panel">
+            <div class="progress-meta">
+              <span id="upload-stage-label" class="mono">Idle</span>
+              <span id="upload-bytes-label" class="mono muted">0 / 0 B (0%)</span>
+            </div>
+            <div class="progress-track">
+              <div id="upload-progress-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+
+            <div class="progress-meta">
+              <span id="transcode-stage-label" class="mono">Transcode Pipeline: —</span>
+              <span id="transcode-pct-label" class="mono muted">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="transcode-progress-bar" class="progress-fill progress-fill-transcode" style="width: 0%"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Library Manager Card -->
+        <section class="card" aria-labelledby="library-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="library-heading">Video Library</h2>
+              <p class="card-sub">Play, share <code>/watch/{id}</code> links, or remove assets</p>
+            </div>
+            <span id="library-count" class="mono muted">0 videos</span>
+          </div>
+
+          <div id="video-library-list" class="video-list">
+            <p class="empty-state">No videos loaded yet.</p>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 3: ABR & HTTP LAB -->
+    <section id="tab-panel-lab" class="tab-panel hidden" role="tabpanel" aria-labelledby="nav-tab-lab">
+      <div class="lab-grid">
+        <!-- HTTP Range & Profiles Probe Card -->
+        <section class="card" aria-labelledby="probe-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="probe-heading">HTTP Protocol, Profile Filter &amp; Range Probe</h2>
+              <p class="card-sub">Inspect <code>?profiles=</code> manifest rewriting, <code>ETag</code>/<code>304</code>, and <code>206</code> byte ranges</p>
+            </div>
+          </div>
+
+          <div class="profile-filter-box">
+            <span class="diag-label">?profiles= Filter Tester</span>
+            <div id="profile-checkboxes" class="badge-row"></div>
+            <div class="filter-actions">
+              <input id="profiles-custom-input" type="text" placeholder="e.g. 360p,720p or 4k">
+              <button id="apply-profiles-btn" class="btn btn-secondary btn-sm" type="button" disabled>Apply Filter</button>
+              <button id="test-invalid-profiles-btn" class="btn btn-ghost btn-sm" type="button" disabled>Test 400 (4k)</button>
+            </div>
+            <div id="profiles-feedback" class="mono muted wrap-anywhere"></div>
+          </div>
+
           <div class="probe-toolbar">
-            <h3>HTTP Protocol &amp; <code>206</code> Range Probe Console</h3>
             <div class="btn-row">
               <button id="probe-master-btn" class="btn btn-secondary btn-sm" type="button" disabled>GET master.m3u8</button>
               <button id="probe-mpd-btn" class="btn btn-secondary btn-sm" type="button" disabled>GET manifest.mpd</button>
@@ -298,39 +392,44 @@
 
           <div class="probe-result">
             <div class="probe-headers-grid">
-              <div><span class="diag-label">URL</span><div id="probe-url" class="mono wrap-anywhere">—</div></div>
-              <div><span class="diag-label">HTTP Status</span><div id="probe-status" class="mono">—</div></div>
-              <div><span class="diag-label">Content-Type</span><div id="probe-ctype" class="mono">—</div></div>
-              <div><span class="diag-label">Content-Range</span><div id="probe-crange" class="mono">—</div></div>
-              <div><span class="diag-label">Cache-Control</span><div id="probe-cache" class="mono">—</div></div>
-              <div><span class="diag-label">Content-Length / Retry-After</span><div id="probe-clen" class="mono">—</div></div>
+              <div class="probe-cell"><span class="diag-label">URL</span><div id="probe-url" class="mono wrap-anywhere">—</div></div>
+              <div class="probe-cell"><span class="diag-label">HTTP Status</span><div id="probe-status" class="mono wrap-anywhere">—</div></div>
+              <div class="probe-cell"><span class="diag-label">Content-Type</span><div id="probe-ctype" class="mono wrap-anywhere">—</div></div>
+              <div class="probe-cell"><span class="diag-label">Content-Range</span><div id="probe-crange" class="mono wrap-anywhere">—</div></div>
+              <div class="probe-cell"><span class="diag-label">Cache-Control</span><div id="probe-cache" class="mono wrap-anywhere">—</div></div>
+              <div class="probe-cell"><span class="diag-label">Content-Length / Retry-After</span><div id="probe-clen" class="mono wrap-anywhere">—</div></div>
             </div>
             <pre id="probe-preview" class="code-preview">Select a video and run a manifest or Range: bytes=0-511 probe.</pre>
           </div>
+        </section>
 
-          <div class="log-panel">
-            <div class="probe-toolbar">
-              <h3>Live ABR, Network &amp; Server Diagnostics</h3>
-              <div class="btn-row">
-                <label class="toggle-pill" title="Auto-poll GET /v1/diagnostics/logs?limit=100 every 2.5s">
-                  <input id="server-logs-auto-toggle" type="checkbox">
-                  <span>Server Logs</span>
-                </label>
-                <button id="refresh-server-logs-btn" class="btn btn-secondary btn-sm" type="button">Refresh Server Logs</button>
-                <button id="export-logs-btn" class="btn btn-secondary btn-sm" type="button">Export JSON</button>
-                <button id="clear-log-btn" class="btn btn-ghost btn-sm" type="button">Clear Log</button>
-              </div>
+        <!-- Full ABR & Server Diagnostics Log Card -->
+        <section class="card" aria-labelledby="diag-logs-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="diag-logs-heading">Live ABR, Network &amp; Server Logs</h2>
+              <p class="card-sub">Client fragment throughput, bottleneck guards, and backend delivery logs</p>
             </div>
-            <div id="log-filter-pills" class="log-filter-bar" role="group" aria-label="Diagnostic log category filter">
-              <button class="filter-pill active" type="button" data-log-filter="all">All</button>
-              <button class="filter-pill" type="button" data-log-filter="abr">ABR</button>
-              <button class="filter-pill" type="button" data-log-filter="network">Network</button>
-              <button class="filter-pill" type="button" data-log-filter="server">Server</button>
-              <button class="filter-pill" type="button" data-log-filter="error">Errors</button>
+            <div class="btn-row">
+              <label class="toggle-pill" title="Auto-poll GET /v1/diagnostics/logs?limit=100 every 2.5s">
+                <input id="server-logs-auto-toggle" type="checkbox">
+                <span>Server Logs</span>
+              </label>
+              <button id="refresh-server-logs-btn" class="btn btn-secondary btn-sm" type="button">Refresh Server</button>
+              <button id="export-logs-btn" class="btn btn-secondary btn-sm" type="button">Export JSON</button>
+              <button id="clear-log-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
             </div>
-            <div id="event-log" class="event-log" aria-live="polite"></div>
           </div>
-        </div>
+
+          <div id="log-filter-pills" class="log-filter-bar" role="group" aria-label="Diagnostic log category filter">
+            <button class="filter-pill active" type="button" data-log-filter="all">All</button>
+            <button class="filter-pill" type="button" data-log-filter="abr">ABR</button>
+            <button class="filter-pill" type="button" data-log-filter="network">Network</button>
+            <button class="filter-pill" type="button" data-log-filter="server">Server</button>
+            <button class="filter-pill" type="button" data-log-filter="error">Errors</button>
+          </div>
+          <div id="event-log" class="event-log" aria-live="polite"></div>
+        </section>
       </div>
     </section>
   </main>

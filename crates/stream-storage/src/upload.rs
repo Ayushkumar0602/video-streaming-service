@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use opendal::{ErrorKind as OpendalErrorKind, Operator};
 use stream_core::{BoxAsyncRead, CoreError, CoreResult, StorageBackendKind, UploadHandle};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::{map_opendal_err, normalize_key, IO_CHUNK_SIZE};
 
@@ -21,24 +21,80 @@ struct UploadLockRegistry {
 }
 
 impl UploadLockRegistry {
-    fn acquire(&self, upload_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut guard = self
-            .locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(
-            guard
-                .entry(upload_id.to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+    async fn lock(&self, upload_id: &str) -> UploadLockGuard {
+        let lock = {
+            let mut guard = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                guard
+                    .entry(upload_id.to_owned())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        let owned_guard = Arc::clone(&lock).lock_owned().await;
+        UploadLockGuard {
+            registry: self.clone(),
+            upload_id: upload_id.to_owned(),
+            lock,
+            guard: Some(owned_guard),
+        }
     }
 
-    fn release(&self, upload_id: &str) {
+    fn release_if_unused(&self, upload_id: &str, lock: &Arc<AsyncMutex<()>>) {
         let mut guard = self
             .locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(upload_id);
+        if let Some(entry) = guard.get(upload_id) {
+            if Arc::ptr_eq(entry, lock) && Arc::strong_count(entry) == 2 {
+                guard.remove(upload_id);
+            }
+        }
+    }
+
+    fn release_exact(&self, upload_id: &str, lock: &Arc<AsyncMutex<()>>) {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get(upload_id) {
+            if Arc::ptr_eq(entry, lock) {
+                guard.remove(upload_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+/// RAII guard holding a per-`upload_id` async mutex and pruning unused registry entries on drop.
+struct UploadLockGuard {
+    registry: UploadLockRegistry,
+    upload_id: String,
+    lock: Arc<AsyncMutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl UploadLockGuard {
+    /// Drops the async mutex guard and evicts this exact lock entry from the registry.
+    fn release_on_completion(mut self) {
+        drop(self.guard.take());
+        self.registry.release_exact(&self.upload_id, &self.lock);
+    }
+}
+
+impl Drop for UploadLockGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.registry.release_if_unused(&self.upload_id, &self.lock);
     }
 }
 
@@ -87,8 +143,7 @@ impl UploadCoordinator {
     ) -> CoreResult<UploadHandle> {
         let upload_id = validate_upload_id(upload_id)?;
         let normalized_target = normalize_key(target_key)?;
-        let lock = self.locks.acquire(upload_id);
-        let _guard = lock.lock().await;
+        let _guard = self.locks.lock(upload_id).await;
 
         match &self.strategy {
             UploadStrategy::Local { root } => {
@@ -108,8 +163,7 @@ impl UploadCoordinator {
         if !handle.target_key.is_empty() {
             normalize_key(&handle.target_key)?;
         }
-        let lock = self.locks.acquire(upload_id);
-        let _guard = lock.lock().await;
+        let _guard = self.locks.lock(upload_id).await;
 
         match &self.strategy {
             UploadStrategy::Local { root } => {
@@ -135,8 +189,7 @@ impl UploadCoordinator {
             }
         }
 
-        let lock = self.locks.acquire(upload_id);
-        let _guard = lock.lock().await;
+        let guard = self.locks.lock(upload_id).await;
 
         let res = match &self.strategy {
             UploadStrategy::Local { root } => {
@@ -146,15 +199,14 @@ impl UploadCoordinator {
         };
 
         if res.is_ok() {
-            self.locks.release(upload_id);
+            guard.release_on_completion();
         }
         res
     }
 
     pub(crate) async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
         let upload_id = validate_upload_id(&handle.upload_id)?;
-        let lock = self.locks.acquire(upload_id);
-        let _guard = lock.lock().await;
+        let guard = self.locks.lock(upload_id).await;
 
         let res = match &self.strategy {
             UploadStrategy::Local { root } => abort_local_upload(root, upload_id).await,
@@ -162,7 +214,7 @@ impl UploadCoordinator {
         };
 
         if res.is_ok() {
-            self.locks.release(upload_id);
+            guard.release_on_completion();
         }
         res
     }
@@ -693,5 +745,84 @@ mod tests {
                 .await,
             Err(CoreError::NotFound(_))
         ));
+        assert_eq!(coord.locks.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn lock_registry_does_not_leak_on_not_found_or_evict_reused_upload_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = UploadCoordinator::new(
+            StorageBackendKind::Local,
+            fs_operator(dir.path()),
+            Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+
+        let missing = UploadHandle {
+            upload_id: "missing_up".into(),
+            target_key: "videos/v1/raw/missing.mp4".into(),
+            backend_upload_id: None,
+        };
+        assert!(matches!(
+            coord
+                .append_upload_chunk(&missing, 0, Box::new(std::io::Cursor::new(b"abc")))
+                .await,
+            Err(CoreError::NotFound(_))
+        ));
+        assert_eq!(coord.locks.len(), 0);
+
+        assert!(matches!(
+            coord
+                .finalize_upload(&missing, "videos/v1/raw/missing.mp4")
+                .await,
+            Err(CoreError::NotFound(_))
+        ));
+        assert_eq!(coord.locks.len(), 0);
+
+        // Full lifecycle + conflict path also leaves zero leaked entries.
+        let handle = coord
+            .init_upload("up_cycle", "videos/v1/raw/cycle.mp4")
+            .await
+            .unwrap();
+        assert!(matches!(
+            coord
+                .append_upload_chunk(&handle, 5, Box::new(std::io::Cursor::new(b"bad")))
+                .await,
+            Err(CoreError::Conflict(_))
+        ));
+        coord
+            .append_upload_chunk(&handle, 0, Box::new(std::io::Cursor::new(b"ok")))
+            .await
+            .unwrap();
+        coord
+            .finalize_upload(&handle, "videos/v1/raw/cycle.mp4")
+            .await
+            .unwrap();
+        assert_eq!(coord.locks.len(), 0);
+
+        // Verify release_exact and release_if_unused never evict a newer Arc for the same upload_id.
+        let registry = UploadLockRegistry::default();
+        let stale_arc = Arc::new(AsyncMutex::new(()));
+        let newer_guard = registry.lock("reused_up").await;
+        assert_eq!(registry.len(), 1);
+
+        registry.release_exact("reused_up", &stale_arc);
+        registry.release_if_unused("reused_up", &stale_arc);
+        assert_eq!(registry.len(), 1);
+
+        // A second waiter keeps strong_count > 2 so release_if_unused does not evict while held.
+        let current_arc = {
+            let map = registry
+                .locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(map.get("reused_up").unwrap())
+        };
+        registry.release_if_unused("reused_up", &current_arc);
+        assert_eq!(registry.len(), 1);
+
+        drop(current_arc);
+        newer_guard.release_on_completion();
+        assert_eq!(registry.len(), 0);
     }
 }

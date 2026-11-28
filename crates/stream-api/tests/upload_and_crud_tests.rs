@@ -870,3 +870,137 @@ async fn healthz_and_auth_policy_enforcement() {
         .unwrap();
     assert_eq!(auth_res.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn list_videos_pagination_ignores_deleted_middle_rows() {
+    let h = test_harness(1024, None, None).await;
+
+    for i in 0..5 {
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/videos")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("Paginated {i}"),
+                            "filename": "clip.mp4"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    // Establish initial newest-first ordering across all 5 videos.
+    let initial_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos?limit=10&offset=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial_res.status(), StatusCode::OK);
+    let initial_ids: Vec<String> = read_json(initial_res).await["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(initial_ids.len(), 5);
+
+    // Delete videos at indices 1 and 3 in the middle of the sorted list.
+    for idx in [1, 3] {
+        let del_res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/videos/{}", initial_ids[idx]))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    }
+
+    // Page 1 (limit=2, offset=0) must still return 2 active videos: [0, 2].
+    let page1_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos?limit=2&offset=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1_res.status(), StatusCode::OK);
+    let page1_ids: Vec<String> = read_json(page1_res).await["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        page1_ids,
+        vec![initial_ids[0].clone(), initial_ids[2].clone()]
+    );
+
+    // Page 2 (limit=2, offset=2) must return the remaining active video: [4].
+    let page2_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos?limit=2&offset=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2_res.status(), StatusCode::OK);
+    let page2_ids: Vec<String> = read_json(page2_res).await["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(page2_ids, vec![initial_ids[4].clone()]);
+
+    // Page 3 (limit=2, offset=3) must be empty.
+    let page3_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos?limit=2&offset=3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page3_res.status(), StatusCode::OK);
+    let page3_videos = read_json(page3_res).await["videos"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(page3_videos.is_empty());
+}

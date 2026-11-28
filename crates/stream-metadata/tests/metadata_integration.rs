@@ -217,6 +217,48 @@ async fn metadata_lists_videos_with_deterministic_pagination() {
 }
 
 #[tokio::test]
+async fn metadata_list_videos_excludes_deleted_without_pagination_skew() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    for i in 0..5 {
+        let id = format!("vid_{i}");
+        let mut asset = VideoAsset::new_vod(&id, Some(format!("Video {i}")), None, None);
+        let ts = base + chrono::Duration::seconds(i64::from(i));
+        asset.created_at = ts;
+        asset.updated_at = ts;
+        let upload = test_upload(&format!("up_{i}"), &id, 100);
+        store.create_video(&asset, &upload).await.unwrap();
+    }
+
+    // Delete videos in the middle of the descending order (vid_3 and vid_1).
+    store
+        .transition_video_status("vid_3", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_1", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+
+    let page1 = store.list_videos(2, 0).await.unwrap();
+    let page2 = store.list_videos(2, 2).await.unwrap();
+    let page3 = store.list_videos(2, 3).await.unwrap();
+
+    assert_eq!(
+        page1.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+        vec!["vid_4", "vid_2"]
+    );
+    assert_eq!(
+        page2.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+        vec!["vid_0"]
+    );
+    assert!(page3.is_empty());
+}
+
+#[tokio::test]
 async fn metadata_returns_typed_not_found_and_conflict_errors() {
     let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
         .await

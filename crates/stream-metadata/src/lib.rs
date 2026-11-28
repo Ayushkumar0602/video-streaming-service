@@ -198,6 +198,7 @@ impl MetadataStore for SqliteMetadataStore {
                 poster_key, has_dash, duration_secs, source_width, source_height,
                 webhook_url, error_message, created_at, updated_at
             FROM videos
+            WHERE status != 'deleted'
             ORDER BY created_at DESC, id DESC
             LIMIT ?1 OFFSET ?2",
         )

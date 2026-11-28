@@ -755,3 +755,78 @@ async fn build_router_configures_cors_headers_auth_and_static_web_dir() {
     let html = read_text(web_res).await;
     assert_eq!(html, "<h1>Player</h1>");
 }
+
+#[tokio::test]
+async fn build_router_serves_real_web_dashboard_and_handles_cors_preflight() {
+    let real_web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    assert!(
+        real_web_dir.join("index.html").is_file(),
+        "expected web/index.html at {}",
+        real_web_dir.display()
+    );
+
+    let h = test_harness(
+        None,
+        vec!["http://127.0.0.1:5173".into()],
+        None,
+        Some(real_web_dir),
+    )
+    .await;
+
+    for (uri, expected_snippet) in [
+        ("/", "Stream Studio"),
+        ("/styles.css", ".studio-header"),
+        ("/app.js", "TUS_VERSION"),
+    ] {
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "GET {uri} should return 200");
+        let body = read_text(res).await;
+        assert!(
+            body.contains(expected_snippet),
+            "GET {uri} response missing expected snippet '{expected_snippet}'"
+        );
+    }
+
+    // Verify OPTIONS preflight CORS headers for decoupled browser origin
+    let preflight = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/v1/videos")
+                .header(header::ORIGIN, "http://127.0.0.1:5173")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "content-type,tus-resumable,upload-length",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        preflight.status().is_success(),
+        "preflight status was {}",
+        preflight.status()
+    );
+    assert_eq!(
+        preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
+        "http://127.0.0.1:5173"
+    );
+}

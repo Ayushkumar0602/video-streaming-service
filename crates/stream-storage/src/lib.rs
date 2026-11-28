@@ -1,6 +1,9 @@
 //! OpenDAL-backed [`StorageBackend`] implementation for LocalFS and S3-compatible object stores.
 
+mod upload;
+
 use std::ops::RangeInclusive;
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -16,14 +19,19 @@ use stream_core::{
 };
 use tokio::io::AsyncReadExt;
 
+use crate::upload::UploadCoordinator;
+
 /// Bounded buffer size (64 KiB) used for streaming reads and writes.
-const IO_CHUNK_SIZE: usize = 64 * 1024;
+pub(crate) const IO_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Object/filesystem storage adapter implementing [`StorageBackend`] via Apache OpenDAL.
 #[derive(Clone, Debug)]
 pub struct OpenDalStorage {
     op: Operator,
+    local_root: Option<PathBuf>,
+    backend: StorageBackendKind,
     public_base_url: Option<String>,
+    upload: UploadCoordinator,
 }
 
 impl OpenDalStorage {
@@ -40,23 +48,41 @@ impl OpenDalStorage {
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_string());
 
-        let base_op = match cfg.backend {
-            StorageBackendKind::Local => build_local_operator(cfg).await?,
-            StorageBackendKind::S3 => build_s3_operator(cfg)?,
+        let (base_op, local_root) = match cfg.backend {
+            StorageBackendKind::Local => {
+                let (op, root) = build_local_operator(cfg).await?;
+                (op, Some(root))
+            }
+            StorageBackendKind::S3 => (build_s3_operator(cfg)?, None),
         };
 
         let op = base_op
             .layer(LoggingLayer::default())
             .layer(RetryLayer::default());
 
+        let upload = UploadCoordinator::new(cfg.backend, op.clone(), local_root.clone())?;
+
         Ok(Self {
             op,
+            local_root,
+            backend: cfg.backend,
             public_base_url,
+            upload,
         })
+    }
+
+    /// Returns the configured storage backend kind.
+    pub fn backend(&self) -> StorageBackendKind {
+        self.backend
+    }
+
+    /// Returns the local filesystem root when running with [`StorageBackendKind::Local`].
+    pub fn local_root(&self) -> Option<&Path> {
+        self.local_root.as_deref()
     }
 }
 
-async fn build_local_operator(cfg: &StorageConfig) -> CoreResult<Operator> {
+async fn build_local_operator(cfg: &StorageConfig) -> CoreResult<(Operator, PathBuf)> {
     let root = cfg.local_root.trim();
     if root.is_empty() {
         return Err(CoreError::Validation(
@@ -71,7 +97,8 @@ async fn build_local_operator(cfg: &StorageConfig) -> CoreResult<Operator> {
     })?;
 
     let builder = Fs::default().root(root);
-    Operator::new(builder).map_err(map_opendal_err)
+    let op = Operator::new(builder).map_err(map_opendal_err)?;
+    Ok((op, PathBuf::from(root)))
 }
 
 fn build_s3_operator(cfg: &StorageConfig) -> CoreResult<Operator> {
@@ -238,33 +265,27 @@ impl StorageBackend for OpenDalStorage {
             .map_err(map_opendal_err)
     }
 
-    async fn init_upload(&self, _upload_id: &str, _target_key: &str) -> CoreResult<UploadHandle> {
-        Err(CoreError::External(
-            "upload lifecycle implemented in Task 2".into(),
-        ))
+    async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle> {
+        self.upload.init_upload(upload_id, target_key).await
     }
 
     async fn append_upload_chunk(
         &self,
-        _handle: &UploadHandle,
-        _offset: u64,
-        _reader: BoxAsyncRead,
+        handle: &UploadHandle,
+        offset: u64,
+        reader: BoxAsyncRead,
     ) -> CoreResult<u64> {
-        Err(CoreError::External(
-            "upload lifecycle implemented in Task 2".into(),
-        ))
+        self.upload
+            .append_upload_chunk(handle, offset, reader)
+            .await
     }
 
-    async fn finalize_upload(&self, _handle: &UploadHandle, _target_key: &str) -> CoreResult<()> {
-        Err(CoreError::External(
-            "upload lifecycle implemented in Task 2".into(),
-        ))
+    async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
+        self.upload.finalize_upload(handle, target_key).await
     }
 
-    async fn abort_upload(&self, _handle: &UploadHandle) -> CoreResult<()> {
-        Err(CoreError::External(
-            "upload lifecycle implemented in Task 2".into(),
-        ))
+    async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+        self.upload.abort_upload(handle).await
     }
 
     fn public_url(&self, key: &str) -> Option<String> {
@@ -278,9 +299,23 @@ impl StorageBackend for OpenDalStorage {
     }
 }
 
-fn normalize_key(key: &str) -> CoreResult<&str> {
+pub(crate) fn normalize_key(key: &str) -> CoreResult<&str> {
     let trimmed = key.trim_start_matches('/');
-    if trimmed.is_empty() || trimmed.ends_with('/') {
+    if trimmed.is_empty()
+        || trimmed.ends_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+        || trimmed.split('/').any(|seg| seg.is_empty() || seg == ".")
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid object storage key: '{key}'"
+        )));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
         return Err(CoreError::Validation(format!(
             "invalid object storage key: '{key}'"
         )));
@@ -288,7 +323,7 @@ fn normalize_key(key: &str) -> CoreResult<&str> {
     Ok(trimmed)
 }
 
-fn map_opendal_err(err: opendal::Error) -> CoreError {
+pub(crate) fn map_opendal_err(err: opendal::Error) -> CoreError {
     match err.kind() {
         ErrorKind::NotFound => CoreError::NotFound(err.to_string()),
         ErrorKind::ConfigInvalid | ErrorKind::RangeNotSatisfied => {

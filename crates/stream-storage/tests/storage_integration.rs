@@ -1,10 +1,21 @@
+use std::path::Path;
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use stream_core::{
     BoxAsyncRead, ByteStream, CoreError, StorageBackend, StorageBackendKind, StorageConfig,
-    UploadHandle,
 };
 use stream_storage::OpenDalStorage;
+
+async fn local_store(root: &Path) -> OpenDalStorage {
+    let cfg = StorageConfig {
+        backend: StorageBackendKind::Local,
+        local_root: root.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    OpenDalStorage::from_config(&cfg).await.unwrap()
+}
 
 async fn collect_stream(mut stream: ByteStream) -> Bytes {
     let mut out = BytesMut::new();
@@ -149,7 +160,7 @@ async fn open_read_validates_ranges_and_maps_not_found() {
 }
 
 #[tokio::test]
-async fn public_url_and_upload_lifecycle_stubs_behave_as_specified() {
+async fn public_url_normalizes_base_and_handles_missing_base() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = StorageConfig {
         backend: StorageBackendKind::Local,
@@ -164,42 +175,185 @@ async fn public_url_and_upload_lifecycle_stubs_behave_as_specified() {
         Some("https://cdn.example.com/media/videos/v1/cmaf/master.m3u8")
     );
 
-    let no_public_cfg = StorageConfig {
-        backend: StorageBackendKind::Local,
-        local_root: dir.path().to_string_lossy().into_owned(),
-        public_base_url: None,
-        ..Default::default()
-    };
-    let no_public_store = OpenDalStorage::from_config(&no_public_cfg).await.unwrap();
+    let no_public_store = local_store(dir.path()).await;
     assert_eq!(
         no_public_store.public_url("videos/v1/cmaf/master.m3u8"),
         None
     );
+}
 
-    let handle = UploadHandle {
-        upload_id: "up_1".into(),
-        target_key: "videos/v1/raw/source.mp4".into(),
-        backend_upload_id: None,
-    };
+#[tokio::test]
+async fn chunked_upload_appends_validates_offset_and_finalizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path()).await;
+    let handle = store
+        .init_upload("up_1", "videos/v1/raw/source.mp4")
+        .await
+        .unwrap();
+    let off1 = store
+        .append_upload_chunk(&handle, 0, Box::new(std::io::Cursor::new(b"hello ")))
+        .await
+        .unwrap();
+    assert_eq!(off1, 6);
+    let bad = store
+        .append_upload_chunk(&handle, 2, Box::new(std::io::Cursor::new(b"xx")))
+        .await;
+    assert!(matches!(bad, Err(CoreError::Conflict(_))));
+    let off2 = store
+        .append_upload_chunk(&handle, 6, Box::new(std::io::Cursor::new(b"world")))
+        .await
+        .unwrap();
+    assert_eq!(off2, 11);
+    store
+        .finalize_upload(&handle, "videos/v1/raw/source.mp4")
+        .await
+        .unwrap();
+    let data = collect_stream(
+        store
+            .open_read("videos/v1/raw/source.mp4", None)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(&data[..], b"hello world");
+    assert!(!dir.path().join("uploads/up_1").exists());
+}
+
+#[tokio::test]
+async fn chunked_upload_streams_large_chunks_and_supports_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path()).await;
+
+    let handle = store
+        .init_upload("up_large", "videos/v2/raw/large.mp4")
+        .await
+        .unwrap();
+    assert!(dir.path().join("uploads/up_large/part.bin").exists());
+
+    // 180 KiB payload > 64 KiB internal buffer.
+    let part1: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+    let part2: Vec<u8> = (100_000..180_000).map(|i| (i % 251) as u8).collect();
+
+    let off1 = store
+        .append_upload_chunk(&handle, 0, Box::new(std::io::Cursor::new(part1.clone())))
+        .await
+        .unwrap();
+    assert_eq!(off1, 100_000);
+
+    let off2 = store
+        .append_upload_chunk(
+            &handle,
+            100_000,
+            Box::new(std::io::Cursor::new(part2.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off2, 180_000);
+
+    store
+        .finalize_upload(&handle, "videos/v2/raw/large.mp4")
+        .await
+        .unwrap();
+    assert!(!dir.path().join("uploads/up_large").exists());
+
+    let data = collect_stream(
+        store
+            .open_read("videos/v2/raw/large.mp4", None)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mut expected = part1;
+    expected.extend_from_slice(&part2);
+    assert_eq!(&data[..], &expected[..]);
+
+    // Abort cleans up staging directory and rejects subsequent appends/finalizes.
+    let abort_handle = store
+        .init_upload("up_abort", "videos/v2/raw/aborted.mp4")
+        .await
+        .unwrap();
+    store
+        .append_upload_chunk(&abort_handle, 0, Box::new(std::io::Cursor::new(b"partial")))
+        .await
+        .unwrap();
+    store.abort_upload(&abort_handle).await.unwrap();
+    assert!(!dir.path().join("uploads/up_abort").exists());
     assert!(matches!(
-        store.init_upload("up_1", "videos/v1/raw/source.mp4").await,
-        Err(CoreError::External(_))
-    ));
-    let reader: BoxAsyncRead = Box::new(std::io::Cursor::new(b"chunk".to_vec()));
-    assert!(matches!(
-        store.append_upload_chunk(&handle, 0, reader).await,
-        Err(CoreError::External(_))
+        store
+            .append_upload_chunk(&abort_handle, 7, Box::new(std::io::Cursor::new(b"more")))
+            .await,
+        Err(CoreError::NotFound(_))
     ));
     assert!(matches!(
         store
-            .finalize_upload(&handle, "videos/v1/raw/source.mp4")
+            .finalize_upload(&abort_handle, "videos/v2/raw/aborted.mp4")
             .await,
-        Err(CoreError::External(_))
+        Err(CoreError::NotFound(_))
     ));
-    assert!(matches!(
-        store.abort_upload(&handle).await,
-        Err(CoreError::External(_))
-    ));
+    // Aborting an already-aborted/missing upload is idempotent.
+    store.abort_upload(&abort_handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn chunked_upload_serializes_concurrent_appends_and_rejects_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(local_store(dir.path()).await);
+
+    for bad_id in ["", ".", "..", "../etc", "a/b", "a\\b", "up..1"] {
+        assert!(matches!(
+            store.init_upload(bad_id, "videos/v1/raw/source.mp4").await,
+            Err(CoreError::Validation(_))
+        ));
+    }
+    for bad_key in [
+        "",
+        "videos/v1/",
+        "../secret.mp4",
+        "videos/../secret.mp4",
+        "videos/./secret.mp4",
+        "videos\\secret.mp4",
+    ] {
+        assert!(matches!(
+            store.init_upload("up_ok", bad_key).await,
+            Err(CoreError::Validation(_))
+        ));
+    }
+
+    let handle = store
+        .init_upload("up_concurrent", "videos/v3/raw/source.mp4")
+        .await
+        .unwrap();
+
+    let s1 = Arc::clone(&store);
+    let h1 = handle.clone();
+    let s2 = Arc::clone(&store);
+    let h2 = handle.clone();
+
+    let (r1, r2) = tokio::join!(
+        s1.append_upload_chunk(&h1, 0, Box::new(std::io::Cursor::new(b"chunk-a".to_vec()))),
+        s2.append_upload_chunk(&h2, 0, Box::new(std::io::Cursor::new(b"chunk-b".to_vec()))),
+    );
+
+    let (ok_count, conflict_count) = [&r1, &r2].iter().fold((0, 0), |(ok, conf), res| match res {
+        Ok(7) => (ok + 1, conf),
+        Err(CoreError::Conflict(_)) => (ok, conf + 1),
+        other => panic!("unexpected concurrent append result: {other:?}"),
+    });
+    assert_eq!(ok_count, 1);
+    assert_eq!(conflict_count, 1);
+
+    store
+        .finalize_upload(&handle, "videos/v3/raw/source.mp4")
+        .await
+        .unwrap();
+    let data = collect_stream(
+        store
+            .open_read("videos/v3/raw/source.mp4", None)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(data.as_ref() == b"chunk-a" || data.as_ref() == b"chunk-b");
 }
 
 #[tokio::test]

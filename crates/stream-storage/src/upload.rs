@@ -1,0 +1,697 @@
+//! Resumable chunked upload lifecycle strategies for LocalFS and S3-compatible backends.
+
+use std::collections::HashMap;
+use std::io::{ErrorKind as IoErrorKind, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use opendal::{ErrorKind as OpendalErrorKind, Operator};
+use stream_core::{BoxAsyncRead, CoreError, CoreResult, StorageBackendKind, UploadHandle};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::{map_opendal_err, normalize_key, IO_CHUNK_SIZE};
+
+/// Per-`upload_id` async mutex registry preventing concurrent chunk races within a process.
+#[derive(Clone, Debug, Default)]
+struct UploadLockRegistry {
+    locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+}
+
+impl UploadLockRegistry {
+    fn acquire(&self, upload_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            guard
+                .entry(upload_id.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn release(&self, upload_id: &str) {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(upload_id);
+    }
+}
+
+/// Backend-specific strategy for staging and finalizing resumable chunked uploads.
+#[derive(Clone, Debug)]
+enum UploadStrategy {
+    Local { root: PathBuf },
+    S3 { op: Operator },
+}
+
+/// Coordinates resumable chunked upload lifecycle operations behind [`UploadStrategy`].
+#[derive(Clone, Debug)]
+pub(crate) struct UploadCoordinator {
+    strategy: UploadStrategy,
+    locks: UploadLockRegistry,
+}
+
+impl UploadCoordinator {
+    /// Creates an [`UploadCoordinator`] for the configured storage backend.
+    pub(crate) fn new(
+        backend: StorageBackendKind,
+        op: Operator,
+        local_root: Option<PathBuf>,
+    ) -> CoreResult<Self> {
+        let strategy = match backend {
+            StorageBackendKind::Local => {
+                let root = local_root.ok_or_else(|| {
+                    CoreError::Validation(
+                        "storage.local_root must be set when backend is 'local'".into(),
+                    )
+                })?;
+                UploadStrategy::Local { root }
+            }
+            StorageBackendKind::S3 => UploadStrategy::S3 { op },
+        };
+        Ok(Self {
+            strategy,
+            locks: UploadLockRegistry::default(),
+        })
+    }
+
+    pub(crate) async fn init_upload(
+        &self,
+        upload_id: &str,
+        target_key: &str,
+    ) -> CoreResult<UploadHandle> {
+        let upload_id = validate_upload_id(upload_id)?;
+        let normalized_target = normalize_key(target_key)?;
+        let lock = self.locks.acquire(upload_id);
+        let _guard = lock.lock().await;
+
+        match &self.strategy {
+            UploadStrategy::Local { root } => {
+                init_local_upload(root, upload_id, normalized_target).await
+            }
+            UploadStrategy::S3 { op } => init_s3_upload(op, upload_id, normalized_target).await,
+        }
+    }
+
+    pub(crate) async fn append_upload_chunk(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        let upload_id = validate_upload_id(&handle.upload_id)?;
+        if !handle.target_key.is_empty() {
+            normalize_key(&handle.target_key)?;
+        }
+        let lock = self.locks.acquire(upload_id);
+        let _guard = lock.lock().await;
+
+        match &self.strategy {
+            UploadStrategy::Local { root } => {
+                append_local_chunk(root, upload_id, offset, reader).await
+            }
+            UploadStrategy::S3 { op } => append_s3_chunk(op, upload_id, offset, reader).await,
+        }
+    }
+
+    pub(crate) async fn finalize_upload(
+        &self,
+        handle: &UploadHandle,
+        target_key: &str,
+    ) -> CoreResult<()> {
+        let upload_id = validate_upload_id(&handle.upload_id)?;
+        let normalized_target = normalize_key(target_key)?;
+        if !handle.target_key.is_empty() {
+            let handle_target = normalize_key(&handle.target_key)?;
+            if handle_target != normalized_target {
+                return Err(CoreError::Validation(format!(
+                    "finalize target_key '{normalized_target}' does not match upload handle target_key '{handle_target}'"
+                )));
+            }
+        }
+
+        let lock = self.locks.acquire(upload_id);
+        let _guard = lock.lock().await;
+
+        let res = match &self.strategy {
+            UploadStrategy::Local { root } => {
+                finalize_local_upload(root, upload_id, normalized_target).await
+            }
+            UploadStrategy::S3 { op } => finalize_s3_upload(op, upload_id, normalized_target).await,
+        };
+
+        if res.is_ok() {
+            self.locks.release(upload_id);
+        }
+        res
+    }
+
+    pub(crate) async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+        let upload_id = validate_upload_id(&handle.upload_id)?;
+        let lock = self.locks.acquire(upload_id);
+        let _guard = lock.lock().await;
+
+        let res = match &self.strategy {
+            UploadStrategy::Local { root } => abort_local_upload(root, upload_id).await,
+            UploadStrategy::S3 { op } => abort_s3_upload(op, upload_id).await,
+        };
+
+        if res.is_ok() {
+            self.locks.release(upload_id);
+        }
+        res
+    }
+}
+
+async fn init_local_upload(
+    root: &Path,
+    upload_id: &str,
+    target_key: &str,
+) -> CoreResult<UploadHandle> {
+    let staging_dir = local_staging_dir(root, upload_id);
+    let part_path = local_part_path(&staging_dir);
+
+    tokio::fs::create_dir_all(&staging_dir)
+        .await
+        .map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to create upload staging dir '{}': {err}",
+                staging_dir.display()
+            ))
+        })?;
+
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&part_path)
+        .await
+        .map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to create staging file '{}': {err}",
+                part_path.display()
+            ))
+        })?;
+    file.sync_all().await.map_err(|err| {
+        CoreError::Storage(format!(
+            "failed to sync staging file '{}': {err}",
+            part_path.display()
+        ))
+    })?;
+
+    tracing::debug!(
+        upload_id,
+        target_key,
+        staging_dir = %staging_dir.display(),
+        "initialized local chunked upload"
+    );
+
+    Ok(UploadHandle {
+        upload_id: upload_id.to_owned(),
+        target_key: target_key.to_owned(),
+        backend_upload_id: None,
+    })
+}
+
+async fn append_local_chunk(
+    root: &Path,
+    upload_id: &str,
+    offset: u64,
+    mut reader: BoxAsyncRead,
+) -> CoreResult<u64> {
+    let part_path = local_part_path(&local_staging_dir(root, upload_id));
+    let mut file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&part_path)
+        .await
+        .map_err(|err| {
+            if err.kind() == IoErrorKind::NotFound {
+                CoreError::NotFound(format!("upload '{upload_id}' staging file not found"))
+            } else {
+                CoreError::Storage(format!(
+                    "failed to open staging file '{}': {err}",
+                    part_path.display()
+                ))
+            }
+        })?;
+
+    let current_len = file
+        .metadata()
+        .await
+        .map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to stat staging file '{}': {err}",
+                part_path.display()
+            ))
+        })?
+        .len();
+
+    if current_len != offset {
+        return Err(CoreError::Conflict(format!(
+            "upload '{upload_id}' offset mismatch: expected {current_len}, got {offset}"
+        )));
+    }
+
+    file.seek(SeekFrom::Start(offset)).await.map_err(|err| {
+        CoreError::Storage(format!(
+            "failed to seek staging file '{}' to {offset}: {err}",
+            part_path.display()
+        ))
+    })?;
+
+    let mut buf = vec![0u8; IO_CHUNK_SIZE];
+    let mut total_written: u64 = 0;
+
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(n) => n,
+            Err(err) => {
+                // Roll back any partial chunk bytes so the upload remains resumable from `offset`.
+                let _ = file.set_len(offset).await;
+                let _ = file.sync_data().await;
+                return Err(CoreError::Storage(format!(
+                    "failed reading chunk for upload '{upload_id}': {err}"
+                )));
+            }
+        };
+
+        if n == 0 {
+            break;
+        }
+
+        if let Err(err) = file.write_all(&buf[..n]).await {
+            let _ = file.set_len(offset).await;
+            let _ = file.sync_data().await;
+            return Err(CoreError::Storage(format!(
+                "failed writing chunk to '{}': {err}",
+                part_path.display()
+            )));
+        }
+
+        total_written += n as u64;
+    }
+
+    file.flush().await.map_err(|err| {
+        CoreError::Storage(format!(
+            "failed flushing staging file '{}': {err}",
+            part_path.display()
+        ))
+    })?;
+    file.sync_data().await.map_err(|err| {
+        CoreError::Storage(format!(
+            "failed syncing staging file '{}': {err}",
+            part_path.display()
+        ))
+    })?;
+
+    let new_offset = current_len + total_written;
+    tracing::debug!(
+        upload_id,
+        offset,
+        new_offset,
+        bytes = total_written,
+        "appended local upload chunk"
+    );
+    Ok(new_offset)
+}
+
+async fn finalize_local_upload(root: &Path, upload_id: &str, target_key: &str) -> CoreResult<()> {
+    let staging_dir = local_staging_dir(root, upload_id);
+    let part_path = local_part_path(&staging_dir);
+
+    tokio::fs::metadata(&part_path).await.map_err(|err| {
+        if err.kind() == IoErrorKind::NotFound {
+            CoreError::NotFound(format!("upload '{upload_id}' staging file not found"))
+        } else {
+            CoreError::Storage(format!(
+                "failed to stat staging file '{}': {err}",
+                part_path.display()
+            ))
+        }
+    })?;
+
+    let dest_path = join_validated_relative(root, target_key)?;
+    if let Some(parent) = dest_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to create target parent dir '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    tokio::fs::rename(&part_path, &dest_path)
+        .await
+        .map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to move '{}' to '{}': {err}",
+                part_path.display(),
+                dest_path.display()
+            ))
+        })?;
+
+    remove_dir_if_exists(&staging_dir).await?;
+
+    tracing::info!(
+        upload_id,
+        target_key,
+        dest = %dest_path.display(),
+        "finalized local chunked upload"
+    );
+    Ok(())
+}
+
+async fn abort_local_upload(root: &Path, upload_id: &str) -> CoreResult<()> {
+    let staging_dir = local_staging_dir(root, upload_id);
+    remove_dir_if_exists(&staging_dir).await?;
+    tracing::info!(upload_id, "aborted local chunked upload");
+    Ok(())
+}
+
+async fn remove_dir_if_exists(dir: &Path) -> CoreResult<()> {
+    match tokio::fs::remove_dir_all(dir).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == IoErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::Storage(format!(
+            "failed to remove staging directory '{}': {err}",
+            dir.display()
+        ))),
+    }
+}
+
+async fn init_s3_upload(
+    op: &Operator,
+    upload_id: &str,
+    target_key: &str,
+) -> CoreResult<UploadHandle> {
+    let meta_key = s3_meta_key(upload_id);
+    op.write(&meta_key, Bytes::copy_from_slice(target_key.as_bytes()))
+        .await
+        .map_err(map_opendal_err)?;
+
+    tracing::debug!(upload_id, target_key, "initialized S3 staged upload");
+
+    Ok(UploadHandle {
+        upload_id: upload_id.to_owned(),
+        target_key: target_key.to_owned(),
+        backend_upload_id: Some(upload_id.to_owned()),
+    })
+}
+
+async fn append_s3_chunk(
+    op: &Operator,
+    upload_id: &str,
+    offset: u64,
+    mut reader: BoxAsyncRead,
+) -> CoreResult<u64> {
+    let meta_key = s3_meta_key(upload_id);
+    op.stat(&meta_key).await.map_err(map_opendal_err)?;
+
+    let parts = list_s3_parts(op, upload_id).await?;
+    let mut current_len: u64 = 0;
+    for part_path in &parts {
+        let meta = op.stat(part_path).await.map_err(map_opendal_err)?;
+        current_len += meta.content_length();
+    }
+
+    if current_len != offset {
+        return Err(CoreError::Conflict(format!(
+            "upload '{upload_id}' offset mismatch: expected {current_len}, got {offset}"
+        )));
+    }
+
+    let part_key = s3_part_key(upload_id, offset);
+    let mut writer = op.writer(&part_key).await.map_err(map_opendal_err)?;
+    let mut buf = vec![0u8; IO_CHUNK_SIZE];
+    let mut total_written: u64 = 0;
+
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = writer.abort().await;
+                return Err(CoreError::Storage(format!(
+                    "failed reading chunk for upload '{upload_id}': {err}"
+                )));
+            }
+        };
+
+        if n == 0 {
+            break;
+        }
+
+        if let Err(err) = writer.write(Bytes::copy_from_slice(&buf[..n])).await {
+            let _ = writer.abort().await;
+            return Err(map_opendal_err(err));
+        }
+
+        total_written += n as u64;
+    }
+
+    writer.close().await.map_err(map_opendal_err)?;
+
+    let new_offset = current_len + total_written;
+    tracing::debug!(
+        upload_id,
+        offset,
+        new_offset,
+        bytes = total_written,
+        "appended S3 staged upload chunk"
+    );
+    Ok(new_offset)
+}
+
+async fn finalize_s3_upload(op: &Operator, upload_id: &str, target_key: &str) -> CoreResult<()> {
+    let meta_key = s3_meta_key(upload_id);
+    op.stat(&meta_key).await.map_err(map_opendal_err)?;
+
+    let parts = list_s3_parts(op, upload_id).await?;
+    let mut writer = op.writer(target_key).await.map_err(map_opendal_err)?;
+
+    for part_path in &parts {
+        let meta = op.stat(part_path).await.map_err(map_opendal_err)?;
+        let size = meta.content_length();
+        if size == 0 {
+            continue;
+        }
+
+        let reader = match op.reader_with(part_path).chunk(IO_CHUNK_SIZE).await {
+            Ok(reader) => reader,
+            Err(err) => {
+                let _ = writer.abort().await;
+                return Err(map_opendal_err(err));
+            }
+        };
+
+        let mut stream = match reader.into_bytes_stream(0..size).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let _ = writer.abort().await;
+                return Err(map_opendal_err(err));
+            }
+        };
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    let _ = writer.abort().await;
+                    return Err(CoreError::Storage(format!(
+                        "failed reading staged part '{part_path}': {err}"
+                    )));
+                }
+            };
+            if let Err(err) = writer.write(chunk).await {
+                let _ = writer.abort().await;
+                return Err(map_opendal_err(err));
+            }
+        }
+    }
+
+    writer.close().await.map_err(map_opendal_err)?;
+    cleanup_s3_staging(op, upload_id).await?;
+
+    tracing::info!(
+        upload_id,
+        target_key,
+        parts = parts.len(),
+        "finalized S3 staged upload"
+    );
+    Ok(())
+}
+
+async fn abort_s3_upload(op: &Operator, upload_id: &str) -> CoreResult<()> {
+    cleanup_s3_staging(op, upload_id).await?;
+    tracing::info!(upload_id, "aborted S3 staged upload");
+    Ok(())
+}
+
+async fn list_s3_parts(op: &Operator, upload_id: &str) -> CoreResult<Vec<String>> {
+    let prefix = s3_parts_prefix(upload_id);
+    let entries = match op.list(&prefix).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == OpendalErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(map_opendal_err(err)),
+    };
+
+    let mut parts: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| entry.metadata().is_file() && entry.path().starts_with(&prefix))
+        .map(|entry| entry.path().to_owned())
+        .collect();
+    parts.sort();
+    Ok(parts)
+}
+
+async fn cleanup_s3_staging(op: &Operator, upload_id: &str) -> CoreResult<()> {
+    let prefix = format!("uploads/{upload_id}/");
+    match op.delete_with(&prefix).recursive(true).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == OpendalErrorKind::NotFound => Ok(()),
+        Err(err) => Err(map_opendal_err(err)),
+    }
+}
+
+pub(crate) fn validate_upload_id(upload_id: &str) -> CoreResult<&str> {
+    if upload_id.is_empty()
+        || upload_id == "."
+        || upload_id.contains('/')
+        || upload_id.contains('\\')
+        || upload_id.contains("..")
+        || upload_id.contains('\0')
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid upload_id: '{upload_id}'"
+        )));
+    }
+    Ok(upload_id)
+}
+
+fn local_staging_dir(root: &Path, upload_id: &str) -> PathBuf {
+    root.join("uploads").join(upload_id)
+}
+
+fn local_part_path(staging_dir: &Path) -> PathBuf {
+    staging_dir.join("part.bin")
+}
+
+fn join_validated_relative(root: &Path, rel_key: &str) -> CoreResult<PathBuf> {
+    let mut out = root.to_path_buf();
+    for component in Path::new(rel_key).components() {
+        match component {
+            Component::Normal(seg) => out.push(seg),
+            _ => {
+                return Err(CoreError::Validation(format!(
+                    "invalid object storage key: '{rel_key}'"
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn s3_meta_key(upload_id: &str) -> String {
+    format!("uploads/{upload_id}/meta")
+}
+
+fn s3_parts_prefix(upload_id: &str) -> String {
+    format!("uploads/{upload_id}/parts/")
+}
+
+fn s3_part_key(upload_id: &str, offset: u64) -> String {
+    format!("uploads/{upload_id}/parts/{offset:020}")
+}
+
+#[cfg(test)]
+mod tests {
+    use opendal::services::Fs;
+
+    use super::*;
+
+    fn fs_operator(root: &Path) -> Operator {
+        let builder = Fs::default().root(&root.to_string_lossy());
+        Operator::new(builder).unwrap()
+    }
+
+    #[tokio::test]
+    async fn s3_strategy_stages_parts_validates_offsets_and_assembles_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = fs_operator(dir.path());
+        let coord = UploadCoordinator {
+            strategy: UploadStrategy::S3 { op: op.clone() },
+            locks: UploadLockRegistry::default(),
+        };
+
+        let handle = coord
+            .init_upload("up_s3_1", "videos/v1/raw/source.mp4")
+            .await
+            .unwrap();
+        assert_eq!(handle.backend_upload_id.as_deref(), Some("up_s3_1"));
+
+        let payload_part1: Vec<u8> = (0..80_000).map(|i| (i % 251) as u8).collect();
+        let off1 = coord
+            .append_upload_chunk(
+                &handle,
+                0,
+                Box::new(std::io::Cursor::new(payload_part1.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(off1, 80_000);
+
+        let conflict = coord
+            .append_upload_chunk(&handle, 10, Box::new(std::io::Cursor::new(b"bad")))
+            .await;
+        assert!(matches!(conflict, Err(CoreError::Conflict(_))));
+
+        let off2 = coord
+            .append_upload_chunk(&handle, 80_000, Box::new(std::io::Cursor::new(b"tail")))
+            .await
+            .unwrap();
+        assert_eq!(off2, 80_004);
+
+        coord
+            .finalize_upload(&handle, "videos/v1/raw/source.mp4")
+            .await
+            .unwrap();
+
+        let assembled = op.read("videos/v1/raw/source.mp4").await.unwrap();
+        let mut expected = payload_part1;
+        expected.extend_from_slice(b"tail");
+        assert_eq!(assembled.to_bytes().as_ref(), &expected[..]);
+        assert!(!dir.path().join("uploads/up_s3_1").exists());
+    }
+
+    #[tokio::test]
+    async fn s3_strategy_abort_cleans_up_staged_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = fs_operator(dir.path());
+        let coord = UploadCoordinator {
+            strategy: UploadStrategy::S3 { op },
+            locks: UploadLockRegistry::default(),
+        };
+
+        let handle = coord
+            .init_upload("up_s3_abort", "videos/v1/raw/aborted.mp4")
+            .await
+            .unwrap();
+        coord
+            .append_upload_chunk(&handle, 0, Box::new(std::io::Cursor::new(b"partial")))
+            .await
+            .unwrap();
+        coord.abort_upload(&handle).await.unwrap();
+        assert!(!dir.path().join("uploads/up_s3_abort").exists());
+        assert!(matches!(
+            coord
+                .finalize_upload(&handle, "videos/v1/raw/aborted.mp4")
+                .await,
+            Err(CoreError::NotFound(_))
+        ));
+    }
+}

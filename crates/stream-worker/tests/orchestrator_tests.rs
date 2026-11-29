@@ -1351,6 +1351,10 @@ impl HarnessBuilder {
         }
 
         let deps = OrchestratorDeps {
+            storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+                storage.clone(),
+                "local",
+            )),
             storage: storage.clone(),
             metadata: meta.clone(),
             queue: queue.clone(),

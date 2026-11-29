@@ -332,7 +332,7 @@ impl MetadataStore for SqliteMetadataStore {
                 id, tenant_id, title, original_filename, source_type, manifest_mode,
                 status, progress_pct, source_key, hls_master_key, dash_manifest_key,
                 poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                webhook_url, error_message, created_at, updated_at
+                webhook_url, error_message, storage_location, created_at, updated_at
             FROM videos
             WHERE id = ?1",
         )
@@ -365,7 +365,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, created_at, updated_at
+                        webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
                     WHERE status != 'deleted'
                       AND tenant_id = ?1
@@ -387,7 +387,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, created_at, updated_at
+                        webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
                     WHERE status != 'deleted'
                       AND (created_at, id) < (?1, ?2)
@@ -407,7 +407,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, created_at, updated_at
+                        webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
                     WHERE status != 'deleted'
                       AND tenant_id = ?1
@@ -427,7 +427,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, created_at, updated_at
+                        webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
                     WHERE status != 'deleted'
                     ORDER BY created_at DESC, id DESC
@@ -1465,12 +1465,12 @@ async fn insert_video_and_upload_tx(
             id, tenant_id, title, original_filename, source_type, manifest_mode,
             status, progress_pct, source_key, hls_master_key, dash_manifest_key,
             poster_key, storyboard_key, has_dash, duration_secs, source_width,
-            source_height, webhook_url, error_message, created_at, updated_at
+            source_height, webhook_url, error_message, storage_location, created_at, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, ?21
+            ?17, ?18, ?19, ?20, ?21, ?22
         )",
     )
     .bind(&asset.id)
@@ -1492,6 +1492,11 @@ async fn insert_video_and_upload_tx(
     .bind(asset.source_height.map(i64::from))
     .bind(&asset.webhook_url)
     .bind(&asset.error_message)
+    .bind(if asset.storage_location.trim().is_empty() {
+        "local"
+    } else {
+        asset.storage_location.trim()
+    })
     .bind(to_sqlite_ts(asset.created_at))
     .bind(to_sqlite_ts(asset.updated_at))
     .execute(&mut *conn)
@@ -1720,6 +1725,11 @@ fn row_to_video_asset(row: &SqliteRow) -> CoreResult<VideoAsset> {
             .transpose()?,
         webhook_url: row.try_get("webhook_url").map_err(map_sqlx_err)?,
         error_message: row.try_get("error_message").map_err(map_sqlx_err)?,
+        storage_location: row
+            .try_get::<Option<String>, _>("storage_location")
+            .map_err(map_sqlx_err)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local".to_string()),
         created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
     })

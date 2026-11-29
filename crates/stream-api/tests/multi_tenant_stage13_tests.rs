@@ -88,6 +88,10 @@ async fn build_harness(
 
     let state = AppState {
         config,
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            Arc::clone(&storage) as Arc<dyn StorageBackend>,
+            "local",
+        )),
         storage,
         metadata,
         queue,
@@ -2274,6 +2278,10 @@ async fn cross_tenant_upload_body_and_idempotency_edge_cases() {
     presign_state.storage = Arc::new(PresignStubStorage {
         inner: Arc::clone(&h.state.storage),
     });
+    presign_state.storage_resolver = Arc::new(stream_core::DefaultStorageResolver::new(
+        Arc::clone(&presign_state.storage),
+        "local",
+    ));
     let presign_router = build_router(presign_state, None);
     let presign_body = json!({
         "title": "Presigned",

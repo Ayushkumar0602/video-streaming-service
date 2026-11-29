@@ -682,6 +682,7 @@ mod tests {
             tenant_id: tenant.map(ToOwned::to_owned),
             manifest_mode: ManifestMode::Vod,
             has_dash,
+            storage_location: "local".to_string(),
         })
     }
 

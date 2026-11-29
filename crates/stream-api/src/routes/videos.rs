@@ -45,6 +45,7 @@ pub struct VideoResponse {
     pub title: Option<String>,
     pub original_filename: Option<String>,
     pub source_type: SourceType,
+    pub storage_location: String,
     pub manifest_mode: ManifestMode,
     pub status: VideoStatus,
     pub progress_pct: u8,
@@ -74,14 +75,19 @@ impl VideoResponse {
         video: VideoAsset,
         renditions: Option<Vec<Rendition>>,
     ) -> Result<Self, ApiError> {
+        let resolved_storage = state.storage_resolver.resolve(&video.storage_location).ok();
         let hls_key = StorageKeys::cmaf_master_hls(&video.id)?;
-        let direct_hls_url = state.storage.public_url(&hls_key);
+        let direct_hls_url = resolved_storage
+            .as_ref()
+            .and_then(|storage| storage.public_url(&hls_key));
 
         let (dash_url, direct_dash_url) = if video.has_dash {
             let dash_key = StorageKeys::cmaf_manifest_dash(&video.id)?;
             (
                 Some(format!("/streams/{}/manifest.mpd", video.id)),
-                state.storage.public_url(&dash_key),
+                resolved_storage
+                    .as_ref()
+                    .and_then(|storage| storage.public_url(&dash_key)),
             )
         } else {
             (None, None)
@@ -114,6 +120,11 @@ impl VideoResponse {
             title: video.title,
             original_filename: video.original_filename,
             source_type: video.source_type,
+            storage_location: if video.storage_location.trim().is_empty() {
+                "local".to_string()
+            } else {
+                video.storage_location
+            },
             manifest_mode: video.manifest_mode,
             status: video.status,
             progress_pct: video.progress_pct,
@@ -270,6 +281,7 @@ pub async fn delete_video(
         &format!("video '{id}'"),
     )?;
 
+    let storage = state.storage_resolver.resolve(&asset.storage_location)?;
     state.cancellations.cancel(&id);
     state
         .metadata
@@ -277,10 +289,10 @@ pub async fn delete_video(
         .await?;
     state.ready_cache.invalidate(&id);
     state.manifest_cache.invalidate_video(&id);
-    state.storage.delete_prefix(&root_prefix).await?;
+    storage.delete_prefix(&root_prefix).await?;
     if let Some(session) = state.metadata.get_upload_by_video(&id).await? {
         let upload_prefix = StorageKeys::upload_prefix(&session.id)?;
-        state.storage.delete_prefix(&upload_prefix).await?;
+        storage.delete_prefix(&upload_prefix).await?;
     }
     state.ready_cache.invalidate(&id);
     state.manifest_cache.invalidate_video(&id);

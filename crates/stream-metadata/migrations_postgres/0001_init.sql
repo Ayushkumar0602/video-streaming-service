@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS videos (
     source_height INTEGER,
     webhook_url TEXT,
     error_message TEXT,
+    storage_location TEXT NOT NULL DEFAULT 'local',
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
 );

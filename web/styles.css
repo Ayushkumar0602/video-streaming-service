@@ -1356,6 +1356,99 @@ pre,
 .log-level-warn { color: var(--amber); }
 .log-level-err { color: var(--rose); }
 
+/* ---------- Storage Badges & Cloudflare R2 Panel ---------- */
+
+.storage-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.storage-local {
+  color: var(--emerald);
+  border-color: rgba(52, 211, 153, 0.38);
+  background: rgba(52, 211, 153, 0.11);
+}
+
+.storage-r2 {
+  color: #fb923c;
+  border-color: rgba(251, 146, 60, 0.45);
+  background: rgba(251, 146, 60, 0.12);
+}
+
+.storage-s3 {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.11);
+}
+
+.r2-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.r2-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.r2-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.r2-feedback {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.r2-feedback.is-ok {
+  color: var(--emerald);
+}
+
+.r2-feedback.is-err {
+  color: var(--rose);
+}
+
+.r2-guide-details {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.r2-guide-details summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+  user-select: none;
+}
+
+.r2-guide-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.45;
+}
+
 /* ---------- Responsive Breakpoints ---------- */
 
 @media (max-width: 1140px) {
@@ -1364,6 +1457,10 @@ pre,
   .library-upload-grid,
   .lab-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .r2-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1378,7 +1475,8 @@ pre,
     grid-column: span 1;
   }
 
-  .form-row {
+  .form-row,
+  .r2-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 

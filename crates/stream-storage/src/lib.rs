@@ -266,6 +266,39 @@ impl StorageBackend for OpenDalStorage {
             .await
     }
 
+    async fn append_upload_chunk_with_token(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        writer_token: &str,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        self.upload
+            .append_upload_chunk_with_token(handle, offset, writer_token, reader)
+            .await
+    }
+
+    async fn rollback_upload_chunk(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        writer_token: Option<&str>,
+    ) -> CoreResult<()> {
+        self.upload
+            .rollback_upload_chunk(handle, offset, writer_token)
+            .await
+    }
+
+    async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()> {
+        let src = normalize_key(src_key)?;
+        let dst = normalize_key(dst_key)?;
+        self.op
+            .copy(src, dst)
+            .await
+            .map(|_| ())
+            .map_err(map_opendal_err)
+    }
+
     async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
         self.upload.finalize_upload(handle, target_key).await
     }

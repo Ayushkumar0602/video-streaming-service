@@ -14,8 +14,8 @@ use stream_core::{
     AllowAllAuthPolicy, AppConfig, AuthContext, AuthPolicy, BoxAsyncRead, ByteStream, CoreError,
     CoreResult, EdgeUrlSigner, ManifestCacheKey, ManifestMode, MetadataStore,
     NoopDiagnosticsLogStore, NoopEdgeUrlSigner, ObjectMeta, ReadyVideoSummary, Rendition,
-    StorageBackend, StorageBackendKind, StorageKeys, TenantScope, UploadHandle, UploadSession,
-    VideoAsset, VideoStatus,
+    StorageBackend, StorageBackendKind, StorageKeys, TenantScope, UploadHandle, UploadPartRecord,
+    UploadSession, VideoAsset, VideoStatus,
 };
 use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
@@ -1260,6 +1260,10 @@ impl StorageBackend for CountingStorage {
         self.inner.append_upload_chunk(handle, offset, reader).await
     }
 
+    async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()> {
+        self.inner.copy_object(src_key, dst_key).await
+    }
+
     async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
         self.inner.finalize_upload(handle, target_key).await
     }
@@ -1892,6 +1896,87 @@ impl MetadataStore for CountingMetadataStore {
         self.inner
             .update_upload_offset(upload_id, bytes_received, completed_at)
             .await
+    }
+
+    async fn acquire_upload_writer(
+        &self,
+        upload_id: &str,
+        expected_offset: u64,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()> {
+        self.inner
+            .acquire_upload_writer(upload_id, expected_offset, writer_token, lease_secs)
+            .await
+    }
+
+    async fn renew_upload_writer(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()> {
+        self.inner
+            .renew_upload_writer(upload_id, writer_token, lease_secs)
+            .await
+    }
+
+    async fn record_upload_chunk(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.inner
+            .record_upload_chunk(upload_id, writer_token, expected_offset, new_offset, part)
+            .await
+    }
+
+    async fn commit_upload_chunk_and_release(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        completed_at: Option<DateTime<Utc>>,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.inner
+            .commit_upload_chunk_and_release(
+                upload_id,
+                writer_token,
+                expected_offset,
+                new_offset,
+                completed_at,
+                part,
+            )
+            .await
+    }
+
+    async fn release_upload_writer(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+        self.inner
+            .release_upload_writer(upload_id, writer_token)
+            .await
+    }
+
+    async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+        self.inner
+            .mark_upload_expired(upload_id, writer_token)
+            .await
+    }
+
+    async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
+        self.inner.list_upload_parts(upload_id).await
+    }
+
+    async fn find_expired_uploads(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<UploadSession>> {
+        self.inner.find_expired_uploads(older_than, limit).await
     }
 }
 
@@ -2698,6 +2783,91 @@ async fn concurrent_delete_during_slow_db_and_storage_reads_never_resurrects_cac
                 .update_upload_offset(upload_id, bytes_received, completed_at)
                 .await
         }
+
+        async fn acquire_upload_writer(
+            &self,
+            upload_id: &str,
+            expected_offset: u64,
+            writer_token: &str,
+            lease_secs: i64,
+        ) -> CoreResult<()> {
+            self.inner
+                .acquire_upload_writer(upload_id, expected_offset, writer_token, lease_secs)
+                .await
+        }
+
+        async fn renew_upload_writer(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+            lease_secs: i64,
+        ) -> CoreResult<()> {
+            self.inner
+                .renew_upload_writer(upload_id, writer_token, lease_secs)
+                .await
+        }
+
+        async fn record_upload_chunk(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+            expected_offset: u64,
+            new_offset: u64,
+            part: Option<&UploadPartRecord>,
+        ) -> CoreResult<()> {
+            self.inner
+                .record_upload_chunk(upload_id, writer_token, expected_offset, new_offset, part)
+                .await
+        }
+
+        async fn commit_upload_chunk_and_release(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+            expected_offset: u64,
+            new_offset: u64,
+            completed_at: Option<DateTime<Utc>>,
+            part: Option<&UploadPartRecord>,
+        ) -> CoreResult<()> {
+            self.inner
+                .commit_upload_chunk_and_release(
+                    upload_id,
+                    writer_token,
+                    expected_offset,
+                    new_offset,
+                    completed_at,
+                    part,
+                )
+                .await
+        }
+
+        async fn release_upload_writer(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+        ) -> CoreResult<()> {
+            self.inner
+                .release_upload_writer(upload_id, writer_token)
+                .await
+        }
+
+        async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+            self.inner
+                .mark_upload_expired(upload_id, writer_token)
+                .await
+        }
+
+        async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
+            self.inner.list_upload_parts(upload_id).await
+        }
+
+        async fn find_expired_uploads(
+            &self,
+            older_than: DateTime<Utc>,
+            limit: u32,
+        ) -> CoreResult<Vec<UploadSession>> {
+            self.inner.find_expired_uploads(older_than, limit).await
+        }
     }
 
     struct DelayedManifestReadStorage {
@@ -2761,6 +2931,10 @@ async fn concurrent_delete_during_slow_db_and_storage_reads_never_resurrects_cac
             reader: BoxAsyncRead,
         ) -> CoreResult<u64> {
             self.inner.append_upload_chunk(handle, offset, reader).await
+        }
+
+        async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()> {
+            self.inner.copy_object(src_key, dst_key).await
         }
 
         async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {

@@ -214,6 +214,29 @@ pub trait StorageBackend: Send + Sync {
         offset: u64,
         reader: BoxAsyncRead,
     ) -> CoreResult<u64>;
+    /// Appends a resumable upload chunk scoped to `writer_token` so expired writers cannot
+    /// overwrite or delete a newer writer's staged part objects.
+    async fn append_upload_chunk_with_token(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        _writer_token: &str,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        self.append_upload_chunk(handle, offset, reader).await
+    }
+    /// Rolls back an uncommitted upload chunk back to `offset` when metadata persistence fails
+    /// after storage bytes were written.
+    async fn rollback_upload_chunk(
+        &self,
+        _handle: &UploadHandle,
+        _offset: u64,
+        _writer_token: Option<&str>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+    /// Copies an object from `src_key` to `dst_key` within the storage backend.
+    async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()>;
     async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()>;
     async fn finalize_upload_from_parts(
         &self,
@@ -274,37 +297,42 @@ pub trait MetadataStore: Send + Sync {
     ) -> CoreResult<()>;
     async fn acquire_upload_writer(
         &self,
-        _upload_id: &str,
-        _expected_offset: u64,
-        _writer_token: &str,
-        _lease_secs: i64,
-    ) -> CoreResult<()> {
-        Ok(())
-    }
+        upload_id: &str,
+        expected_offset: u64,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()>;
+    async fn renew_upload_writer(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()>;
+    async fn record_upload_chunk(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()>;
     async fn commit_upload_chunk_and_release(
         &self,
-        _upload_id: &str,
-        _writer_token: &str,
-        _expected_offset: u64,
-        _new_offset: u64,
-        _completed_at: Option<DateTime<Utc>>,
-        _part: Option<&UploadPartRecord>,
-    ) -> CoreResult<()> {
-        Ok(())
-    }
-    async fn release_upload_writer(&self, _upload_id: &str, _writer_token: &str) -> CoreResult<()> {
-        Ok(())
-    }
-    async fn list_upload_parts(&self, _upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
-        Ok(Vec::new())
-    }
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        completed_at: Option<DateTime<Utc>>,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()>;
+    async fn release_upload_writer(&self, upload_id: &str, writer_token: &str) -> CoreResult<()>;
+    async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()>;
+    async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>>;
     async fn find_expired_uploads(
         &self,
-        _older_than: DateTime<Utc>,
-        _limit: u32,
-    ) -> CoreResult<Vec<UploadSession>> {
-        Ok(Vec::new())
-    }
+        older_than: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<UploadSession>>;
 }
 
 /// Port for durable transcode job queueing and lease-based worker execution.

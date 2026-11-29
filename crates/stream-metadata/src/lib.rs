@@ -15,6 +15,17 @@ use stream_core::{
 };
 use tracing::{debug, info};
 
+/// Internal parameter object for [`SqliteMetadataStore::commit_upload_chunk_inner`].
+struct ChunkCommit<'a> {
+    upload_id: &'a str,
+    writer_token: &'a str,
+    expected_offset: u64,
+    new_offset: u64,
+    completed_at: Option<DateTime<Utc>>,
+    part: Option<&'a UploadPartRecord>,
+    release_lease: bool,
+}
+
 /// Persistent SQLite metadata store implementing [`MetadataStore`].
 #[derive(Debug, Clone)]
 pub struct SqliteMetadataStore {
@@ -70,6 +81,114 @@ impl SqliteMetadataStore {
     /// Returns a reference to the underlying SQLite connection pool.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    async fn commit_upload_chunk_inner(&self, commit: ChunkCommit<'_>) -> CoreResult<()> {
+        let ChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at,
+            part,
+            release_lease,
+        } = commit;
+        if writer_token.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "writer_token must not be empty".to_string(),
+            ));
+        }
+        let expected_i64 = u64_to_i64(expected_offset, "expected_offset")?;
+        let new_i64 = u64_to_i64(new_offset, "new_offset")?;
+        if let Some(p) = part {
+            if p.upload_id != upload_id {
+                return Err(CoreError::Validation(format!(
+                    "upload part upload_id '{}' does not match '{upload_id}'",
+                    p.upload_id
+                )));
+            }
+            u64_to_i64(p.offset_start, "offset_start")?;
+            u64_to_i64(p.size_bytes, "size_bytes")?;
+        }
+
+        let completed_ts = completed_at.map(to_sqlite_ts);
+        let now_ts = to_sqlite_ts(Utc::now());
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let result = sqlx::query(
+                "UPDATE upload_sessions
+                SET received_bytes = ?1,
+                    completed = CASE WHEN ?2 IS NOT NULL THEN 1 ELSE completed END,
+                    completed_at = COALESCE(?2, completed_at),
+                    in_flight_token = CASE WHEN ?7 = 1 THEN NULL ELSE in_flight_token END,
+                    in_flight_expires_at = CASE WHEN ?7 = 1 THEN NULL ELSE in_flight_expires_at END,
+                    updated_at = ?3
+                WHERE id = ?4
+                  AND completed = 0
+                  AND received_bytes = ?5
+                  AND in_flight_token = ?6",
+            )
+            .bind(new_i64)
+            .bind(&completed_ts)
+            .bind(&now_ts)
+            .bind(upload_id)
+            .bind(expected_i64)
+            .bind(writer_token)
+            .bind(bool_to_i64(release_lease))
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if result.rows_affected() == 0 {
+                let exists: Option<String> =
+                    sqlx::query_scalar("SELECT id FROM upload_sessions WHERE id = ?1")
+                        .bind(upload_id)
+                        .fetch_optional(tx.conn())
+                        .await
+                        .map_err(map_sqlx_err)?;
+                return if exists.is_none() {
+                    Err(CoreError::NotFound(format!("upload session '{upload_id}'")))
+                } else {
+                    Err(CoreError::Conflict(format!(
+                        "upload '{upload_id}' writer lease lost or state changed"
+                    )))
+                };
+            }
+
+            if let Some(p) = part {
+                let offset_start_i64 = u64_to_i64(p.offset_start, "offset_start")?;
+                let size_bytes_i64 = u64_to_i64(p.size_bytes, "size_bytes")?;
+                sqlx::query(
+                    "INSERT INTO upload_parts (
+                        upload_id, part_number, storage_key, offset_start, size_bytes, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(&p.upload_id)
+                .bind(i64::from(p.part_number))
+                .bind(&p.storage_key)
+                .bind(offset_start_i64)
+                .bind(size_bytes_i64)
+                .bind(&now_ts)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
+            Ok::<(), CoreError>(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -622,97 +741,56 @@ impl MetadataStore for SqliteMetadataStore {
         }
     }
 
-    async fn commit_upload_chunk_and_release(
+    async fn renew_upload_writer(
         &self,
         upload_id: &str,
         writer_token: &str,
-        expected_offset: u64,
-        new_offset: u64,
-        completed_at: Option<DateTime<Utc>>,
-        part: Option<&UploadPartRecord>,
+        lease_secs: i64,
     ) -> CoreResult<()> {
         if writer_token.trim().is_empty() {
             return Err(CoreError::Validation(
                 "writer_token must not be empty".to_string(),
             ));
         }
-        let expected_i64 = u64_to_i64(expected_offset, "expected_offset")?;
-        let new_i64 = u64_to_i64(new_offset, "new_offset")?;
-        if let Some(p) = part {
-            if p.upload_id != upload_id {
-                return Err(CoreError::Validation(format!(
-                    "upload part upload_id '{}' does not match '{upload_id}'",
-                    p.upload_id
-                )));
-            }
-            u64_to_i64(p.offset_start, "offset_start")?;
-            u64_to_i64(p.size_bytes, "size_bytes")?;
-        }
-
-        let completed_ts = completed_at.map(to_sqlite_ts);
-        let now_ts = to_sqlite_ts(Utc::now());
+        let now = Utc::now();
+        let now_ts = to_sqlite_ts(now);
+        let expires_ts = to_sqlite_ts(now + chrono::Duration::seconds(lease_secs));
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
             let result = sqlx::query(
                 "UPDATE upload_sessions
-                SET received_bytes = ?1,
-                    completed = CASE WHEN ?2 IS NOT NULL THEN 1 ELSE completed END,
-                    completed_at = COALESCE(?2, completed_at),
-                    in_flight_token = NULL,
-                    in_flight_expires_at = NULL,
-                    updated_at = ?3
-                WHERE id = ?4
+                SET in_flight_expires_at = ?1,
+                    updated_at = ?2
+                WHERE id = ?3
                   AND completed = 0
-                  AND received_bytes = ?5
-                  AND in_flight_token = ?6",
+                  AND in_flight_token = ?4",
             )
-            .bind(new_i64)
-            .bind(&completed_ts)
+            .bind(&expires_ts)
             .bind(&now_ts)
             .bind(upload_id)
-            .bind(expected_i64)
             .bind(writer_token)
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
 
-            if result.rows_affected() == 0 {
-                let exists: Option<String> =
-                    sqlx::query_scalar("SELECT id FROM upload_sessions WHERE id = ?1")
-                        .bind(upload_id)
-                        .fetch_optional(tx.conn())
-                        .await
-                        .map_err(map_sqlx_err)?;
-                return if exists.is_none() {
-                    Err(CoreError::NotFound(format!("upload session '{upload_id}'")))
-                } else {
-                    Err(CoreError::Conflict(format!(
-                        "upload '{upload_id}' writer lease lost or state changed"
-                    )))
-                };
+            if result.rows_affected() == 1 {
+                return Ok(());
             }
 
-            if let Some(p) = part {
-                let offset_start_i64 = u64_to_i64(p.offset_start, "offset_start")?;
-                let size_bytes_i64 = u64_to_i64(p.size_bytes, "size_bytes")?;
-                sqlx::query(
-                    "INSERT INTO upload_parts (
-                        upload_id, part_number, storage_key, offset_start, size_bytes, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .bind(&p.upload_id)
-                .bind(i64::from(p.part_number))
-                .bind(&p.storage_key)
-                .bind(offset_start_i64)
-                .bind(size_bytes_i64)
-                .bind(&now_ts)
-                .execute(tx.conn())
-                .await
-                .map_err(map_sqlx_err)?;
+            let exists: Option<String> =
+                sqlx::query_scalar("SELECT id FROM upload_sessions WHERE id = ?1")
+                    .bind(upload_id)
+                    .fetch_optional(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+            if exists.is_none() {
+                Err(CoreError::NotFound(format!("upload session '{upload_id}'")))
+            } else {
+                Err(CoreError::Conflict(format!(
+                    "upload '{upload_id}' writer lease lost or already completed"
+                )))
             }
-
-            Ok::<(), CoreError>(())
         }
         .await;
 
@@ -726,6 +804,47 @@ impl MetadataStore for SqliteMetadataStore {
                 Err(err)
             }
         }
+    }
+
+    async fn record_upload_chunk(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_inner(ChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at: None,
+            part,
+            release_lease: false,
+        })
+        .await
+    }
+
+    async fn commit_upload_chunk_and_release(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        completed_at: Option<DateTime<Utc>>,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_inner(ChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at,
+            part,
+            release_lease: true,
+        })
+        .await
     }
 
     async fn release_upload_writer(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
@@ -750,6 +869,100 @@ impl MetadataStore for SqliteMetadataStore {
         .map_err(map_sqlx_err)?;
 
         Ok(())
+    }
+
+    async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+        if writer_token.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "writer_token must not be empty".to_string(),
+            ));
+        }
+
+        let now_ts = to_sqlite_ts(Utc::now());
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let row = sqlx::query(
+                "SELECT video_id, completed, in_flight_token
+                FROM upload_sessions
+                WHERE id = ?1",
+            )
+            .bind(upload_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let Some(row) = row else {
+                return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+            };
+
+            let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
+            let completed: i64 = row.try_get("completed").map_err(map_sqlx_err)?;
+            let active_token: Option<String> =
+                row.try_get("in_flight_token").map_err(map_sqlx_err)?;
+
+            if completed != 0 || active_token.as_deref() != Some(writer_token) {
+                return Err(CoreError::Conflict(format!(
+                    "upload '{upload_id}' writer lease lost or already completed"
+                )));
+            }
+
+            let status_raw: Option<String> =
+                sqlx::query_scalar("SELECT status FROM videos WHERE id = ?1")
+                    .bind(&video_id)
+                    .fetch_optional(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+            let Some(status_raw) = status_raw else {
+                return Err(CoreError::NotFound(format!("video '{video_id}'")));
+            };
+            let status = VideoStatus::from_str(&status_raw)?;
+            status.transition_to(VideoStatus::Failed)?;
+
+            sqlx::query(
+                "UPDATE upload_sessions
+                SET completed = 1,
+                    completed_at = COALESCE(completed_at, ?1),
+                    in_flight_token = NULL,
+                    in_flight_expires_at = NULL,
+                    updated_at = ?1
+                WHERE id = ?2
+                  AND completed = 0
+                  AND in_flight_token = ?3",
+            )
+            .bind(&now_ts)
+            .bind(upload_id)
+            .bind(writer_token)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "UPDATE videos
+                SET status = 'failed',
+                    error_message = 'upload expired',
+                    updated_at = ?1
+                WHERE id = ?2 AND status = 'uploading'",
+            )
+            .bind(&now_ts)
+            .bind(&video_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok::<(), CoreError>(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 
     async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {

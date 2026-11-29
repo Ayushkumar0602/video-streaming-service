@@ -14,7 +14,7 @@ use stream_core::{
     JobQueue, MediaInspector, MediaProbe, MetadataStore, ObjectMeta, PackageArtifacts,
     PackageRequest, Packager, ProgressSink, Rendition, StorageBackend, StorageKeys,
     TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle,
-    UploadSession, VideoAsset, VideoStatus, WebhookEvent, WebhookNotifier,
+    UploadPartRecord, UploadSession, VideoAsset, VideoStatus, WebhookEvent, WebhookNotifier,
 };
 use stream_worker::{CancellationRegistry, OrchestratorDeps, PipelineOrchestrator, WorkerConfig};
 use tempfile::TempDir;
@@ -30,6 +30,7 @@ struct InMemoryStorage {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     delete_prefix_calls: Mutex<Vec<String>>,
     abort_upload_calls: Mutex<Vec<String>>,
+    fail_delete_prefix: Mutex<Option<String>>,
     fail_put_stream_after: Mutex<Option<usize>>,
     put_stream_calls: AtomicUsize,
     on_put_stream_key_prefix: Mutex<Option<PutHook>>,
@@ -146,6 +147,13 @@ impl StorageBackend for InMemoryStorage {
             .lock()
             .unwrap()
             .push(prefix.to_string());
+        if let Some(fail_prefix) = self.fail_delete_prefix.lock().unwrap().as_deref() {
+            if prefix.starts_with(fail_prefix) {
+                return Err(CoreError::Storage(format!(
+                    "simulated delete_prefix failure for '{prefix}'"
+                )));
+            }
+        }
         let mut map = self.objects.lock().unwrap();
         map.retain(|k, _| !k.starts_with(prefix));
         Ok(())
@@ -166,6 +174,21 @@ impl StorageBackend for InMemoryStorage {
         _reader: BoxAsyncRead,
     ) -> CoreResult<u64> {
         Ok(0)
+    }
+
+    async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()> {
+        let data = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(src_key)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("object '{src_key}'")))?;
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(dst_key.to_string(), data);
+        Ok(())
     }
 
     async fn finalize_upload(&self, _handle: &UploadHandle, _target_key: &str) -> CoreResult<()> {
@@ -189,6 +212,8 @@ impl StorageBackend for InMemoryStorage {
 struct InMemoryMetadata {
     videos: Mutex<HashMap<String, VideoAsset>>,
     uploads: Mutex<HashMap<String, UploadSession>>,
+    upload_leases: Mutex<HashMap<String, (String, chrono::DateTime<Utc>)>>,
+    upload_parts: Mutex<HashMap<String, Vec<UploadPartRecord>>>,
     renditions: Mutex<HashMap<String, Vec<Rendition>>>,
     status_transitions: Mutex<Vec<TransitionRecord>>,
 }
@@ -217,6 +242,50 @@ impl InMemoryMetadata {
 
     fn transitions(&self) -> Vec<TransitionRecord> {
         self.status_transitions.lock().unwrap().clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_upload_chunk_in_memory(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        completed_at: Option<chrono::DateTime<Utc>>,
+        part: Option<&UploadPartRecord>,
+        release_lease: bool,
+    ) -> CoreResult<()> {
+        let mut leases = self.upload_leases.lock().unwrap();
+        let Some((tok, _)) = leases.get(upload_id) else {
+            return Err(CoreError::Conflict("writer lease missing".into()));
+        };
+        if tok != writer_token {
+            return Err(CoreError::Conflict("writer lease mismatch".into()));
+        }
+        let mut uploads = self.uploads.lock().unwrap();
+        let u = uploads
+            .get_mut(upload_id)
+            .ok_or_else(|| CoreError::NotFound(upload_id.to_string()))?;
+        if u.completed || u.received_bytes != expected_offset {
+            return Err(CoreError::Conflict("upload state/offset mismatch".into()));
+        }
+        u.received_bytes = new_offset;
+        if completed_at.is_some() {
+            u.completed = true;
+        }
+        u.updated_at = Utc::now();
+        if let Some(p) = part {
+            self.upload_parts
+                .lock()
+                .unwrap()
+                .entry(upload_id.to_string())
+                .or_default()
+                .push(p.clone());
+        }
+        if release_lease {
+            leases.remove(upload_id);
+        }
+        Ok(())
     }
 }
 
@@ -329,20 +398,193 @@ impl MetadataStore for InMemoryMetadata {
     }
 
     async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
-        Err(CoreError::NotFound(upload_id.to_string()))
+        self.uploads
+            .lock()
+            .unwrap()
+            .get(upload_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(upload_id.to_string()))
     }
 
-    async fn get_upload_by_video(&self, _video_id: &str) -> CoreResult<Option<UploadSession>> {
-        Ok(None)
+    async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>> {
+        Ok(self
+            .uploads
+            .lock()
+            .unwrap()
+            .values()
+            .find(|u| u.video_id == video_id)
+            .cloned())
     }
 
     async fn update_upload_offset(
         &self,
-        _upload_id: &str,
-        _bytes_received: u64,
-        _completed_at: Option<chrono::DateTime<Utc>>,
+        upload_id: &str,
+        bytes_received: u64,
+        completed_at: Option<chrono::DateTime<Utc>>,
     ) -> CoreResult<()> {
+        let mut uploads = self.uploads.lock().unwrap();
+        let u = uploads
+            .get_mut(upload_id)
+            .ok_or_else(|| CoreError::NotFound(upload_id.to_string()))?;
+        u.received_bytes = bytes_received;
+        if completed_at.is_some() {
+            u.completed = true;
+        }
+        u.updated_at = Utc::now();
         Ok(())
+    }
+
+    async fn acquire_upload_writer(
+        &self,
+        upload_id: &str,
+        expected_offset: u64,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()> {
+        let uploads = self.uploads.lock().unwrap();
+        let u = uploads
+            .get(upload_id)
+            .ok_or_else(|| CoreError::NotFound(upload_id.to_string()))?;
+        if u.completed || u.received_bytes != expected_offset {
+            return Err(CoreError::Conflict("upload state/offset mismatch".into()));
+        }
+        let now = Utc::now();
+        let mut leases = self.upload_leases.lock().unwrap();
+        if let Some((_, exp)) = leases.get(upload_id) {
+            if *exp > now {
+                return Err(CoreError::Conflict("active writer lease".into()));
+            }
+        }
+        leases.insert(
+            upload_id.to_string(),
+            (
+                writer_token.to_string(),
+                now + chrono::Duration::seconds(lease_secs),
+            ),
+        );
+        Ok(())
+    }
+
+    async fn renew_upload_writer(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()> {
+        let uploads = self.uploads.lock().unwrap();
+        let u = uploads
+            .get(upload_id)
+            .ok_or_else(|| CoreError::NotFound(upload_id.to_string()))?;
+        if u.completed {
+            return Err(CoreError::Conflict("upload already completed".into()));
+        }
+        let mut leases = self.upload_leases.lock().unwrap();
+        let Some((tok, exp)) = leases.get_mut(upload_id) else {
+            return Err(CoreError::Conflict("lease missing".into()));
+        };
+        if tok != writer_token {
+            return Err(CoreError::Conflict("lease mismatch".into()));
+        }
+        *exp = Utc::now() + chrono::Duration::seconds(lease_secs);
+        Ok(())
+    }
+
+    async fn record_upload_chunk(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_in_memory(
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            None,
+            part,
+            false,
+        )
+    }
+
+    async fn commit_upload_chunk_and_release(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        completed_at: Option<chrono::DateTime<Utc>>,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_in_memory(
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at,
+            part,
+            true,
+        )
+    }
+
+    async fn release_upload_writer(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+        let mut leases = self.upload_leases.lock().unwrap();
+        if leases
+            .get(upload_id)
+            .is_some_and(|(tok, _)| tok == writer_token)
+        {
+            leases.remove(upload_id);
+        }
+        Ok(())
+    }
+
+    async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+        let video_id = {
+            let mut leases = self.upload_leases.lock().unwrap();
+            let Some((tok, _)) = leases.get(upload_id) else {
+                return Err(CoreError::Conflict("writer lease missing".into()));
+            };
+            if tok != writer_token {
+                return Err(CoreError::Conflict("writer lease mismatch".into()));
+            }
+            let mut uploads = self.uploads.lock().unwrap();
+            let u = uploads
+                .get_mut(upload_id)
+                .ok_or_else(|| CoreError::NotFound(upload_id.to_string()))?;
+            if u.completed {
+                return Err(CoreError::Conflict("upload already completed".into()));
+            }
+            let mut videos = self.videos.lock().unwrap();
+            let v = videos
+                .get_mut(&u.video_id)
+                .ok_or_else(|| CoreError::NotFound(u.video_id.clone()))?;
+            v.status.transition_to(VideoStatus::Failed)?;
+            v.status = VideoStatus::Failed;
+            v.error_message = Some("upload expired".to_string());
+            v.updated_at = Utc::now();
+            u.completed = true;
+            u.updated_at = Utc::now();
+            leases.remove(upload_id);
+            u.video_id.clone()
+        };
+        let _ = video_id;
+        self.status_transitions.lock().unwrap().push((
+            VideoStatus::Failed,
+            None,
+            Some("upload expired".to_string()),
+        ));
+        Ok(())
+    }
+
+    async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
+        Ok(self
+            .upload_parts
+            .lock()
+            .unwrap()
+            .get(upload_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn find_expired_uploads(
@@ -350,6 +592,8 @@ impl MetadataStore for InMemoryMetadata {
         older_than: chrono::DateTime<Utc>,
         limit: u32,
     ) -> CoreResult<Vec<UploadSession>> {
+        let now = Utc::now();
+        let leases = self.upload_leases.lock().unwrap();
         let videos = self.videos.lock().unwrap();
         let mut expired: Vec<UploadSession> = self
             .uploads
@@ -359,6 +603,7 @@ impl MetadataStore for InMemoryMetadata {
             .filter(|u| {
                 !u.completed
                     && u.updated_at < older_than
+                    && !leases.get(&u.id).is_some_and(|(_, exp)| *exp > now)
                     && videos
                         .get(&u.video_id)
                         .is_some_and(|v| v.status == VideoStatus::Uploading)
@@ -1674,4 +1919,64 @@ async fn cleanup_expired_uploads_aborts_staging_and_fails_expired_videos() {
 
     // Subsequent sweep is a no-op because expired video is now Failed.
     assert_eq!(ctx.orchestrator.cleanup_expired_uploads().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn cleanup_expired_uploads_retries_on_storage_failure_and_skips_active_leases() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("uploads/up_retry_reap/part.bin", b"stale");
+    storage.seed("videos/vid_retry_reap/raw/source.mp4", b"stale-raw");
+    *storage.fail_delete_prefix.lock().unwrap() = Some("videos/vid_retry_reap/".into());
+
+    let meta = Arc::new(InMemoryMetadata::new());
+    let expired_ts = Utc::now() - chrono::Duration::seconds(90_000);
+    let mut video = VideoAsset::new_vod("vid_retry_reap", None, None, None);
+    video.created_at = expired_ts;
+    video.updated_at = expired_ts;
+    meta.insert_video(video);
+    meta.insert_upload(UploadSession {
+        id: "up_retry_reap".into(),
+        video_id: "vid_retry_reap".into(),
+        target_key: "videos/vid_retry_reap/raw/source.mp4".into(),
+        storage_upload_id: Some("up_retry_reap".into()),
+        total_bytes: 1000,
+        received_bytes: 5,
+        completed: false,
+        created_at: expired_ts,
+        updated_at: expired_ts,
+    });
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .with_meta(Arc::clone(&meta))
+        .build()
+        .await;
+
+    // Storage deletion fails -> reaper releases lease and keeps video Uploading & completed=false.
+    assert_eq!(ctx.orchestrator.cleanup_expired_uploads().await.unwrap(), 0);
+    assert_eq!(
+        ctx.meta.get_video("vid_retry_reap").await.unwrap().status,
+        VideoStatus::Uploading
+    );
+    assert!(
+        !ctx.meta
+            .get_upload_session("up_retry_reap")
+            .await
+            .unwrap()
+            .completed
+    );
+
+    // Once storage recovers, next sweep succeeds and marks completed + Failed.
+    *storage.fail_delete_prefix.lock().unwrap() = None;
+    assert_eq!(ctx.orchestrator.cleanup_expired_uploads().await.unwrap(), 1);
+    let after = ctx.meta.get_video("vid_retry_reap").await.unwrap();
+    assert_eq!(after.status, VideoStatus::Failed);
+    assert_eq!(after.error_message.as_deref(), Some("upload expired"));
+    assert!(
+        ctx.meta
+            .get_upload_session("up_retry_reap")
+            .await
+            .unwrap()
+            .completed
+    );
 }

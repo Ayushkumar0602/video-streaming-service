@@ -10,7 +10,10 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use stream_api::{base_api_router, AppState, BoundedManifestCache, BoundedReadyStatusCache};
+use stream_api::{
+    base_api_router, AppState, BoundedManifestCache, BoundedReadyStatusCache, IdempotencyLockPool,
+    TokenBucketRateLimiter,
+};
 use stream_core::{
     AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, BoxAsyncRead, ByteStream,
     Codec, CoreError, CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, MetadataStore,
@@ -77,6 +80,7 @@ async fn test_harness_with_logs(
         encoder: DetectedEncoder::VideoToolbox,
     };
 
+    let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
     let state = AppState {
         config,
         storage,
@@ -89,6 +93,8 @@ async fn test_harness_with_logs(
         manifest_cache: Arc::new(BoundedManifestCache::default()),
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter,
+        idempotency_locks: IdempotencyLockPool::default(),
     };
     let router = base_api_router(state.clone());
 

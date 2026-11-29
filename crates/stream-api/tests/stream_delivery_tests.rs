@@ -9,7 +9,10 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::Value;
-use stream_api::{build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache};
+use stream_api::{
+    build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache, IdempotencyLockPool,
+    TokenBucketRateLimiter,
+};
 use stream_core::{
     AllowAllAuthPolicy, AppConfig, AuthContext, AuthPolicy, BoxAsyncRead, ByteStream, CoreError,
     CoreResult, EdgeUrlSigner, ManifestCacheKey, ManifestMode, MetadataStore,
@@ -62,6 +65,7 @@ async fn test_harness(
         encoder: DetectedEncoder::VideoToolbox,
     };
 
+    let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
     let state = AppState {
         config,
         storage,
@@ -74,6 +78,8 @@ async fn test_harness(
         manifest_cache: Arc::new(BoundedManifestCache::default()),
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter,
+        idempotency_locks: IdempotencyLockPool::default(),
     };
     let router = build_router(state.clone(), web_dir);
 
@@ -1448,6 +1454,7 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
     .unwrap();
     let queue = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
     let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+    let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
     let state = AppState {
         config,
         storage: counting_storage.clone(),
@@ -1465,6 +1472,8 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         manifest_cache: Arc::new(BoundedManifestCache::default()),
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter,
+        idempotency_locks: IdempotencyLockPool::default(),
     };
     let router = build_router(state.clone(), None);
 
@@ -2043,6 +2052,7 @@ async fn custom_harness(
     ));
     let counting_metadata = Arc::new(CountingMetadataStore::new(base_metadata));
 
+    let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
     let state = AppState {
         config,
         storage: counting_storage.clone(),
@@ -2060,6 +2070,8 @@ async fn custom_harness(
         manifest_cache: Arc::new(BoundedManifestCache::default()),
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: url_signer.unwrap_or_else(|| Arc::new(NoopEdgeUrlSigner)),
+        rate_limiter,
+        idempotency_locks: IdempotencyLockPool::default(),
     };
     let router = build_router(state.clone(), None);
     (dir, state, router, counting_storage, counting_metadata)

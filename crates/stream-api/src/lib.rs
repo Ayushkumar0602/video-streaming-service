@@ -1,12 +1,18 @@
 //! HTTP API, manifest rewriting, and byte-range parsing for the video streaming service.
 
+pub mod auth;
 pub mod cache;
 pub mod error;
 pub mod manifest;
 pub mod range;
+pub mod rate_limit;
 pub mod routes;
 pub mod state;
 
+pub use auth::{
+    build_auth_policy, sign_playback_token_at, verify_playback_token, ApiKeyAuthPolicy,
+    JwtAuthPolicy, PlaybackTokenSigner,
+};
 pub use cache::{BoundedManifestCache, BoundedReadyStatusCache};
 pub use error::ApiError;
 pub use manifest::{
@@ -14,5 +20,6 @@ pub use manifest::{
     rewrite_storyboard_vtt,
 };
 pub use range::{parse_http_range, RangeError};
+pub use rate_limit::TokenBucketRateLimiter;
 pub use routes::{base_api_router, build_router};
-pub use state::{auth_context_from_headers, AppState};
+pub use state::{auth_context_from_headers, AppState, IdempotencyLockPool};

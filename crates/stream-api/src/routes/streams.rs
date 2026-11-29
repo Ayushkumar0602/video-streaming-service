@@ -13,10 +13,11 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    CachedManifest, CoreError, ManifestCacheKey, ManifestMode, ObjectMeta, ReadyVideoSummary,
-    StorageKeys, VideoStatus,
+    authorize_tenant_access, AuthMode, CachedManifest, CoreError, ManifestCacheKey, ManifestMode,
+    ObjectMeta, ReadyVideoSummary, StorageKeys, TenantScope, VideoStatus,
 };
 
+use crate::auth::verify_playback_token;
 use crate::error::{json_error_response, ApiError};
 use crate::manifest::{
     filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
@@ -34,6 +35,13 @@ const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Default, Deserialize)]
 pub struct MasterPlaylistQuery {
     pub profiles: Option<String>,
+    pub token: Option<String>,
+}
+
+/// Optional query parameters for signed playback token auth on stream endpoints.
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamAuthQuery {
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -51,12 +59,9 @@ pub async fn get_master_m3u8(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    state
-        .auth
-        .authorize(auth_context_from_headers(&headers))
-        .await?;
+    let scope = authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
 
-    let video = match ensure_video_ready(&state, &id).await? {
+    let video = match ensure_video_ready(&state, &id, scope.as_ref()).await? {
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
@@ -104,15 +109,13 @@ pub async fn get_master_m3u8(
 pub async fn get_manifest_mpd(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<StreamAuthQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    state
-        .auth
-        .authorize(auth_context_from_headers(&headers))
-        .await?;
+    let scope = authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
 
-    let video = match ensure_video_ready(&state, &id).await? {
+    let video = match ensure_video_ready(&state, &id, scope.as_ref()).await? {
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
@@ -161,15 +164,13 @@ pub async fn get_manifest_mpd(
 pub async fn get_stream_artifact(
     State(state): State<AppState>,
     AxumPath((id, path)): AxumPath<(String, String)>,
+    Query(query): Query<StreamAuthQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    state
-        .auth
-        .authorize(auth_context_from_headers(&headers))
-        .await?;
+    let scope = authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
 
-    let video = match ensure_video_ready(&state, &id).await? {
+    let video = match ensure_video_ready(&state, &id, scope.as_ref()).await? {
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
@@ -373,17 +374,74 @@ pub async fn get_stream_artifact(
     }
 }
 
+async fn authorize_stream_access(
+    state: &AppState,
+    video_id: &str,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<Option<TenantScope>, ApiError> {
+    StorageKeys::video_root(video_id)?;
+
+    if state.config.auth.allow_public_streams {
+        if state.config.auth.mode == AuthMode::Disabled {
+            let _ = state
+                .auth
+                .authorize(auth_context_from_headers(headers))
+                .await?;
+        }
+        return Ok(None);
+    }
+
+    if let Some(raw_token) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(secret) = state
+            .config
+            .auth
+            .playback_signing_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ApiError(CoreError::Unauthorized(
+                "playback token authentication is not configured".into(),
+            )));
+        };
+        verify_playback_token(secret, video_id, raw_token)?;
+        return Ok(None);
+    }
+
+    let scope = state
+        .auth
+        .authorize(auth_context_from_headers(headers))
+        .await?;
+    Ok(Some(scope))
+}
+
 async fn ensure_video_ready(
     state: &AppState,
     id: &str,
+    scope: Option<&TenantScope>,
 ) -> Result<Result<Arc<ReadyVideoSummary>, Response>, ApiError> {
     StorageKeys::video_root(id)?;
     if let Some(summary) = state.ready_cache.get(id) {
+        if let Some(caller) = scope {
+            authorize_tenant_access(
+                caller,
+                summary.tenant_id.as_deref(),
+                &format!("video '{id}'"),
+            )?;
+        }
         return Ok(Ok(summary));
     }
 
     let epoch = state.ready_cache.generation(id);
     let video = state.metadata.get_video(id).await?;
+    if video.status == VideoStatus::Deleted {
+        return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
+    }
+    if let Some(caller) = scope {
+        authorize_tenant_access(caller, video.tenant_id.as_deref(), &format!("video '{id}'"))?;
+    }
+
     match video.status {
         VideoStatus::Uploading | VideoStatus::Queued | VideoStatus::Processing => {
             let mut headers = HeaderMap::new();

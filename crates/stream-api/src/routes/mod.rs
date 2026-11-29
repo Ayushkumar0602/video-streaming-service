@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderName, HeaderValue, Method, Response, StatusCode};
+use axum::middleware;
 use axum::routing::{get, options, post};
 use axum::Router;
 use tower_http::compression::{CompressionLayer, Predicate};
@@ -16,6 +17,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
+use crate::rate_limit::rate_limit_middleware;
 use crate::AppState;
 
 /// Builds the base API router containing `/healthz`, `/v1/videos*`, and `/v1/uploads*`.
@@ -36,10 +38,7 @@ pub fn base_api_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::disable());
 
-    Router::new()
-        .route("/healthz", get(health::healthz))
-        .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
-        .route("/watch/{id}", get(videos::watch_video))
+    let control_plane_routes = Router::new()
         .route(
             "/v1/videos",
             options(uploads::tus_options)
@@ -51,6 +50,16 @@ pub fn base_api_router(state: AppState) -> Router {
             get(videos::get_video).delete(videos::delete_video),
         )
         .merge(upload_routes)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ));
+
+    Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
+        .route("/watch/{id}", get(videos::watch_video))
+        .merge(control_plane_routes)
         .with_state(state)
 }
 
@@ -160,10 +169,12 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             HeaderName::from_static("tus-resumable"),
             HeaderName::from_static("upload-offset"),
             HeaderName::from_static("upload-length"),
+            HeaderName::from_static("idempotent-replayed"),
             header::LOCATION,
             header::ETAG,
             header::CONTENT_RANGE,
             header::ACCEPT_RANGES,
             header::CONTENT_LENGTH,
+            header::RETRY_AFTER,
         ])
 }

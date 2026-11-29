@@ -1,6 +1,6 @@
 //! Resumable `tus` v1.0.0 upload and direct `PUT` streaming upload handlers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -14,12 +14,14 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use stream_core::{
-    new_id, BoxAsyncRead, CoreError, MetadataStore, PresignedUploadTarget, StorageKeys,
-    TenantScope, UploadHandle, UploadPartRecord, UploadSession, VideoAsset, VideoStatus,
+    enforce_tenant_isolation, new_id, AuthMode, BoxAsyncRead, CoreError, IdempotencyRecord,
+    MetadataStore, PresignedUploadTarget, StorageKeys, TenantScope, UploadHandle, UploadPartRecord,
+    UploadSession, VideoAsset, VideoStatus,
 };
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
@@ -204,6 +206,59 @@ async fn create_video_inner(
         }
     };
 
+    let auth_ctx = auth_context_from_headers(headers);
+    let effective_tenant_id = if state.config.auth.mode == AuthMode::Disabled || scope.is_admin() {
+        auth_ctx.tenant_hint.or_else(|| scope.tenant_id.clone())
+    } else {
+        let Some(tid) = scope.tenant_id.clone() else {
+            return Err(ApiError(CoreError::Forbidden(
+                "authenticated caller without admin role must belong to a tenant".into(),
+            )));
+        };
+        Some(tid)
+    };
+
+    let idempotency_key = parse_idempotency_key(headers)?;
+    let (tenant_scope_str, request_hash, _idem_guard) = if let Some(ref idem_key) = idempotency_key
+    {
+        let tenant_scope_str = if let Some(tid) = effective_tenant_id.as_deref() {
+            format!("tenant:{tid}")
+        } else if let Some(sub) = scope.subject.as_deref() {
+            format!("subject:{sub}")
+        } else {
+            "global".to_string()
+        };
+        let req_hash = compute_create_video_request_hash(
+            title.as_deref(),
+            filename.as_deref(),
+            webhook_url.as_deref(),
+            total_bytes,
+            strategy,
+            &tus_meta,
+        );
+        let guard = state
+            .idempotency_locks
+            .lock(&tenant_scope_str, idem_key)
+            .await;
+
+        if let Some(existing) = state
+            .metadata
+            .get_idempotency_record(&tenant_scope_str, idem_key)
+            .await?
+        {
+            if existing.request_hash != req_hash {
+                return Err(ApiError(CoreError::Conflict(
+                    "idempotency key already used with different request parameters".into(),
+                )));
+            }
+            return Ok(build_replayed_create_response(&existing, is_tus));
+        }
+
+        (Some(tenant_scope_str), Some(req_hash), Some(guard))
+    } else {
+        (None, None, None)
+    };
+
     let video_id = new_id();
     let upload_id = new_id();
     let ext = sanitize_extension(filename.as_deref());
@@ -229,7 +284,7 @@ async fn create_video_inner(
 
     let now = Utc::now();
     let mut asset = VideoAsset::new_vod(video_id.clone(), title, filename, webhook_url);
-    asset.tenant_id = scope.tenant_id;
+    asset.tenant_id = effective_tenant_id;
     asset.source_key = Some(target_key.clone());
     asset.created_at = now;
     asset.updated_at = now;
@@ -245,13 +300,6 @@ async fn create_video_inner(
         created_at: now,
         updated_at: now,
     };
-
-    if let Err(err) = state.metadata.create_video(&asset, &upload_session).await {
-        if let Some(h) = &handle {
-            let _ = state.storage.abort_upload(h).await;
-        }
-        return Err(ApiError(err));
-    }
 
     let mut resp_headers = HeaderMap::new();
     let payload = match presigned_put {
@@ -286,6 +334,49 @@ async fn create_video_inner(
         }
     };
 
+    if let (Some(idem_key), Some(tenant_scope_str), Some(req_hash)) =
+        (idempotency_key, tenant_scope_str, request_hash)
+    {
+        let payload_json = serde_json::to_string(&payload).map_err(|err| {
+            ApiError(CoreError::External(format!(
+                "failed to serialize create video response: {err}"
+            )))
+        })?;
+        let record = IdempotencyRecord {
+            tenant_scope: tenant_scope_str,
+            idempotency_key: idem_key,
+            request_hash: req_hash,
+            response_status: StatusCode::CREATED.as_u16(),
+            response_body: payload_json,
+            created_at: now,
+            expires_at: now + ChronoDuration::hours(24),
+        };
+        match state
+            .metadata
+            .create_video_idempotent(&asset, &upload_session, &record)
+            .await
+        {
+            Ok(Some(existing)) => {
+                if let Some(h) = &handle {
+                    let _ = state.storage.abort_upload(h).await;
+                }
+                return Ok(build_replayed_create_response(&existing, is_tus));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(h) = &handle {
+                    let _ = state.storage.abort_upload(h).await;
+                }
+                return Err(ApiError(err));
+            }
+        }
+    } else if let Err(err) = state.metadata.create_video(&asset, &upload_session).await {
+        if let Some(h) = &handle {
+            let _ = state.storage.abort_upload(h).await;
+        }
+        return Err(ApiError(err));
+    }
+
     Ok((StatusCode::CREATED, resp_headers, Json(payload)).into_response())
 }
 
@@ -295,22 +386,27 @@ pub async fn head_upload(
     AxumPath(upload_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = authorize_tus_aware(&state, &headers).await {
-        return Ok(*resp);
-    }
+    let scope = match authorize_tus_aware(&state, &headers).await {
+        Ok(scope) => scope,
+        Err(resp) => return Ok(*resp),
+    };
 
     if let Some(resp) = validate_tus_resumable_required(&headers) {
         return Ok(resp);
     }
 
-    match head_upload_inner(&state, &upload_id).await {
+    match head_upload_inner(&state, &scope, &upload_id).await {
         Ok(resp) => Ok(resp),
         Err(err) => Ok(with_tus_resumable(err.into_response())),
     }
 }
 
-async fn head_upload_inner(state: &AppState, upload_id: &str) -> Result<Response, ApiError> {
-    let (session, _video) = load_active_upload_session(state, upload_id, false).await?;
+async fn head_upload_inner(
+    state: &AppState,
+    scope: &TenantScope,
+    upload_id: &str,
+) -> Result<Response, ApiError> {
+    let (session, _video) = load_active_upload_session(state, scope, upload_id, false).await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
@@ -328,15 +424,16 @@ pub async fn patch_upload(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = authorize_tus_aware(&state, &headers).await {
-        return Ok(*resp);
-    }
+    let scope = match authorize_tus_aware(&state, &headers).await {
+        Ok(scope) => scope,
+        Err(resp) => return Ok(*resp),
+    };
 
     if let Some(resp) = validate_tus_resumable_required(&headers) {
         return Ok(resp);
     }
 
-    match patch_upload_inner(&state, &upload_id, &headers, body).await {
+    match patch_upload_inner(&state, &scope, &upload_id, &headers, body).await {
         Ok(resp) => Ok(resp),
         Err(err) => Ok(with_tus_resumable(err.into_response())),
     }
@@ -344,6 +441,7 @@ pub async fn patch_upload(
 
 async fn patch_upload_inner(
     state: &AppState,
+    scope: &TenantScope,
     upload_id: &str,
     headers: &HeaderMap,
     body: Body,
@@ -357,7 +455,7 @@ async fn patch_upload_inner(
     }
 
     let offset = parse_required_u64_header(headers, "upload-offset")?;
-    let (session, video) = load_active_upload_session(state, upload_id, true).await?;
+    let (session, video) = load_active_upload_session(state, scope, upload_id, true).await?;
 
     if video.status == VideoStatus::Queued && offset != session.total_bytes {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -618,11 +716,12 @@ pub async fn put_upload(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = authorize_tus_aware(&state, &headers).await {
-        return Ok(*resp);
-    }
+    let scope = match authorize_tus_aware(&state, &headers).await {
+        Ok(scope) => scope,
+        Err(resp) => return Ok(*resp),
+    };
 
-    let (session, _video) = load_active_upload_session(&state, &upload_id, false).await?;
+    let (session, _video) = load_active_upload_session(&state, &scope, &upload_id, false).await?;
 
     if session.completed || session.received_bytes != 0 {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -733,11 +832,12 @@ pub async fn complete_upload(
     AxumPath(upload_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = authorize_tus_aware(&state, &headers).await {
-        return Ok(*resp);
-    }
+    let scope = match authorize_tus_aware(&state, &headers).await {
+        Ok(scope) => scope,
+        Err(resp) => return Ok(*resp),
+    };
 
-    let (session, _video) = load_active_upload_session(&state, &upload_id, true).await?;
+    let (session, _video) = load_active_upload_session(&state, &scope, &upload_id, true).await?;
 
     if session.completed {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -982,6 +1082,7 @@ async fn authorize_tus_aware(
 
 async fn load_active_upload_session(
     state: &AppState,
+    scope: &TenantScope,
     upload_id: &str,
     allow_queued_retry: bool,
 ) -> Result<(UploadSession, VideoAsset), ApiError> {
@@ -993,6 +1094,12 @@ async fn load_active_upload_session(
             "upload session '{upload_id}'"
         ))));
     }
+    enforce_tenant_isolation(
+        state.config.auth.mode,
+        scope,
+        video.tenant_id.as_deref(),
+        &format!("upload session '{upload_id}'"),
+    )?;
     let can_retry_queued = allow_queued_retry
         && video.status == VideoStatus::Queued
         && !session.completed
@@ -1557,4 +1664,94 @@ fn header_u64(value: u64) -> Result<HeaderValue, ApiError> {
             "invalid header value: {err}"
         )))
     })
+}
+
+fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(raw) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let s = raw
+        .to_str()
+        .map_err(|_| {
+            ApiError(CoreError::Validation(
+                "Idempotency-Key header must be valid ASCII".into(),
+            ))
+        })?
+        .trim();
+    if s.is_empty() || s.len() > 128 || !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(ApiError(CoreError::Validation(
+            "Idempotency-Key must be 1..=128 printable ASCII characters".into(),
+        )));
+    }
+    Ok(Some(s.to_string()))
+}
+
+fn compute_create_video_request_hash(
+    title: Option<&str>,
+    filename: Option<&str>,
+    webhook_url: Option<&str>,
+    upload_length: u64,
+    strategy: UploadStrategyKind,
+    tus_meta: &HashMap<String, String>,
+) -> String {
+    #[derive(Serialize)]
+    struct CanonicalCreateRequest<'a> {
+        title: Option<&'a str>,
+        filename: Option<&'a str>,
+        webhook_url: Option<&'a str>,
+        upload_length: u64,
+        upload_strategy: &'static str,
+        tus_meta: BTreeMap<&'a str, &'a str>,
+    }
+
+    let ordered_meta: BTreeMap<&str, &str> = tus_meta
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let canonical = CanonicalCreateRequest {
+        title,
+        filename,
+        webhook_url,
+        upload_length,
+        upload_strategy: match strategy {
+            UploadStrategyKind::Tus => "tus",
+            UploadStrategyKind::Presigned => "presigned",
+        },
+        tus_meta: ordered_meta,
+    };
+    let encoded = serde_json::to_vec(&canonical).unwrap_or_default();
+    hex::encode(Sha256::digest(&encoded))
+}
+
+fn build_replayed_create_response(record: &IdempotencyRecord, is_tus: bool) -> Response {
+    let status = StatusCode::from_u16(record.response_status).unwrap_or(StatusCode::CREATED);
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp_headers.insert("idempotent-replayed", HeaderValue::from_static("true"));
+
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&record.response_body) {
+        let loc = parsed
+            .get("complete_url")
+            .and_then(|v| v.as_str())
+            .or_else(|| parsed.get("upload_url").and_then(|v| v.as_str()));
+        if let Some(loc_str) = loc {
+            if let Ok(val) = HeaderValue::from_str(loc_str) {
+                resp_headers.insert(header::LOCATION, val);
+            }
+        }
+        let method_is_tus = parsed
+            .get("upload_method")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m == "tus");
+        if is_tus || method_is_tus {
+            resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
+        }
+    } else if is_tus {
+        resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
+    }
+
+    (status, resp_headers, record.response_body.clone()).into_response()
 }

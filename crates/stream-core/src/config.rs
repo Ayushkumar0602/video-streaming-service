@@ -193,6 +193,10 @@ fn default_upload_expiry_secs() -> u64 {
     86_400
 }
 
+fn default_rate_limit_burst() -> u32 {
+    60
+}
+
 /// HTTP API and runtime server configuration (`[server]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -206,6 +210,10 @@ pub struct ServerConfig {
     pub chunk_idle_timeout_secs: u64,
     #[serde(default = "default_upload_expiry_secs")]
     pub upload_expiry_secs: u64,
+    #[serde(default)]
+    pub rate_limit_rps: u32,
+    #[serde(default = "default_rate_limit_burst")]
+    pub rate_limit_burst: u32,
 }
 
 impl Default for ServerConfig {
@@ -218,6 +226,8 @@ impl Default for ServerConfig {
             max_upload_bytes: 5_368_709_120,
             chunk_idle_timeout_secs: default_chunk_idle_timeout_secs(),
             upload_expiry_secs: default_upload_expiry_secs(),
+            rate_limit_rps: 0,
+            rate_limit_burst: default_rate_limit_burst(),
         }
     }
 }
@@ -359,6 +369,92 @@ impl Default for WebhookConfig {
     }
 }
 
+/// Authentication mode for API and playback endpoints (`[auth].mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    Disabled,
+    ApiKey,
+    Jwt,
+}
+
+impl AuthMode {
+    /// Returns the canonical snake_case authentication mode identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::ApiKey => "api_key",
+            Self::Jwt => "jwt",
+        }
+    }
+}
+
+impl fmt::Display for AuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuthMode {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "disabled" => Ok(Self::Disabled),
+            "api_key" => Ok(Self::ApiKey),
+            "jwt" => Ok(Self::Jwt),
+            other => Err(CoreError::Validation(format!(
+                "unknown auth mode '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Configured static API key entry mapping a secret key to a tenant and role set.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiKeyEntry {
+    pub key: String,
+    pub tenant_id: Option<String>,
+    pub roles: Vec<String>,
+}
+
+fn default_allow_public_streams() -> bool {
+    true
+}
+
+fn default_playback_token_ttl_secs() -> u64 {
+    3600
+}
+
+/// Multi-tenant authentication and signed playback token configuration (`[auth]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    pub mode: AuthMode,
+    pub api_keys: Vec<ApiKeyEntry>,
+    pub jwt_hs256_secret: Option<String>,
+    #[serde(default = "default_allow_public_streams")]
+    pub allow_public_streams: bool,
+    pub playback_signing_secret: Option<String>,
+    #[serde(default = "default_playback_token_ttl_secs")]
+    pub playback_token_ttl_secs: u64,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::Disabled,
+            api_keys: Vec::new(),
+            jwt_hs256_secret: None,
+            allow_public_streams: default_allow_public_streams(),
+            playback_signing_secret: None,
+            playback_token_ttl_secs: default_playback_token_ttl_secs(),
+        }
+    }
+}
+
 /// Root layered configuration for the video streaming service.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -368,6 +464,7 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub transcoder: TranscoderConfig,
     pub webhooks: WebhookConfig,
+    pub auth: AuthConfig,
 }
 
 impl AppConfig {
@@ -428,6 +525,12 @@ impl AppConfig {
         if self.server.upload_expiry_secs == 0 {
             return Err(CoreError::Validation(
                 "server.upload_expiry_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.server.rate_limit_rps > 0 && self.server.rate_limit_burst == 0 {
+            return Err(CoreError::Validation(
+                "server.rate_limit_burst must be greater than 0 when server.rate_limit_rps > 0"
+                    .to_string(),
             ));
         }
 
@@ -547,6 +650,70 @@ impl AppConfig {
             return Err(CoreError::Validation(
                 "webhooks.timeout_secs must be greater than 0".to_string(),
             ));
+        }
+
+        match self.auth.mode {
+            AuthMode::Disabled => {}
+            AuthMode::ApiKey => {
+                if self.auth.api_keys.is_empty() {
+                    return Err(CoreError::Validation(
+                        "auth.api_keys must not be empty when auth.mode is 'api_key'".to_string(),
+                    ));
+                }
+                for (idx, entry) in self.auth.api_keys.iter().enumerate() {
+                    if entry.key.trim().is_empty() {
+                        return Err(CoreError::Validation(format!(
+                            "auth.api_keys[{idx}].key must not be empty"
+                        )));
+                    }
+                    if let Some(tid) = &entry.tenant_id {
+                        if tid.trim().is_empty() {
+                            return Err(CoreError::Validation(format!(
+                                "auth.api_keys[{idx}].tenant_id must not be empty when set"
+                            )));
+                        }
+                    }
+                }
+            }
+            AuthMode::Jwt => {
+                let has_secret = self
+                    .auth
+                    .jwt_hs256_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_secret {
+                    return Err(CoreError::Validation(
+                        "auth.jwt_hs256_secret must be non-empty when auth.mode is 'jwt'"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        if self.auth.playback_token_ttl_secs == 0 {
+            return Err(CoreError::Validation(
+                "auth.playback_token_ttl_secs must be greater than 0".to_string(),
+            ));
+        }
+        if let Some(secret) = &self.auth.playback_signing_secret {
+            if secret.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "auth.playback_signing_secret must not be empty when set".to_string(),
+                ));
+            }
+        }
+        if !self.auth.allow_public_streams {
+            let has_playback_secret = self
+                .auth
+                .playback_signing_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if self.auth.mode == AuthMode::Disabled && !has_playback_secret {
+                return Err(CoreError::Validation(
+                    "auth.allow_public_streams = false requires auth.mode != 'disabled' or auth.playback_signing_secret to be configured"
+                        .to_string(),
+                ));
+            }
         }
 
         Ok(())
@@ -789,6 +956,8 @@ mod tests {
         assert_eq!(cfg.server.max_upload_bytes, 5_368_709_120);
         assert_eq!(cfg.server.chunk_idle_timeout_secs, 30);
         assert_eq!(cfg.server.upload_expiry_secs, 86_400);
+        assert_eq!(cfg.server.rate_limit_rps, 0);
+        assert_eq!(cfg.server.rate_limit_burst, 60);
 
         assert_eq!(cfg.storage.backend, StorageBackendKind::Local);
         assert_eq!(cfg.storage.local_root, "./data/storage");
@@ -825,7 +994,56 @@ mod tests {
         assert_eq!(cfg.webhooks.secret, None);
         assert_eq!(cfg.webhooks.timeout_secs, 5);
         assert_eq!(cfg.webhooks.max_retries, 3);
+
+        assert_eq!(cfg.auth.mode, AuthMode::Disabled);
+        assert!(cfg.auth.api_keys.is_empty());
+        assert_eq!(cfg.auth.jwt_hs256_secret, None);
+        assert!(cfg.auth.allow_public_streams);
+        assert_eq!(cfg.auth.playback_signing_secret, None);
+        assert_eq!(cfg.auth.playback_token_ttl_secs, 3600);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn config_validates_auth_and_rate_limit_invariants() {
+        let mut cfg = AppConfig::default();
+        cfg.server.rate_limit_rps = 10;
+        cfg.server.rate_limit_burst = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.auth.mode = AuthMode::ApiKey;
+        assert!(cfg.validate().is_err());
+        cfg.auth.api_keys.push(ApiKeyEntry {
+            key: "   ".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec![],
+        });
+        assert!(cfg.validate().is_err());
+        cfg.auth.api_keys[0].key = "k-123".into();
+        cfg.auth.api_keys[0].tenant_id = Some(" ".into());
+        assert!(cfg.validate().is_err());
+        cfg.auth.api_keys[0].tenant_id = Some("tenant-a".into());
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg = AppConfig::default();
+        cfg.auth.mode = AuthMode::Jwt;
+        assert!(cfg.validate().is_err());
+        cfg.auth.jwt_hs256_secret = Some("".into());
+        assert!(cfg.validate().is_err());
+        cfg.auth.jwt_hs256_secret = Some("jwt-secret".into());
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg = AppConfig::default();
+        cfg.auth.allow_public_streams = false;
+        assert!(cfg.validate().is_err());
+        cfg.auth.playback_signing_secret = Some("  ".into());
+        assert!(cfg.validate().is_err());
+        cfg.auth.playback_signing_secret = Some("play-secret".into());
+        assert!(cfg.validate().is_ok());
+
+        cfg.auth.playback_token_ttl_secs = 0;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

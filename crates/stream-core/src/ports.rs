@@ -14,9 +14,9 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbrProfile, AccelMode, AudioCodec, Codec, CoreResult, ManifestMode, MediaProbe, PackagerMode,
-    PackagingLayout, Rendition, TranscodeJob, UploadPartRecord, UploadSession, VideoAsset,
-    VideoStatus,
+    AbrProfile, AccelMode, AudioCodec, AuthMode, Codec, CoreError, CoreResult, IdempotencyRecord,
+    ManifestMode, MediaProbe, PackagerMode, PackagingLayout, Rendition, TranscodeJob,
+    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -197,6 +197,45 @@ pub struct TenantScope {
     pub roles: Vec<String>,
 }
 
+impl TenantScope {
+    /// Returns `true` when the caller holds the `"admin"` role (case-insensitive).
+    pub fn is_admin(&self) -> bool {
+        self.roles.iter().any(|r| r.eq_ignore_ascii_case("admin"))
+    }
+}
+
+/// Verifies that `scope` is authorized to access a resource owned by `resource_tenant`.
+///
+/// Returns [`CoreError::NotFound`] on cross-tenant mismatch to prevent UUID enumeration.
+pub fn authorize_tenant_access(
+    scope: &TenantScope,
+    resource_tenant: Option<&str>,
+    resource_label: &str,
+) -> CoreResult<()> {
+    if scope.is_admin() {
+        return Ok(());
+    }
+    if let Some(caller_tenant) = scope.tenant_id.as_deref() {
+        if resource_tenant == Some(caller_tenant) {
+            return Ok(());
+        }
+    }
+    Err(CoreError::NotFound(resource_label.to_string()))
+}
+
+/// Enforces tenant ownership when authentication is enabled or when a caller carries a tenant ID.
+pub fn enforce_tenant_isolation(
+    auth_mode: AuthMode,
+    scope: &TenantScope,
+    resource_tenant: Option<&str>,
+    resource_label: &str,
+) -> CoreResult<()> {
+    if auth_mode == AuthMode::Disabled && scope.tenant_id.is_none() {
+        return Ok(());
+    }
+    authorize_tenant_access(scope, resource_tenant, resource_label)
+}
+
 /// Port for object/filesystem storage operations and resumable chunked uploads.
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
@@ -284,6 +323,30 @@ pub trait MetadataStore: Send + Sync {
     async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()>;
     async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset>;
     async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>>;
+    async fn list_videos_scoped(
+        &self,
+        tenant_id: Option<&str>,
+        cursor: Option<&VideoCursor>,
+        limit: u32,
+        offset: u32,
+    ) -> CoreResult<Vec<VideoAsset>> {
+        if tenant_id.is_none() && cursor.is_none() {
+            return self.list_videos(limit, offset).await;
+        }
+        let all = self.list_videos(u32::MAX / 2, 0).await?;
+        let filtered = all
+            .into_iter()
+            .filter(|v| match tenant_id {
+                Some(tid) => v.tenant_id.as_deref() == Some(tid),
+                None => true,
+            })
+            .filter(|v| match cursor {
+                Some(c) => (v.created_at, v.id.as_str()) < (c.created_at, c.id.as_str()),
+                None => true,
+            });
+        let skip = if cursor.is_some() { 0 } else { offset as usize };
+        Ok(filtered.skip(skip).take(limit as usize).collect())
+    }
     async fn transition_video_status(
         &self,
         video_id: &str,
@@ -291,6 +354,21 @@ pub trait MetadataStore: Send + Sync {
         progress_pct: Option<u8>,
         error_message: Option<&str>,
     ) -> CoreResult<()>;
+    async fn transition_video_status_with_outbox(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+        outbox: Option<&WebhookOutboxEntry>,
+    ) -> CoreResult<()> {
+        self.transition_video_status(video_id, next, progress_pct, error_message)
+            .await?;
+        if let Some(entry) = outbox {
+            self.enqueue_webhook_outbox(entry).await?;
+        }
+        Ok(())
+    }
     async fn set_video_metadata(
         &self,
         video_id: &str,
@@ -354,6 +432,60 @@ pub trait MetadataStore: Send + Sync {
         older_than: DateTime<Utc>,
         limit: u32,
     ) -> CoreResult<Vec<UploadSession>>;
+    async fn get_idempotency_record(
+        &self,
+        _tenant_scope: &str,
+        _idempotency_key: &str,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        Ok(None)
+    }
+    async fn put_idempotency_record(&self, _record: &IdempotencyRecord) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn create_video_idempotent(
+        &self,
+        asset: &VideoAsset,
+        upload: &UploadSession,
+        idempotency: &IdempotencyRecord,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        if let Some(existing) = self
+            .get_idempotency_record(&idempotency.tenant_scope, &idempotency.idempotency_key)
+            .await?
+        {
+            if existing.request_hash != idempotency.request_hash {
+                return Err(CoreError::Conflict(
+                    "idempotency key already used with different request parameters".to_string(),
+                ));
+            }
+            return Ok(Some(existing));
+        }
+        self.create_video(asset, upload).await?;
+        self.put_idempotency_record(idempotency).await?;
+        Ok(None)
+    }
+    async fn enqueue_webhook_outbox(&self, _entry: &WebhookOutboxEntry) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn claim_due_webhook_outbox(
+        &self,
+        _now: DateTime<Utc>,
+        _limit: u32,
+    ) -> CoreResult<Vec<WebhookOutboxEntry>> {
+        Ok(Vec::new())
+    }
+    async fn mark_webhook_delivered(&self, _id: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn reschedule_webhook_outbox(
+        &self,
+        _id: &str,
+        _attempts: u32,
+        _next_attempt_at: DateTime<Utc>,
+        _last_error: &str,
+        _dead_letter: bool,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should

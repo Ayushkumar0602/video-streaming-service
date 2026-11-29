@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use futures_util::StreamExt;
 use stream_core::{
     new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError,
     CoreResult, HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore,
     PackageArtifacts, PackageRequest, Packager, ProgressSink, StorageBackend, StorageKeys,
     TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, VideoStatus,
-    WebhookEvent, WebhookNotifier,
+    WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -22,7 +23,7 @@ use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::CancellationRegistry;
+use crate::{CancellationRegistry, OutboxDispatcher, DEFAULT_OUTBOX_MAX_ATTEMPTS};
 
 const DEFAULT_LEASE_SECS: i64 = 60;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
@@ -96,6 +97,8 @@ pub struct PipelineOrchestrator {
     deps: OrchestratorDeps,
     config: AppConfig,
     worker: WorkerConfig,
+    outbox: OutboxDispatcher,
+    worker_loop_active: Arc<AtomicBool>,
 }
 
 impl PipelineOrchestrator {
@@ -110,10 +113,26 @@ impl PipelineOrchestrator {
         config: AppConfig,
         worker: WorkerConfig,
     ) -> Self {
+        let outbox = OutboxDispatcher::new(Arc::clone(&deps.metadata), Arc::clone(&deps.webhook));
         Self {
             deps,
             config,
             worker,
+            outbox,
+            worker_loop_active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns the shared [`OutboxDispatcher`].
+    pub fn outbox_dispatcher(&self) -> &OutboxDispatcher {
+        &self.outbox
+    }
+
+    async fn dispatch_or_wake_outbox(&self) {
+        if self.worker_loop_active.load(Ordering::Acquire) {
+            self.outbox.notify_wake();
+        } else if let Err(err) = self.outbox.dispatch_due_once().await {
+            warn!(error = %err, "failed to dispatch webhook outbox batch");
         }
     }
 
@@ -317,6 +336,22 @@ impl PipelineOrchestrator {
     /// Polls `JobQueue::claim_next` up to `max_concurrent_jobs` concurrently until `shutdown`
     /// is cancelled, then drains all active job tasks gracefully before returning.
     pub async fn run_worker_loop(&self, worker_id: String, shutdown: CancellationToken) {
+        struct LoopActiveGuard(Arc<AtomicBool>);
+        impl Drop for LoopActiveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.worker_loop_active.store(true, Ordering::Release);
+        let _loop_guard = LoopActiveGuard(Arc::clone(&self.worker_loop_active));
+
+        let outbox_shutdown = CancellationToken::new();
+        let outbox_task = tokio::spawn({
+            let outbox = self.outbox.clone();
+            let token = outbox_shutdown.clone();
+            async move { outbox.run_loop(token).await }
+        });
+
         let max_concurrent = self.config.transcoder.max_concurrent_jobs.max(1);
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
         let mut tasks = JoinSet::new();
@@ -405,6 +440,12 @@ impl PipelineOrchestrator {
         while let Some(res) = tasks.join_next().await {
             log_spawned_job_exit(res);
         }
+
+        outbox_shutdown.cancel();
+        let _ = outbox_task.await;
+        if let Err(err) = self.outbox.dispatch_due_once().await {
+            warn!(error = %err, "final webhook outbox drain on shutdown failed");
+        }
     }
 
     async fn process_job_with_worker(
@@ -458,18 +499,12 @@ impl PipelineOrchestrator {
         heartbeat.stop_and_await().await;
 
         match outcome {
-            Ok(Some(ready_event)) => {
-                if let Err(err) = self.deps.webhook.notify(ready_event).await {
-                    warn!(
-                        job_id = %job.id,
-                        video_id = %job.video_id,
-                        error = %err,
-                        "failed to deliver video.ready webhook"
-                    );
+            Ok(has_outbox_event) => {
+                if has_outbox_event {
+                    self.dispatch_or_wake_outbox().await;
                 }
                 Ok(())
             }
-            Ok(None) => Ok(()),
             Err(failure) => {
                 self.handle_pipeline_failure(&job, &worker_id, &cancel, upload_started, failure)
                     .await
@@ -485,7 +520,7 @@ impl PipelineOrchestrator {
         heartbeat: &mut HeartbeatGuard,
         staging_dir: &Path,
         upload_started: &mut bool,
-    ) -> Result<Option<WebhookEvent>, PipelineFailure> {
+    ) -> Result<bool, PipelineFailure> {
         let video = self
             .deps
             .metadata
@@ -505,7 +540,7 @@ impl PipelineOrchestrator {
         if video.status == VideoStatus::Ready {
             self.complete_already_ready_job(job, worker_id, Some(heartbeat))
                 .await;
-            return Ok(None);
+            return Ok(false);
         }
 
         if let Err(err) = self
@@ -520,7 +555,7 @@ impl PipelineOrchestrator {
                     .await
                     .map_err(&wrap_err)?
                 {
-                    ActiveState::AlreadyReady => return Ok(None),
+                    ActiveState::AlreadyReady => return Ok(false),
                     ActiveState::Active => {}
                 }
             }
@@ -540,7 +575,7 @@ impl PipelineOrchestrator {
                 .map_err(&wrap_err)?,
             ActiveState::AlreadyReady
         ) {
-            return Ok(None);
+            return Ok(false);
         }
 
         let probe = tokio::select! {
@@ -586,7 +621,7 @@ impl PipelineOrchestrator {
                 .map_err(&wrap_err)?,
             ActiveState::AlreadyReady
         ) {
-            return Ok(None);
+            return Ok(false);
         }
 
         let cmaf_dir = staging_dir.join("cmaf");
@@ -618,7 +653,7 @@ impl PipelineOrchestrator {
                 .map_err(&wrap_err)?,
             ActiveState::AlreadyReady
         ) {
-            return Ok(None);
+            return Ok(false);
         }
 
         *upload_started = true;
@@ -645,25 +680,29 @@ impl PipelineOrchestrator {
                 .map_err(&wrap_err)?,
             ActiveState::AlreadyReady
         ) {
-            return Ok(None);
+            return Ok(false);
         }
 
-        if let Err(err) = self
+        let has_outbox = match self
             .commit_ready_metadata(
                 &job.video_id,
                 &probe,
                 &pkg_artifacts,
                 uploaded_storyboard_key.as_deref(),
+                webhook_url.as_deref(),
             )
             .await
         {
-            if self.is_video_ready(&job.video_id).await.unwrap_or(false) {
-                self.complete_already_ready_job(job, worker_id, Some(heartbeat))
-                    .await;
-                return Ok(None);
+            Ok(has_outbox) => has_outbox,
+            Err(err) => {
+                if self.is_video_ready(&job.video_id).await.unwrap_or(false) {
+                    self.complete_already_ready_job(job, worker_id, Some(heartbeat))
+                        .await;
+                    return Ok(false);
+                }
+                return Err(wrap_err(err));
             }
-            return Err(wrap_err(err));
-        }
+        };
 
         if self.config.storage.delete_raw_after_ready {
             if let Ok(raw_prefix) = StorageKeys::raw_prefix(&job.video_id) {
@@ -688,7 +727,7 @@ impl PipelineOrchestrator {
             );
         }
 
-        Ok(Some(WebhookEvent::ready(&job.video_id, webhook_url)))
+        Ok(has_outbox)
     }
 
     async fn stage_source(
@@ -978,7 +1017,8 @@ impl PipelineOrchestrator {
         probe: &MediaProbe,
         pkg_artifacts: &PackageArtifacts,
         storyboard_key: Option<&str>,
-    ) -> CoreResult<()> {
+        webhook_url: Option<&str>,
+    ) -> CoreResult<bool> {
         self.deps
             .metadata
             .set_video_metadata(
@@ -1002,12 +1042,22 @@ impl PipelineOrchestrator {
             .save_renditions(video_id, &pkg_artifacts.renditions)
             .await?;
 
+        let outbox_entry = build_webhook_outbox_entry(
+            &self.config,
+            WebhookEvent::ready(video_id, webhook_url.map(ToOwned::to_owned)),
+        );
         self.deps
             .metadata
-            .transition_video_status(video_id, VideoStatus::Ready, Some(100), None)
+            .transition_video_status_with_outbox(
+                video_id,
+                VideoStatus::Ready,
+                Some(100),
+                None,
+                outbox_entry.as_ref(),
+            )
             .await?;
 
-        Ok(())
+        Ok(outbox_entry.is_some())
     }
 
     async fn check_active_state(
@@ -1147,21 +1197,25 @@ impl PipelineOrchestrator {
         }
 
         if job.attempts >= job.max_attempts {
+            let outbox_entry = build_webhook_outbox_entry(
+                &self.config,
+                WebhookEvent::failed(&job.video_id, &err_msg, failure.webhook_url),
+            );
             match self
                 .deps
                 .metadata
-                .transition_video_status(&job.video_id, VideoStatus::Failed, None, Some(&err_msg))
+                .transition_video_status_with_outbox(
+                    &job.video_id,
+                    VideoStatus::Failed,
+                    None,
+                    Some(&err_msg),
+                    outbox_entry.as_ref(),
+                )
                 .await
             {
                 Ok(()) => {
-                    let event = WebhookEvent::failed(&job.video_id, &err_msg, failure.webhook_url);
-                    if let Err(wh_err) = self.deps.webhook.notify(event).await {
-                        warn!(
-                            job_id = %job.id,
-                            video_id = %job.video_id,
-                            error = %wh_err,
-                            "failed to deliver video.failed webhook"
-                        );
+                    if outbox_entry.is_some() {
+                        self.dispatch_or_wake_outbox().await;
                     }
                 }
                 Err(CoreError::InvalidState { .. })
@@ -1382,6 +1436,33 @@ async fn persist_progress(store: &dyn MetadataStore, video_id: &str, pct: u8) ->
             true
         }
     }
+}
+
+fn build_webhook_outbox_entry(cfg: &AppConfig, event: WebhookEvent) -> Option<WebhookOutboxEntry> {
+    let target_url = event
+        .override_url
+        .as_deref()
+        .or(cfg.webhooks.url.as_deref())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())?
+        .to_string();
+
+    let payload_json = serde_json::to_string(&event).ok()?;
+    let now = Utc::now();
+    Some(WebhookOutboxEntry {
+        id: new_id(),
+        video_id: event.video_id,
+        event_type: event.event_type,
+        target_url,
+        payload_json,
+        status: WebhookOutboxStatus::Pending,
+        attempts: 0,
+        max_attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+        next_attempt_at: now,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
 }
 
 fn validate_path_segment(value: &str, field: &str) -> CoreResult<()> {

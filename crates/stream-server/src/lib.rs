@@ -8,11 +8,14 @@ use std::sync::Arc;
 
 use axum::Router;
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
-use stream_api::{build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache};
+use stream_api::{
+    build_auth_policy, build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache,
+    IdempotencyLockPool, TokenBucketRateLimiter,
+};
 use stream_core::{
-    new_id, AllowAllAuthPolicy, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore,
-    EdgeUrlSigner, JobQueue, ManifestCache, MediaInspector, MetadataStore, NoopEdgeUrlSigner,
-    Packager, ReadyStatusCache, ServerMode, StorageBackend, TranscodeEngine, WebhookNotifier,
+    new_id, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
+    JobQueue, ManifestCache, MediaInspector, MetadataStore, NoopEdgeUrlSigner, Packager,
+    ReadyStatusCache, ServerMode, StorageBackend, TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
@@ -120,7 +123,7 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     let queue: Arc<dyn JobQueue> = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
     let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
 
-    let auth: Arc<dyn AuthPolicy> = Arc::new(AllowAllAuthPolicy);
+    let auth = build_auth_policy(&cfg.auth)?;
     let cancellations = Arc::new(CancellationRegistry::new());
 
     Ok(CoreRuntimeDeps {
@@ -170,6 +173,7 @@ fn build_api_state(
     let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
     let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
     let url_signer: Arc<dyn EdgeUrlSigner> = Arc::new(NoopEdgeUrlSigner);
+    let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&cfg.server));
 
     AppState {
         config: cfg.clone(),
@@ -183,6 +187,8 @@ fn build_api_state(
         manifest_cache,
         ready_cache,
         url_signer,
+        rate_limiter,
+        idempotency_locks: IdempotencyLockPool::default(),
     }
 }
 
@@ -362,6 +368,49 @@ mod tests {
         assert_eq!(body["ffmpeg_available"], false);
         assert_eq!(body["ffprobe_available"], false);
         assert_eq!(body["shaka_available"], false);
+    }
+
+    #[tokio::test]
+    async fn build_runtime_wires_api_key_auth_from_config() {
+        use stream_core::{ApiKeyEntry, AuthMode};
+
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Api, "stream_auth.db");
+        cfg.auth.mode = AuthMode::ApiKey;
+        cfg.auth.api_keys = vec![ApiKeyEntry {
+            key: "sk-server-test".into(),
+            tenant_id: Some("tenant-server".into()),
+            roles: vec!["writer".into()],
+        }];
+
+        let runtime = build_runtime(cfg, None).await.unwrap();
+        let router = runtime.router.expect("router should exist");
+
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/videos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/videos")
+                    .header("x-api-key", "sk-server-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
     }
 
     #[tokio::test]

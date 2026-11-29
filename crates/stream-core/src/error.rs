@@ -20,6 +20,9 @@ pub enum CoreError {
     /// Caller lacks valid authentication or authorization for the operation.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    /// Caller is authenticated but lacks permission to perform the operation.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     /// Request payload or upload exceeds configured size limits.
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
@@ -52,6 +55,7 @@ impl CoreError {
             Self::Validation(_) => "validation",
             Self::Conflict(_) => "conflict",
             Self::Unauthorized(_) => "unauthorized",
+            Self::Forbidden(_) => "forbidden",
             Self::PayloadTooLarge(_) => "payload_too_large",
             Self::Storage(_) => "storage",
             Self::Database(_) => "database",
@@ -95,6 +99,7 @@ mod tests {
             (CoreError::Validation("bad".into()), "validation"),
             (CoreError::Conflict("dup".into()), "conflict"),
             (CoreError::Unauthorized("denied".into()), "unauthorized"),
+            (CoreError::Forbidden("forbidden".into()), "forbidden"),
             (
                 CoreError::PayloadTooLarge("too big".into()),
                 "payload_too_large",

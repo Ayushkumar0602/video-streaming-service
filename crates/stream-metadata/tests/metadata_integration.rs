@@ -800,3 +800,110 @@ async fn metadata_find_expired_uploads_filters_by_age_status_and_active_lease() 
     assert_eq!(old_video.status, VideoStatus::Failed);
     assert_eq!(old_video.error_message.as_deref(), Some("upload expired"));
 }
+
+#[tokio::test]
+async fn metadata_webhook_outbox_atomic_commit_claim_retry_and_dead_letter() {
+    use stream_core::{WebhookOutboxEntry, WebhookOutboxStatus};
+
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    let asset = VideoAsset::new_vod(
+        "vid_outbox",
+        Some("Outbox".into()),
+        None,
+        Some("https://hook.test/cb".into()),
+    );
+    let upload = test_upload("up_outbox", "vid_outbox", 10);
+    store.create_video(&asset, &upload).await.unwrap();
+    store
+        .transition_video_status("vid_outbox", VideoStatus::Queued, Some(0), None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_outbox", VideoStatus::Processing, Some(50), None)
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let entry = WebhookOutboxEntry {
+        id: "wh_1".into(),
+        video_id: "vid_outbox".into(),
+        event_type: "video.ready".into(),
+        target_url: "https://hook.test/cb".into(),
+        payload_json: "{\"event_type\":\"video.ready\",\"video_id\":\"vid_outbox\"}".into(),
+        status: WebhookOutboxStatus::Pending,
+        attempts: 0,
+        max_attempts: 2,
+        next_attempt_at: now,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    store
+        .transition_video_status_with_outbox(
+            "vid_outbox",
+            VideoStatus::Ready,
+            Some(100),
+            None,
+            Some(&entry),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_video("vid_outbox").await.unwrap().status,
+        VideoStatus::Ready
+    );
+
+    // Claiming returns the row and advances next_attempt_at (lease) so immediate re-claim returns empty.
+    let claimed = store
+        .claim_due_webhook_outbox(now + chrono::Duration::seconds(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "wh_1");
+    assert!(store
+        .claim_due_webhook_outbox(now + chrono::Duration::seconds(2), 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // First failure reschedules as pending.
+    let retry_at = now + chrono::Duration::seconds(120);
+    store
+        .reschedule_webhook_outbox("wh_1", 1, retry_at, "500 Internal Server Error", false)
+        .await
+        .unwrap();
+    assert!(store
+        .claim_due_webhook_outbox(now + chrono::Duration::seconds(90), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let due_again = store
+        .claim_due_webhook_outbox(retry_at + chrono::Duration::seconds(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(due_again.len(), 1);
+    assert_eq!(due_again[0].attempts, 1);
+
+    // Second failure moves to dead_letter and stops claiming.
+    store
+        .reschedule_webhook_outbox("wh_1", 2, retry_at, "still 500", true)
+        .await
+        .unwrap();
+    assert!(store
+        .claim_due_webhook_outbox(retry_at + chrono::Duration::hours(1), 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let row_status: String =
+        sqlx::query_scalar("SELECT status FROM webhook_outbox WHERE id = 'wh_1'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(row_status, "dead_letter");
+}

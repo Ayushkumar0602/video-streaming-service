@@ -14,10 +14,13 @@ use stream_core::{
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 const STDERR_TAIL_LINES: usize = 30;
 const DEFAULT_AUDIO_KBPS: u32 = 128;
+const MAX_PARALLEL_PACKAGER_TRACKS: usize = 4;
 
 /// Packages transcoded ABR tracks into CMAF HLS + MPEG-DASH using Shaka `packager`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -114,10 +117,11 @@ impl Packager for FfmpegHlsFallbackPackager {
         let layout = resolve_effective_packaging_layout(req.manifest_mode, req.packaging_layout);
         prepare_output_dirs(&req.output_dir, &req.tracks, false).await?;
 
+        let child_cancel = cancel.child_token();
+        let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_PACKAGER_TRACKS));
+        let mut tasks = JoinSet::new();
+
         for track in &req.tracks {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
             let args = build_ffmpeg_packager_args_for_layout(
                 track,
                 audio_path.as_deref(),
@@ -125,7 +129,50 @@ impl Packager for FfmpegHlsFallbackPackager {
                 req.segment_duration_secs,
                 layout,
             );
-            run_packager_subprocess("ffmpeg", &args, &cancel).await?;
+            let task_sem = Arc::clone(&semaphore);
+            let task_cancel = child_cancel.clone();
+            tasks.spawn(async move {
+                let _permit = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => return Err(CoreError::Cancelled),
+                    res = task_sem.acquire_owned() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => return Err(CoreError::Cancelled),
+                    },
+                };
+                if task_cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                run_packager_subprocess("ffmpeg", &args, &task_cancel).await
+            });
+        }
+
+        let mut first_err: Option<CoreError> = None;
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    child_cancel.cancel();
+                }
+                Err(join_err) => {
+                    if !join_err.is_cancelled() && first_err.is_none() {
+                        first_err = Some(CoreError::Media(format!(
+                            "packager worker task panicked: {join_err}"
+                        )));
+                    }
+                    child_cancel.cancel();
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         let master_playlist = build_hls_master_playlist(&req.tracks, audio_path.is_some());
@@ -478,16 +525,41 @@ pub fn build_ffmpeg_packager_args_for_layout(
     args
 }
 
+/// Computes the RFC 6381 H.264 High Profile `CODECS` attribute for a track resolution and frame rate.
+///
+/// Uses `width.max(height)` and macroblock count so both landscape (`1920x1080`) and portrait
+/// (`1080x1920`) streams resolve to identical H.264 levels.
+pub fn h264_codec_tag(width: u32, height: u32, fps: Option<f64>) -> &'static str {
+    let max_dim = width.max(height);
+    let mb_w = u64::from(width).div_ceil(16);
+    let mb_h = u64::from(height).div_ceil(16);
+    let macroblocks = mb_w.saturating_mul(mb_h);
+    let effective_fps = fps.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(30.0);
+
+    if macroblocks <= 1620 && max_dim <= 854 && effective_fps <= 30.5 {
+        "avc1.64001e"
+    } else if macroblocks <= 3600 && max_dim <= 1280 && effective_fps <= 30.5 {
+        "avc1.64001f"
+    } else if macroblocks <= 8160 && max_dim <= 1920 && effective_fps <= 30.5 {
+        "avc1.640028"
+    } else if macroblocks <= 8704 && effective_fps <= 60.5 {
+        "avc1.64002a"
+    } else {
+        "avc1.640033"
+    }
+}
+
 /// Generates an HLS v7 multivariant `master.m3u8` referencing `v_{profile}/playlist.m3u8`.
 pub fn build_hls_master_playlist(tracks: &[EncodedTrack], has_audio: bool) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
-    let codecs = if has_audio {
-        "avc1.640028,mp4a.40.2"
-    } else {
-        "avc1.640028"
-    };
 
     for track in tracks {
+        let v_codec = h264_codec_tag(track.width, track.height, track.fps);
+        let codecs = if has_audio {
+            format!("{v_codec},mp4a.40.2")
+        } else {
+            v_codec.to_string()
+        };
         let audio_kbps = if has_audio {
             track.audio_kbps.unwrap_or(DEFAULT_AUDIO_KBPS)
         } else {

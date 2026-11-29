@@ -61,14 +61,24 @@ pub struct EncryptionSpec {
     pub license_url: Option<String>,
 }
 
+fn default_chunk_segment_secs() -> u32 {
+    20
+}
+
+fn default_chunk_max_parallel() -> usize {
+    2
+}
+
 /// Single transcoded ABR intermediate track emitted by [`TranscodeEngine`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncodedTrack {
     pub profile_name: String,
     pub codec: Codec,
     pub audio_codec: Option<AudioCodec>,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub fps: Option<f64>,
     pub bitrate_kbps: u32,
     pub audio_kbps: Option<u32>,
     pub file_path: PathBuf,
@@ -86,12 +96,18 @@ pub struct TranscodeRequest {
     pub accel: AccelMode,
     pub segment_duration_secs: u32,
     pub keyframe_interval_secs: u32,
+    #[serde(default)]
+    pub chunk_split_min_duration_secs: u32,
+    #[serde(default = "default_chunk_segment_secs")]
+    pub chunk_segment_secs: u32,
+    #[serde(default = "default_chunk_max_parallel")]
+    pub chunk_max_parallel: usize,
     /// Reserved seam for future DRM encryption during transcoding.
     pub encryption: Option<EncryptionSpec>,
 }
 
 /// Artifacts produced by [`TranscodeEngine::transcode`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscodeArtifacts {
     pub tracks: Vec<EncodedTrack>,
     pub poster_path: Option<PathBuf>,
@@ -100,7 +116,7 @@ pub struct TranscodeArtifacts {
 }
 
 /// Input specification for packaging transcoded tracks into CMAF HLS/DASH outputs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackageRequest {
     pub video_id: String,
     pub tracks: Vec<EncodedTrack>,

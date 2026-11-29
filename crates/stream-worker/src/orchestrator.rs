@@ -567,6 +567,12 @@ impl PipelineOrchestrator {
                     accel: self.config.transcoder.accel,
                     segment_duration_secs: self.config.transcoder.segment_duration_secs,
                     keyframe_interval_secs: self.config.transcoder.keyframe_interval_secs,
+                    chunk_split_min_duration_secs: self
+                        .config
+                        .transcoder
+                        .chunk_split_min_duration_secs,
+                    chunk_segment_secs: self.config.transcoder.chunk_segment_secs,
+                    chunk_max_parallel: self.config.transcoder.chunk_max_parallel,
                     encryption: None,
                 },
                 cancel,

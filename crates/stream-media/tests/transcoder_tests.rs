@@ -111,7 +111,9 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
         DetectedEncoder::VideoToolbox,
     )
     .join(" ");
-    assert!(vt.contains("-c:v h264_videotoolbox -b:v 640k -maxrate 800k -bufsize 1600k"));
+    assert!(
+        vt.contains("-c:v h264_videotoolbox -b:v 640k -maxrate 800k -bufsize 1600k -allow_sw 1")
+    );
 
     let nvenc = build_ffmpeg_args(
         Path::new("/tmp/in.mp4"),
@@ -120,7 +122,8 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
         DetectedEncoder::Nvenc,
     )
     .join(" ");
-    assert!(nvenc.contains("-c:v h264_nvenc -preset p4 -cq 24 -maxrate 800k -bufsize 1600k"));
+    assert!(nvenc
+        .contains("-c:v h264_nvenc -preset p4 -cq 24 -maxrate 800k -bufsize 1600k -rc vbr -b:v 0"));
 
     let x264 = build_ffmpeg_args(
         Path::new("/tmp/in.mp4"),
@@ -285,6 +288,9 @@ async fn transcoder_returns_cancelled_when_token_pre_cancelled() {
         accel: AccelMode::Cpu,
         segment_duration_secs: 6,
         keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 0,
+        chunk_segment_secs: 20,
+        chunk_max_parallel: 2,
         encryption: None,
     };
 
@@ -322,6 +328,9 @@ async fn transcoder_reports_media_error_with_stderr_for_missing_input() {
         accel: AccelMode::Cpu,
         segment_duration_secs: 6,
         keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 0,
+        chunk_segment_secs: 20,
+        chunk_max_parallel: 2,
         encryption: None,
     };
 
@@ -387,6 +396,9 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         accel: AccelMode::Cpu,
         segment_duration_secs: 6,
         keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 0,
+        chunk_segment_secs: 20,
+        chunk_max_parallel: 2,
         encryption: None,
     };
 
@@ -406,6 +418,7 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         assert_eq!(track.codec, Codec::H264);
         assert_eq!(track.audio_codec, Some(AudioCodec::Aac));
         assert_eq!(track.audio_kbps, Some(128));
+        assert_eq!(track.fps, Some(30.0));
         assert!(track.size_bytes.unwrap_or(0) > 0);
         assert!(track.file_path.is_file());
         let probed_track = inspector.probe(&track.file_path).await.unwrap();
@@ -481,6 +494,9 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         accel: AccelMode::Cpu,
         segment_duration_secs: 6,
         keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 0,
+        chunk_segment_secs: 20,
+        chunk_max_parallel: 2,
         encryption: None,
     };
 
@@ -488,4 +504,117 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         .transcode(cancel_req, Arc::new(|_| {}), cancel)
         .await;
     assert_eq!(res, Err(CoreError::Cancelled));
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg/ffprobe installed locally"]
+async fn live_ffmpeg_chunked_transcode_splits_encodes_and_concats_within_tolerance() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source_6s.mp4");
+    let work_dir = dir.path().join("work_chunked");
+
+    // Force GOP keyframes every 2s (60 frames @ 30fps) so `-f segment -segment_time 2`
+    // splits cleanly into 3 chunks on a 6-second source.
+    let gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=6:size=1280x720:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "60",
+            "-keyint_min",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&source_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        gen.status.success(),
+        "failed to generate 6s fixture: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&source_path).await.unwrap();
+    assert!((probe.duration_secs - 6.0).abs() <= 0.25);
+
+    let recorded_progress = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let recorded_clone = Arc::clone(&recorded_progress);
+    let sink: ProgressSink = Arc::new(move |pct| {
+        recorded_clone.lock().unwrap().push(pct);
+    });
+
+    let req = TranscodeRequest {
+        video_id: "vid_live_chunked".to_string(),
+        input_path: source_path,
+        output_dir: work_dir.clone(),
+        probe: probe.clone(),
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 3,
+        chunk_segment_secs: 2,
+        chunk_max_parallel: 2,
+        encryption: None,
+    };
+
+    let artifacts = FfmpegTranscoder::new()
+        .transcode(req, sink, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(artifacts.tracks.len(), 3);
+    for track in &artifacts.tracks {
+        assert_eq!(track.fps, Some(30.0));
+        assert!(track.file_path.is_file());
+        let probed_track = inspector.probe(&track.file_path).await.unwrap();
+        assert_eq!(probed_track.width, track.width);
+        assert_eq!(probed_track.height, track.height);
+        assert_eq!(probed_track.video_codec, "h264");
+        assert!(
+            (probed_track.duration_secs - probe.duration_secs).abs() <= 0.25,
+            "chunked track {} duration {} differed from source {}",
+            track.profile_name,
+            probed_track.duration_secs,
+            probe.duration_secs
+        );
+    }
+
+    let audio_path = work_dir.join("audio.m4a");
+    assert!(audio_path.is_file());
+    assert!(std::fs::metadata(&audio_path).unwrap().len() > 0);
+    assert!(artifacts.poster_path.is_some_and(|p| p.is_file()));
+
+    // Verify temp `_chunks_*` working directory was cleaned up.
+    let leftover_chunks = std::fs::read_dir(&work_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with("_chunks_"));
+    assert!(
+        !leftover_chunks,
+        "temporary _chunks_* dir should be removed"
+    );
+
+    let pcts = recorded_progress.lock().unwrap();
+    assert_eq!(pcts.last().copied(), Some(100));
+    assert!(pcts.windows(2).all(|w| w[0] <= w[1]));
 }

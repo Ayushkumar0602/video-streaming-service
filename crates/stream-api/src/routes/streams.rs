@@ -62,6 +62,7 @@ pub async fn get_master_m3u8(
     };
 
     let (profiles_filter, variant_key) = parse_profiles_query(query.profiles.as_deref())?;
+    let rewrite_base = manifest_rewrite_base_url(&state);
     let key = StorageKeys::cmaf_master_hls(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -79,7 +80,7 @@ pub async fn get_master_m3u8(
             Ok(filter_and_rewrite_m3u8(
                 raw,
                 profiles_filter.as_deref(),
-                state.config.storage.public_base_url.as_deref(),
+                rewrite_base,
                 &id,
             )?)
         },
@@ -124,6 +125,7 @@ pub async fn get_manifest_mpd(
         ));
     }
 
+    let rewrite_base = manifest_rewrite_base_url(&state);
     let key = StorageKeys::cmaf_manifest_dash(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -137,13 +139,7 @@ pub async fn get_manifest_mpd(
         cache_key,
         &key,
         "application/dash+xml",
-        |raw| {
-            Ok(rewrite_mpd_base_url(
-                raw,
-                state.config.storage.public_base_url.as_deref(),
-                &id,
-            ))
-        },
+        |raw| Ok(rewrite_mpd_base_url(raw, rewrite_base, &id)),
     )
     .await?;
 
@@ -189,13 +185,8 @@ pub async fn get_stream_artifact(
         StorageKeys::cmaf_file(&id, &path)?
     };
 
-    let public_base_url = state
-        .config
-        .storage
-        .public_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let public_base_url = normalized_public_base_url(&state);
+    let rewrite_base = manifest_rewrite_base_url(&state);
 
     if is_m3u8_path(&path) {
         let rel_dir = Path::new(&path)
@@ -214,14 +205,7 @@ pub async fn get_stream_artifact(
             cache_key,
             &storage_key,
             "application/vnd.apple.mpegurl",
-            |raw| {
-                Ok(rewrite_media_playlist_m3u8(
-                    raw,
-                    public_base_url,
-                    &id,
-                    rel_dir,
-                ))
-            },
+            |raw| Ok(rewrite_media_playlist_m3u8(raw, rewrite_base, &id, rel_dir)),
         )
         .await?;
 
@@ -242,7 +226,7 @@ pub async fn get_stream_artifact(
             cache_key,
             &storage_key,
             "text/vtt; charset=utf-8",
-            |raw| Ok(rewrite_storyboard_vtt(raw, public_base_url, &id)),
+            |raw| Ok(rewrite_storyboard_vtt(raw, rewrite_base, &id)),
         )
         .await?;
 
@@ -392,12 +376,13 @@ pub async fn get_stream_artifact(
 async fn ensure_video_ready(
     state: &AppState,
     id: &str,
-) -> Result<Result<ReadyVideoSummary, Response>, ApiError> {
+) -> Result<Result<Arc<ReadyVideoSummary>, Response>, ApiError> {
     StorageKeys::video_root(id)?;
     if let Some(summary) = state.ready_cache.get(id) {
         return Ok(Ok(summary));
     }
 
+    let epoch = state.ready_cache.generation(id);
     let video = state.metadata.get_video(id).await?;
     match video.status {
         VideoStatus::Uploading | VideoStatus::Queued | VideoStatus::Processing => {
@@ -424,13 +409,15 @@ async fn ensure_video_ready(
             )))
         }
         VideoStatus::Ready => {
-            let summary = ReadyVideoSummary {
+            let summary = Arc::new(ReadyVideoSummary {
                 tenant_id: video.tenant_id,
                 manifest_mode: video.manifest_mode,
                 has_dash: video.has_dash,
-            };
+            });
             if video.manifest_mode == ManifestMode::Vod {
-                state.ready_cache.put(id, summary.clone());
+                state
+                    .ready_cache
+                    .put_if_unchanged(id, Arc::clone(&summary), epoch);
             }
             Ok(Ok(summary))
         }
@@ -438,8 +425,19 @@ async fn ensure_video_ready(
 }
 
 async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiError> {
-    let mut stream = state.storage.open_read(key, None).await?;
-    let mut buf = Vec::new();
+    let meta = state.storage.stat(key).await?;
+    if meta.size > MAX_MANIFEST_BYTES as u64 {
+        return Err(ApiError(CoreError::PayloadTooLarge(format!(
+            "manifest '{key}' size {} exceeds maximum size of {MAX_MANIFEST_BYTES} bytes",
+            meta.size
+        ))));
+    }
+
+    let mut stream = state
+        .storage
+        .open_read_known_size(key, meta.size, None)
+        .await?;
+    let mut buf = Vec::with_capacity(meta.size as usize);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
@@ -596,12 +594,13 @@ where
 
     if use_cache {
         if let Some(cached) = state.manifest_cache.get(&cache_key) {
-            let (resp, status, bytes_served, _is_304) =
+            let (resp, status, bytes_served) =
                 cached_manifest_response(req_headers, &cached, cache_control)?;
             return Ok((resp, status, bytes_served, true));
         }
     }
 
+    let manifest_epoch = state.manifest_cache.generation(&cache_key.video_id);
     let raw = read_storage_utf8(state, storage_key).await?;
     let body = render(&raw)?;
     let etag = fnv1a_64_etag(body.as_bytes());
@@ -613,26 +612,27 @@ where
     };
 
     if use_cache {
-        state.manifest_cache.put(cache_key, cached.clone());
+        state
+            .manifest_cache
+            .put_if_unchanged(cache_key, cached.clone(), manifest_epoch);
     }
 
-    let (resp, status, bytes_served, is_304) =
+    let (resp, status, bytes_served) =
         cached_manifest_response(req_headers, &cached, cache_control)?;
-    Ok((resp, status, bytes_served, is_304))
+    Ok((resp, status, bytes_served, false))
 }
 
 fn cached_manifest_response(
     req_headers: &HeaderMap,
     cached: &CachedManifest,
     cache_control: &'static str,
-) -> Result<(Response, StatusCode, u64, bool), ApiError> {
+) -> Result<(Response, StatusCode, u64), ApiError> {
     let mut headers = cache_headers(&cached.etag, Some(cache_control))?;
     if if_none_match_matches(req_headers, &cached.etag) {
         return Ok((
             (StatusCode::NOT_MODIFIED, headers, Body::empty()).into_response(),
             StatusCode::NOT_MODIFIED,
             0,
-            true,
         ));
     }
 
@@ -646,7 +646,6 @@ fn cached_manifest_response(
         (StatusCode::OK, headers, body).into_response(),
         StatusCode::OK,
         bytes_served,
-        false,
     ))
 }
 
@@ -690,22 +689,38 @@ fn log_stream_delivery(
     );
 }
 
+fn normalized_public_base_url(state: &AppState) -> Option<&str> {
+    state
+        .config
+        .storage
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn manifest_rewrite_base_url(state: &AppState) -> Option<&str> {
+    if state.config.storage.redirect_segments_to_public_url {
+        None
+    } else {
+        normalized_public_base_url(state)
+    }
+}
+
+fn path_extension(path: &str) -> Option<&str> {
+    Path::new(path).extension().and_then(|e| e.to_str())
+}
+
 fn is_m3u8_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
+    path_extension(path).is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
 }
 
 fn is_manifest_or_vtt_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            e.eq_ignore_ascii_case("m3u8")
-                || e.eq_ignore_ascii_case("mpd")
-                || e.eq_ignore_ascii_case("vtt")
-        })
+    path_extension(path).is_some_and(|e| {
+        e.eq_ignore_ascii_case("m3u8")
+            || e.eq_ignore_ascii_case("mpd")
+            || e.eq_ignore_ascii_case("vtt")
+    })
 }
 
 fn redirect_cache_control(ttl_secs: u64) -> HeaderValue {
@@ -719,30 +734,38 @@ fn redirect_cache_control(ttl_secs: u64) -> HeaderValue {
 }
 
 fn mime_type_for_path(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("m3u8") => "application/vnd.apple.mpegurl",
-        Some("mpd") => "application/dash+xml",
-        Some("vtt") => "text/vtt; charset=utf-8",
-        Some("m4s") => "video/iso.segment",
-        Some("mp4") => "video/mp4",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        _ => "application/octet-stream",
+    let Some(ext) = path_extension(path) else {
+        return "application/octet-stream";
+    };
+    if ext.eq_ignore_ascii_case("m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if ext.eq_ignore_ascii_case("mpd") {
+        "application/dash+xml"
+    } else if ext.eq_ignore_ascii_case("vtt") {
+        "text/vtt; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("m4s") {
+        "video/iso.segment"
+    } else if ext.eq_ignore_ascii_case("mp4") {
+        "video/mp4"
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else {
+        "application/octet-stream"
     }
 }
 
 fn cache_control_for_path(path: &str) -> Option<&'static str> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("m4s") | Some("mp4") => Some("public, max-age=31536000, immutable"),
-        Some("m3u8") | Some("mpd") | Some("vtt") => Some("public, max-age=300"),
-        Some("jpg") | Some("jpeg") => Some("public, max-age=300"),
-        _ => None,
+    let ext = path_extension(path)?;
+    if ext.eq_ignore_ascii_case("m4s") || ext.eq_ignore_ascii_case("mp4") {
+        Some("public, max-age=31536000, immutable")
+    } else if ext.eq_ignore_ascii_case("m3u8")
+        || ext.eq_ignore_ascii_case("mpd")
+        || ext.eq_ignore_ascii_case("vtt")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+    {
+        Some("public, max-age=300")
+    } else {
+        None
     }
 }

@@ -1,7 +1,8 @@
-//! Bounded in-memory LRU cache for rendered VOD manifests and storyboard WebVTT cues.
+//! Bounded in-memory LRU caches for rendered VOD manifests, storyboard WebVTT cues, and
+//! ready-video status summaries.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use stream_core::{
@@ -20,6 +21,124 @@ pub const DEFAULT_MAX_READY_ENTRIES: usize = 10_000;
 /// Default TTL (`300s`) for ready-video status cache entries.
 pub const DEFAULT_READY_TTL: Duration = Duration::from_secs(300);
 
+const DEFAULT_MAX_TOMBSTONES: usize = 16_384;
+
+#[derive(Debug)]
+struct LruIndex<K> {
+    order: BTreeMap<u64, K>,
+    next_seq: u64,
+}
+
+impl<K> Default for LruIndex<K> {
+    fn default() -> Self {
+        Self {
+            order: BTreeMap::new(),
+            next_seq: 0,
+        }
+    }
+}
+
+impl<K> LruIndex<K> {
+    fn next_sequence(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn push(&mut self, key: K) -> u64 {
+        let seq = self.next_sequence();
+        self.order.insert(seq, key);
+        seq
+    }
+
+    fn touch(&mut self, old_seq: u64, key: K) -> u64 {
+        self.order.remove(&old_seq);
+        self.push(key)
+    }
+
+    fn remove(&mut self, seq: u64) {
+        self.order.remove(&seq);
+    }
+
+    fn pop_oldest(&mut self) -> Option<K> {
+        self.order.pop_first().map(|(_, key)| key)
+    }
+}
+
+#[derive(Debug)]
+struct TombstoneEntry {
+    generation: u64,
+    seq: u64,
+}
+
+/// Bounded per-video invalidation epoch tracker with a monotonic floor so evicted tombstones
+/// can never cause stale concurrent readers to resurrect a deleted video.
+#[derive(Debug)]
+struct InvalidationEpochs {
+    max_entries: usize,
+    floor: u64,
+    next_gen: u64,
+    entries: HashMap<Arc<str>, TombstoneEntry>,
+    lru: LruIndex<Arc<str>>,
+}
+
+impl Default for InvalidationEpochs {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_TOMBSTONES,
+            floor: 0,
+            next_gen: 0,
+            entries: HashMap::new(),
+            lru: LruIndex::default(),
+        }
+    }
+}
+
+impl InvalidationEpochs {
+    fn current(&self, video_id: &str) -> u64 {
+        self.entries
+            .get(video_id)
+            .map_or(self.floor, |entry| entry.generation)
+    }
+
+    fn bump(&mut self, video_id: &str) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1);
+        let generation = self.next_gen;
+
+        if self.max_entries == 0 {
+            self.floor = generation;
+            return generation;
+        }
+
+        if let Some((existing_key, old_seq)) = self
+            .entries
+            .get_key_value(video_id)
+            .map(|(k, e)| (Arc::clone(k), e.seq))
+        {
+            let new_seq = self.lru.touch(old_seq, existing_key);
+            if let Some(entry) = self.entries.get_mut(video_id) {
+                entry.generation = generation;
+                entry.seq = new_seq;
+            }
+        } else {
+            let key: Arc<str> = Arc::from(video_id);
+            let seq = self.lru.push(Arc::clone(&key));
+            self.entries.insert(key, TombstoneEntry { generation, seq });
+        }
+
+        while self.entries.len() > self.max_entries {
+            if let Some(oldest_key) = self.lru.pop_oldest() {
+                if let Some(evicted) = self.entries.remove(&oldest_key) {
+                    self.floor = self.floor.max(evicted.generation);
+                }
+            } else {
+                break;
+            }
+        }
+
+        generation
+    }
+}
+
 #[derive(Debug)]
 struct CacheEntry {
     value: CachedManifest,
@@ -29,11 +148,11 @@ struct CacheEntry {
 
 #[derive(Debug, Default)]
 struct CacheInner {
-    entries: HashMap<ManifestCacheKey, CacheEntry>,
-    order: BTreeMap<u64, ManifestCacheKey>,
-    video_index: HashMap<String, HashSet<ManifestCacheKey>>,
+    entries: HashMap<Arc<ManifestCacheKey>, CacheEntry>,
+    lru: LruIndex<Arc<ManifestCacheKey>>,
+    video_index: HashMap<Arc<str>, HashSet<Arc<ManifestCacheKey>>>,
+    epochs: InvalidationEpochs,
     total_bytes: usize,
-    next_seq: u64,
 }
 
 /// Thread-safe bounded LRU cache implementing [`ManifestCache`].
@@ -86,35 +205,85 @@ impl BoundedManifestCache {
 }
 
 impl CacheInner {
-    fn next_sequence(&mut self) -> u64 {
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.next_seq
-    }
-
     fn remove_key(&mut self, key: &ManifestCacheKey) -> Option<CacheEntry> {
         let removed = self.entries.remove(key)?;
-        self.order.remove(&removed.seq);
+        self.lru.remove(removed.seq);
         self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
 
-        if let Some(keys) = self.video_index.get_mut(&key.video_id) {
+        if let Some(keys) = self.video_index.get_mut(key.video_id.as_str()) {
             keys.remove(key);
             if keys.is_empty() {
-                self.video_index.remove(&key.video_id);
+                self.video_index.remove(key.video_id.as_str());
             }
         }
         Some(removed)
     }
 
-    fn evict_oldest(&mut self) {
-        if let Some((_seq, oldest_key)) = self.order.pop_first() {
-            if let Some(removed) = self.entries.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-                if let Some(keys) = self.video_index.get_mut(&oldest_key.video_id) {
-                    keys.remove(&oldest_key);
-                    if keys.is_empty() {
-                        self.video_index.remove(&oldest_key.video_id);
-                    }
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest_key) = self.lru.pop_oldest() else {
+            return false;
+        };
+        if let Some(removed) = self.entries.remove(&oldest_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            if let Some(keys) = self.video_index.get_mut(oldest_key.video_id.as_str()) {
+                keys.remove(&oldest_key);
+                if keys.is_empty() {
+                    self.video_index.remove(oldest_key.video_id.as_str());
                 }
+            }
+        }
+        true
+    }
+
+    fn put_entry(
+        &mut self,
+        key: ManifestCacheKey,
+        value: CachedManifest,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        let bytes = value.body.len();
+
+        // Never store an item larger than the entire byte budget; remove any stale prior entry.
+        if bytes > max_bytes {
+            self.remove_key(&key);
+            return;
+        }
+
+        if let Some((arc_key, old_seq, old_bytes)) = self
+            .entries
+            .get_key_value(&key)
+            .map(|(k, e)| (Arc::clone(k), e.seq, e.bytes))
+        {
+            let new_seq = self.lru.touch(old_seq, Arc::clone(&arc_key));
+            if let Some(existing) = self.entries.get_mut(&arc_key) {
+                existing.value = value;
+                existing.seq = new_seq;
+                existing.bytes = bytes;
+            }
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes) + bytes;
+        } else {
+            let arc_key = Arc::new(key);
+            let video_id: Arc<str> = Arc::from(arc_key.video_id.as_str());
+            self.video_index
+                .entry(video_id)
+                .or_default()
+                .insert(Arc::clone(&arc_key));
+            let new_seq = self.lru.push(Arc::clone(&arc_key));
+            self.entries.insert(
+                arc_key,
+                CacheEntry {
+                    value,
+                    seq: new_seq,
+                    bytes,
+                },
+            );
+            self.total_bytes += bytes;
+        }
+
+        while self.entries.len() > max_entries || self.total_bytes > max_bytes {
+            if !self.evict_oldest() {
+                break;
             }
         }
     }
@@ -126,11 +295,12 @@ impl ManifestCache for BoundedManifestCache {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let old_seq = inner.entries.get(key)?.seq;
-        inner.order.remove(&old_seq);
-        let new_seq = inner.next_sequence();
-        inner.order.insert(new_seq, key.clone());
-        let entry = inner.entries.get_mut(key)?;
+        let (arc_key, old_seq) = inner
+            .entries
+            .get_key_value(key)
+            .map(|(k, entry)| (Arc::clone(k), entry.seq))?;
+        let new_seq = inner.lru.touch(old_seq, Arc::clone(&arc_key));
+        let entry = inner.entries.get_mut(&arc_key)?;
         entry.seq = new_seq;
         Some(entry.value.clone())
     }
@@ -139,58 +309,43 @@ impl ManifestCache for BoundedManifestCache {
         if self.max_entries == 0 || self.max_bytes == 0 {
             return;
         }
-
-        let bytes = value.body.len();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.put_entry(key, value, self.max_entries, self.max_bytes);
+    }
 
-        // Never store an item larger than the entire byte budget; remove any stale prior entry.
-        if bytes > self.max_bytes {
-            inner.remove_key(&key);
+    fn generation(&self, video_id: &str) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epochs
+            .current(video_id)
+    }
+
+    fn put_if_unchanged(
+        &self,
+        key: ManifestCacheKey,
+        value: CachedManifest,
+        expected_generation: u64,
+    ) {
+        if self.max_entries == 0 || self.max_bytes == 0 {
             return;
         }
-
-        let new_seq = inner.next_sequence();
-        if let Some(existing) = inner.entries.get_mut(&key) {
-            let old_seq = existing.seq;
-            let old_bytes = existing.bytes;
-            existing.value = value;
-            existing.seq = new_seq;
-            existing.bytes = bytes;
-
-            inner.order.remove(&old_seq);
-            inner.order.insert(new_seq, key);
-            inner.total_bytes = inner.total_bytes.saturating_sub(old_bytes) + bytes;
-        } else {
-            inner
-                .video_index
-                .entry(key.video_id.clone())
-                .or_default()
-                .insert(key.clone());
-            inner.order.insert(new_seq, key.clone());
-            inner.entries.insert(
-                key,
-                CacheEntry {
-                    value,
-                    seq: new_seq,
-                    bytes,
-                },
-            );
-            inner.total_bytes += bytes;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.epochs.current(&key.video_id) != expected_generation {
+            return;
         }
-
-        while inner.entries.len() > self.max_entries || inner.total_bytes > self.max_bytes {
-            inner.evict_oldest();
-        }
+        inner.put_entry(key, value, self.max_entries, self.max_bytes);
     }
 
     fn invalidate_video(&self, video_id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.epochs.bump(video_id);
         let Some(keys) = inner.video_index.remove(video_id) else {
             return;
         };
         for key in keys {
             if let Some(removed) = inner.entries.remove(&key) {
-                inner.order.remove(&removed.seq);
+                inner.lru.remove(removed.seq);
                 inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
             }
         }
@@ -199,22 +354,52 @@ impl ManifestCache for BoundedManifestCache {
 
 #[derive(Debug)]
 struct ReadyCacheEntry {
-    summary: ReadyVideoSummary,
+    summary: Arc<ReadyVideoSummary>,
     seq: u64,
     inserted_at: Instant,
 }
 
 #[derive(Debug, Default)]
 struct ReadyCacheInner {
-    entries: HashMap<String, ReadyCacheEntry>,
-    order: BTreeMap<u64, String>,
-    next_seq: u64,
+    entries: HashMap<Arc<str>, ReadyCacheEntry>,
+    lru: LruIndex<Arc<str>>,
+    epochs: InvalidationEpochs,
 }
 
 impl ReadyCacheInner {
-    fn next_sequence(&mut self) -> u64 {
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.next_seq
+    fn put_entry(&mut self, video_id: &str, summary: Arc<ReadyVideoSummary>, max_entries: usize) {
+        let now = Instant::now();
+        if let Some((arc_key, old_seq)) = self
+            .entries
+            .get_key_value(video_id)
+            .map(|(k, e)| (Arc::clone(k), e.seq))
+        {
+            let new_seq = self.lru.touch(old_seq, Arc::clone(&arc_key));
+            if let Some(existing) = self.entries.get_mut(&arc_key) {
+                existing.summary = summary;
+                existing.seq = new_seq;
+                existing.inserted_at = now;
+            }
+        } else {
+            let arc_key: Arc<str> = Arc::from(video_id);
+            let new_seq = self.lru.push(Arc::clone(&arc_key));
+            self.entries.insert(
+                arc_key,
+                ReadyCacheEntry {
+                    summary,
+                    seq: new_seq,
+                    inserted_at: now,
+                },
+            );
+        }
+
+        while self.entries.len() > max_entries {
+            if let Some(oldest_id) = self.lru.pop_oldest() {
+                self.entries.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -260,65 +445,67 @@ impl BoundedReadyStatusCache {
 }
 
 impl ReadyStatusCache for BoundedReadyStatusCache {
-    fn get(&self, video_id: &str) -> Option<ReadyVideoSummary> {
+    fn get(&self, video_id: &str) -> Option<Arc<ReadyVideoSummary>> {
         if self.max_entries == 0 || self.ttl.is_zero() {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (expired, old_seq) = {
-            let entry = inner.entries.get(video_id)?;
-            (entry.inserted_at.elapsed() >= self.ttl, entry.seq)
+        let (arc_key, expired, old_seq) = {
+            let (k, entry) = inner.entries.get_key_value(video_id)?;
+            (
+                Arc::clone(k),
+                entry.inserted_at.elapsed() >= self.ttl,
+                entry.seq,
+            )
         };
         if expired {
-            inner.entries.remove(video_id);
-            inner.order.remove(&old_seq);
+            inner.entries.remove(&arc_key);
+            inner.lru.remove(old_seq);
             return None;
         }
-        inner.order.remove(&old_seq);
-        let new_seq = inner.next_sequence();
-        inner.order.insert(new_seq, video_id.to_string());
-        let entry = inner.entries.get_mut(video_id)?;
+        let new_seq = inner.lru.touch(old_seq, Arc::clone(&arc_key));
+        let entry = inner.entries.get_mut(&arc_key)?;
         entry.seq = new_seq;
-        Some(entry.summary.clone())
+        Some(Arc::clone(&entry.summary))
     }
 
-    fn put(&self, video_id: &str, summary: ReadyVideoSummary) {
+    fn put(&self, video_id: &str, summary: Arc<ReadyVideoSummary>) {
         if self.max_entries == 0 || self.ttl.is_zero() {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let new_seq = inner.next_sequence();
-        if let Some(existing) = inner.entries.get_mut(video_id) {
-            let old_seq = existing.seq;
-            existing.summary = summary;
-            existing.seq = new_seq;
-            existing.inserted_at = now;
-            inner.order.remove(&old_seq);
-            inner.order.insert(new_seq, video_id.to_string());
-        } else {
-            inner.order.insert(new_seq, video_id.to_string());
-            inner.entries.insert(
-                video_id.to_string(),
-                ReadyCacheEntry {
-                    summary,
-                    seq: new_seq,
-                    inserted_at: now,
-                },
-            );
-        }
+        inner.put_entry(video_id, summary, self.max_entries);
+    }
 
-        while inner.entries.len() > self.max_entries {
-            if let Some((_seq, oldest_id)) = inner.order.pop_first() {
-                inner.entries.remove(&oldest_id);
-            }
+    fn generation(&self, video_id: &str) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epochs
+            .current(video_id)
+    }
+
+    fn put_if_unchanged(
+        &self,
+        video_id: &str,
+        summary: Arc<ReadyVideoSummary>,
+        expected_generation: u64,
+    ) {
+        if self.max_entries == 0 || self.ttl.is_zero() {
+            return;
         }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.epochs.current(video_id) != expected_generation {
+            return;
+        }
+        inner.put_entry(video_id, summary, self.max_entries);
     }
 
     fn invalidate(&self, video_id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.epochs.bump(video_id);
         if let Some(removed) = inner.entries.remove(video_id) {
-            inner.order.remove(&removed.seq);
+            inner.lru.remove(removed.seq);
         }
     }
 }
@@ -465,12 +652,37 @@ mod tests {
         assert_eq!(cache.total_bytes(), 5);
     }
 
-    fn make_summary(tenant: Option<&str>, has_dash: bool) -> ReadyVideoSummary {
-        ReadyVideoSummary {
+    #[test]
+    fn manifest_cache_put_if_unchanged_rejects_stale_generation_after_invalidation() {
+        let cache = BoundedManifestCache::new(16, 1024);
+        let v1 = make_key("v1", "master.m3u8", "");
+        let v2 = make_key("v2", "master.m3u8", "");
+
+        let gen_v1 = cache.generation("v1");
+        let gen_v2 = cache.generation("v2");
+        cache.invalidate_video("v1");
+
+        // Stale v1 write with pre-invalidation generation must be ignored.
+        cache.put_if_unchanged(v1.clone(), make_val("stale"), gen_v1);
+        assert!(cache.get(&v1).is_none());
+
+        // Unrelated video v2 is unaffected by v1 invalidation.
+        cache.put_if_unchanged(v2.clone(), make_val("fresh"), gen_v2);
+        assert_eq!(cache.get(&v2).unwrap().body.as_ref(), "fresh");
+
+        // New generation for v1 succeeds if re-created later.
+        let new_gen_v1 = cache.generation("v1");
+        assert_ne!(new_gen_v1, gen_v1);
+        cache.put_if_unchanged(v1.clone(), make_val("recreated"), new_gen_v1);
+        assert_eq!(cache.get(&v1).unwrap().body.as_ref(), "recreated");
+    }
+
+    fn make_summary(tenant: Option<&str>, has_dash: bool) -> Arc<ReadyVideoSummary> {
+        Arc::new(ReadyVideoSummary {
             tenant_id: tenant.map(ToOwned::to_owned),
             manifest_mode: ManifestMode::Vod,
             has_dash,
-        }
+        })
     }
 
     #[test]
@@ -528,5 +740,51 @@ mod tests {
         std::thread::sleep(Duration::from_millis(45));
         assert!(cache.get("v-ttl").is_none());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn ready_cache_put_if_unchanged_rejects_stale_generation_and_bounds_tombstones() {
+        let cache = BoundedReadyStatusCache::new(10, Duration::from_secs(60));
+        let gen_v1 = cache.generation("v1");
+        cache.invalidate("v1");
+        cache.put_if_unchanged("v1", make_summary(None, true), gen_v1);
+        assert!(cache.get("v1").is_none());
+
+        // Even after tombstone eviction, monotonic floor blocks ancient pre-invalidation generations.
+        for i in 0..(DEFAULT_MAX_TOMBSTONES + 32) {
+            cache.invalidate(&format!("other-{i}"));
+        }
+        cache.put_if_unchanged("v1", make_summary(None, true), gen_v1);
+        assert!(cache.get("v1").is_none());
+    }
+
+    #[test]
+    fn ready_cache_handles_concurrent_multithreaded_operations_safely() {
+        let cache = Arc::new(BoundedReadyStatusCache::new(16, Duration::from_secs(60)));
+        let mut handles = Vec::new();
+
+        for thread_idx in 0..8usize {
+            let cache_clone = Arc::clone(&cache);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..200usize {
+                    let id = format!("vid-{}", (thread_idx * 7 + iter) % 24);
+                    let epoch = cache_clone.generation(&id);
+                    let _ = cache_clone.get(&id);
+                    if iter % 5 == 0 {
+                        cache_clone.invalidate(&id);
+                    } else if iter % 2 == 0 {
+                        cache_clone.put_if_unchanged(&id, make_summary(None, true), epoch);
+                    } else {
+                        cache_clone.put(&id, make_summary(Some("t"), false));
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert!(cache.len() <= 16);
     }
 }

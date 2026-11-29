@@ -536,17 +536,86 @@ fn validate_custom_profile(name: &str, custom: &CustomProfileConfig) -> CoreResu
 fn validate_http_url(field: &str, value: &str) -> CoreResult<()> {
     let rest = value
         .strip_prefix("http://")
-        .or_else(|| value.strip_prefix("https://"));
-    match rest {
-        Some(after_scheme)
-            if !after_scheme.is_empty() && !value.chars().any(char::is_whitespace) =>
-        {
-            Ok(())
-        }
-        _ => Err(CoreError::Validation(format!(
-            "{field} must start with 'http://' or 'https://' and have a host: '{value}'"
-        ))),
+        .or_else(|| value.strip_prefix("https://"))
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{field} must start with 'http://' or 'https://': '{value}'"
+            ))
+        })?;
+
+    if value.bytes().any(|b| {
+        matches!(b, b'?' | b'#' | b'@' | b'\\') || b.is_ascii_whitespace() || b.is_ascii_control()
+    }) || value.chars().any(char::is_whitespace)
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} contains forbidden URL characters (userinfo, query, fragment, whitespace, or control chars): '{value}'"
+        )));
     }
+
+    let (authority, _path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !is_valid_http_authority(authority) {
+        return Err(CoreError::Validation(format!(
+            "{field} must contain a valid non-empty host[:port]: '{value}'"
+        )));
+    }
+
+    Ok(())
+}
+
+fn is_valid_http_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, remainder)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return false;
+        }
+        return match remainder {
+            "" => true,
+            port_part => port_part.strip_prefix(':').is_some_and(is_valid_port_str),
+        };
+    }
+
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+
+    if let Some(port_str) = port_opt {
+        if !is_valid_port_str(port_str) {
+            return false;
+        }
+    }
+
+    is_valid_hostname(host)
+}
+
+fn is_valid_port_str(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 #[cfg(test)]
@@ -702,9 +771,40 @@ mod tests {
         cfg.storage.public_base_url = Some("ftp://invalid.example.com".into());
         assert!(cfg.validate().is_err());
 
-        let mut cfg = AppConfig::default();
-        cfg.storage.public_base_url = Some("https://cdn.example.com/media".into());
-        assert!(cfg.validate().is_ok());
+        for bad_url in [
+            "https:///",
+            "https://",
+            "https://user@host",
+            "https://host/path?a=1",
+            "https://host/path#frag",
+            "https://host:0/cdn",
+            "https://host:abc/cdn",
+            "https://host /cdn",
+            "https://host\n/cdn",
+            "https://:8080/cdn",
+            "https://.example.com",
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.storage.public_base_url = Some(bad_url.into());
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid URL to be rejected: {bad_url}"
+            );
+        }
+
+        for good_url in [
+            "https://cdn.example.com/media",
+            "https://example.com:8080/cdn",
+            "http://localhost:9000",
+            "http://[::1]:8080/cdn",
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.storage.public_base_url = Some(good_url.into());
+            assert!(
+                cfg.validate().is_ok(),
+                "expected valid URL to be accepted: {good_url}"
+            );
+        }
 
         let mut cfg = AppConfig::default();
         cfg.storage.signed_url_ttl_secs = 0;

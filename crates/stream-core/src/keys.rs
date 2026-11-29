@@ -84,15 +84,22 @@ impl StorageKeys {
     }
 }
 
+fn has_forbidden_url_or_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| {
+        matches!(b, b'\\' | b'?' | b'#' | b'&' | b'=')
+            || b.is_ascii_whitespace()
+            || b.is_ascii_control()
+    }) || value.chars().any(char::is_whitespace)
+}
+
 fn validate_id(value: &str, field: &str) -> CoreResult<()> {
     if value.is_empty() {
         return Err(CoreError::Validation(format!("{field} cannot be empty")));
     }
     if value == "."
         || value.contains('/')
-        || value.contains('\\')
         || value.contains("..")
-        || value.contains('\0')
+        || has_forbidden_url_or_control_chars(value)
     {
         return Err(CoreError::Validation(format!(
             "{field} contains forbidden path characters: '{value}'"
@@ -110,9 +117,7 @@ fn validate_ext(ext: &str) -> CoreResult<()> {
     if ext == "."
         || ext.contains('.')
         || ext.contains('/')
-        || ext.contains('\\')
-        || ext.contains('\0')
-        || ext.chars().any(char::is_whitespace)
+        || has_forbidden_url_or_control_chars(ext)
     {
         return Err(CoreError::Validation(format!(
             "file extension contains forbidden characters: '{ext}'"
@@ -127,7 +132,7 @@ fn validate_relative_path(rel_path: &str) -> CoreResult<String> {
             "relative path cannot be empty".into(),
         ));
     }
-    if rel_path.starts_with('/') || rel_path.contains('\\') || rel_path.contains('\0') {
+    if rel_path.starts_with('/') || has_forbidden_url_or_control_chars(rel_path) {
         return Err(CoreError::Validation(format!(
             "relative path contains forbidden characters: '{rel_path}'"
         )));
@@ -229,7 +234,22 @@ mod tests {
 
     #[test]
     fn storage_keys_reject_empty_slashes_backslashes_and_dot_segments() {
-        for bad_id in ["", ".", "..", "a/b", "a\\b", "vid..1", "vid\0"] {
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "vid..1",
+            "vid\0",
+            "vid?exp=1",
+            "vid#frag",
+            "vid&x=1",
+            "vid=1",
+            "vid 1",
+            "vid\n1",
+            "vid\x1f1",
+        ] {
             assert!(matches!(
                 StorageKeys::video_root(bad_id),
                 Err(CoreError::Validation(_))
@@ -272,6 +292,13 @@ mod tests {
             "./v_720p/init.mp4",
             "v_720p\\init.mp4",
             "foo..bar",
+            "v_360p/seg?exp=9999.m4s",
+            "v_360p/seg#frag.m4s",
+            "v_360p/seg&a=1.m4s",
+            "v_360p/seg=1.m4s",
+            "v_360p/seg 1.m4s",
+            "v_360p/seg\r\n.m4s",
+            "v_360p/seg\x7f.m4s",
         ] {
             assert!(matches!(
                 StorageKeys::cmaf_file("vid_1", bad_rel),

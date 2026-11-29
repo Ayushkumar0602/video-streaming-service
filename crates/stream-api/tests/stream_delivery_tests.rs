@@ -1495,7 +1495,9 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         .to_str()
         .unwrap()
         .to_string();
-    assert_eq!(counting_storage.read_count(), 1);
+    assert_eq!(counting_storage.stat_count(), 1);
+    assert_eq!(counting_storage.known_size_read_count(), 1);
+    assert_eq!(counting_storage.read_count(), 0);
 
     // 2. Reordered / duplicated / whitespace-padded profiles query hits cache (zero storage reads)
     let second = router
@@ -1510,7 +1512,8 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         .await
         .unwrap();
     assert_eq!(second.status(), StatusCode::OK);
-    assert_eq!(counting_storage.read_count(), 1);
+    assert_eq!(counting_storage.stat_count(), 1);
+    assert_eq!(counting_storage.known_size_read_count(), 1);
 
     // 3. 304 If-None-Match also hits cache without storage I/O
     let third_304 = router
@@ -1526,7 +1529,8 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         .await
         .unwrap();
     assert_eq!(third_304.status(), StatusCode::NOT_MODIFIED);
-    assert_eq!(counting_storage.read_count(), 1);
+    assert_eq!(counting_storage.stat_count(), 1);
+    assert_eq!(counting_storage.known_size_read_count(), 1);
 
     // 4. Profile query validation guards (> 256 bytes or > 16 comma items -> 400 Bad Request)
     let too_long = "a".repeat(257);
@@ -1634,7 +1638,7 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         .await
         .unwrap();
     assert_eq!(live_1.status(), StatusCode::OK);
-    assert_eq!(counting_storage.read_count(), 2);
+    assert_eq!(counting_storage.known_size_read_count(), 2);
 
     let live_2 = router
         .clone()
@@ -1648,7 +1652,8 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         .await
         .unwrap();
     assert_eq!(live_2.status(), StatusCode::OK);
-    assert_eq!(counting_storage.read_count(), 3);
+    assert_eq!(counting_storage.known_size_read_count(), 3);
+    assert_eq!(counting_storage.read_count(), 0);
     assert!(state
         .manifest_cache
         .get(&ManifestCacheKey {
@@ -2190,8 +2195,8 @@ async fn delete_ready_cached_video_immediately_invalidates_ready_and_manifest_ca
         variant_key: String::new(),
     };
     assert_eq!(
-        h.state.ready_cache.get("vid-del-cache"),
-        Some(ReadyVideoSummary {
+        h.state.ready_cache.get("vid-del-cache").as_deref(),
+        Some(&ReadyVideoSummary {
             tenant_id: None,
             manifest_mode: ManifestMode::Vod,
             has_dash: false,
@@ -2293,13 +2298,42 @@ async fn redirect_segments_to_public_url_redirects_binary_assets_through_edge_ur
     )
     .await;
 
-    seed_video(&state, "vid-redir", VideoStatus::Ready, 100, false, None).await;
+    seed_video(&state, "vid-redir", VideoStatus::Ready, 100, true, None).await;
     let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8\n";
+    let playlist =
+        "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n";
+    let mpd = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period id=\"0\"/></MPD>";
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nsprite.jpg#xywh=0,0,160,90\n";
+
     state
         .storage
         .put_bytes(
             &StorageKeys::cmaf_master_hls("vid-redir").unwrap(),
             Bytes::from_static(master.as_bytes()),
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-redir", "v_360p/playlist.m3u8").unwrap(),
+            Bytes::from_static(playlist.as_bytes()),
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_manifest_dash("vid-redir").unwrap(),
+            Bytes::from_static(mpd.as_bytes()),
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::storyboard_vtt("vid-redir").unwrap(),
+            Bytes::from_static(vtt.as_bytes()),
         )
         .await
         .unwrap();
@@ -2314,13 +2348,29 @@ async fn redirect_segments_to_public_url_redirects_binary_assets_through_edge_ur
     state
         .storage
         .put_bytes(
+            &StorageKeys::cmaf_file("vid-redir", "v_360p/init.mp4").unwrap(),
+            Bytes::from_static(b"INITDATA"),
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
             &StorageKeys::poster_thumbnail("vid-redir").unwrap(),
             Bytes::from_static(b"\xff\xd8\xff\xe0JPEG"),
         )
         .await
         .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::storyboard_sprite("vid-redir").unwrap(),
+            Bytes::from_static(b"\xff\xd8\xff\xe0SPRITE"),
+        )
+        .await
+        .unwrap();
 
-    // Manifest still returns 200 OK (never redirected)
+    // Manifests and storyboard.vtt return 200 OK with relative URIs (never unsigned public_base_url)
     let master_res = router
         .clone()
         .oneshot(
@@ -2333,59 +2383,579 @@ async fn redirect_segments_to_public_url_redirects_binary_assets_through_edge_ur
         .await
         .unwrap();
     assert_eq!(master_res.status(), StatusCode::OK);
+    let master_body = read_text(master_res).await;
+    assert!(master_body.contains("v_360p/playlist.m3u8"));
+    assert!(!master_body.contains("https://cdn.example.com"));
+
+    let playlist_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-redir/v_360p/playlist.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(playlist_res.status(), StatusCode::OK);
+    let playlist_body = read_text(playlist_res).await;
+    assert!(playlist_body.contains("#EXT-X-MAP:URI=\"init.mp4\""));
+    assert!(playlist_body.contains("seg_00001.m4s"));
+    assert!(!playlist_body.contains("https://cdn.example.com"));
+
+    let mpd_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-redir/manifest.mpd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mpd_res.status(), StatusCode::OK);
+    let mpd_body = read_text(mpd_res).await;
+    assert!(!mpd_body.contains("<BaseURL>"));
+    assert!(!mpd_body.contains("https://cdn.example.com"));
+
+    let vtt_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-redir/storyboard.vtt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vtt_res.status(), StatusCode::OK);
+    let vtt_body = read_text(vtt_res).await;
+    assert!(vtt_body.contains("sprite.jpg#xywh=0,0,160,90"));
+    assert!(!vtt_body.contains("https://cdn.example.com"));
 
     let stat_before = counting_storage.stat_count();
     let known_before = counting_storage.known_size_read_count();
 
-    // Segment .m4s returns 307 Temporary Redirect with signed URL and TTL-capped private Cache-Control
-    let seg_res = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/streams/vid-redir/v_360p/seg_00001.m4s")
-                .header(header::RANGE, "bytes=0-3")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(seg_res.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(
-        seg_res.headers().get(header::LOCATION).unwrap(),
-        "https://cdn.example.com/edge/videos/vid-redir/cmaf/v_360p/seg_00001.m4s?exp=120&sig=test_sig"
-    );
-    let cc = seg_res
-        .headers()
-        .get(header::CACHE_CONTROL)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(cc.starts_with("private, max-age=") || cc == "no-store");
-    if let Some(secs) = cc.strip_prefix("private, max-age=") {
-        let parsed: u64 = secs.parse().unwrap();
-        assert!(parsed > 0 && parsed <= 120);
+    // Binary assets (.m4s, .mp4, poster.jpg, sprite.jpg) all return 307 signed redirects
+    for (uri, expected_loc) in [
+        (
+            "/streams/vid-redir/v_360p/seg_00001.m4s",
+            "https://cdn.example.com/edge/videos/vid-redir/cmaf/v_360p/seg_00001.m4s?exp=120&sig=test_sig",
+        ),
+        (
+            "/streams/vid-redir/v_360p/init.mp4",
+            "https://cdn.example.com/edge/videos/vid-redir/cmaf/v_360p/init.mp4?exp=120&sig=test_sig",
+        ),
+        (
+            "/streams/vid-redir/poster.jpg",
+            "https://cdn.example.com/edge/videos/vid-redir/thumbnails/poster.jpg?exp=120&sig=test_sig",
+        ),
+        (
+            "/streams/vid-redir/sprite.jpg",
+            "https://cdn.example.com/edge/videos/vid-redir/thumbnails/sprite.jpg?exp=120&sig=test_sig",
+        ),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::RANGE, "bytes=0-3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(res.headers().get(header::LOCATION).unwrap(), expected_loc);
+        let cc = res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(cc, "private, max-age=60");
     }
 
-    // Poster .jpg also redirects through EdgeUrlSigner
-    let poster_res = router
+    // Zero storage stat/read calls during binary asset redirects
+    assert_eq!(counting_storage.stat_count(), stat_before);
+    assert_eq!(counting_storage.known_size_read_count(), known_before);
+
+    // signed_url_ttl_secs = 1 -> Cache-Control: no-store
+    let (_dir_ttl1, state_ttl1, router_ttl1, _, _) = custom_harness(
+        None,
+        None,
+        Some(Arc::new(QueryParamEdgeUrlSigner)),
+        Some("https://cdn.example.com/edge"),
+        true,
+        1,
+    )
+    .await;
+    seed_video(
+        &state_ttl1,
+        "vid-ttl1",
+        VideoStatus::Ready,
+        100,
+        false,
+        None,
+    )
+    .await;
+    let ttl1_res = router_ttl1
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/streams/vid-redir/poster.jpg")
+                .uri("/streams/vid-ttl1/v_360p/seg_00001.m4s")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(poster_res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(ttl1_res.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
-        poster_res.headers().get(header::LOCATION).unwrap(),
-        "https://cdn.example.com/edge/videos/vid-redir/thumbnails/poster.jpg?exp=120&sig=test_sig"
+        ttl1_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
     );
 
-    // Zero storage stat/read calls during segment/poster redirects
-    assert_eq!(counting_storage.stat_count(), stat_before);
-    assert_eq!(counting_storage.known_size_read_count(), known_before);
+    // EdgeUrlSigner error propagates cleanly through ApiError
+    struct FailingEdgeUrlSigner;
+
+    #[async_trait]
+    impl EdgeUrlSigner for FailingEdgeUrlSigner {
+        async fn sign_url(&self, _raw_url: &str, _expires_in_secs: u64) -> CoreResult<String> {
+            Err(CoreError::Unauthorized("signing key expired".into()))
+        }
+    }
+
+    let (_dir_err, state_err, router_err, _, _) = custom_harness(
+        None,
+        None,
+        Some(Arc::new(FailingEdgeUrlSigner)),
+        Some("https://cdn.example.com/edge"),
+        true,
+        120,
+    )
+    .await;
+    seed_video(
+        &state_err,
+        "vid-sign-err",
+        VideoStatus::Ready,
+        100,
+        false,
+        None,
+    )
+    .await;
+    let err_res = router_err
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-sign-err/v_360p/seg_00001.m4s")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_res.status(), StatusCode::UNAUTHORIZED);
+    let err_json = read_json(err_res).await;
+    assert_eq!(err_json["error"], "unauthorized");
+}
+
+#[tokio::test]
+async fn stream_routes_reject_percent_decoded_query_fragment_and_control_char_injections() {
+    let (_dir, state, router, _, _) = custom_harness(
+        None,
+        None,
+        Some(Arc::new(QueryParamEdgeUrlSigner)),
+        Some("https://cdn.example.com/edge"),
+        true,
+        120,
+    )
+    .await;
+    seed_video(&state, "vid-inj", VideoStatus::Ready, 100, false, None).await;
+
+    for bad_uri in [
+        "/streams/vid-inj/v_360p/seg%3Fexp=9999.m4s",
+        "/streams/vid-inj/v_360p/seg%23frag.m4s",
+        "/streams/vid-inj/v_360p/seg%26k=1.m4s",
+        "/streams/vid-inj/v_360p/seg%0d%0a.m4s",
+        "/streams/vid%3Fexp=1/master.m3u8",
+        "/streams/vid%23frag/master.m3u8",
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(bad_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 Bad Request for injected path '{bad_uri}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_delete_during_slow_db_and_storage_reads_never_resurrects_caches() {
+    struct DelayedGetVideoMetadataStore {
+        inner: Arc<dyn MetadataStore>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        delay_next_get: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl MetadataStore for DelayedGetVideoMetadataStore {
+        async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
+            self.inner.create_video(asset, upload).await
+        }
+
+        async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
+            let asset = self.inner.get_video(video_id).await?;
+            if self.delay_next_get.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(asset)
+        }
+
+        async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>> {
+            self.inner.list_videos(limit, offset).await
+        }
+
+        async fn transition_video_status(
+            &self,
+            video_id: &str,
+            next: VideoStatus,
+            progress_pct: Option<u8>,
+            error_message: Option<&str>,
+        ) -> CoreResult<()> {
+            self.inner
+                .transition_video_status(video_id, next, progress_pct, error_message)
+                .await
+        }
+
+        async fn set_video_metadata(
+            &self,
+            video_id: &str,
+            duration_secs: f64,
+            width: u32,
+            height: u32,
+            has_dash: bool,
+        ) -> CoreResult<()> {
+            self.inner
+                .set_video_metadata(video_id, duration_secs, width, height, has_dash)
+                .await
+        }
+
+        async fn set_storyboard_key(
+            &self,
+            video_id: &str,
+            storyboard_key: Option<&str>,
+        ) -> CoreResult<()> {
+            self.inner
+                .set_storyboard_key(video_id, storyboard_key)
+                .await
+        }
+
+        async fn save_renditions(
+            &self,
+            video_id: &str,
+            renditions: &[Rendition],
+        ) -> CoreResult<()> {
+            self.inner.save_renditions(video_id, renditions).await
+        }
+
+        async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
+            self.inner.get_renditions(video_id).await
+        }
+
+        async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
+            self.inner.get_upload_session(upload_id).await
+        }
+
+        async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>> {
+            self.inner.get_upload_by_video(video_id).await
+        }
+
+        async fn update_upload_offset(
+            &self,
+            upload_id: &str,
+            bytes_received: u64,
+            completed_at: Option<DateTime<Utc>>,
+        ) -> CoreResult<()> {
+            self.inner
+                .update_upload_offset(upload_id, bytes_received, completed_at)
+                .await
+        }
+    }
+
+    struct DelayedManifestReadStorage {
+        inner: Arc<dyn StorageBackend>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        delay_next_read: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl StorageBackend for DelayedManifestReadStorage {
+        async fn put_stream(&self, key: &str, reader: BoxAsyncRead) -> CoreResult<u64> {
+            self.inner.put_stream(key, reader).await
+        }
+
+        async fn put_bytes(&self, key: &str, bytes: Bytes) -> CoreResult<()> {
+            self.inner.put_bytes(key, bytes).await
+        }
+
+        async fn open_read(
+            &self,
+            key: &str,
+            range: Option<RangeInclusive<u64>>,
+        ) -> CoreResult<ByteStream> {
+            self.inner.open_read(key, range).await
+        }
+
+        async fn open_read_known_size(
+            &self,
+            key: &str,
+            known_size: u64,
+            range: Option<RangeInclusive<u64>>,
+        ) -> CoreResult<ByteStream> {
+            let stream = self
+                .inner
+                .open_read_known_size(key, known_size, range)
+                .await?;
+            if self.delay_next_read.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(stream)
+        }
+
+        async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
+            self.inner.stat(key).await
+        }
+
+        async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
+            self.inner.delete_prefix(prefix).await
+        }
+
+        async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle> {
+            self.inner.init_upload(upload_id, target_key).await
+        }
+
+        async fn append_upload_chunk(
+            &self,
+            handle: &UploadHandle,
+            offset: u64,
+            reader: BoxAsyncRead,
+        ) -> CoreResult<u64> {
+            self.inner.append_upload_chunk(handle, offset, reader).await
+        }
+
+        async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
+            self.inner.finalize_upload(handle, target_key).await
+        }
+
+        async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+            self.inner.abort_upload(handle).await
+        }
+
+        fn public_url(&self, key: &str) -> Option<String> {
+            self.inner.public_url(key)
+        }
+    }
+
+    // Case 1: Concurrent DELETE during slow metadata.get_video() must NOT resurrect ready_cache
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("race-meta.sqlite");
+        let base_meta: Arc<dyn MetadataStore> = Arc::new(
+            SqliteMetadataStore::connect_and_migrate(&format!(
+                "sqlite://{}?mode=rwc",
+                db_path.display()
+            ))
+            .await
+            .unwrap(),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let delayed_meta = Arc::new(DelayedGetVideoMetadataStore {
+            inner: base_meta,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            delay_next_get: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let (_hdir, state, router, _, _) =
+            custom_harness(None, Some(delayed_meta.clone()), None, None, false, 300).await;
+        seed_video(&state, "vid-race-db", VideoStatus::Ready, 100, false, None).await;
+        state
+            .storage
+            .put_bytes(
+                &StorageKeys::cmaf_file("vid-race-db", "v_360p/seg_00001.m4s").unwrap(),
+                Bytes::from_static(b"SEGMENT"),
+            )
+            .await
+            .unwrap();
+
+        delayed_meta.delay_next_get.store(true, Ordering::SeqCst);
+        let reader_router = router.clone();
+        let reader_task = tokio::spawn(async move {
+            reader_router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/streams/vid-race-db/v_360p/seg_00001.m4s")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        entered.notified().await;
+        let del_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/v1/videos/vid-race-db")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        release.notify_one();
+        let _ = reader_task.await.unwrap();
+
+        assert!(
+            state.ready_cache.get("vid-race-db").is_none(),
+            "stale reader must not resurrect ready_cache after DELETE"
+        );
+        let after_del = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/streams/vid-race-db/v_360p/seg_00001.m4s")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Case 2: Concurrent DELETE during slow storage read must NOT resurrect manifest_cache
+    {
+        let dir = TempDir::new().unwrap();
+        let mut storage_cfg = AppConfig::default().storage;
+        storage_cfg.backend = StorageBackendKind::Local;
+        storage_cfg.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+        let base_storage: Arc<dyn StorageBackend> =
+            Arc::new(OpenDalStorage::from_config(&storage_cfg).await.unwrap());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let delayed_storage = Arc::new(DelayedManifestReadStorage {
+            inner: base_storage,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            delay_next_read: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let (_hdir, state, router, _, _) =
+            custom_harness(Some(delayed_storage.clone()), None, None, None, false, 300).await;
+        seed_video(
+            &state,
+            "vid-race-manifest",
+            VideoStatus::Ready,
+            100,
+            false,
+            None,
+        )
+        .await;
+        state
+            .storage
+            .put_bytes(
+                &StorageKeys::cmaf_master_hls("vid-race-manifest").unwrap(),
+                Bytes::from_static(
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8\n",
+                ),
+            )
+            .await
+            .unwrap();
+
+        delayed_storage
+            .delay_next_read
+            .store(true, Ordering::SeqCst);
+        let reader_router = router.clone();
+        let reader_task = tokio::spawn(async move {
+            reader_router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/streams/vid-race-manifest/master.m3u8")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        entered.notified().await;
+        let del_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/v1/videos/vid-race-manifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        release.notify_one();
+        let _ = reader_task.await.unwrap();
+
+        let key = ManifestCacheKey {
+            video_id: "vid-race-manifest".to_string(),
+            artifact_path: "master.m3u8".to_string(),
+            variant_key: String::new(),
+        };
+        assert!(
+            state.manifest_cache.get(&key).is_none(),
+            "stale reader must not resurrect manifest_cache after DELETE"
+        );
+        assert!(
+            state.ready_cache.get("vid-race-manifest").is_none(),
+            "ready_cache must remain empty after DELETE"
+        );
+        let after_del = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/streams/vid-race-manifest/master.m3u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    }
 }

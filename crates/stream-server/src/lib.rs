@@ -51,6 +51,20 @@ pub async fn build_runtime_with_logs(
 ) -> CoreResult<ServerRuntime> {
     cfg.validate()?;
 
+    if cfg.storage.redirect_segments_to_public_url
+        && cfg
+            .storage
+            .public_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        tracing::warn!(
+            "storage.redirect_segments_to_public_url is true but storage.public_base_url is unset; segment redirects are disabled and segments will be proxied directly"
+        );
+    }
+
     let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
     let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
 

@@ -19,15 +19,15 @@ use stream_api::{
 use stream_core::{
     new_id, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
     JobQueue, ManifestCache, MediaInspector, MetadataStore, MetricsRecorder, NoopEdgeUrlSigner,
-    NoopMetricsRecorder, Packager, ReadyStatusCache, ServerMode, StorageBackend, TranscodeEngine,
-    WebhookNotifier,
+    NoopMetricsRecorder, Packager, ReadyStatusCache, ServerMode, StorageBackend,
+    StorageBackendKind, StorageResolver, TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
 };
 use stream_metadata::connect_metadata_backend;
 use stream_queue::connect_job_queue;
-use stream_storage::OpenDalStorage;
+use stream_storage::{OpenDalStorage, RuntimeStorageResolver};
 use stream_worker::{
     CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps, PipelineOrchestrator,
 };
@@ -48,6 +48,7 @@ pub struct ServerRuntime {
 
 struct CoreRuntimeDeps {
     storage: Arc<dyn StorageBackend>,
+    storage_resolver: Arc<dyn StorageResolver>,
     metadata: Arc<dyn MetadataStore>,
     queue: Arc<dyn JobQueue>,
     auth: Arc<dyn AuthPolicy>,
@@ -125,9 +126,29 @@ pub async fn build_runtime_with_logs(
     })
 }
 
+fn resolve_r2_runtime_path(cfg: &AppConfig) -> PathBuf {
+    if cfg.storage.backend == StorageBackendKind::Local {
+        let local_root = PathBuf::from(&cfg.storage.local_root);
+        if let Some(parent) = local_root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return parent.join("r2-runtime.json");
+        }
+    }
+    PathBuf::from("./data/r2-runtime.json")
+}
+
 async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
     let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
+    let r2_config_path = resolve_r2_runtime_path(cfg);
+    let storage_resolver: Arc<dyn StorageResolver> = Arc::new(
+        RuntimeStorageResolver::with_options(
+            cfg.storage.backend,
+            Arc::clone(&storage),
+            Some(r2_config_path),
+            cfg.webhooks.allow_private_urls,
+        )
+        .await,
+    );
 
     let db_backend = connect_metadata_backend(&cfg.database).await?;
     let queue = connect_job_queue(&db_backend);
@@ -144,6 +165,7 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
 
     Ok(CoreRuntimeDeps {
         storage,
+        storage_resolver,
         metadata,
         queue,
         auth,
@@ -170,6 +192,7 @@ fn build_worker_orchestrator(
     PipelineOrchestrator::new(
         OrchestratorDeps {
             storage: Arc::clone(&core.storage),
+            storage_resolver: Arc::clone(&core.storage_resolver),
             metadata: Arc::clone(&core.metadata),
             queue: Arc::clone(&core.queue),
             inspector,
@@ -198,6 +221,7 @@ fn build_api_state(
     AppState {
         config: cfg.clone(),
         storage: Arc::clone(&core.storage),
+        storage_resolver: Arc::clone(&core.storage_resolver),
         metadata: Arc::clone(&core.metadata),
         queue: Arc::clone(&core.queue),
         auth: Arc::clone(&core.auth),

@@ -24,6 +24,8 @@
     serverLogsPollTimer: null,
     serverLogsAutoPoll: false,
     health: null,
+    storageStatus: null,
+    storageFilter: 'all', // 'all' | 'local' | 'r2'
     videos: [],
     selectedVideo: null,
     customStreamUrl: '',
@@ -668,13 +670,23 @@
       'refresh-now-btn', 'connection-pill', 'health-updated-at', 'health-mode',
       'health-storage', 'health-encoder', 'health-concurrency', 'health-tools',
       'health-profiles', 'count-uploading', 'count-queued', 'count-processing',
-      'count-ready', 'count-failed', 'probe-tus-options-btn', 'dropzone', 'file-input',
+      'count-ready', 'count-failed', 'probe-tus-options-btn',
+      'r2-status-pill', 'r2-summary-line', 'r2-account-id-input', 'r2-endpoint-input',
+      'r2-bucket-input', 'r2-access-key-input', 'r2-secret-key-input', 'r2-public-url-input',
+      'r2-make-active-checkbox', 'test-r2-btn', 'save-r2-btn', 'use-local-default-btn',
+      'use-r2-default-btn', 'disconnect-r2-btn', 'r2-feedback',
+      'dropzone', 'file-input',
       'selected-file-label', 'upload-title-input', 'upload-webhook-input',
-      'upload-mode-select', 'chunk-size-field', 'chunk-size-select', 'start-upload-btn',
+      'upload-mode-select', 'chunk-size-field', 'chunk-size-select', 'upload-storage-select',
+      'start-upload-btn',
       'pause-upload-btn', 'resume-upload-btn', 'reset-upload-btn', 'upload-stage-label',
       'upload-bytes-label', 'upload-progress-bar', 'transcode-stage-label',
       'transcode-pct-label', 'transcode-progress-bar', 'library-count',
-      'video-library-list', 'watch-layout', 'watch-queue-list', 'watch-mini-log',
+      'library-storage-filters', 'lib-filter-count-all', 'lib-filter-count-local',
+      'lib-filter-count-r2', 'video-library-list',
+      'watch-layout', 'watch-storage-filters', 'watch-filter-count-all',
+      'watch-filter-count-local', 'watch-filter-count-r2',
+      'watch-queue-list', 'watch-mini-log',
       'jump-to-upload-btn', 'jump-to-lab-btn',
       'active-video-title', 'active-video-summary', 'selected-video-links',
       'selected-copy-watch-btn', 'selected-open-watch-btn', 'selected-copy-hls-btn',
@@ -714,11 +726,246 @@
     apiFetch(video.hls_url).catch(() => { });
   }
 
+  function normalizeStorageLocation(raw) {
+    const val = String(raw || '').trim().toLowerCase();
+    if (val === 'r2') return 'r2';
+    if (val === 's3') return 's3';
+    return 'local';
+  }
+
+  function storageBadgeInfo(raw) {
+    const loc = normalizeStorageLocation(raw);
+    if (loc === 'r2') {
+      return { loc, label: 'Cloudflare R2', shortLabel: 'R2', className: 'storage-r2' };
+    }
+    if (loc === 's3') {
+      return { loc, label: 'S3 Storage', shortLabel: 'S3', className: 'storage-s3' };
+    }
+    return { loc, label: 'EC2 Local', shortLabel: 'EC2 Local', className: 'storage-local' };
+  }
+
+  function videoMatchesStorageFilter(video) {
+    if (state.storageFilter === 'all') return true;
+    const loc = normalizeStorageLocation(video?.storage_location);
+    if (state.storageFilter === 'r2') return loc === 'r2';
+    return loc === state.storageFilter;
+  }
+
+  function setStorageFilter(filter) {
+    const normalized = (filter === 'local' || filter === 'r2') ? filter : 'all';
+    state.storageFilter = normalized;
+    for (const container of [dom.libraryStorageFilters, dom.watchStorageFilters]) {
+      if (!container) continue;
+      container.querySelectorAll('[data-storage-filter]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.storageFilter === normalized);
+      });
+    }
+    renderVideoLibrary(state.videos);
+    renderWatchQueue(state.videos);
+  }
+
+  function setR2Feedback(message, kind = 'neutral') {
+    if (!dom.r2Feedback) return;
+    dom.r2Feedback.textContent = message;
+    dom.r2Feedback.classList.remove('is-ok', 'is-err');
+    if (kind === 'ok') dom.r2Feedback.classList.add('is-ok');
+    if (kind === 'err') dom.r2Feedback.classList.add('is-err');
+  }
+
+  function renderStorageStatus(status) {
+    if (!status) return;
+    state.storageStatus = status;
+    const r2 = status.r2 || {};
+    const configured = Boolean(r2.configured);
+    const activeTarget = status.active_upload_target || status.default_backend || 'local';
+
+    if (dom.healthStorage) {
+      dom.healthStorage.textContent = configured
+        ? `${activeTarget} default (EC2 local + R2 attached)`
+        : `${activeTarget} (EC2 local)`;
+    }
+
+    if (dom.r2StatusPill) {
+      dom.r2StatusPill.className = `status-pill ${configured ? 'status-ready' : 'status-uploading'}`;
+      dom.r2StatusPill.textContent = configured
+        ? `Connected: ${r2.bucket || 'R2'}`
+        : 'Not Connected';
+    }
+
+    if (dom.r2SummaryLine) {
+      const targetText = activeTarget === 'r2' ? 'Cloudflare R2 (r2)' : `${activeTarget} (EC2 disk)`;
+      dom.r2SummaryLine.textContent = configured
+        ? `Default upload target: ${targetText} | Bucket: ${r2.bucket || '—'} | Key: ${r2.access_key_id_masked || 'hidden'}`
+        : `Default upload target: ${targetText} | No external R2 bucket connected`;
+    }
+
+    if (dom.r2EndpointInput && !dom.r2EndpointInput.value && r2.endpoint) {
+      dom.r2EndpointInput.placeholder = r2.endpoint;
+    }
+    if (dom.r2BucketInput && !dom.r2BucketInput.value && r2.bucket) {
+      dom.r2BucketInput.placeholder = r2.bucket;
+    }
+    if (dom.r2AccessKeyInput && !dom.r2AccessKeyInput.value && r2.access_key_id_masked) {
+      dom.r2AccessKeyInput.placeholder = `${r2.access_key_id_masked} (saved on server)`;
+    }
+    if (dom.r2SecretKeyInput && configured && !dom.r2SecretKeyInput.value) {
+      dom.r2SecretKeyInput.placeholder = '•••••••• (saved on server — re-enter to update)';
+    }
+
+    if (dom.disconnectR2Btn) dom.disconnectR2Btn.disabled = !configured;
+    if (dom.useLocalDefaultBtn) dom.useLocalDefaultBtn.disabled = activeTarget === 'local';
+    if (dom.useR2DefaultBtn) dom.useR2DefaultBtn.disabled = !configured || activeTarget === 'r2';
+
+    if (dom.uploadStorageSelect) {
+      const r2Opt = dom.uploadStorageSelect.querySelector('option[value="r2"]');
+      const autoOpt = dom.uploadStorageSelect.querySelector('option[value="auto"]');
+      if (autoOpt) {
+        autoOpt.textContent = activeTarget === 'r2'
+          ? 'Default (Active: Cloudflare R2)'
+          : 'Default (Active: EC2 Local)';
+      }
+      if (r2Opt) {
+        r2Opt.disabled = !configured;
+        r2Opt.textContent = configured
+          ? `Cloudflare R2 (${r2.bucket || 'r2'})`
+          : 'Cloudflare R2 (connect R2 first)';
+        if (!configured && dom.uploadStorageSelect.value === 'r2') {
+          dom.uploadStorageSelect.value = 'auto';
+        }
+      }
+    }
+  }
+
+  function readR2FormPayload() {
+    const accountId = (dom.r2AccountIdInput?.value || '').trim();
+    const rawEndpoint = (dom.r2EndpointInput?.value || '').trim();
+    const bucket = (dom.r2BucketInput?.value || '').trim();
+    const accessKeyId = (dom.r2AccessKeyInput?.value || '').trim();
+    const secretAccessKey = (dom.r2SecretKeyInput?.value || '').trim();
+    const publicBaseUrl = (dom.r2PublicUrlInput?.value || '').trim();
+    const makeActive = Boolean(dom.r2MakeActiveCheckbox?.checked);
+
+    if (!accountId && !rawEndpoint) {
+      throw new Error('Enter your Cloudflare Account ID or R2 S3 Endpoint URL.');
+    }
+    if (!bucket) throw new Error('Enter your R2 Bucket Name.');
+    if (!accessKeyId) throw new Error('Enter your R2 Access Key ID.');
+    if (!secretAccessKey) throw new Error('Enter your R2 Secret Access Key.');
+
+    return {
+      account_id: accountId || null,
+      endpoint: rawEndpoint || null,
+      bucket,
+      region: 'auto',
+      access_key_id: accessKeyId,
+      secret_access_key: secretAccessKey,
+      public_base_url: publicBaseUrl || null,
+      make_active: makeActive,
+    };
+  }
+
+  async function testR2Connection() {
+    try {
+      const body = readR2FormPayload();
+      dom.testR2Btn.disabled = true;
+      setR2Feedback('Running live Put / Get / Delete probe against Cloudflare R2…');
+      const res = await apiFetch('/v1/storage/r2/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const msg = await safeReadErrorMessage(res);
+        throw new Error(msg);
+      }
+      const data = await res.json();
+      setR2Feedback(data.message || `R2 test passed in ${data.latency_ms} ms.`, 'ok');
+      logEvent('ok', `Cloudflare R2 probe passed (${data.bucket}, ${data.latency_ms} ms)`, 'network');
+    } catch (err) {
+      setR2Feedback(`Test failed: ${err.message}`, 'err');
+      logEvent('err', `Cloudflare R2 probe failed: ${err.message}`, 'error');
+    } finally {
+      if (dom.testR2Btn) dom.testR2Btn.disabled = false;
+    }
+  }
+
+  async function saveR2Config() {
+    try {
+      const body = readR2FormPayload();
+      dom.saveR2Btn.disabled = true;
+      setR2Feedback('Verifying credentials & connecting Cloudflare R2…');
+      const res = await apiFetch('/v1/storage/r2', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const msg = await safeReadErrorMessage(res);
+        throw new Error(msg);
+      }
+      const status = await res.json();
+      renderStorageStatus(status);
+      if (dom.r2SecretKeyInput) dom.r2SecretKeyInput.value = '';
+      setR2Feedback(
+        `Connected Cloudflare R2 bucket '${status.r2?.bucket || body.bucket}'. Default upload target: ${status.active_upload_target}.`,
+        'ok',
+      );
+      logEvent('ok', `Connected Cloudflare R2 bucket '${body.bucket}' (active=${status.active_upload_target})`, 'network');
+    } catch (err) {
+      setR2Feedback(`Connect failed: ${err.message}`, 'err');
+      logEvent('err', `Cloudflare R2 connect failed: ${err.message}`, 'error');
+    } finally {
+      if (dom.saveR2Btn) dom.saveR2Btn.disabled = false;
+    }
+  }
+
+  async function disconnectR2() {
+    if (!window.confirm('Disconnect Cloudflare R2? New uploads will use EC2 Local storage, and existing R2 videos will stay listed (but won\'t play until R2 is reconnected).')) {
+      return;
+    }
+    try {
+      const res = await apiFetch('/v1/storage/r2', { method: 'DELETE' });
+      if (!res.ok) {
+        const msg = await safeReadErrorMessage(res);
+        throw new Error(msg);
+      }
+      const status = await res.json();
+      renderStorageStatus(status);
+      setR2Feedback('Disconnected Cloudflare R2. Active default upload target reverted to EC2 Local.', 'ok');
+      logEvent('info', 'Disconnected Cloudflare R2; reverted upload target to local', 'network');
+    } catch (err) {
+      setR2Feedback(`Disconnect failed: ${err.message}`, 'err');
+      logEvent('err', `Disconnect R2 failed: ${err.message}`, 'error');
+    }
+  }
+
+  async function setDefaultStorageTarget(target) {
+    try {
+      const res = await apiFetch('/v1/storage/target', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target }),
+      });
+      if (!res.ok) {
+        const msg = await safeReadErrorMessage(res);
+        throw new Error(msg);
+      }
+      const status = await res.json();
+      renderStorageStatus(status);
+      setR2Feedback(`Default upload target set to '${status.active_upload_target}'.`, 'ok');
+      logEvent('ok', `Default upload target switched to '${status.active_upload_target}'`, 'network');
+    } catch (err) {
+      setR2Feedback(`Target switch failed: ${err.message}`, 'err');
+      logEvent('err', `Switch storage target failed: ${err.message}`, 'error');
+    }
+  }
+
   async function pollSystemState(manual = false) {
     try {
-      const [healthRes, videosRes] = await Promise.all([
+      const [healthRes, videosRes, storageRes] = await Promise.all([
         apiFetch('/healthz'),
         apiFetch('/v1/videos?limit=50&offset=0'),
+        apiFetch('/v1/storage/status'),
       ]);
 
       if (!healthRes.ok) {
@@ -727,6 +974,11 @@
       const health = await healthRes.json();
       state.health = health;
       renderHealth(health);
+
+      if (storageRes.ok) {
+        const storageStatus = await storageRes.json();
+        renderStorageStatus(storageStatus);
+      }
 
       if (videosRes.ok) {
         const data = await videosRes.json();
@@ -789,16 +1041,28 @@
 
   function renderCounts(videos) {
     const counts = { uploading: 0, queued: 0, processing: 0, ready: 0, failed: 0 };
+    let localCount = 0;
+    let r2Count = 0;
     for (const v of videos) {
       if (Object.prototype.hasOwnProperty.call(counts, v.status)) {
         counts[v.status] += 1;
       }
+      const loc = normalizeStorageLocation(v.storage_location);
+      if (loc === 'r2') r2Count += 1;
+      else localCount += 1;
     }
     dom.countUploading.textContent = String(counts.uploading);
     dom.countQueued.textContent = String(counts.queued);
     dom.countProcessing.textContent = String(counts.processing);
     dom.countReady.textContent = String(counts.ready);
     dom.countFailed.textContent = String(counts.failed);
+
+    if (dom.watchFilterCountAll) dom.watchFilterCountAll.textContent = String(videos.length);
+    if (dom.watchFilterCountLocal) dom.watchFilterCountLocal.textContent = String(localCount);
+    if (dom.watchFilterCountR2) dom.watchFilterCountR2.textContent = String(r2Count);
+    if (dom.libFilterCountAll) dom.libFilterCountAll.textContent = String(videos.length);
+    if (dom.libFilterCountLocal) dom.libFilterCountLocal.textContent = String(localCount);
+    if (dom.libFilterCountR2) dom.libFilterCountR2.textContent = String(r2Count);
 
     if (dom.navLibraryBadge) {
       const inFlight = counts.uploading + counts.queued + counts.processing;
@@ -810,15 +1074,22 @@
 
   function renderWatchQueue(videos) {
     if (!dom.watchQueueList) return;
+    const filtered = videos.filter(videoMatchesStorageFilter);
     if (videos.length === 0) {
       dom.watchQueueList.replaceChildren(
         el('p', 'empty-state', 'No videos yet. Upload one in Library & Upload.'),
       );
       return;
     }
+    if (filtered.length === 0) {
+      dom.watchQueueList.replaceChildren(
+        el('p', 'empty-state', `No videos stored on ${state.storageFilter === 'r2' ? 'Cloudflare R2' : 'EC2 Local'} yet.`),
+      );
+      return;
+    }
 
     const fragment = document.createDocumentFragment();
-    for (const video of videos) {
+    for (const video of filtered) {
       const isSelected = state.selectedVideo && state.selectedVideo.id === video.id;
       const item = el('article', `queue-item${isSelected ? ' selected' : ''}`);
       item.addEventListener('mouseenter', () => prefetchVideoManifest(video));
@@ -845,6 +1116,8 @@
         ? `${video.status} ${video.progress_pct}%`
         : video.status;
       sub.appendChild(el('span', `status-pill status-${video.status}`, statusText));
+      const stBadge = storageBadgeInfo(video.storage_location);
+      sub.appendChild(el('span', `storage-badge ${stBadge.className}`, stBadge.shortLabel));
       sub.appendChild(el('span', null, formatDuration(video.duration_secs)));
       if (video.source_width && video.source_height) {
         sub.appendChild(el('span', null, `${video.source_height}p`));
@@ -860,16 +1133,25 @@
   }
 
   function renderVideoLibrary(videos) {
-    dom.libraryCount.textContent = `${videos.length} video${videos.length === 1 ? '' : 's'}`;
+    const filtered = videos.filter(videoMatchesStorageFilter);
+    dom.libraryCount.textContent = state.storageFilter === 'all'
+      ? `${videos.length} video${videos.length === 1 ? '' : 's'}`
+      : `${filtered.length} of ${videos.length} video${videos.length === 1 ? '' : 's'}`;
     if (videos.length === 0) {
       dom.videoLibraryList.replaceChildren(
         el('p', 'empty-state', 'No videos yet. Drop a file in the Uploader to begin.'),
       );
       return;
     }
+    if (filtered.length === 0) {
+      dom.videoLibraryList.replaceChildren(
+        el('p', 'empty-state', `No videos cataloged under ${state.storageFilter === 'r2' ? 'Cloudflare R2' : 'EC2 Local'}.`),
+      );
+      return;
+    }
 
     const fragment = document.createDocumentFragment();
-    for (const video of videos) {
+    for (const video of filtered) {
       const isSelected = state.selectedVideo && state.selectedVideo.id === video.id;
       const card = el('article', `video-card${isSelected ? ' selected' : ''}`);
       card.addEventListener('mouseenter', () => prefetchVideoManifest(video));
@@ -893,6 +1175,9 @@
       const displayName = video.title || video.original_filename || video.id;
       titleRow.appendChild(el('span', 'video-title', displayName));
 
+      const stBadge = storageBadgeInfo(video.storage_location);
+      titleRow.appendChild(el('span', `storage-badge ${stBadge.className}`, stBadge.label));
+
       const statusText = video.status === 'processing'
         ? `${video.status} ${video.progress_pct}%`
         : video.status;
@@ -904,6 +1189,7 @@
         ? `${video.source_width}x${video.source_height}`
         : '—';
       metaLine.appendChild(el('span', null, `ID: ${video.id.slice(0, 13)}…`));
+      metaLine.appendChild(el('span', null, `Storage: ${stBadge.label}`));
       metaLine.appendChild(el('span', null, `Dur: ${formatDuration(video.duration_secs)}`));
       metaLine.appendChild(el('span', null, `Res: ${resLabel}`));
       metaLine.appendChild(el('span', null, video.has_dash ? 'HLS + DASH' : 'HLS only'));
@@ -1063,7 +1349,8 @@
     if (dom.activeVideoTitle) {
       dom.activeVideoTitle.textContent = title;
     }
-    dom.activeVideoSummary.textContent = `${video.id} · status=${video.status} · ${video.source_width || '?'}x${video.source_height || '?'} · ${formatDuration(video.duration_secs)}`;
+    const stBadge = storageBadgeInfo(video.storage_location);
+    dom.activeVideoSummary.textContent = `${video.id} · storage=${stBadge.label} · status=${video.status} · ${video.source_width || '?'}x${video.source_height || '?'} · ${formatDuration(video.duration_secs)}`;
     dom.selectedVideoLinks.hidden = false;
     dom.selectedCopyDashBtn.disabled = !video.has_dash || !video.dash_url;
 
@@ -2234,8 +2521,12 @@
     const payload = { filename: file.name };
     const title = dom.uploadTitleInput.value.trim();
     const webhook = dom.uploadWebhookInput.value.trim();
+    const storageTarget = dom.uploadStorageSelect ? dom.uploadStorageSelect.value : 'auto';
     if (title) payload.title = title;
     if (webhook) payload.webhook_url = webhook;
+    if (storageTarget && storageTarget !== 'auto') {
+      payload.storage_target = storageTarget;
+    }
 
     const mode = dom.uploadModeSelect.value;
     state.upload.paused = false;
@@ -2933,6 +3224,39 @@
           updateScrubBarProgress();
         }
       });
+    }
+
+    // Storage catalog filter pills (Library & Watch queue)
+    for (const container of [dom.libraryStorageFilters, dom.watchStorageFilters]) {
+      if (container) {
+        container.addEventListener('click', (e) => {
+          const btn = e.target.closest('.filter-pill');
+          if (btn && btn.dataset.storageFilter) {
+            setStorageFilter(btn.dataset.storageFilter);
+          }
+        });
+      }
+    }
+
+    // Cloudflare R2 runtime configuration controls
+    if (dom.r2AccountIdInput) {
+      dom.r2AccountIdInput.addEventListener('input', () => {
+        const acct = dom.r2AccountIdInput.value.trim();
+        if (!dom.r2EndpointInput) return;
+        const currentEp = dom.r2EndpointInput.value.trim();
+        if (!currentEp || currentEp.endsWith('.r2.cloudflarestorage.com')) {
+          dom.r2EndpointInput.value = acct ? `https://${acct}.r2.cloudflarestorage.com` : '';
+        }
+      });
+    }
+    if (dom.testR2Btn) dom.testR2Btn.addEventListener('click', testR2Connection);
+    if (dom.saveR2Btn) dom.saveR2Btn.addEventListener('click', saveR2Config);
+    if (dom.disconnectR2Btn) dom.disconnectR2Btn.addEventListener('click', disconnectR2);
+    if (dom.useLocalDefaultBtn) {
+      dom.useLocalDefaultBtn.addEventListener('click', () => setDefaultStorageTarget('local'));
+    }
+    if (dom.useR2DefaultBtn) {
+      dom.useR2DefaultBtn.addEventListener('click', () => setDefaultStorageTarget('r2'));
     }
 
     // Diagnostics log controls

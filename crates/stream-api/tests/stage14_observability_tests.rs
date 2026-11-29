@@ -235,6 +235,10 @@ async fn setup(
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
     let state = AppState {
         config,
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            Arc::clone(&storage),
+            "local",
+        )),
         storage,
         metadata: meta.clone(),
         queue,
@@ -691,9 +695,14 @@ async fn tus_uploads_and_unexpected_artifact_storage_errors_increment_metrics() 
         }
     }
 
+    let failing_storage: Arc<dyn StorageBackend> = Arc::new(FailingArtifactStorage);
     let state = AppState {
         config: cfg.clone(),
-        storage: Arc::new(FailingArtifactStorage),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            Arc::clone(&failing_storage),
+            "local",
+        )),
+        storage: failing_storage,
         metadata: meta.clone(),
         queue,
         auth: Arc::new(AllowAllAuthPolicy),

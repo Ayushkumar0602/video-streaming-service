@@ -1,6 +1,7 @@
 //! HTTP route registration for `/healthz`, `/v1/videos`, `/v1/uploads`, and `/streams`.
 
 pub mod health;
+pub mod storage;
 pub mod streams;
 pub mod uploads;
 pub mod videos;
@@ -53,6 +54,7 @@ pub fn base_api_router(state: AppState) -> Router {
             get(videos::get_video).delete(videos::delete_video),
         )
         .merge(upload_routes)
+        .merge(storage::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,

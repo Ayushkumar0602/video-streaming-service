@@ -68,6 +68,10 @@ async fn test_harness(
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
     let state = AppState {
         config,
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            Arc::clone(&storage) as Arc<dyn StorageBackend>,
+            "local",
+        )),
         storage,
         metadata,
         queue,
@@ -1461,6 +1465,10 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
     let state = AppState {
         config,
         storage: counting_storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            counting_storage.clone(),
+            "local",
+        )),
         metadata,
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
@@ -2062,6 +2070,10 @@ async fn custom_harness(
     let state = AppState {
         config,
         storage: counting_storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            counting_storage.clone(),
+            "local",
+        )),
         metadata: counting_metadata.clone(),
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
@@ -2306,6 +2318,7 @@ async fn delete_ready_cached_video_immediately_invalidates_ready_and_manifest_ca
             tenant_id: None,
             manifest_mode: ManifestMode::Vod,
             has_dash: false,
+            storage_location: "local".to_string(),
         })
     );
     assert!(h.state.manifest_cache.get(&m_key).is_some());

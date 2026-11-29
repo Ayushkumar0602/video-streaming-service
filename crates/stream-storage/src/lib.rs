@@ -1,5 +1,6 @@
 //! OpenDAL-backed [`StorageBackend`] implementation for LocalFS and S3-compatible object stores.
 
+pub mod runtime;
 mod upload;
 
 use std::ops::{Range, RangeInclusive};
@@ -13,6 +14,7 @@ use futures_util::StreamExt;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
 use opendal::{ErrorKind, Operator};
+pub use runtime::RuntimeStorageResolver;
 use stream_core::{
     BoxAsyncRead, ByteStream, CoreError, CoreResult, ObjectMeta, PresignedUploadTarget,
     StorageBackend, StorageBackendKind, StorageConfig, UploadHandle, UploadPartRecord,
@@ -67,6 +69,63 @@ impl OpenDalStorage {
             local_root,
             backend: cfg.backend,
             public_base_url,
+            upload,
+        })
+    }
+
+    /// Builds an S3-compatible [`OpenDalStorage`] instance (such as Cloudflare R2) with explicit
+    /// credentials, disabling EC2 IMDS and default AWS profile fallback so EC2 IAM roles cannot leak.
+    pub fn from_s3_credentials(
+        bucket: &str,
+        region: &str,
+        endpoint: &str,
+        access_key_id: &str,
+        secret_access_key: &str,
+        public_base_url: Option<&str>,
+    ) -> CoreResult<Self> {
+        let bucket = bucket.trim();
+        let endpoint = endpoint.trim();
+        let region = region.trim();
+        let access_key_id = access_key_id.trim();
+        let secret_access_key = secret_access_key.trim();
+
+        if bucket.is_empty() {
+            return Err(CoreError::Validation("bucket must not be empty".into()));
+        }
+        if endpoint.is_empty() {
+            return Err(CoreError::Validation("endpoint must not be empty".into()));
+        }
+        if access_key_id.is_empty() || secret_access_key.is_empty() {
+            return Err(CoreError::Validation(
+                "access_key_id and secret_access_key must not be empty".into(),
+            ));
+        }
+
+        let effective_region = if region.is_empty() { "auto" } else { region };
+        let builder = S3::default()
+            .bucket(bucket)
+            .endpoint(endpoint)
+            .region(effective_region)
+            .access_key_id(access_key_id)
+            .secret_access_key(secret_access_key)
+            .disable_config_load()
+            .disable_ec2_metadata();
+
+        let base_op = Operator::new(builder).map_err(map_opendal_err)?;
+        let op = base_op
+            .layer(LoggingLayer::default())
+            .layer(RetryLayer::default());
+        let upload = UploadCoordinator::new(StorageBackendKind::S3, op.clone(), None)?;
+        let clean_public_url = public_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+
+        Ok(Self {
+            op,
+            local_root: None,
+            backend: StorageBackendKind::S3,
+            public_base_url: clean_public_url,
             upload,
         })
     }

@@ -208,6 +208,11 @@
               </div>
               <button id="jump-to-upload-btn" class="btn btn-primary btn-sm" type="button">+ Upload</button>
             </div>
+            <div id="watch-storage-filters" class="filter-pills" role="group" aria-label="Filter queue by storage location">
+              <button class="filter-pill active" type="button" data-storage-filter="all">All (<span id="watch-filter-count-all">0</span>)</button>
+              <button class="filter-pill" type="button" data-storage-filter="local">EC2 Local (<span id="watch-filter-count-local">0</span>)</button>
+              <button class="filter-pill" type="button" data-storage-filter="r2">Cloudflare R2 (<span id="watch-filter-count-r2">0</span>)</button>
+            </div>
             <div id="watch-queue-list" class="queue-list">
               <p class="empty-state">No videos loaded yet.</p>
             </div>
@@ -294,6 +299,75 @@
         </div>
       </section>
 
+      <!-- Cloudflare R2 Runtime Storage Card -->
+      <section class="card" id="r2-config-card" aria-labelledby="r2-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="r2-heading">External Object Storage (Cloudflare R2)</h2>
+            <p class="card-sub">Keep existing EC2 local videos playable on disk while optionally storing &amp; streaming new uploads on Cloudflare R2</p>
+          </div>
+          <div class="btn-row">
+            <span id="r2-status-pill" class="status-pill status-uploading">Checking…</span>
+          </div>
+        </div>
+
+        <div id="r2-summary-line" class="r2-summary mono">Default upload target: local (EC2 disk)</div>
+
+        <div class="r2-form-grid">
+          <label class="field">
+            <span>Cloudflare Account ID</span>
+            <input id="r2-account-id-input" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 9f12ab34cd56ef78901234567890abcd">
+          </label>
+          <label class="field">
+            <span>R2 S3 Endpoint URL (auto-filled from Account ID)</span>
+            <input id="r2-endpoint-input" type="url" spellcheck="false" autocomplete="off" placeholder="https://<account_id>.r2.cloudflarestorage.com">
+          </label>
+          <label class="field">
+            <span>R2 Bucket Name</span>
+            <input id="r2-bucket-input" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. video-streaming-test">
+          </label>
+          <label class="field">
+            <span>Access Key ID</span>
+            <input id="r2-access-key-input" type="text" spellcheck="false" autocomplete="off" placeholder="R2 S3 Access Key ID">
+          </label>
+          <label class="field">
+            <span>Secret Access Key</span>
+            <input id="r2-secret-key-input" type="password" spellcheck="false" autocomplete="off" placeholder="R2 S3 Secret Access Key">
+          </label>
+          <label class="field">
+            <span>Public Bucket Base URL (optional)</span>
+            <input id="r2-public-url-input" type="url" spellcheck="false" autocomplete="off" placeholder="Leave empty to proxy via server /streams">
+          </label>
+        </div>
+
+        <div class="r2-actions-bar">
+          <label class="toggle-pill">
+            <input id="r2-make-active-checkbox" type="checkbox" checked>
+            <span>Make R2 default for new uploads</span>
+          </label>
+          <div class="btn-row">
+            <button id="test-r2-btn" class="btn btn-secondary btn-sm" type="button">Test Connection (Put/Get/Delete)</button>
+            <button id="save-r2-btn" class="btn btn-primary btn-sm" type="button">Save &amp; Connect R2</button>
+            <button id="use-local-default-btn" class="btn btn-ghost btn-sm" type="button" disabled>Switch Default → EC2 Local</button>
+            <button id="use-r2-default-btn" class="btn btn-ghost btn-sm" type="button" disabled>Switch Default → R2</button>
+            <button id="disconnect-r2-btn" class="btn btn-danger btn-sm" type="button" disabled>Disconnect R2</button>
+          </div>
+        </div>
+
+        <div id="r2-feedback" class="mono muted r2-feedback">Existing EC2 local uploads remain cataloged under EC2 Local and never move or break when R2 is connected.</div>
+
+        <details class="r2-guide-details">
+          <summary>How to create Cloudflare R2 keys &amp; permissions for testing</summary>
+          <ol class="r2-guide-list">
+            <li>In <strong>Cloudflare Dashboard → R2 Object Storage → Create bucket</strong> (e.g. <code>video-streaming-test</code>, location Automatic).</li>
+            <li>Go to <strong>R2 → Manage R2 API Tokens → Create API Token</strong> (Account API token recommended).</li>
+            <li>Under <strong>Permissions</strong>, choose <strong>Object Read &amp; Write</strong> (gives PutObject, GetObject, HeadObject, DeleteObject, MultipartUpload).</li>
+            <li>Under <strong>Specify bucket(s)</strong>, scope to your test bucket (<code>Apply to specific buckets only</code>). Keep TTL/IP optional.</li>
+            <li>Copy the <strong>Account ID</strong> (from the R2 overview sidebar / S3 endpoint), <strong>Access Key ID</strong>, and <strong>Secret Access Key</strong> above, then click <strong>Test Connection</strong> and <strong>Save &amp; Connect R2</strong>. Leave Public URL blank so playback streams securely through the EC2 backend without opening public bucket access.</li>
+          </ol>
+        </details>
+      </section>
+
       <div class="library-upload-grid">
         <!-- Upload Card -->
         <section class="card" aria-labelledby="upload-heading">
@@ -341,6 +415,17 @@
             </label>
           </div>
 
+          <div class="form-row">
+            <label class="field">
+              <span>Storage Destination</span>
+              <select id="upload-storage-select">
+                <option value="auto" selected>Default (Active Destination)</option>
+                <option value="local">EC2 Local Disk (local)</option>
+                <option value="r2" disabled>Cloudflare R2 (connect R2 first)</option>
+              </select>
+            </label>
+          </div>
+
           <div class="btn-row">
             <button id="start-upload-btn" class="btn btn-primary" type="button" disabled>Start Upload</button>
             <button id="pause-upload-btn" class="btn btn-secondary" type="button" disabled>Pause</button>
@@ -372,9 +457,15 @@
           <div class="card-header">
             <div>
               <h2 id="library-heading">Video Library</h2>
-              <p class="card-sub">Play, share <code>/watch/{id}</code> links, or remove assets</p>
+              <p class="card-sub">Cataloged by storage location — play, share <code>/watch/{id}</code> links, or remove assets</p>
             </div>
             <span id="library-count" class="mono muted">0 videos</span>
+          </div>
+
+          <div id="library-storage-filters" class="filter-pills" role="group" aria-label="Filter library by storage location">
+            <button class="filter-pill active" type="button" data-storage-filter="all">All (<span id="lib-filter-count-all">0</span>)</button>
+            <button class="filter-pill" type="button" data-storage-filter="local">EC2 Local (<span id="lib-filter-count-local">0</span>)</button>
+            <button class="filter-pill" type="button" data-storage-filter="r2">Cloudflare R2 (<span id="lib-filter-count-r2">0</span>)</button>
           </div>
 
           <div id="video-library-list" class="video-list">

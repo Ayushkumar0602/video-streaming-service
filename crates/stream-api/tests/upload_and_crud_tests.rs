@@ -83,6 +83,10 @@ async fn test_harness_with_logs(
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
     let state = AppState {
         config,
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            Arc::clone(&storage) as Arc<dyn StorageBackend>,
+            "local",
+        )),
         storage,
         metadata,
         queue,
@@ -1858,6 +1862,10 @@ async fn presigned_upload_rejects_local_backend_and_completes_when_size_matches(
             .unwrap(),
     );
     s3_h.state.storage = Arc::new(MockPresigningStorage { inner: underlying });
+    s3_h.state.storage_resolver = Arc::new(stream_core::DefaultStorageResolver::new(
+        Arc::clone(&s3_h.state.storage),
+        "local",
+    ));
     s3_h.router = base_api_router(s3_h.state.clone());
 
     // Missing Upload-Length or Upload-Length: 0 for presigned -> 400 Bad Request.
@@ -2212,7 +2220,11 @@ async fn tus_final_patch_and_complete_retry_after_transient_finalize_and_enqueue
         fail_next_enqueue: AtomicBool::new(true),
         enqueue_success_count: AtomicUsize::new(0),
     });
-    h.state.storage = fail_storage;
+    h.state.storage = Arc::clone(&fail_storage) as Arc<dyn StorageBackend>;
+    h.state.storage_resolver = Arc::new(stream_core::DefaultStorageResolver::new(
+        Arc::clone(&h.state.storage),
+        "local",
+    ));
     h.state.queue = Arc::clone(&fail_queue) as Arc<dyn JobQueue>;
     h.router = base_api_router(h.state.clone());
 

@@ -10,6 +10,8 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 opendal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 stream-core = { path = "../stream-core" }
 tokio = { workspace = true }
 tracing = { workspace = true }

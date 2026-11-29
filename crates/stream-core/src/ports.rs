@@ -712,6 +712,7 @@ pub struct ReadyVideoSummary {
     pub tenant_id: Option<String>,
     pub manifest_mode: ManifestMode,
     pub has_dash: bool,
+    pub storage_location: String,
 }
 
 /// Port for caching ready VOD video status summaries to eliminate per-segment DB lookups.
@@ -791,6 +792,156 @@ pub struct NoopMetricsRecorder;
 
 impl MetricsRecorder for NoopMetricsRecorder {}
 
+/// Runtime Cloudflare R2 configuration supplied dynamically via control-plane API or UI.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeR2Config {
+    pub account_id: Option<String>,
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub public_base_url: Option<String>,
+}
+
+impl std::fmt::Debug for RuntimeR2Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeR2Config")
+            .field("account_id", &self.account_id)
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &mask_secret(&self.access_key_id))
+            .field("secret_access_key", &"[redacted]")
+            .field("public_base_url", &self.public_base_url)
+            .finish()
+    }
+}
+
+/// Non-secret summary of runtime Cloudflare R2 connection status.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct R2StatusSummary {
+    pub configured: bool,
+    pub bucket: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub public_base_url: Option<String>,
+    pub access_key_id_masked: Option<String>,
+    pub last_verified_at: Option<DateTime<Utc>>,
+}
+
+/// Non-secret summary of active primary and external storage backends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageRuntimeStatus {
+    pub default_backend: String,
+    pub active_upload_target: String,
+    pub available_targets: Vec<String>,
+    pub r2: R2StatusSummary,
+}
+
+/// Masks a credential identifier showing at most its first 4 and last 4 characters.
+pub fn mask_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let len = trimmed.chars().count();
+    if len <= 8 {
+        return "*".repeat(len.max(4));
+    }
+    let prefix: String = trimmed.chars().take(4).collect();
+    let suffix: String = trimmed
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{prefix}...{suffix}")
+}
+
+/// Port resolving storage backends per video `storage_location` (`"local"`, `"s3"`, `"r2"`)
+/// and managing optional runtime Cloudflare R2 connectivity.
+#[async_trait]
+pub trait StorageResolver: Send + Sync {
+    fn default_upload_location(&self) -> String;
+    fn resolve(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>>;
+    fn status(&self) -> StorageRuntimeStatus;
+    async fn set_active_upload_target(&self, target: &str) -> CoreResult<StorageRuntimeStatus> {
+        let normalized = target.trim().to_ascii_lowercase();
+        let status = self.status();
+        if status.active_upload_target == normalized {
+            return Ok(status);
+        }
+        Err(CoreError::Validation(format!(
+            "cannot switch active upload target to '{normalized}' on static storage resolver"
+        )))
+    }
+    async fn test_r2_connection(&self, _cfg: &RuntimeR2Config) -> CoreResult<u64> {
+        Err(CoreError::Validation(
+            "runtime R2 storage configuration is not enabled".to_string(),
+        ))
+    }
+    async fn configure_r2(
+        &self,
+        _cfg: RuntimeR2Config,
+        _make_active: bool,
+    ) -> CoreResult<StorageRuntimeStatus> {
+        Err(CoreError::Validation(
+            "runtime R2 storage configuration is not enabled".to_string(),
+        ))
+    }
+    async fn clear_r2(&self) -> CoreResult<StorageRuntimeStatus> {
+        Err(CoreError::Validation(
+            "runtime R2 storage configuration is not enabled".to_string(),
+        ))
+    }
+}
+
+/// Static single-backend [`StorageResolver`] used when only a primary [`StorageBackend`] is present.
+#[derive(Clone)]
+pub struct DefaultStorageResolver {
+    primary: Arc<dyn StorageBackend>,
+    location: String,
+}
+
+impl DefaultStorageResolver {
+    /// Creates a [`DefaultStorageResolver`] serving a single static backend (`"local"` or `"s3"`).
+    pub fn new(primary: Arc<dyn StorageBackend>, location: impl Into<String>) -> Self {
+        let loc = location.into().trim().to_ascii_lowercase();
+        let location = if loc.is_empty() {
+            "local".to_string()
+        } else {
+            loc
+        };
+        Self { primary, location }
+    }
+}
+
+#[async_trait]
+impl StorageResolver for DefaultStorageResolver {
+    fn default_upload_location(&self) -> String {
+        self.location.clone()
+    }
+
+    fn resolve(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>> {
+        let normalized = location.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized == self.location {
+            return Ok(Arc::clone(&self.primary));
+        }
+        Err(CoreError::Validation(format!(
+            "storage location '{location}' is not configured on this server"
+        )))
+    }
+
+    fn status(&self) -> StorageRuntimeStatus {
+        StorageRuntimeStatus {
+            default_backend: self.location.clone(),
+            active_upload_target: self.location.clone(),
+            available_targets: vec![self.location.clone()],
+            r2: R2StatusSummary::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -850,6 +1001,7 @@ mod tests {
                 tenant_id: Some("tenant_a".to_string()),
                 manifest_mode: ManifestMode::Vod,
                 has_dash: true,
+                storage_location: "local".to_string(),
             }),
         );
         assert!(ready_cache.get("vid_1").is_none());
@@ -860,6 +1012,7 @@ mod tests {
                 tenant_id: None,
                 manifest_mode: ManifestMode::Vod,
                 has_dash: false,
+                storage_location: "local".to_string(),
             }),
             0,
         );

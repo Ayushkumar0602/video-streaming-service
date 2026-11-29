@@ -7,7 +7,7 @@ use axum::http::{header, HeaderMap};
 use stream_core::{
     AppConfig, AuthConfig, AuthContext, AuthPolicy, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
     JobQueue, ManifestCache, MetadataStore, MetricsRecorder, ReadyStatusCache, StorageBackend,
-    TenantScope,
+    StorageResolver, TenantScope,
 };
 use stream_media::MediaCapabilities;
 use stream_worker::CancellationRegistry;
@@ -59,6 +59,7 @@ impl IdempotencyLockPool {
 pub struct AppState {
     pub config: AppConfig,
     pub storage: Arc<dyn StorageBackend>,
+    pub storage_resolver: Arc<dyn StorageResolver>,
     pub metadata: Arc<dyn MetadataStore>,
     pub queue: Arc<dyn JobQueue>,
     pub auth: Arc<dyn AuthPolicy>,

@@ -79,9 +79,10 @@ pub async fn get_master_m3u8(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
+    let storage = state.storage_resolver.resolve(&video.storage_location)?;
 
     let (profiles_filter, variant_key) = parse_profiles_query(query.profiles.as_deref())?;
-    let rewrite_base = manifest_rewrite_base_url(&state);
+    let rewrite_base = manifest_rewrite_base_url(&state, &video.storage_location);
     let key = StorageKeys::cmaf_master_hls(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -91,6 +92,7 @@ pub async fn get_master_m3u8(
     let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
         &state,
+        &storage,
         &headers,
         video.manifest_mode,
         &policy,
@@ -136,6 +138,7 @@ pub async fn get_manifest_mpd(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
+    let storage = state.storage_resolver.resolve(&video.storage_location)?;
 
     if !video.has_dash {
         return Ok(json_error_response(
@@ -145,7 +148,7 @@ pub async fn get_manifest_mpd(
         ));
     }
 
-    let rewrite_base = manifest_rewrite_base_url(&state);
+    let rewrite_base = manifest_rewrite_base_url(&state, &video.storage_location);
     let key = StorageKeys::cmaf_manifest_dash(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -155,6 +158,7 @@ pub async fn get_manifest_mpd(
     let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
         &state,
+        &storage,
         &headers,
         video.manifest_mode,
         &policy,
@@ -194,6 +198,7 @@ pub async fn get_stream_artifact(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
+    let storage = state.storage_resolver.resolve(&video.storage_location)?;
 
     let is_storyboard_vtt = path == "storyboard.vtt" || path == "thumbnails/storyboard.vtt";
     let storage_key = if path == "poster.jpg" || path == "thumbnails/poster.jpg" {
@@ -206,8 +211,7 @@ pub async fn get_stream_artifact(
         StorageKeys::cmaf_file(&id, &path)?
     };
 
-    let public_base_url = normalized_public_base_url(&state);
-    let rewrite_base = manifest_rewrite_base_url(&state);
+    let rewrite_base = manifest_rewrite_base_url(&state, &video.storage_location);
 
     if is_m3u8_path(&path) {
         let rel_dir = Path::new(&path)
@@ -222,6 +226,7 @@ pub async fn get_stream_artifact(
         let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
             &state,
+            &storage,
             &headers,
             video.manifest_mode,
             &policy,
@@ -245,6 +250,7 @@ pub async fn get_stream_artifact(
         let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
             &state,
+            &storage,
             &headers,
             video.manifest_mode,
             &policy,
@@ -264,11 +270,8 @@ pub async fn get_stream_artifact(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-");
 
-    if state.config.storage.redirect_segments_to_public_url
-        && public_base_url.is_some()
-        && !is_manifest_or_vtt_path(&path)
-    {
-        if let Some(raw_url) = state.storage.public_url(&storage_key) {
+    if state.config.storage.redirect_segments_to_public_url && !is_manifest_or_vtt_path(&path) {
+        if let Some(raw_url) = storage.public_url(&storage_key) {
             let signed_url = state
                 .url_signer
                 .sign_url(&raw_url, state.config.storage.signed_url_ttl_secs)
@@ -303,7 +306,7 @@ pub async fn get_stream_artifact(
         }
     }
 
-    let meta = match state.storage.stat(&storage_key).await {
+    let meta = match storage.stat(&storage_key).await {
         Ok(meta) => meta,
         Err(err) => {
             record_storage_error_if_unexpected(&state.metrics, "stat", &err);
@@ -365,8 +368,7 @@ pub async fn get_stream_artifact(
             }
         };
 
-        let byte_stream = match state
-            .storage
+        let byte_stream = match storage
             .open_read_known_size(&storage_key, meta.size, Some(start..=end))
             .await
         {
@@ -402,8 +404,7 @@ pub async fn get_stream_artifact(
 
         Ok((StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response())
     } else {
-        let byte_stream = match state
-            .storage
+        let byte_stream = match storage
             .open_read_known_size(&storage_key, meta.size, None)
             .await
         {
@@ -548,6 +549,11 @@ async fn ensure_video_ready(
                 tenant_id: video.tenant_id,
                 manifest_mode: video.manifest_mode,
                 has_dash: video.has_dash,
+                storage_location: if video.storage_location.trim().is_empty() {
+                    "local".to_string()
+                } else {
+                    video.storage_location
+                },
             });
             if video.manifest_mode == ManifestMode::Vod {
                 state
@@ -569,8 +575,12 @@ fn record_storage_error_if_unexpected(
     }
 }
 
-async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiError> {
-    let meta = match state.storage.stat(key).await {
+async fn read_storage_utf8(
+    state: &AppState,
+    storage: &Arc<dyn stream_core::StorageBackend>,
+    key: &str,
+) -> Result<String, ApiError> {
+    let meta = match storage.stat(key).await {
         Ok(meta) => meta,
         Err(err) => {
             record_storage_error_if_unexpected(&state.metrics, "stat", &err);
@@ -584,11 +594,7 @@ async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiErr
         ))));
     }
 
-    let mut stream = match state
-        .storage
-        .open_read_known_size(key, meta.size, None)
-        .await
-    {
+    let mut stream = match storage.open_read_known_size(key, meta.size, None).await {
         Ok(stream) => stream,
         Err(err) => {
             record_storage_error_if_unexpected(&state.metrics, "open_read", &err);
@@ -841,6 +847,7 @@ impl AsRef<[u8]> for ArcStrBytes {
 #[allow(clippy::too_many_arguments)]
 async fn serve_cached_or_render_manifest<F>(
     state: &AppState,
+    storage: &Arc<dyn stream_core::StorageBackend>,
     req_headers: &HeaderMap,
     manifest_mode: ManifestMode,
     policy: &StreamCachePolicy,
@@ -865,7 +872,7 @@ where
     }
 
     let manifest_epoch = state.manifest_cache.generation(&cache_key.video_id);
-    let raw = read_storage_utf8(state, storage_key).await?;
+    let raw = read_storage_utf8(state, storage, storage_key).await?;
     let body = render(&raw)?;
     let etag = fnv1a_64_etag(body.as_bytes());
     let cached = CachedManifest {
@@ -962,8 +969,10 @@ fn normalized_public_base_url(state: &AppState) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn manifest_rewrite_base_url(state: &AppState) -> Option<&str> {
-    if state.config.storage.redirect_segments_to_public_url {
+fn manifest_rewrite_base_url<'a>(state: &'a AppState, storage_location: &str) -> Option<&'a str> {
+    if state.config.storage.redirect_segments_to_public_url
+        || !storage_location.eq_ignore_ascii_case(state.config.storage.backend.as_str())
+    {
         None
     } else {
         normalized_public_base_url(state)

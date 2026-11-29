@@ -12,8 +12,9 @@ use stream_core::{
     new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError,
     CoreResult, HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore,
     MetricsRecorder, PackageArtifacts, PackageRequest, Packager, ProgressSink, StorageBackend,
-    StorageKeys, TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle,
-    VideoStatus, WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
+    StorageKeys, StorageResolver, TranscodeArtifacts, TranscodeEngine, TranscodeJob,
+    TranscodeRequest, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier, WebhookOutboxEntry,
+    WebhookOutboxStatus,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -82,6 +83,7 @@ impl WorkerConfig {
 #[derive(Clone)]
 pub struct OrchestratorDeps {
     pub storage: Arc<dyn StorageBackend>,
+    pub storage_resolver: Arc<dyn StorageResolver>,
     pub metadata: Arc<dyn MetadataStore>,
     pub queue: Arc<dyn JobQueue>,
     pub inspector: Arc<dyn MediaInspector>,
@@ -232,6 +234,25 @@ impl PipelineOrchestrator {
                 continue;
             }
 
+            let storage = match self.deps.storage_resolver.resolve(&video.storage_location) {
+                Ok(storage) => storage,
+                Err(err) => {
+                    warn!(
+                        upload_id = %session.id,
+                        video_id = %session.video_id,
+                        storage_location = %video.storage_location,
+                        error = %err,
+                        "failed to resolve storage backend for expired upload cleanup"
+                    );
+                    let _ = self
+                        .deps
+                        .metadata
+                        .release_upload_writer(&session.id, &reaper_token)
+                        .await;
+                    continue;
+                }
+            };
+
             // Clean storage BEFORE closing the upload session / marking Failed so any transient
             // storage deletion error leaves the session eligible for retry on the next sweep.
             let handle = UploadHandle {
@@ -240,7 +261,7 @@ impl PipelineOrchestrator {
                 backend_upload_id: session.storage_upload_id.clone(),
             };
             let mut storage_ok = true;
-            if let Err(err) = self.deps.storage.abort_upload(&handle).await {
+            if let Err(err) = storage.abort_upload(&handle).await {
                 if !matches!(err, CoreError::NotFound(_)) {
                     warn!(
                         upload_id = %session.id,
@@ -253,7 +274,7 @@ impl PipelineOrchestrator {
             }
             if storage_ok {
                 if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
-                    if let Err(err) = self.deps.storage.delete_prefix(&upload_prefix).await {
+                    if let Err(err) = storage.delete_prefix(&upload_prefix).await {
                         if !matches!(err, CoreError::NotFound(_)) {
                             warn!(
                                 upload_id = %session.id,
@@ -268,7 +289,7 @@ impl PipelineOrchestrator {
             }
             if storage_ok {
                 if let Ok(video_root) = StorageKeys::video_root(&session.video_id) {
-                    if let Err(err) = self.deps.storage.delete_prefix(&video_root).await {
+                    if let Err(err) = storage.delete_prefix(&video_root).await {
                         if !matches!(err, CoreError::NotFound(_)) {
                             warn!(
                                 video_id = %session.video_id,
@@ -573,6 +594,12 @@ impl PipelineOrchestrator {
             return Ok(false);
         }
 
+        let job_storage = self
+            .deps
+            .storage_resolver
+            .resolve(&video.storage_location)
+            .map_err(&wrap_err)?;
+
         if let Err(err) = self
             .deps
             .metadata
@@ -596,7 +623,7 @@ impl PipelineOrchestrator {
         let input_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
         let input_path = staging_dir.join(format!("input.{input_ext}"));
 
-        self.stage_source(&source_key, &input_path, cancel)
+        self.stage_source(&job_storage, &source_key, &input_path, cancel)
             .await
             .map_err(&wrap_err)?;
         if matches!(
@@ -689,11 +716,12 @@ impl PipelineOrchestrator {
         *upload_started = true;
         if job.attempts > 1 {
             let cmaf_prefix = StorageKeys::cmaf_prefix(&job.video_id).map_err(&wrap_err)?;
-            let _ = self.deps.storage.delete_prefix(&cmaf_prefix).await;
+            let _ = job_storage.delete_prefix(&cmaf_prefix).await;
         }
 
         let uploaded_storyboard_key = self
             .upload_artifacts(
+                &job_storage,
                 &job.video_id,
                 transcode_artifacts.poster_path.as_deref(),
                 transcode_artifacts.storyboard_sprite_path.as_deref(),
@@ -736,7 +764,7 @@ impl PipelineOrchestrator {
 
         if self.config.storage.delete_raw_after_ready {
             if let Ok(raw_prefix) = StorageKeys::raw_prefix(&job.video_id) {
-                if let Err(err) = self.deps.storage.delete_prefix(&raw_prefix).await {
+                if let Err(err) = job_storage.delete_prefix(&raw_prefix).await {
                     warn!(
                         job_id = %job.id,
                         video_id = %job.video_id,
@@ -762,6 +790,7 @@ impl PipelineOrchestrator {
 
     async fn stage_source(
         &self,
+        storage: &Arc<dyn StorageBackend>,
         source_key: &str,
         input_path: &Path,
         cancel: &CancellationToken,
@@ -770,7 +799,7 @@ impl PipelineOrchestrator {
             return Err(CoreError::Cancelled);
         }
 
-        if let Some(src) = self.deps.storage.local_file_path(source_key) {
+        if let Some(src) = storage.local_file_path(source_key) {
             match tokio::fs::symlink_metadata(&src).await {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
@@ -817,7 +846,7 @@ impl PipelineOrchestrator {
         let byte_stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-            res = self.deps.storage.open_read(source_key, None) => res?,
+            res = storage.open_read(source_key, None) => res?,
         };
 
         let mut reader = StreamReader::new(
@@ -922,8 +951,10 @@ impl PipelineOrchestrator {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_artifacts(
         &self,
+        storage: &Arc<dyn StorageBackend>,
         video_id: &str,
         poster_path: Option<&Path>,
         storyboard_sprite_path: Option<&Path>,
@@ -972,11 +1003,13 @@ impl PipelineOrchestrator {
         }
 
         // Phase 1: binary segments, init boxes, and thumbnails concurrently.
-        self.upload_artifact_batch(phase1_media, cancel).await?;
+        self.upload_artifact_batch(storage, phase1_media, cancel)
+            .await?;
         // Phase 2: variant playlists and VTT after all binary media objects are durable.
-        self.upload_artifact_batch(phase2_playlists, cancel).await?;
+        self.upload_artifact_batch(storage, phase2_playlists, cancel)
+            .await?;
         // Phase 3: root manifests (master.m3u8 / manifest.mpd) strictly last.
-        self.upload_artifact_batch(phase3_root_manifests, cancel)
+        self.upload_artifact_batch(storage, phase3_root_manifests, cancel)
             .await?;
 
         Ok(uploaded_storyboard_key)
@@ -984,6 +1017,7 @@ impl PipelineOrchestrator {
 
     async fn upload_artifact_batch(
         &self,
+        storage: &Arc<dyn StorageBackend>,
         items: Vec<(String, PathBuf)>,
         cancel: &CancellationToken,
     ) -> CoreResult<()> {
@@ -997,10 +1031,11 @@ impl PipelineOrchestrator {
         let batch_cancel = cancel.child_token();
         let mut uploads = futures_util::stream::iter(items.into_iter().map(|(key, path)| {
             let orchestrator = self.clone();
+            let task_storage = Arc::clone(storage);
             let task_cancel = batch_cancel.clone();
             async move {
                 orchestrator
-                    .upload_file_stream(&key, &path, &task_cancel)
+                    .upload_file_stream(&task_storage, &key, &path, &task_cancel)
                     .await
             }
         }))
@@ -1018,6 +1053,7 @@ impl PipelineOrchestrator {
 
     async fn upload_file_stream(
         &self,
+        storage: &Arc<dyn StorageBackend>,
         key: &str,
         path: &Path,
         cancel: &CancellationToken,
@@ -1037,7 +1073,7 @@ impl PipelineOrchestrator {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(CoreError::Cancelled),
-            res = self.deps.storage.put_stream(key, reader) => res.map(|_| ()),
+            res = storage.put_stream(key, reader) => res.map(|_| ()),
         }
     }
 
@@ -1146,24 +1182,36 @@ impl PipelineOrchestrator {
         Ok(video.status == VideoStatus::Ready)
     }
 
-    async fn cleanup_published_artifacts(&self, video_id: &str) {
+    async fn cleanup_published_artifacts(&self, storage_location: &str, video_id: &str) {
+        let storage = match self.deps.storage_resolver.resolve(storage_location) {
+            Ok(storage) => storage,
+            Err(err) => {
+                warn!(
+                    video_id = %video_id,
+                    storage_location = %storage_location,
+                    error = %err,
+                    "failed to resolve storage backend for published artifact cleanup"
+                );
+                return;
+            }
+        };
         if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(video_id) {
-            if let Err(err) = self.deps.storage.delete_prefix(&cmaf_prefix).await {
+            if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
                 warn!(video_id = %video_id, error = %err, "failed to clean up cmaf prefix");
             }
         }
         if let Ok(poster_key) = StorageKeys::poster_thumbnail(video_id) {
-            if let Err(err) = self.deps.storage.delete_prefix(&poster_key).await {
+            if let Err(err) = storage.delete_prefix(&poster_key).await {
                 warn!(video_id = %video_id, error = %err, "failed to clean up poster thumbnail");
             }
         }
         if let Ok(sprite_key) = StorageKeys::storyboard_sprite(video_id) {
-            if let Err(err) = self.deps.storage.delete_prefix(&sprite_key).await {
+            if let Err(err) = storage.delete_prefix(&sprite_key).await {
                 warn!(video_id = %video_id, error = %err, "failed to clean up storyboard sprite");
             }
         }
         if let Ok(vtt_key) = StorageKeys::storyboard_vtt(video_id) {
-            if let Err(err) = self.deps.storage.delete_prefix(&vtt_key).await {
+            if let Err(err) = storage.delete_prefix(&vtt_key).await {
                 warn!(video_id = %video_id, error = %err, "failed to clean up storyboard vtt");
             }
         }
@@ -1177,13 +1225,12 @@ impl PipelineOrchestrator {
         upload_started: bool,
         failure: PipelineFailure,
     ) -> CoreResult<()> {
-        let video_status = self
-            .deps
-            .metadata
-            .get_video(&job.video_id)
-            .await
-            .ok()
-            .map(|v| v.status);
+        let video_opt = self.deps.metadata.get_video(&job.video_id).await.ok();
+        let video_status = video_opt.as_ref().map(|v| v.status);
+        let storage_location = video_opt
+            .as_ref()
+            .map(|v| v.storage_location.as_str())
+            .unwrap_or("local");
         let deleted_in_db = video_status == Some(VideoStatus::Deleted);
         let ready_in_db = video_status == Some(VideoStatus::Ready);
 
@@ -1196,7 +1243,8 @@ impl PipelineOrchestrator {
             matches!(failure.err, CoreError::Cancelled) || cancel.is_cancelled() || deleted_in_db;
 
         if (upload_started || deleted_in_db) && video_status.is_some() {
-            self.cleanup_published_artifacts(&job.video_id).await;
+            self.cleanup_published_artifacts(storage_location, &job.video_id)
+                .await;
         }
 
         if is_cancelled {

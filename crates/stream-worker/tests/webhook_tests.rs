@@ -886,9 +886,14 @@ async fn orchestrator_terminal_failure_and_upload_expiry_commit_video_failed_out
 
     let webhook: Arc<dyn WebhookNotifier> =
         Arc::new(HttpWebhookNotifier::with_backoff(cfg.webhooks.clone(), 10));
+    let stub_storage: Arc<dyn StorageBackend> = Arc::new(StubStorage);
     let orchestrator = PipelineOrchestrator::new(
         OrchestratorDeps {
-            storage: Arc::new(StubStorage),
+            storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+                Arc::clone(&stub_storage),
+                "local",
+            )),
+            storage: stub_storage,
             metadata: store.clone(),
             queue: Arc::new(StubQueue),
             inspector: Arc::new(FailingInspector),

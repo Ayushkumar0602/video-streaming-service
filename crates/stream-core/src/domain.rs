@@ -404,6 +404,7 @@ pub struct VideoAsset {
     pub source_height: Option<u32>,
     pub webhook_url: Option<String>,
     pub error_message: Option<String>,
+    pub storage_location: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -437,6 +438,7 @@ impl VideoAsset {
             source_height: None,
             webhook_url,
             error_message: None,
+            storage_location: "local".to_string(),
             created_at: now,
             updated_at: now,
         }

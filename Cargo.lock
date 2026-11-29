@@ -3352,6 +3352,8 @@ dependencies = [
  "chrono",
  "futures-util",
  "opendal",
+ "serde",
+ "serde_json",
  "stream-core",
  "tempfile",
  "tokio",

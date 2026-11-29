@@ -47,6 +47,7 @@ struct CreateVideoRequest {
     filename: Option<String>,
     webhook_url: Option<String>,
     upload_strategy: Option<String>,
+    storage_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,7 @@ enum UploadStrategyKind {
 struct CreateVideoResponse {
     video_id: String,
     upload_id: String,
+    storage_location: String,
     upload_url: String,
     upload_method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,6 +184,25 @@ async fn create_video_inner(
     }
 
     let strategy = parse_upload_strategy(json_req.upload_strategy.as_deref())?;
+    let requested_storage_target = normalize_opt_string(json_req.storage_target)
+        .or_else(|| {
+            tus_meta
+                .get("storage_target")
+                .and_then(|v| normalize_opt_string(Some(v.clone())))
+        })
+        .map(|s| s.to_ascii_lowercase());
+    let storage_location = match requested_storage_target.as_deref() {
+        Some(target) => {
+            if target != "local" && target != "r2" && target != "s3" {
+                return Err(ApiError(CoreError::Validation(format!(
+                    "unsupported storage_target '{target}'; expected 'local', 's3', or 'r2'"
+                ))));
+            }
+            target.to_string()
+        }
+        None => state.storage_resolver.default_upload_location(),
+    };
+    let upload_storage = state.storage_resolver.resolve(&storage_location)?;
     if is_tus && strategy == UploadStrategyKind::Presigned {
         return Err(ApiError(CoreError::Validation(
             "upload_strategy 'presigned' cannot be combined with Tus-Resumable".into(),
@@ -241,6 +262,7 @@ async fn create_video_inner(
             webhook_url.as_deref(),
             total_bytes,
             strategy,
+            requested_storage_target.as_deref(),
             &tus_meta,
         );
         let guard = state
@@ -273,13 +295,13 @@ async fn create_video_inner(
 
     let (handle, presigned_put) = match strategy {
         UploadStrategyKind::Tus => {
-            let handle = state.storage.init_upload(&upload_id, &target_key).await?;
+            let handle = upload_storage.init_upload(&upload_id, &target_key).await?;
             (Some(handle), None)
         }
         UploadStrategyKind::Presigned => {
             let presigned_key = StorageKeys::upload_presigned(&upload_id)?;
             let ttl = state.config.effective_presigned_ttl_secs();
-            let Some(target) = state.storage.presign_put(&presigned_key, ttl).await? else {
+            let Some(target) = upload_storage.presign_put(&presigned_key, ttl).await? else {
                 return Err(ApiError(CoreError::Validation(
                     "presigned upload strategy is not supported by the configured storage backend"
                         .into(),
@@ -292,6 +314,7 @@ async fn create_video_inner(
     let now = Utc::now();
     let mut asset = VideoAsset::new_vod(video_id.clone(), title, filename, webhook_url);
     asset.tenant_id = effective_tenant_id;
+    asset.storage_location = storage_location.clone();
     asset.source_key = Some(target_key.clone());
     asset.created_at = now;
     asset.updated_at = now;
@@ -318,6 +341,7 @@ async fn create_video_inner(
             CreateVideoResponse {
                 video_id,
                 upload_id,
+                storage_location: storage_location.clone(),
                 upload_url: target.url.clone(),
                 upload_method: "presigned",
                 presigned_put: Some(target),
@@ -333,6 +357,7 @@ async fn create_video_inner(
             CreateVideoResponse {
                 video_id,
                 upload_id,
+                storage_location: storage_location.clone(),
                 upload_url,
                 upload_method: "tus",
                 presigned_put: None,
@@ -365,21 +390,21 @@ async fn create_video_inner(
         {
             Ok(Some(existing)) => {
                 if let Some(h) = &handle {
-                    let _ = state.storage.abort_upload(h).await;
+                    let _ = upload_storage.abort_upload(h).await;
                 }
                 return Ok(build_replayed_create_response(&existing, is_tus));
             }
             Ok(None) => {}
             Err(err) => {
                 if let Some(h) = &handle {
-                    let _ = state.storage.abort_upload(h).await;
+                    let _ = upload_storage.abort_upload(h).await;
                 }
                 return Err(ApiError(err));
             }
         }
     } else if let Err(err) = state.metadata.create_video(&asset, &upload_session).await {
         if let Some(h) = &handle {
-            let _ = state.storage.abort_upload(h).await;
+            let _ = upload_storage.abort_upload(h).await;
         }
         return Err(ApiError(err));
     }
@@ -477,6 +502,7 @@ async fn patch_upload_inner(
 
     let offset = parse_required_u64_header(headers, "upload-offset")?;
     let (session, video) = load_active_upload_session(state, scope, upload_id, true).await?;
+    let storage = state.storage_resolver.resolve(&video.storage_location)?;
 
     if video.status == VideoStatus::Queued && offset != session.total_bytes {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -527,7 +553,7 @@ async fn patch_upload_inner(
         Err(err) => return Err(err),
     };
 
-    if let Err(err) = ensure_video_not_deleted(state, &session).await {
+    if let Err(err) = ensure_video_not_deleted(state, &session, &storage).await {
         writer_lease.release().await;
         return Err(err);
     }
@@ -588,6 +614,7 @@ async fn patch_upload_inner(
 
         finalize_and_queue_upload(
             state,
+            &storage,
             &session,
             &mut writer_lease,
             FinalizeStorageAction::TusParts(&handle),
@@ -601,8 +628,7 @@ async fn patch_upload_inner(
         return Ok((StatusCode::NO_CONTENT, resp_headers).into_response());
     }
 
-    let new_offset = match state
-        .storage
+    let new_offset = match storage
         .append_upload_chunk_with_token(&handle, offset, writer_lease.token(), reader)
         .await
     {
@@ -635,7 +661,7 @@ async fn patch_upload_inner(
         }
     };
 
-    if let Err(err) = ensure_video_not_deleted(state, &session).await {
+    if let Err(err) = ensure_video_not_deleted(state, &session, &storage).await {
         writer_lease.release().await;
         return Err(err);
     }
@@ -646,8 +672,7 @@ async fn patch_upload_inner(
             match StorageKeys::upload_part_unique(&session.id, offset, writer_lease.token()) {
                 Ok(key) => key,
                 Err(err) => {
-                    let _ = state
-                        .storage
+                    let _ = storage
                         .rollback_upload_chunk(&handle, offset, Some(writer_lease.token()))
                         .await;
                     writer_lease.release().await;
@@ -680,8 +705,7 @@ async fn patch_upload_inner(
             .await
         {
             if chunk_bytes > 0 {
-                let _ = state
-                    .storage
+                let _ = storage
                     .rollback_upload_chunk(&handle, offset, Some(writer_lease.token()))
                     .await;
             }
@@ -705,8 +729,7 @@ async fn patch_upload_inner(
                 )
                 .await
             {
-                let _ = state
-                    .storage
+                let _ = storage
                     .rollback_upload_chunk(&handle, offset, Some(writer_lease.token()))
                     .await;
                 writer_lease.release().await;
@@ -717,6 +740,7 @@ async fn patch_upload_inner(
 
         finalize_and_queue_upload(
             state,
+            &storage,
             &session,
             &mut writer_lease,
             FinalizeStorageAction::TusParts(&handle),
@@ -751,7 +775,8 @@ pub async fn put_upload(
         Err(resp) => return Ok(*resp),
     };
 
-    let (session, _video) = load_active_upload_session(&state, &scope, &upload_id, false).await?;
+    let (session, video) = load_active_upload_session(&state, &scope, &upload_id, false).await?;
+    let storage = state.storage_resolver.resolve(&video.storage_location)?;
 
     if session.completed || session.received_bytes != 0 {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -779,8 +804,8 @@ pub async fn put_upload(
     let mut writer_lease =
         UploadWriterLease::acquire(Arc::clone(&state.metadata), &upload_id, 0, lease_secs).await?;
 
-    if let Err(err) = ensure_video_not_deleted(&state, &session).await {
-        let _ = state.storage.delete_prefix(&session.target_key).await;
+    if let Err(err) = ensure_video_not_deleted(&state, &session, &storage).await {
+        let _ = storage.delete_prefix(&session.target_key).await;
         writer_lease.release().await;
         return Err(err);
     }
@@ -789,10 +814,10 @@ pub async fn put_upload(
     let max_duration = max_chunk_duration(&state);
     let (reader, exceeded, timed_out) =
         bounded_body_reader(body, max_bytes, idle_timeout, max_duration);
-    let total_written = match state.storage.put_stream(&session.target_key, reader).await {
+    let total_written = match storage.put_stream(&session.target_key, reader).await {
         Ok(n) => n,
         Err(err) => {
-            let _ = state.storage.delete_prefix(&session.target_key).await;
+            let _ = storage.delete_prefix(&session.target_key).await;
             writer_lease.release().await;
             let mapped = map_stream_read_err(
                 err,
@@ -809,7 +834,7 @@ pub async fn put_upload(
     };
 
     if session.total_bytes > 0 && total_written != session.total_bytes {
-        let _ = state.storage.delete_prefix(&session.target_key).await;
+        let _ = storage.delete_prefix(&session.target_key).await;
         writer_lease.release().await;
         return Err(ApiError(CoreError::Conflict(format!(
             "uploaded size {total_written} does not match declared Upload-Length {}",
@@ -817,8 +842,8 @@ pub async fn put_upload(
         ))));
     }
 
-    if let Err(err) = ensure_video_not_deleted(&state, &session).await {
-        let _ = state.storage.delete_prefix(&session.target_key).await;
+    if let Err(err) = ensure_video_not_deleted(&state, &session, &storage).await {
+        let _ = storage.delete_prefix(&session.target_key).await;
         writer_lease.release().await;
         return Err(err);
     }
@@ -828,7 +853,7 @@ pub async fn put_upload(
         .record_upload_chunk(&session.id, writer_lease.token(), 0, total_written, None)
         .await
     {
-        let _ = state.storage.delete_prefix(&session.target_key).await;
+        let _ = storage.delete_prefix(&session.target_key).await;
         writer_lease.release().await;
         return Err(ApiError(err));
     }
@@ -836,11 +861,12 @@ pub async fn put_upload(
     state.metrics.record_upload_bytes("put", total_written);
 
     if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
-        let _ = state.storage.delete_prefix(&upload_prefix).await;
+        let _ = storage.delete_prefix(&upload_prefix).await;
     }
 
     finalize_and_queue_upload(
         &state,
+        &storage,
         &session,
         &mut writer_lease,
         FinalizeStorageAction::AlreadyAtTarget,
@@ -876,7 +902,8 @@ pub async fn complete_upload(
         Err(resp) => return Ok(*resp),
     };
 
-    let (session, _video) = load_active_upload_session(&state, &scope, &upload_id, true).await?;
+    let (session, video) = load_active_upload_session(&state, &scope, &upload_id, true).await?;
+    let storage = state.storage_resolver.resolve(&video.storage_location)?;
 
     if session.completed {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -893,7 +920,7 @@ pub async fn complete_upload(
     )
     .await?;
 
-    if let Err(err) = ensure_video_not_deleted(&state, &session).await {
+    if let Err(err) = ensure_video_not_deleted(&state, &session, &storage).await {
         writer_lease.release().await;
         return Err(err);
     }
@@ -909,6 +936,7 @@ pub async fn complete_upload(
     if session.received_bytes == session.total_bytes {
         finalize_and_queue_upload(
             &state,
+            &storage,
             &session,
             &mut writer_lease,
             FinalizeStorageAction::TusParts(&handle),
@@ -924,7 +952,7 @@ pub async fn complete_upload(
             }
         };
 
-        let meta = match state.storage.stat(&presigned_key).await {
+        let meta = match storage.stat(&presigned_key).await {
             Ok(meta) => meta,
             Err(CoreError::NotFound(_)) => {
                 writer_lease.release().await;
@@ -939,7 +967,7 @@ pub async fn complete_upload(
         };
 
         if meta.size > state.config.server.max_upload_bytes {
-            let _ = state.storage.delete_prefix(&presigned_key).await;
+            let _ = storage.delete_prefix(&presigned_key).await;
             writer_lease.release().await;
             return Err(ApiError(CoreError::PayloadTooLarge(format!(
                 "uploaded object size {} exceeds max_upload_bytes {}",
@@ -948,7 +976,7 @@ pub async fn complete_upload(
         }
 
         if meta.size != session.total_bytes {
-            let _ = state.storage.delete_prefix(&presigned_key).await;
+            let _ = storage.delete_prefix(&presigned_key).await;
             writer_lease.release().await;
             return Err(ApiError(CoreError::Conflict(format!(
                 "uploaded object size {} does not match declared total_bytes {}",
@@ -958,6 +986,7 @@ pub async fn complete_upload(
 
         finalize_and_queue_upload(
             &state,
+            &storage,
             &session,
             &mut writer_lease,
             FinalizeStorageAction::PresignedStaging {
@@ -1154,10 +1183,11 @@ async fn load_active_upload_session(
 async fn ensure_video_not_deleted(
     state: &AppState,
     session: &UploadSession,
+    storage: &Arc<dyn stream_core::StorageBackend>,
 ) -> Result<(), ApiError> {
     let video = state.metadata.get_video(&session.video_id).await?;
     if video.status == VideoStatus::Deleted {
-        cleanup_deleted_upload(state, session).await;
+        cleanup_deleted_upload(storage, session).await;
         return Err(ApiError(CoreError::NotFound(format!(
             "upload session '{}'",
             session.id
@@ -1174,6 +1204,7 @@ enum FinalizeStorageAction<'a> {
 
 async fn run_finalize_storage_action(
     state: &AppState,
+    storage: &Arc<dyn stream_core::StorageBackend>,
     session: &UploadSession,
     writer_token: &str,
     action: FinalizeStorageAction<'_>,
@@ -1181,8 +1212,7 @@ async fn run_finalize_storage_action(
     match action {
         FinalizeStorageAction::TusParts(handle) => {
             let parts = state.metadata.list_upload_parts(&session.id).await?;
-            state
-                .storage
+            storage
                 .finalize_upload_from_parts(handle, &session.target_key, &parts)
                 .await?;
         }
@@ -1190,12 +1220,11 @@ async fn run_finalize_storage_action(
             presigned_key,
             size,
         } => {
-            state
-                .storage
+            storage
                 .copy_object(&presigned_key, &session.target_key)
                 .await?;
             if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
-                if let Err(err) = state.storage.delete_prefix(&upload_prefix).await {
+                if let Err(err) = storage.delete_prefix(&upload_prefix).await {
                     tracing::warn!(
                         upload_id = %session.id,
                         prefix = %upload_prefix,
@@ -1223,14 +1252,21 @@ async fn run_finalize_storage_action(
 
 async fn finalize_and_queue_upload(
     state: &AppState,
+    storage: &Arc<dyn stream_core::StorageBackend>,
     session: &UploadSession,
     writer_lease: &mut UploadWriterLease,
     storage_action: FinalizeStorageAction<'_>,
     final_offset: u64,
 ) -> Result<(), ApiError> {
-    let res =
-        finalize_and_queue_upload_inner(state, session, writer_lease, storage_action, final_offset)
-            .await;
+    let res = finalize_and_queue_upload_inner(
+        state,
+        storage,
+        session,
+        writer_lease,
+        storage_action,
+        final_offset,
+    )
+    .await;
     if res.is_err() {
         writer_lease.release().await;
     }
@@ -1239,6 +1275,7 @@ async fn finalize_and_queue_upload(
 
 async fn finalize_and_queue_upload_inner(
     state: &AppState,
+    storage: &Arc<dyn stream_core::StorageBackend>,
     session: &UploadSession,
     writer_lease: &mut UploadWriterLease,
     storage_action: FinalizeStorageAction<'_>,
@@ -1246,7 +1283,7 @@ async fn finalize_and_queue_upload_inner(
 ) -> Result<(), ApiError> {
     let video = state.metadata.get_video(&session.video_id).await?;
     if video.status == VideoStatus::Deleted {
-        cleanup_deleted_upload(state, session).await;
+        cleanup_deleted_upload(storage, session).await;
         return Err(ApiError(CoreError::NotFound(format!(
             "upload session '{}'",
             session.id
@@ -1254,8 +1291,15 @@ async fn finalize_and_queue_upload_inner(
     }
 
     let needs_enqueue = if video.status == VideoStatus::Uploading {
-        run_finalize_storage_action(state, session, writer_lease.token(), storage_action).await?;
-        ensure_video_not_deleted(state, session).await?;
+        run_finalize_storage_action(
+            state,
+            storage,
+            session,
+            writer_lease.token(),
+            storage_action,
+        )
+        .await?;
+        ensure_video_not_deleted(state, session, storage).await?;
 
         match state
             .metadata
@@ -1266,7 +1310,7 @@ async fn finalize_and_queue_upload_inner(
             Err(CoreError::InvalidState { .. }) => {
                 let latest = state.metadata.get_video(&session.video_id).await?;
                 if latest.status == VideoStatus::Deleted {
-                    cleanup_deleted_upload(state, session).await;
+                    cleanup_deleted_upload(storage, session).await;
                     return Err(ApiError(CoreError::NotFound(format!(
                         "video '{}'",
                         session.video_id
@@ -1287,11 +1331,17 @@ async fn finalize_and_queue_upload_inner(
             Err(err) => return Err(ApiError(err)),
         }
     } else if video.status == VideoStatus::Queued && !session.completed {
-        match state.storage.stat(&session.target_key).await {
+        match storage.stat(&session.target_key).await {
             Ok(_) => {}
             Err(CoreError::NotFound(_)) => {
-                run_finalize_storage_action(state, session, writer_lease.token(), storage_action)
-                    .await?;
+                run_finalize_storage_action(
+                    state,
+                    storage,
+                    session,
+                    writer_lease.token(),
+                    storage_action,
+                )
+                .await?;
             }
             Err(err) => return Err(ApiError(err)),
         }
@@ -1342,12 +1392,15 @@ fn map_stream_read_err(
     }
 }
 
-async fn cleanup_deleted_upload(state: &AppState, session: &UploadSession) {
+async fn cleanup_deleted_upload(
+    storage: &Arc<dyn stream_core::StorageBackend>,
+    session: &UploadSession,
+) {
     if let Ok(root_prefix) = StorageKeys::video_root(&session.video_id) {
-        let _ = state.storage.delete_prefix(&root_prefix).await;
+        let _ = storage.delete_prefix(&root_prefix).await;
     }
     if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
-        let _ = state.storage.delete_prefix(&upload_prefix).await;
+        let _ = storage.delete_prefix(&upload_prefix).await;
     }
 }
 
@@ -1715,6 +1768,7 @@ fn compute_create_video_request_hash(
     webhook_url: Option<&str>,
     upload_length: u64,
     strategy: UploadStrategyKind,
+    storage_target: Option<&str>,
     tus_meta: &HashMap<String, String>,
 ) -> String {
     #[derive(Serialize)]
@@ -1724,6 +1778,8 @@ fn compute_create_video_request_hash(
         webhook_url: Option<&'a str>,
         upload_length: u64,
         upload_strategy: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        storage_target: Option<&'a str>,
         tus_meta: BTreeMap<&'a str, &'a str>,
     }
 
@@ -1740,6 +1796,7 @@ fn compute_create_video_request_hash(
             UploadStrategyKind::Tus => "tus",
             UploadStrategyKind::Presigned => "presigned",
         },
+        storage_target,
         tus_meta: ordered_meta,
     };
     let encoded = serde_json::to_vec(&canonical).unwrap_or_default();

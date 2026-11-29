@@ -13,8 +13,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    CachedManifest, CoreError, ManifestCacheKey, ManifestMode, ObjectMeta, StorageKeys, VideoAsset,
-    VideoStatus,
+    CachedManifest, CoreError, ManifestCacheKey, ManifestMode, ObjectMeta, ReadyVideoSummary,
+    StorageKeys, VideoStatus,
 };
 
 use crate::error::{json_error_response, ApiError};
@@ -28,6 +28,7 @@ use crate::AppState;
 
 const MAX_PROFILES_QUERY_BYTES: usize = 256;
 const MAX_PROFILES_QUERY_ITEMS: usize = 16;
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Optional query parameters for `GET /streams/{id}/master.m3u8`.
 #[derive(Debug, Default, Deserialize)]
@@ -70,7 +71,7 @@ pub async fn get_master_m3u8(
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
         &state,
         &headers,
-        &video,
+        video.manifest_mode,
         cache_key,
         &key,
         "application/vnd.apple.mpegurl",
@@ -132,7 +133,7 @@ pub async fn get_manifest_mpd(
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
         &state,
         &headers,
-        &video,
+        video.manifest_mode,
         cache_key,
         &key,
         "application/dash+xml",
@@ -209,7 +210,7 @@ pub async fn get_stream_artifact(
         let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
             &state,
             &headers,
-            &video,
+            video.manifest_mode,
             cache_key,
             &storage_key,
             "application/vnd.apple.mpegurl",
@@ -237,7 +238,7 @@ pub async fn get_stream_artifact(
         let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
             &state,
             &headers,
-            &video,
+            video.manifest_mode,
             cache_key,
             &storage_key,
             "text/vtt; charset=utf-8",
@@ -249,14 +250,52 @@ pub async fn get_stream_artifact(
         return Ok(resp);
     }
 
-    let meta = state.storage.stat(&storage_key).await?;
-    let etag = artifact_etag(&meta);
-    let content_type = mime_type_for_path(&path);
-    let cache_control = cache_control_for_path(&path);
     let range_label = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-");
+
+    if state.config.storage.redirect_segments_to_public_url
+        && public_base_url.is_some()
+        && !is_manifest_or_vtt_path(&path)
+    {
+        if let Some(raw_url) = state.storage.public_url(&storage_key) {
+            let signed_url = state
+                .url_signer
+                .sign_url(&raw_url, state.config.storage.signed_url_ttl_secs)
+                .await?;
+            let location = HeaderValue::from_str(&signed_url).map_err(|err| {
+                ApiError(CoreError::External(format!(
+                    "invalid signed redirect URL header: {err}"
+                )))
+            })?;
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(header::LOCATION, location);
+            resp_headers.insert(
+                header::CACHE_CONTROL,
+                redirect_cache_control(state.config.storage.signed_url_ttl_secs),
+            );
+            resp_headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+
+            log_stream_delivery(
+                &id,
+                &path,
+                StatusCode::TEMPORARY_REDIRECT,
+                range_label,
+                0,
+                false,
+                started,
+            );
+            return Ok(
+                (StatusCode::TEMPORARY_REDIRECT, resp_headers, Body::empty()).into_response(),
+            );
+        }
+    }
+
+    let meta = state.storage.stat(&storage_key).await?;
+    let etag = artifact_etag(&meta);
+    let content_type = mime_type_for_path(&path);
+    let cache_control = cache_control_for_path(&path);
 
     if if_none_match_matches(&headers, &etag) {
         let resp_headers = cache_headers(&etag, cache_control)?;
@@ -311,7 +350,7 @@ pub async fn get_stream_artifact(
 
         let byte_stream = state
             .storage
-            .open_read(&storage_key, Some(start..=end))
+            .open_read_known_size(&storage_key, meta.size, Some(start..=end))
             .await?;
         let body = Body::from_stream(
             byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
@@ -335,7 +374,10 @@ pub async fn get_stream_artifact(
 
         Ok((StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response())
     } else {
-        let byte_stream = state.storage.open_read(&storage_key, None).await?;
+        let byte_stream = state
+            .storage
+            .open_read_known_size(&storage_key, meta.size, None)
+            .await?;
         let body = Body::from_stream(
             byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
         );
@@ -350,8 +392,12 @@ pub async fn get_stream_artifact(
 async fn ensure_video_ready(
     state: &AppState,
     id: &str,
-) -> Result<Result<VideoAsset, Response>, ApiError> {
+) -> Result<Result<ReadyVideoSummary, Response>, ApiError> {
     StorageKeys::video_root(id)?;
+    if let Some(summary) = state.ready_cache.get(id) {
+        return Ok(Ok(summary));
+    }
+
     let video = state.metadata.get_video(id).await?;
     match video.status {
         VideoStatus::Uploading | VideoStatus::Queued | VideoStatus::Processing => {
@@ -377,7 +423,17 @@ async fn ensure_video_ready(
                 message,
             )))
         }
-        VideoStatus::Ready => Ok(Ok(video)),
+        VideoStatus::Ready => {
+            let summary = ReadyVideoSummary {
+                tenant_id: video.tenant_id,
+                manifest_mode: video.manifest_mode,
+                has_dash: video.has_dash,
+            };
+            if video.manifest_mode == ManifestMode::Vod {
+                state.ready_cache.put(id, summary.clone());
+            }
+            Ok(Ok(summary))
+        }
     }
 }
 
@@ -385,7 +441,13 @@ async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiErr
     let mut stream = state.storage.open_read(key, None).await?;
     let mut buf = Vec::new();
     while let Some(chunk) = stream.next().await {
-        buf.extend_from_slice(&chunk?);
+        let chunk = chunk?;
+        if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err(ApiError(CoreError::PayloadTooLarge(format!(
+                "manifest '{key}' exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"
+            ))));
+        }
+        buf.extend_from_slice(&chunk);
     }
     String::from_utf8(buf).map_err(|err| {
         ApiError(CoreError::Storage(format!(
@@ -520,7 +582,7 @@ impl AsRef<[u8]> for ArcStrBytes {
 async fn serve_cached_or_render_manifest<F>(
     state: &AppState,
     req_headers: &HeaderMap,
-    video: &VideoAsset,
+    manifest_mode: ManifestMode,
     cache_key: ManifestCacheKey,
     storage_key: &str,
     content_type: &'static str,
@@ -529,8 +591,8 @@ async fn serve_cached_or_render_manifest<F>(
 where
     F: FnOnce(&str) -> Result<String, ApiError>,
 {
-    let cache_control = manifest_cache_control(video.manifest_mode);
-    let use_cache = video.manifest_mode == ManifestMode::Vod;
+    let cache_control = manifest_cache_control(manifest_mode);
+    let use_cache = manifest_mode == ManifestMode::Vod;
 
     if use_cache {
         if let Some(cached) = state.manifest_cache.get(&cache_key) {
@@ -547,7 +609,7 @@ where
         body: Arc::from(body),
         etag,
         content_type,
-        manifest_mode: video.manifest_mode,
+        manifest_mode,
     };
 
     if use_cache {
@@ -633,6 +695,27 @@ fn is_m3u8_path(path: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
+}
+
+fn is_manifest_or_vtt_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("m3u8")
+                || e.eq_ignore_ascii_case("mpd")
+                || e.eq_ignore_ascii_case("vtt")
+        })
+}
+
+fn redirect_cache_control(ttl_secs: u64) -> HeaderValue {
+    let max_age = (ttl_secs / 2).min(60);
+    if max_age == 0 {
+        HeaderValue::from_static("no-store")
+    } else {
+        HeaderValue::from_str(&format!("private, max-age={max_age}"))
+            .unwrap_or_else(|_| HeaderValue::from_static("no-store"))
+    }
 }
 
 fn mime_type_for_path(path: &str) -> &'static str {

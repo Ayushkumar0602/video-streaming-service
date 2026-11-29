@@ -2,14 +2,23 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use stream_core::{CachedManifest, ManifestCache, ManifestCacheKey};
+use stream_core::{
+    CachedManifest, ManifestCache, ManifestCacheKey, ReadyStatusCache, ReadyVideoSummary,
+};
 
 /// Default maximum number of manifest entries retained by [`BoundedManifestCache`].
 pub const DEFAULT_MAX_MANIFEST_ENTRIES: usize = 2048;
 
 /// Default maximum total payload bytes (`32 MiB`) retained by [`BoundedManifestCache`].
 pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default maximum number of ready-video status entries retained by [`BoundedReadyStatusCache`].
+pub const DEFAULT_MAX_READY_ENTRIES: usize = 10_000;
+
+/// Default TTL (`300s`) for ready-video status cache entries.
+pub const DEFAULT_READY_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug)]
 struct CacheEntry {
@@ -188,6 +197,132 @@ impl ManifestCache for BoundedManifestCache {
     }
 }
 
+#[derive(Debug)]
+struct ReadyCacheEntry {
+    summary: ReadyVideoSummary,
+    seq: u64,
+    inserted_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct ReadyCacheInner {
+    entries: HashMap<String, ReadyCacheEntry>,
+    order: BTreeMap<u64, String>,
+    next_seq: u64,
+}
+
+impl ReadyCacheInner {
+    fn next_sequence(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+}
+
+/// Thread-safe bounded LRU + TTL cache implementing [`ReadyStatusCache`].
+///
+/// Stores lightweight [`ReadyVideoSummary`] records for `Ready` + `Vod` videos only.
+#[derive(Debug)]
+pub struct BoundedReadyStatusCache {
+    max_entries: usize,
+    ttl: Duration,
+    inner: Mutex<ReadyCacheInner>,
+}
+
+impl Default for BoundedReadyStatusCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_READY_ENTRIES, DEFAULT_READY_TTL)
+    }
+}
+
+impl BoundedReadyStatusCache {
+    /// Creates a new [`BoundedReadyStatusCache`] bounded by `max_entries` and entry `ttl`.
+    pub fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries,
+            ttl,
+            inner: Mutex::new(ReadyCacheInner::default()),
+        }
+    }
+
+    /// Returns the number of cached ready-video entries currently stored (including unpruned expired entries).
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    /// Returns `true` if no entries are currently stored.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl ReadyStatusCache for BoundedReadyStatusCache {
+    fn get(&self, video_id: &str) -> Option<ReadyVideoSummary> {
+        if self.max_entries == 0 || self.ttl.is_zero() {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (expired, old_seq) = {
+            let entry = inner.entries.get(video_id)?;
+            (entry.inserted_at.elapsed() >= self.ttl, entry.seq)
+        };
+        if expired {
+            inner.entries.remove(video_id);
+            inner.order.remove(&old_seq);
+            return None;
+        }
+        inner.order.remove(&old_seq);
+        let new_seq = inner.next_sequence();
+        inner.order.insert(new_seq, video_id.to_string());
+        let entry = inner.entries.get_mut(video_id)?;
+        entry.seq = new_seq;
+        Some(entry.summary.clone())
+    }
+
+    fn put(&self, video_id: &str, summary: ReadyVideoSummary) {
+        if self.max_entries == 0 || self.ttl.is_zero() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let new_seq = inner.next_sequence();
+        if let Some(existing) = inner.entries.get_mut(video_id) {
+            let old_seq = existing.seq;
+            existing.summary = summary;
+            existing.seq = new_seq;
+            existing.inserted_at = now;
+            inner.order.remove(&old_seq);
+            inner.order.insert(new_seq, video_id.to_string());
+        } else {
+            inner.order.insert(new_seq, video_id.to_string());
+            inner.entries.insert(
+                video_id.to_string(),
+                ReadyCacheEntry {
+                    summary,
+                    seq: new_seq,
+                    inserted_at: now,
+                },
+            );
+        }
+
+        while inner.entries.len() > self.max_entries {
+            if let Some((_seq, oldest_id)) = inner.order.pop_first() {
+                inner.entries.remove(&oldest_id);
+            }
+        }
+    }
+
+    fn invalidate(&self, video_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(removed) = inner.entries.remove(video_id) {
+            inner.order.remove(&removed.seq);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -328,5 +463,70 @@ mod tests {
         cache.invalidate_video("does-not-exist");
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.total_bytes(), 5);
+    }
+
+    fn make_summary(tenant: Option<&str>, has_dash: bool) -> ReadyVideoSummary {
+        ReadyVideoSummary {
+            tenant_id: tenant.map(ToOwned::to_owned),
+            manifest_mode: ManifestMode::Vod,
+            has_dash,
+        }
+    }
+
+    #[test]
+    fn ready_cache_zero_limits_and_zero_ttl_are_noops() {
+        let zero_cap = BoundedReadyStatusCache::new(0, Duration::from_secs(60));
+        zero_cap.put("v1", make_summary(None, true));
+        assert!(zero_cap.get("v1").is_none());
+        assert!(zero_cap.is_empty());
+
+        let zero_ttl = BoundedReadyStatusCache::new(10, Duration::ZERO);
+        zero_ttl.put("v1", make_summary(None, true));
+        assert!(zero_ttl.get("v1").is_none());
+        assert!(zero_ttl.is_empty());
+    }
+
+    #[test]
+    fn ready_cache_lru_eviction_updates_order_on_get_and_supports_overwrite_and_invalidate() {
+        let cache = BoundedReadyStatusCache::new(2, Duration::from_secs(60));
+        cache.put("v1", make_summary(Some("t1"), false));
+        cache.put("v2", make_summary(Some("t2"), true));
+        assert_eq!(cache.len(), 2);
+
+        // Touch v1 so v2 becomes least recently used.
+        assert_eq!(cache.get("v1").unwrap().tenant_id.as_deref(), Some("t1"));
+
+        // Overwrite v1 with updated summary; capacity stays 2.
+        cache.put("v1", make_summary(Some("t1-updated"), true));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.get("v1").unwrap(),
+            make_summary(Some("t1-updated"), true)
+        );
+
+        // Insert v3 -> evicts v2.
+        cache.put("v3", make_summary(None, false));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("v2").is_none());
+        assert!(cache.get("v1").is_some());
+        assert!(cache.get("v3").is_some());
+
+        // Explicit invalidate removes entry and is idempotent on missing IDs.
+        cache.invalidate("v1");
+        assert!(cache.get("v1").is_none());
+        assert_eq!(cache.len(), 1);
+        cache.invalidate("does-not-exist");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn ready_cache_actively_expires_entries_on_get_after_ttl() {
+        let cache = BoundedReadyStatusCache::new(10, Duration::from_millis(30));
+        cache.put("v-ttl", make_summary(Some("tenant"), true));
+        assert!(cache.get("v-ttl").is_some());
+
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(cache.get("v-ttl").is_none());
+        assert!(cache.is_empty());
     }
 }

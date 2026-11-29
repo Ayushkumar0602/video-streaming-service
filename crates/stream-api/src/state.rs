@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use axum::http::{header, HeaderMap};
 use stream_core::{
-    AppConfig, AuthContext, AuthPolicy, DiagnosticsLogStore, JobQueue, ManifestCache,
-    MetadataStore, StorageBackend,
+    AppConfig, AuthContext, AuthPolicy, DiagnosticsLogStore, EdgeUrlSigner, JobQueue,
+    ManifestCache, MetadataStore, ReadyStatusCache, StorageBackend,
 };
 use stream_media::MediaCapabilities;
 use stream_worker::CancellationRegistry;
@@ -22,6 +22,8 @@ pub struct AppState {
     pub capabilities: MediaCapabilities,
     pub diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
     pub manifest_cache: Arc<dyn ManifestCache>,
+    pub ready_cache: Arc<dyn ReadyStatusCache>,
+    pub url_signer: Arc<dyn EdgeUrlSigner>,
 }
 
 /// Extracts caller authentication credentials and tenant hints from HTTP headers.

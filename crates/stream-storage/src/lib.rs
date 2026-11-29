@@ -2,7 +2,7 @@
 
 mod upload;
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -183,38 +183,18 @@ impl StorageBackend for OpenDalStorage {
     ) -> CoreResult<ByteStream> {
         let key = normalize_key(key)?;
         let meta = self.stat(key).await?;
+        self.open_read_known_size(key, meta.size, range).await
+    }
 
-        let read_range = match range {
-            Some(r) => {
-                let start = *r.start();
-                let end = *r.end();
-                if meta.size == 0 {
-                    return Err(CoreError::Validation(format!(
-                        "cannot read byte range {start}..={end} from empty object '{key}'"
-                    )));
-                }
-                if start > end {
-                    return Err(CoreError::Validation(format!(
-                        "invalid byte range {start}..={end} for '{key}': start > end"
-                    )));
-                }
-                if end >= meta.size {
-                    return Err(CoreError::Validation(format!(
-                        "byte range {start}..={end} out of bounds for '{key}' of size {}",
-                        meta.size
-                    )));
-                }
-                let exclusive_end = end.checked_add(1).ok_or_else(|| {
-                    CoreError::Validation(format!("byte range end {end} overflows u64"))
-                })?;
-                start..exclusive_end
-            }
-            None => {
-                if meta.size == 0 {
-                    return Ok(Box::pin(futures_util::stream::empty()));
-                }
-                0..meta.size
-            }
+    async fn open_read_known_size(
+        &self,
+        key: &str,
+        known_size: u64,
+        range: Option<RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        let key = normalize_key(key)?;
+        let Some(read_range) = validate_read_range(key, known_size, range)? else {
+            return Ok(Box::pin(futures_util::stream::empty()));
         };
 
         let reader = self
@@ -299,6 +279,45 @@ impl StorageBackend for OpenDalStorage {
     }
 }
 
+pub(crate) fn validate_read_range(
+    key: &str,
+    size: u64,
+    range: Option<RangeInclusive<u64>>,
+) -> CoreResult<Option<Range<u64>>> {
+    match range {
+        Some(r) => {
+            let start = *r.start();
+            let end = *r.end();
+            if size == 0 {
+                return Err(CoreError::Validation(format!(
+                    "cannot read byte range {start}..={end} from empty object '{key}'"
+                )));
+            }
+            if start > end {
+                return Err(CoreError::Validation(format!(
+                    "invalid byte range {start}..={end} for '{key}': start > end"
+                )));
+            }
+            if end >= size {
+                return Err(CoreError::Validation(format!(
+                    "byte range {start}..={end} out of bounds for '{key}' of size {size}"
+                )));
+            }
+            let exclusive_end = end.checked_add(1).ok_or_else(|| {
+                CoreError::Validation(format!("byte range end {end} overflows u64"))
+            })?;
+            Ok(Some(start..exclusive_end))
+        }
+        None => {
+            if size == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(0..size))
+            }
+        }
+    }
+}
+
 pub(crate) fn normalize_key(key: &str) -> CoreResult<&str> {
     let trimmed = key.trim_start_matches('/');
     if trimmed.is_empty()
@@ -331,5 +350,63 @@ pub(crate) fn map_opendal_err(err: opendal::Error) -> CoreError {
         }
         ErrorKind::PermissionDenied => CoreError::Unauthorized(err.to_string()),
         _ => CoreError::Storage(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_read_range_handles_bounds_and_edge_cases() {
+        // Empty object (size == 0)
+        assert_eq!(validate_read_range("k", 0, None).unwrap(), None);
+        assert!(matches!(
+            validate_read_range("k", 0, Some(0..=0)),
+            Err(CoreError::Validation(_))
+        ));
+
+        // Full read
+        assert_eq!(validate_read_range("k", 10, None).unwrap(), Some(0..10));
+        assert_eq!(
+            validate_read_range("k", 10, Some(0..=9)).unwrap(),
+            Some(0..10)
+        );
+
+        // Exact single-byte range
+        assert_eq!(
+            validate_read_range("k", 1, Some(0..=0)).unwrap(),
+            Some(0..1)
+        );
+        assert_eq!(
+            validate_read_range("k", 10, Some(9..=9)).unwrap(),
+            Some(9..10)
+        );
+
+        // start > end
+        assert!(matches!(
+            validate_read_range("k", 10, Some(std::ops::RangeInclusive::new(5, 3))),
+            Err(CoreError::Validation(_))
+        ));
+
+        // end >= size
+        assert!(matches!(
+            validate_read_range("k", 10, Some(0..=10)),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_read_range("k", 10, Some(10..=10)),
+            Err(CoreError::Validation(_))
+        ));
+
+        // u64::MAX overflow check
+        assert!(matches!(
+            validate_read_range("k", u64::MAX, Some(0..=u64::MAX)),
+            Err(CoreError::Validation(_))
+        ));
+        assert_eq!(
+            validate_read_range("k", u64::MAX, Some(0..=u64::MAX - 1)).unwrap(),
+            Some(0..u64::MAX)
+        );
     }
 }

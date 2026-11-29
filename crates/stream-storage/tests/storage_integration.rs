@@ -377,3 +377,100 @@ async fn s3_config_requires_non_empty_bucket() {
     };
     assert!(OpenDalStorage::from_config(&s3_cfg).await.is_ok());
 }
+
+#[tokio::test]
+async fn open_read_known_size_validates_bounds_without_extra_stat_and_streams_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path()).await;
+
+    // 1. known_size == 0: full read returns empty stream even if file is absent on disk; ranged returns Validation.
+    let empty_stream = store
+        .open_read_known_size("videos/never-written/empty.bin", 0, None)
+        .await
+        .unwrap();
+    assert!(collect_stream(empty_stream).await.is_empty());
+    assert!(matches!(
+        store
+            .open_read_known_size("videos/never-written/empty.bin", 0, Some(0..=0))
+            .await,
+        Err(CoreError::Validation(_))
+    ));
+
+    // 2. Non-empty object: full read, exact single-byte range, and bounds validation
+    store
+        .put_bytes("videos/v9/data.bin", Bytes::from_static(b"ABCDEF"))
+        .await
+        .unwrap();
+
+    let full = collect_stream(
+        store
+            .open_read_known_size("videos/v9/data.bin", 6, None)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(&full[..], b"ABCDEF");
+
+    let first_byte = collect_stream(
+        store
+            .open_read_known_size("videos/v9/data.bin", 6, Some(0..=0))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(&first_byte[..], b"A");
+
+    let last_byte = collect_stream(
+        store
+            .open_read_known_size("videos/v9/data.bin", 6, Some(5..=5))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(&last_byte[..], b"F");
+
+    // start > end
+    assert!(matches!(
+        store
+            .open_read_known_size(
+                "videos/v9/data.bin",
+                6,
+                Some(std::ops::RangeInclusive::new(4, 2))
+            )
+            .await,
+        Err(CoreError::Validation(_))
+    ));
+
+    // end >= known_size
+    assert!(matches!(
+        store
+            .open_read_known_size("videos/v9/data.bin", 6, Some(0..=6))
+            .await,
+        Err(CoreError::Validation(_))
+    ));
+    assert!(matches!(
+        store
+            .open_read_known_size("videos/v9/data.bin", 6, Some(6..=6))
+            .await,
+        Err(CoreError::Validation(_))
+    ));
+
+    // Missing object with stale non-zero known_size fails cleanly
+    let missing_stream = store
+        .open_read_known_size("videos/v9/deleted.bin", 6, Some(0..=3))
+        .await;
+    match missing_stream {
+        Err(CoreError::NotFound(_) | CoreError::Storage(_)) => {}
+        Err(other) => panic!("unexpected error for missing object: {other:?}"),
+        Ok(mut stream) => {
+            let chunk = stream.next().await;
+            assert!(
+                matches!(
+                    chunk,
+                    Some(Err(CoreError::NotFound(_) | CoreError::Storage(_)))
+                ),
+                "expected stream error on missing object, got {chunk:?}"
+            );
+        }
+    }
+}

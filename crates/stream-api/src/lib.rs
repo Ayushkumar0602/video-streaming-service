@@ -7,7 +7,7 @@ pub mod range;
 pub mod routes;
 pub mod state;
 
-pub use cache::BoundedManifestCache;
+pub use cache::{BoundedManifestCache, BoundedReadyStatusCache};
 pub use error::ApiError;
 pub use manifest::{
     filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,

@@ -27,11 +27,11 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-/// Fully wired application state, HTTP router, media capabilities, and optional worker orchestrator.
+/// Fully wired application state, optional HTTP router, media capabilities, and optional worker orchestrator.
 pub struct ServerRuntime {
     pub config: AppConfig,
-    pub state: AppState,
-    pub router: Router,
+    pub state: Option<AppState>,
+    pub router: Option<Router>,
     pub orchestrator: Option<PipelineOrchestrator>,
     pub capabilities: MediaCapabilities,
 }
@@ -94,8 +94,14 @@ pub async fn build_runtime_with_logs(
         }
     };
 
-    let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs);
-    let router = build_router(state.clone(), web_dir);
+    let (state, router) = match cfg.server.mode {
+        ServerMode::Worker => (None, None),
+        ServerMode::Api | ServerMode::All => {
+            let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs);
+            let router = build_router(state.clone(), web_dir);
+            (Some(state), Some(router))
+        }
+    };
 
     Ok(ServerRuntime {
         config: cfg,
@@ -207,8 +213,11 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
 
     match mode {
         ServerMode::Api => {
+            let router = runtime
+                .router
+                .ok_or_else(|| CoreError::External("router missing in ServerMode::Api".into()))?;
             let listener = bind_http_listener(&runtime.config).await?;
-            serve_http(listener, runtime.router, shutdown).await
+            serve_http(listener, router, shutdown).await
         }
         ServerMode::Worker => {
             let orchestrator = runtime.orchestrator.ok_or_else(|| {
@@ -222,6 +231,9 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
             let orchestrator = runtime.orchestrator.clone().ok_or_else(|| {
                 CoreError::External("worker orchestrator missing in ServerMode::All".into())
             })?;
+            let router = runtime
+                .router
+                .ok_or_else(|| CoreError::External("router missing in ServerMode::All".into()))?;
             let listener = bind_http_listener(&runtime.config).await?;
             let worker_id = format!("worker-{}", new_id());
             let worker_shutdown = shutdown.clone();
@@ -231,7 +243,7 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
                     .await;
             });
 
-            let api_res = serve_http(listener, runtime.router, shutdown.clone()).await;
+            let api_res = serve_http(listener, router, shutdown.clone()).await;
             shutdown.cancel();
             let _ = worker_handle.await;
             api_res
@@ -266,6 +278,8 @@ async fn serve_http(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use http_body_util::BodyExt;
@@ -273,24 +287,32 @@ mod tests {
     use stream_core::StorageBackendKind;
     use tempfile::TempDir;
     use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
+
+    fn test_config(dir: &TempDir, mode: ServerMode, db_name: &str) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.server.mode = mode;
+        cfg.storage.backend = StorageBackendKind::Local;
+        cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+        cfg.database.url = format!("sqlite://{}?mode=rwc", dir.path().join(db_name).display());
+        cfg.transcoder.raw_staging_dir = dir.path().join("tmp").to_string_lossy().into_owned();
+        cfg
+    }
 
     #[tokio::test]
     async fn build_runtime_wires_dependencies_and_serves_healthz() {
         let dir = TempDir::new().unwrap();
-        let mut cfg = AppConfig::default();
-        cfg.storage.backend = StorageBackendKind::Local;
-        cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
-        cfg.database.url = format!(
-            "sqlite://{}?mode=rwc",
-            dir.path().join("stream.db").display()
-        );
-        cfg.transcoder.raw_staging_dir = dir.path().join("tmp").to_string_lossy().into_owned();
+        let cfg = test_config(&dir, ServerMode::All, "stream.db");
 
         let runtime = build_runtime(cfg, None).await.unwrap();
+        assert!(runtime.state.is_some());
+        assert!(runtime.orchestrator.is_some());
         let res = runtime
             .router
+            .expect("router should be built in ServerMode::All")
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -307,28 +329,21 @@ mod tests {
         assert_eq!(body["mode"], "all");
         assert_eq!(body["worker_enabled"], true);
         assert_eq!(body["storage_backend"], "local");
-        assert!(runtime.orchestrator.is_some());
     }
 
     #[tokio::test]
     async fn build_runtime_api_mode_skips_worker_and_reports_worker_disabled() {
         let dir = TempDir::new().unwrap();
-        let mut cfg = AppConfig::default();
-        cfg.server.mode = ServerMode::Api;
-        cfg.storage.backend = StorageBackendKind::Local;
-        cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
-        cfg.database.url = format!(
-            "sqlite://{}?mode=rwc",
-            dir.path().join("stream_api.db").display()
-        );
-        cfg.transcoder.raw_staging_dir = dir.path().join("tmp").to_string_lossy().into_owned();
+        let cfg = test_config(&dir, ServerMode::Api, "stream_api.db");
 
         let runtime = build_runtime(cfg, None).await.unwrap();
+        assert!(runtime.state.is_some());
         assert!(runtime.orchestrator.is_none());
         assert_eq!(runtime.capabilities, MediaCapabilities::default());
 
         let res = runtime
             .router
+            .expect("router should be built in ServerMode::Api")
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -347,5 +362,72 @@ mod tests {
         assert_eq!(body["ffmpeg_available"], false);
         assert_eq!(body["ffprobe_available"], false);
         assert_eq!(body["shaka_available"], false);
+    }
+
+    #[tokio::test]
+    async fn build_runtime_worker_mode_skips_api_state_and_router() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir, ServerMode::Worker, "stream_worker.db");
+
+        let runtime = build_runtime(cfg, None).await.unwrap();
+        assert!(runtime.state.is_none());
+        assert!(runtime.router.is_none());
+        assert!(runtime.orchestrator.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_runtime_api_mode_serves_healthz_on_ephemeral_port_and_shuts_down_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Api, "stream_run_api.db");
+        cfg.server.host = "127.0.0.1".to_string();
+
+        let diagnostics_logs = Arc::new(RingDiagnosticsLogStore::default());
+        let diagnostics_trait: Arc<dyn DiagnosticsLogStore> = diagnostics_logs.clone();
+        let mut runtime = build_runtime_with_logs(cfg, None, Arc::clone(&diagnostics_trait))
+            .await
+            .unwrap();
+        // Bind OS-assigned ephemeral port 0 without relaxing AppConfig::validate() for production configs.
+        runtime.config.server.port = 0;
+
+        let subscriber =
+            tracing_subscriber::registry().with(RingLogLayer::new(Arc::clone(&diagnostics_trait)));
+        let shutdown = CancellationToken::new();
+        let server_task =
+            tokio::spawn(run_runtime(runtime, shutdown.clone()).with_subscriber(subscriber));
+
+        let bound_addr: SocketAddr = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(addr) = diagnostics_logs.recent(20).into_iter().find_map(|entry| {
+                    let marker = "HTTP server listening [address=";
+                    let start = entry.message.find(marker)? + marker.len();
+                    let rest = &entry.message[start..];
+                    let end = rest.find(']')?;
+                    rest[..end].parse::<SocketAddr>().ok()
+                }) {
+                    return addr;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for HTTP server listening address");
+
+        let res = reqwest::Client::new()
+            .get(format!("http://{bound_addr}/healthz"))
+            .send()
+            .await
+            .expect("GET /healthz should succeed");
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: Value = res.json().await.expect("parse /healthz JSON");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["mode"], "api");
+        assert_eq!(body["worker_enabled"], false);
+
+        shutdown.cancel();
+        let exit = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("run_runtime graceful shutdown timed out")
+            .expect("run_runtime task should not panic");
+        assert!(exit.is_ok(), "run_runtime returned error: {exit:?}");
     }
 }

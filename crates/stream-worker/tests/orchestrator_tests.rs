@@ -32,6 +32,7 @@ struct InMemoryStorage {
     abort_upload_calls: Mutex<Vec<String>>,
     fail_delete_prefix: Mutex<Option<String>>,
     fail_put_stream_after: Mutex<Option<usize>>,
+    fail_put_stream_key_suffix: Mutex<Option<String>>,
     put_stream_calls: AtomicUsize,
     put_stream_order: Mutex<Vec<String>>,
     put_stream_delay: Mutex<Option<Duration>>,
@@ -72,6 +73,10 @@ impl InMemoryStorage {
         *self.fail_put_stream_after.lock().unwrap() = Some(count);
     }
 
+    fn set_fail_put_stream_key_suffix(&self, suffix: &str) {
+        *self.fail_put_stream_key_suffix.lock().unwrap() = Some(suffix.to_string());
+    }
+
     fn set_put_stream_delay(&self, delay: Duration) {
         *self.put_stream_delay.lock().unwrap() = Some(delay);
     }
@@ -105,6 +110,14 @@ impl StorageBackend for InMemoryStorage {
                 self.put_stream_in_flight.fetch_sub(1, Ordering::SeqCst);
                 return Err(CoreError::Storage(format!(
                     "simulated upload failure at call {call_num} for '{key}'"
+                )));
+            }
+        }
+        if let Some(suffix) = self.fail_put_stream_key_suffix.lock().unwrap().as_deref() {
+            if key.ends_with(suffix) {
+                self.put_stream_in_flight.fetch_sub(1, Ordering::SeqCst);
+                return Err(CoreError::Storage(format!(
+                    "simulated upload failure matching suffix '{suffix}' for '{key}'"
                 )));
             }
         }
@@ -664,6 +677,7 @@ struct InMemoryQueue {
     heartbeats: Mutex<Vec<(String, String, i64)>>,
     claimed_count: AtomicUsize,
     cancel_on_heartbeat: AtomicBool,
+    conflict_on_heartbeat: AtomicBool,
 }
 
 impl InMemoryQueue {
@@ -689,6 +703,10 @@ impl InMemoryQueue {
 
     fn request_remote_cancel(&self) {
         self.cancel_on_heartbeat.store(true, Ordering::SeqCst);
+    }
+
+    fn force_heartbeat_conflict(&self) {
+        self.conflict_on_heartbeat.store(true, Ordering::SeqCst);
     }
 }
 
@@ -734,6 +752,11 @@ impl JobQueue for InMemoryQueue {
         lease_secs: i64,
     ) -> CoreResult<HeartbeatOutcome> {
         self.heartbeat(job_id, worker_id, lease_secs).await?;
+        if self.conflict_on_heartbeat.load(Ordering::SeqCst) {
+            return Err(CoreError::Conflict(format!(
+                "simulated lease loss for job '{job_id}'"
+            )));
+        }
         if self.cancel_on_heartbeat.load(Ordering::SeqCst) {
             Ok(HeartbeatOutcome::CancelRequested)
         } else {
@@ -1114,7 +1137,18 @@ impl TestHarness {
     }
 
     fn staging_exists(&self, job_id: &str) -> bool {
-        self.staging_path.join(job_id).exists()
+        let prefix = format!("{job_id}-");
+        std::fs::read_dir(&self.staging_path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name == job_id || name.starts_with(&prefix))
+            })
     }
 
     fn storage_has_cmaf(&self, video_id: &str) -> bool {
@@ -2014,12 +2048,13 @@ async fn cleanup_expired_uploads_retries_on_storage_failure_and_skips_active_lea
         ctx.meta.get_video("vid_retry_reap").await.unwrap().status,
         VideoStatus::Uploading
     );
-    assert!(!ctx
-        .meta
-        .get_upload_session("up_retry_reap")
-        .await
-        .unwrap()
-        .completed);
+    assert!(
+        !ctx.meta
+            .get_upload_session("up_retry_reap")
+            .await
+            .unwrap()
+            .completed
+    );
 
     // Once storage recovers, next sweep succeeds and marks completed + Failed.
     *storage.fail_delete_prefix.lock().unwrap() = None;
@@ -2027,12 +2062,13 @@ async fn cleanup_expired_uploads_retries_on_storage_failure_and_skips_active_lea
     let after = ctx.meta.get_video("vid_retry_reap").await.unwrap();
     assert_eq!(after.status, VideoStatus::Failed);
     assert_eq!(after.error_message.as_deref(), Some("upload expired"));
-    assert!(ctx
-        .meta
-        .get_upload_session("up_retry_reap")
-        .await
-        .unwrap()
-        .completed);
+    assert!(
+        ctx.meta
+            .get_upload_session("up_retry_reap")
+            .await
+            .unwrap()
+            .completed
+    );
 }
 
 struct HardlinkCheckInspector {
@@ -2226,4 +2262,231 @@ async fn orchestrator_cancels_active_transcode_via_remote_heartbeat_outcome() {
         ctx.queue.completed_jobs(),
         vec![("job_1".into(), "worker-test".into())]
     );
+}
+
+#[tokio::test]
+async fn orchestrator_phase1_concurrent_upload_failure_aborts_siblings_and_skips_phase2_and_3() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw");
+    storage.set_put_stream_delay(Duration::from_millis(25));
+    storage.set_fail_put_stream_after(2);
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressFilesAndStoryboard {
+                progress_steps: vec![100],
+            },
+        }))
+        .build()
+        .await;
+
+    let err = ctx
+        .orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Storage(_)));
+
+    let order = storage.put_stream_order();
+    assert!(
+        !order
+            .iter()
+            .any(|k| k.ends_with(".m3u8") || k.ends_with(".mpd") || k.ends_with(".vtt")),
+        "Phase 2/3 playlist/manifest uploads must be skipped when Phase 1 fails: {order:?}"
+    );
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(storage.get("videos/vid_1/poster.jpg").is_none());
+    assert!(storage.get("videos/vid_1/sprite.jpg").is_none());
+    assert!(!ctx.staging_exists("job_1"));
+
+    // Verify single gated cleanup in handle_pipeline_failure (no duplicate delete_prefix pass).
+    let cmaf_prefix = StorageKeys::cmaf_prefix("vid_1").unwrap();
+    let cmaf_cleanups = storage
+        .delete_prefix_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.as_str() == cmaf_prefix)
+        .count();
+    assert_eq!(cmaf_cleanups, 1);
+
+    let video = ctx.meta.get_video("vid_1").await.unwrap();
+    assert_eq!(video.status, VideoStatus::Queued);
+}
+
+#[tokio::test]
+async fn orchestrator_phase2_upload_failure_cleans_up_published_artifacts_while_processing() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw");
+    storage.set_fail_put_stream_key_suffix("playlist.m3u8");
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressFilesAndStoryboard {
+                progress_steps: vec![100],
+            },
+        }))
+        .build()
+        .await;
+
+    let job = test_job("vid_1");
+    let err = ctx.orchestrator.process_job(job).await.unwrap_err();
+    assert!(matches!(err, CoreError::Storage(_)));
+
+    let order = storage.put_stream_order();
+    assert!(
+        order
+            .iter()
+            .any(|k| k.ends_with(".m4s") || k.ends_with("init.mp4")),
+        "expected Phase 1 binary uploads before Phase 2 failure: {order:?}"
+    );
+    assert!(
+        !order
+            .iter()
+            .any(|k| k.ends_with("master.m3u8") || k.ends_with("manifest.mpd")),
+        "Phase 3 root manifests must be skipped after Phase 2 failure: {order:?}"
+    );
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(storage.get("videos/vid_1/poster.jpg").is_none());
+    assert!(storage.get("videos/vid_1/sprite.jpg").is_none());
+    assert!(storage.get("videos/vid_1/storyboard.vtt").is_none());
+    assert!(!ctx.staging_exists("job_1"));
+
+    let cmaf_prefix = StorageKeys::cmaf_prefix("vid_1").unwrap();
+    let cmaf_cleanups = storage
+        .delete_prefix_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.as_str() == cmaf_prefix)
+        .count();
+    assert_eq!(cmaf_cleanups, 1);
+
+    let video = ctx.meta.get_video("vid_1").await.unwrap();
+    assert_eq!(video.status, VideoStatus::Queued);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn orchestrator_stage_source_rejects_symlink_via_symlink_metadata() {
+    let outside_dir = TempDir::new().unwrap();
+    let outside_file = outside_dir.path().join("secret.mp4");
+    tokio::fs::write(&outside_file, b"outside-secret")
+        .await
+        .unwrap();
+
+    let local_root = TempDir::new().unwrap();
+    let raw_rel = "videos/vid_1/raw/source.mp4";
+    let raw_abs = local_root.path().join(raw_rel);
+    tokio::fs::create_dir_all(raw_abs.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::symlink(&outside_file, &raw_abs).await.unwrap();
+
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.set_local_root(local_root.path().to_path_buf());
+    storage.seed(raw_rel, b"fallback-bytes-must-not-mask-symlink");
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .build()
+        .await;
+
+    let err = ctx
+        .orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Validation(_)),
+        "expected symlink rejection validation error, got {err:?}"
+    );
+    assert_eq!(storage.open_read_calls.load(Ordering::SeqCst), 0);
+    assert!(!ctx.staging_exists("job_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_stages_via_local_hardlink_and_deletes_raw_after_ready() {
+    let local_root = TempDir::new().unwrap();
+    let raw_rel = "videos/vid_1/raw/source.mp4";
+    let raw_abs = local_root.path().join(raw_rel);
+    tokio::fs::create_dir_all(raw_abs.parent().unwrap())
+        .await
+        .unwrap();
+    let raw_bytes = b"hardlink-delete-raw-payload";
+    tokio::fs::write(&raw_abs, raw_bytes).await.unwrap();
+
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.set_local_root(local_root.path().to_path_buf());
+    storage.seed(raw_rel, raw_bytes);
+
+    let saw_hardlink = Arc::new(AtomicBool::new(false));
+    let inspector = Arc::new(HardlinkCheckInspector {
+        expected_source_path: raw_abs.clone(),
+        saw_hardlink: Arc::clone(&saw_hardlink),
+    });
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .with_inspector(inspector)
+        .with_delete_raw(true)
+        .build()
+        .await;
+
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    assert!(saw_hardlink.load(Ordering::SeqCst));
+    assert_eq!(storage.open_read_calls.load(Ordering::SeqCst), 0);
+    assert!(!ctx.staging_exists("job_1"));
+    assert!(
+        storage
+            .keys_with_prefix(&StorageKeys::raw_prefix("vid_1").unwrap())
+            .is_empty(),
+        "raw source prefix must be deleted when delete_raw_after_ready is true"
+    );
+    assert_eq!(
+        ctx.meta.get_video("vid_1").await.unwrap().status,
+        VideoStatus::Ready
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_heartbeat_guard_cancels_token_on_lease_conflict() {
+    let started = Arc::new(Notify::new());
+    let wcfg = WorkerConfig {
+        lease_secs: 3,
+        heartbeat_interval: Some(Duration::from_millis(20)),
+        ..WorkerConfig::default()
+    };
+
+    let ctx = TestHarness::builder()
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::WaitForCancellation {
+                started: Arc::clone(&started),
+            },
+        }))
+        .with_worker_config(wcfg)
+        .build()
+        .await;
+
+    let handle = tokio::spawn({
+        let orch = ctx.orchestrator.clone();
+        async move { orch.process_job(test_job("vid_1")).await }
+    });
+
+    started.notified().await;
+    ctx.queue.force_heartbeat_conflict();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("lease conflict cancellation timed out")
+        .unwrap();
+    assert!(matches!(res, Err(CoreError::Cancelled)));
+    assert!(!ctx.staging_exists("job_1"));
+    assert!(!ctx.cancellation.is_registered("vid_1"));
 }

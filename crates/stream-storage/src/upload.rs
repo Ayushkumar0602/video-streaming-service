@@ -211,7 +211,9 @@ impl UploadCoordinator {
 
         match &self.strategy {
             UploadStrategy::Local { root } => rollback_local_chunk(root, upload_id, offset).await,
-            UploadStrategy::S3 { op } => rollback_s3_chunk(op, upload_id, offset, writer_token).await,
+            UploadStrategy::S3 { op } => {
+                rollback_s3_chunk(op, upload_id, offset, writer_token).await
+            }
         }
     }
 
@@ -577,7 +579,9 @@ async fn append_s3_chunk(
 
     let mut buf = vec![0u8; IO_CHUNK_SIZE];
     let first_n = reader.read(&mut buf).await.map_err(|err| {
-        CoreError::Storage(format!("failed reading chunk for upload '{upload_id}': {err}"))
+        CoreError::Storage(format!(
+            "failed reading chunk for upload '{upload_id}': {err}"
+        ))
     })?;
 
     // Short-circuit 0-byte PATCH chunks without opening an S3 writer or leaving an orphan part.
@@ -1213,7 +1217,12 @@ mod tests {
             .await
             .unwrap();
         let off = coord
-            .append_upload_chunk_with_token(&handle, 0, "tok_zero", Box::new(std::io::Cursor::new(b"")))
+            .append_upload_chunk_with_token(
+                &handle,
+                0,
+                "tok_zero",
+                Box::new(std::io::Cursor::new(b"")),
+            )
             .await
             .unwrap();
         assert_eq!(off, 0);
@@ -1281,11 +1290,7 @@ mod tests {
         }];
         assert!(matches!(
             coord
-                .finalize_upload_from_parts(
-                    &handle,
-                    "videos/v2/raw/source.mp4",
-                    &zero_size_parts
-                )
+                .finalize_upload_from_parts(&handle, "videos/v2/raw/source.mp4", &zero_size_parts)
                 .await,
             Err(CoreError::Validation(_))
         ));

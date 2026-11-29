@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -284,7 +284,11 @@ impl PipelineOrchestrator {
                         "reaped expired incomplete upload"
                     );
                 }
-                Err(CoreError::InvalidState { .. } | CoreError::NotFound(_) | CoreError::Conflict(_)) => {
+                Err(
+                    CoreError::InvalidState { .. }
+                    | CoreError::NotFound(_)
+                    | CoreError::Conflict(_),
+                ) => {
                     let _ = self
                         .deps
                         .metadata
@@ -437,6 +441,7 @@ impl PipelineOrchestrator {
                         &job,
                         &worker_id,
                         &cancel,
+                        &mut heartbeat,
                         staging.path(),
                         &mut upload_started,
                     )
@@ -450,7 +455,7 @@ impl PipelineOrchestrator {
             }),
         };
 
-        heartbeat.stop();
+        heartbeat.stop_and_await().await;
 
         match outcome {
             Ok(Some(ready_event)) => {
@@ -477,6 +482,7 @@ impl PipelineOrchestrator {
         job: &TranscodeJob,
         worker_id: &str,
         cancel: &CancellationToken,
+        heartbeat: &mut HeartbeatGuard,
         staging_dir: &Path,
         upload_started: &mut bool,
     ) -> Result<Option<WebhookEvent>, PipelineFailure> {
@@ -497,7 +503,8 @@ impl PipelineOrchestrator {
             return Err(wrap_err(CoreError::Cancelled));
         }
         if video.status == VideoStatus::Ready {
-            self.complete_already_ready_job(job, worker_id).await;
+            self.complete_already_ready_job(job, worker_id, Some(heartbeat))
+                .await;
             return Ok(None);
         }
 
@@ -509,7 +516,7 @@ impl PipelineOrchestrator {
         {
             if matches!(err, CoreError::InvalidState { .. }) {
                 match self
-                    .check_active_state(job, worker_id, cancel)
+                    .check_active_state(job, worker_id, cancel, heartbeat)
                     .await
                     .map_err(&wrap_err)?
                 {
@@ -528,7 +535,7 @@ impl PipelineOrchestrator {
             .await
             .map_err(&wrap_err)?;
         if matches!(
-            self.check_active_state(job, worker_id, cancel)
+            self.check_active_state(job, worker_id, cancel, heartbeat)
                 .await
                 .map_err(&wrap_err)?,
             ActiveState::AlreadyReady
@@ -568,7 +575,7 @@ impl PipelineOrchestrator {
             .map_err(&wrap_err)?;
 
         if matches!(
-            self.check_active_state(job, worker_id, cancel)
+            self.check_active_state(job, worker_id, cancel, heartbeat)
                 .await
                 .map_err(&wrap_err)?,
             ActiveState::AlreadyReady
@@ -600,7 +607,7 @@ impl PipelineOrchestrator {
             .map_err(&wrap_err)?;
 
         if matches!(
-            self.check_active_state(job, worker_id, cancel)
+            self.check_active_state(job, worker_id, cancel, heartbeat)
                 .await
                 .map_err(&wrap_err)?,
             ActiveState::AlreadyReady
@@ -614,7 +621,7 @@ impl PipelineOrchestrator {
             let _ = self.deps.storage.delete_prefix(&cmaf_prefix).await;
         }
 
-        let uploaded_storyboard_key = match self
+        let uploaded_storyboard_key = self
             .upload_artifacts(
                 &job.video_id,
                 transcode_artifacts.poster_path.as_deref(),
@@ -624,23 +631,15 @@ impl PipelineOrchestrator {
                 cancel,
             )
             .await
-        {
-            Ok(sb_key) => sb_key,
-            Err(err) => {
-                self.cleanup_published_artifacts_unless_ready(&job.video_id)
-                    .await;
-                return Err(wrap_err(err));
-            }
-        };
+            .map_err(&wrap_err)?;
 
-        match self.check_active_state(job, worker_id, cancel).await {
-            Ok(ActiveState::AlreadyReady) => return Ok(None),
-            Ok(ActiveState::Active) => {}
-            Err(err) => {
-                self.cleanup_published_artifacts_unless_ready(&job.video_id)
-                    .await;
-                return Err(wrap_err(err));
-            }
+        if matches!(
+            self.check_active_state(job, worker_id, cancel, heartbeat)
+                .await
+                .map_err(&wrap_err)?,
+            ActiveState::AlreadyReady
+        ) {
+            return Ok(None);
         }
 
         if let Err(err) = self
@@ -653,11 +652,10 @@ impl PipelineOrchestrator {
             .await
         {
             if self.is_video_ready(&job.video_id).await.unwrap_or(false) {
-                self.complete_already_ready_job(job, worker_id).await;
+                self.complete_already_ready_job(job, worker_id, Some(heartbeat))
+                    .await;
                 return Ok(None);
             }
-            self.cleanup_published_artifacts_unless_ready(&job.video_id)
-                .await;
             return Err(wrap_err(err));
         }
 
@@ -674,6 +672,7 @@ impl PipelineOrchestrator {
             }
         }
 
+        heartbeat.stop_and_await().await;
         if let Err(err) = self.deps.queue.complete(&job.id, worker_id).await {
             warn!(
                 job_id = %job.id,
@@ -697,30 +696,45 @@ impl PipelineOrchestrator {
         }
 
         if let Some(src) = self.deps.storage.local_file_path(source_key) {
-            let is_file = tokio::fs::metadata(&src)
-                .await
-                .map(|m| m.is_file())
-                .unwrap_or(false);
-            if is_file {
-                match tokio::fs::hard_link(&src, input_path).await {
-                    Ok(()) => {
-                        debug!(
-                            source_key,
-                            src = %src.display(),
-                            dest = %input_path.display(),
-                            "staged source via local hardlink"
-                        );
-                        return Ok(());
+            match tokio::fs::symlink_metadata(&src).await {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::Validation(format!(
+                            "refusing to stage symlink source '{}'",
+                            src.display()
+                        )));
                     }
-                    Err(err) => {
-                        debug!(
-                            source_key,
-                            src = %src.display(),
-                            dest = %input_path.display(),
-                            error = %err,
-                            "hardlink staging failed; falling back to streaming copy"
-                        );
+                    if meta.file_type().is_file() {
+                        match tokio::fs::hard_link(&src, input_path).await {
+                            Ok(()) => {
+                                debug!(
+                                    source_key,
+                                    src = %src.display(),
+                                    dest = %input_path.display(),
+                                    "staged source via local hardlink"
+                                );
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                debug!(
+                                    source_key,
+                                    src = %src.display(),
+                                    dest = %input_path.display(),
+                                    error = %err,
+                                    "hardlink staging failed; falling back to streaming copy"
+                                );
+                            }
+                        }
                     }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    debug!(
+                        source_key,
+                        src = %src.display(),
+                        error = %err,
+                        "symlink_metadata failed; falling back to streaming copy"
+                    );
                 }
             }
         }
@@ -909,7 +923,11 @@ impl PipelineOrchestrator {
         let mut uploads = futures_util::stream::iter(items.into_iter().map(|(key, path)| {
             let orchestrator = self.clone();
             let task_cancel = batch_cancel.clone();
-            async move { orchestrator.upload_file_stream(&key, &path, &task_cancel).await }
+            async move {
+                orchestrator
+                    .upload_file_stream(&key, &path, &task_cancel)
+                    .await
+            }
         }))
         .buffer_unordered(MAX_CONCURRENT_ARTIFACT_UPLOADS);
 
@@ -991,6 +1009,7 @@ impl PipelineOrchestrator {
         job: &TranscodeJob,
         worker_id: &str,
         cancel: &CancellationToken,
+        heartbeat: &mut HeartbeatGuard,
     ) -> CoreResult<ActiveState> {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -999,19 +1018,28 @@ impl PipelineOrchestrator {
         match video.status {
             VideoStatus::Deleted => Err(CoreError::Cancelled),
             VideoStatus::Ready => {
-                self.complete_already_ready_job(job, worker_id).await;
+                self.complete_already_ready_job(job, worker_id, Some(heartbeat))
+                    .await;
                 Ok(ActiveState::AlreadyReady)
             }
             _ => Ok(ActiveState::Active),
         }
     }
 
-    async fn complete_already_ready_job(&self, job: &TranscodeJob, worker_id: &str) {
+    async fn complete_already_ready_job(
+        &self,
+        job: &TranscodeJob,
+        worker_id: &str,
+        heartbeat: Option<&mut HeartbeatGuard>,
+    ) {
         info!(
             job_id = %job.id,
             video_id = %job.video_id,
             "video already ready; completing duplicate job idempotently"
         );
+        if let Some(hb) = heartbeat {
+            hb.stop_and_await().await;
+        }
         if let Err(err) = self.deps.queue.complete(&job.id, worker_id).await {
             warn!(
                 job_id = %job.id,
@@ -1030,13 +1058,6 @@ impl PipelineOrchestrator {
     async fn is_video_ready(&self, video_id: &str) -> CoreResult<bool> {
         let video = self.deps.metadata.get_video(video_id).await?;
         Ok(video.status == VideoStatus::Ready)
-    }
-
-    async fn cleanup_published_artifacts_unless_ready(&self, video_id: &str) {
-        if self.is_video_ready(video_id).await.unwrap_or(true) {
-            return;
-        }
-        self.cleanup_published_artifacts(video_id).await;
     }
 
     async fn cleanup_published_artifacts(&self, video_id: &str) {
@@ -1081,7 +1102,7 @@ impl PipelineOrchestrator {
         let ready_in_db = video_status == Some(VideoStatus::Ready);
 
         if ready_in_db {
-            self.complete_already_ready_job(job, worker_id).await;
+            self.complete_already_ready_job(job, worker_id, None).await;
             return Ok(());
         }
 
@@ -1198,6 +1219,7 @@ impl Drop for CancelRegistrationGuard {
 
 struct HeartbeatGuard {
     stop_token: CancellationToken,
+    locally_completed: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -1212,6 +1234,8 @@ impl HeartbeatGuard {
     ) -> Self {
         let stop_token = CancellationToken::new();
         let loop_token = stop_token.clone();
+        let locally_completed = Arc::new(AtomicBool::new(false));
+        let loop_completed = Arc::clone(&locally_completed);
 
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -1238,7 +1262,15 @@ impl HeartbeatGuard {
                                 break;
                             }
                             Err(err @ (CoreError::Conflict(_) | CoreError::NotFound(_))) => {
-                                warn!(job_id = %job_id, worker_id = %worker_id, error = %err, "stopping heartbeat after lease loss");
+                                if !loop_completed.load(Ordering::Acquire) && !loop_token.is_cancelled() {
+                                    warn!(
+                                        job_id = %job_id,
+                                        worker_id = %worker_id,
+                                        error = %err,
+                                        "stopping heartbeat and cancelling active job after lease loss"
+                                    );
+                                    cancel.cancel();
+                                }
                                 break;
                             }
                             Err(err) => {
@@ -1252,11 +1284,22 @@ impl HeartbeatGuard {
 
         Self {
             stop_token,
+            locally_completed,
             handle: Some(handle),
         }
     }
 
+    async fn stop_and_await(&mut self) {
+        self.locally_completed.store(true, Ordering::Release);
+        self.stop_token.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
     fn stop(&mut self) {
+        self.locally_completed.store(true, Ordering::Release);
         self.stop_token.cancel();
         if let Some(handle) = self.handle.take() {
             handle.abort();
@@ -1277,18 +1320,7 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     async fn create(base_dir: &Path, job_id: &str) -> CoreResult<Self> {
-        let dir = base_dir.join(job_id);
-        match tokio::fs::remove_dir_all(&dir).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(CoreError::Storage(format!(
-                    "failed to clear stale staging directory '{}': {err}",
-                    dir.display()
-                )));
-            }
-        }
-
+        let dir = base_dir.join(format!("{job_id}-{}", new_id()));
         tokio::fs::create_dir_all(&dir).await.map_err(|err| {
             CoreError::Storage(format!(
                 "failed to create staging directory '{}': {err}",
@@ -1517,17 +1549,22 @@ mod tests {
     #[tokio::test]
     async fn temp_dir_guard_removes_directory_on_drop_without_cleanup() {
         let root = TempDir::new().unwrap();
-        let expected_path = root.path().join("job_drop");
+        let created_path;
 
         {
             let guard = TempDirGuard::create(root.path(), "job_drop").await.unwrap();
+            created_path = guard.path().to_path_buf();
+            assert!(created_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("job_drop-")));
             tokio::fs::write(guard.path().join("temp.txt"), b"data")
                 .await
                 .unwrap();
-            assert!(expected_path.exists());
+            assert!(created_path.exists());
         }
 
-        assert!(!expected_path.exists());
+        assert!(!created_path.exists());
     }
 
     #[test]

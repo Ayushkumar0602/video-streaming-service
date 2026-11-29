@@ -595,3 +595,46 @@ async fn local_file_path_resolves_local_keys_and_rejects_s3_and_traversal() {
     let s3 = OpenDalStorage::from_config(&s3_cfg).await.unwrap();
     assert_eq!(s3.local_file_path("videos/v1/raw/source.mp4"), None);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_file_path_rejects_symlinks_and_allows_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.mp4");
+    std::fs::write(&secret, b"secret").unwrap();
+
+    let local = local_store(dir.path()).await;
+    let regular = dir.path().join("videos/v1/raw/regular.mp4");
+    std::fs::create_dir_all(regular.parent().unwrap()).unwrap();
+    std::fs::write(&regular, b"ok").unwrap();
+    assert_eq!(
+        local.local_file_path("videos/v1/raw/regular.mp4"),
+        Some(regular)
+    );
+
+    let sym = dir.path().join("videos/v1/raw/sym.mp4");
+    std::os::unix::fs::symlink(&secret, &sym).unwrap();
+    assert_eq!(local.local_file_path("videos/v1/raw/sym.mp4"), None);
+}
+
+#[tokio::test]
+async fn put_stream_aborts_and_deletes_partial_object_when_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path()).await;
+
+    let (mut writer, reader) = tokio::io::duplex(1024);
+    tokio::io::AsyncWriteExt::write_all(&mut writer, b"partial-bytes")
+        .await
+        .unwrap();
+
+    let key = "videos/v_abort/cmaf/seg.m4s";
+    tokio::select! {
+        _ = store.put_stream(key, Box::new(reader)) => panic!("put_stream should stay pending while writer is open"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+    }
+
+    // Allow the Drop-spawned abort/delete task to run.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(matches!(store.stat(key).await, Err(CoreError::NotFound(_))));
+}

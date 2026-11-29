@@ -4,6 +4,7 @@ pub mod hw;
 pub mod packager;
 pub mod planner;
 pub mod probe;
+pub mod splitter;
 pub mod transcoder;
 
 pub use hw::{
@@ -12,11 +13,15 @@ pub use hw::{
 };
 pub use packager::{
     build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout, build_hls_master_playlist,
-    build_shaka_args, build_shaka_args_for_layout, normalize_shaka_mpd_base_urls, select_packager,
-    AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
+    build_shaka_args, build_shaka_args_for_layout, h264_codec_tag, normalize_shaka_mpd_base_urls,
+    select_packager, AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
 };
 pub use planner::{AbrLadderPlanner, AbrPlan, PlannedRung};
 pub use probe::FfprobeInspector;
+pub use splitter::{
+    build_audio_extract_args, build_chunk_video_args, build_concat_args, build_concat_list_content,
+    build_gop_split_args, should_split_transcode,
+};
 pub use transcoder::{
     build_ffmpeg_args, build_storyboard_args, build_storyboard_vtt, build_thumbnail_args,
     compute_storyboard_plan, parse_progress_line, FfmpegTranscoder, StoryboardPlan,

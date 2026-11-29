@@ -66,6 +66,12 @@ max_concurrent_jobs = 2
 segment_duration_secs = 2
 # Forced keyframe/GOP alignment interval in seconds.
 keyframe_interval_secs = 2
+# Minimum source duration in seconds before GOP-split chunked transcoding activates (0 = disabled).
+chunk_split_min_duration_secs = 0
+# Target GOP split duration per chunk in seconds when chunked transcoding is active (must be >= keyframe_interval_secs).
+chunk_segment_secs = 20
+# Maximum number of chunks encoded concurrently during chunked transcoding (must be >= 1).
+chunk_max_parallel = 2
 # Enabled ABR ladder rungs (built-ins: "360p", "480p", "720p", "1080p", or custom profile names).
 profiles = ["360p", "480p", "720p", "1080p"]
 # Local temporary workspace for raw staging and intermediate transcode outputs.

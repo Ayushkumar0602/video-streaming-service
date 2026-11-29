@@ -930,6 +930,7 @@ impl TranscodeEngine for MockTranscoder {
                 audio_codec: Some(AudioCodec::Aac),
                 width: profile.max_width,
                 height: profile.max_height,
+                fps: Some(30.0),
                 bitrate_kbps: profile.maxrate_kbps,
                 audio_kbps: Some(profile.audio_kbps),
                 file_path: track_path,

@@ -284,6 +284,14 @@ pub struct CustomProfileConfig {
     pub audio_kbps: u32,
 }
 
+fn default_chunk_segment_secs() -> u32 {
+    20
+}
+
+fn default_chunk_max_parallel() -> usize {
+    2
+}
+
 /// Transcoder and packager pipeline configuration (`[transcoder]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -295,6 +303,12 @@ pub struct TranscoderConfig {
     pub max_concurrent_jobs: usize,
     pub segment_duration_secs: u32,
     pub keyframe_interval_secs: u32,
+    #[serde(default)]
+    pub chunk_split_min_duration_secs: u32,
+    #[serde(default = "default_chunk_segment_secs")]
+    pub chunk_segment_secs: u32,
+    #[serde(default = "default_chunk_max_parallel")]
+    pub chunk_max_parallel: usize,
     pub profiles: Vec<String>,
     pub raw_staging_dir: String,
     pub custom_profiles: BTreeMap<String, CustomProfileConfig>,
@@ -309,6 +323,9 @@ impl Default for TranscoderConfig {
             max_concurrent_jobs: 2,
             segment_duration_secs: 2,
             keyframe_interval_secs: 2,
+            chunk_split_min_duration_secs: 0,
+            chunk_segment_secs: default_chunk_segment_secs(),
+            chunk_max_parallel: default_chunk_max_parallel(),
             profiles: vec![
                 "360p".to_string(),
                 "480p".to_string(),
@@ -475,6 +492,19 @@ impl AppConfig {
             return Err(CoreError::Validation(format!(
                 "transcoder.segment_duration_secs ({}) must be a multiple of transcoder.keyframe_interval_secs ({})",
                 self.transcoder.segment_duration_secs, self.transcoder.keyframe_interval_secs
+            )));
+        }
+        if self.transcoder.chunk_max_parallel == 0 {
+            return Err(CoreError::Validation(
+                "transcoder.chunk_max_parallel must be greater than 0".to_string(),
+            ));
+        }
+        if self.transcoder.chunk_split_min_duration_secs > 0
+            && self.transcoder.chunk_segment_secs < self.transcoder.keyframe_interval_secs
+        {
+            return Err(CoreError::Validation(format!(
+                "transcoder.chunk_segment_secs ({}) must be >= transcoder.keyframe_interval_secs ({}) when chunk_split_min_duration_secs > 0",
+                self.transcoder.chunk_segment_secs, self.transcoder.keyframe_interval_secs
             )));
         }
         if self.transcoder.raw_staging_dir.trim().is_empty() {
@@ -764,6 +794,9 @@ mod tests {
         assert_eq!(cfg.transcoder.max_concurrent_jobs, 2);
         assert_eq!(cfg.transcoder.segment_duration_secs, 2);
         assert_eq!(cfg.transcoder.keyframe_interval_secs, 2);
+        assert_eq!(cfg.transcoder.chunk_split_min_duration_secs, 0);
+        assert_eq!(cfg.transcoder.chunk_segment_secs, 20);
+        assert_eq!(cfg.transcoder.chunk_max_parallel, 2);
         assert_eq!(
             cfg.transcoder.profiles,
             vec!["360p", "480p", "720p", "1080p"]
@@ -807,6 +840,23 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.transcoder.keyframe_interval_secs = 0;
         assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.chunk_max_parallel = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.chunk_split_min_duration_secs = 120;
+        cfg.transcoder.chunk_segment_secs = 1;
+        cfg.transcoder.keyframe_interval_secs = 2;
+        assert!(cfg.validate().is_err());
+
+        // Disabled chunk splitting allows chunk_segment_secs < keyframe_interval_secs.
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.chunk_split_min_duration_secs = 0;
+        cfg.transcoder.chunk_segment_secs = 1;
+        cfg.transcoder.keyframe_interval_secs = 2;
+        assert!(cfg.validate().is_ok());
 
         let mut cfg = AppConfig::default();
         cfg.storage.public_base_url = Some("ftp://invalid.example.com".into());

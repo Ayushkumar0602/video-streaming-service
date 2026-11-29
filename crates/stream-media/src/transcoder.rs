@@ -2,19 +2,26 @@
 //! structured progress parsing, bounded stderr capture, and cooperative cancellation.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use stream_core::{
-    AbrProfile, AccelMode, AudioCodec, CoreError, CoreResult, EncodedTrack, ProgressSink,
+    new_id, AbrProfile, AccelMode, AudioCodec, CoreError, CoreResult, EncodedTrack, ProgressSink,
     TranscodeArtifacts, TranscodeEngine, TranscodeRequest,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::hw::{has_encoder, vaapi_device, AUTO_ENCODER_PRIORITY};
+use crate::splitter::{
+    build_audio_extract_args, build_chunk_video_args, build_concat_args, build_concat_list_content,
+    build_gop_split_args, parse_chunk_index, should_split_transcode,
+};
 use crate::{probe_encoder_usable, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder};
 
 const STDERR_TAIL_LINES: usize = 30;
@@ -124,6 +131,218 @@ impl FfmpegTranscoder {
 
         Ok(select_encoder(&stdout, accel, None))
     }
+
+    async fn transcode_chunked(
+        &self,
+        req: &TranscodeRequest,
+        plan: &AbrPlan,
+        encoder: DetectedEncoder,
+        progress: &ProgressSink,
+        cancel: &CancellationToken,
+    ) -> CoreResult<bool> {
+        let chunks_work_dir = req.output_dir.join(format!("_chunks_{}", new_id()));
+        let res = self
+            .run_chunked_pipeline(req, plan, encoder, &chunks_work_dir, progress, cancel)
+            .await;
+        let _ = tokio::fs::remove_dir_all(&chunks_work_dir).await;
+        res
+    }
+
+    async fn run_chunked_pipeline(
+        &self,
+        req: &TranscodeRequest,
+        plan: &AbrPlan,
+        encoder: DetectedEncoder,
+        chunks_work_dir: &Path,
+        progress: &ProgressSink,
+        cancel: &CancellationToken,
+    ) -> CoreResult<bool> {
+        let src_chunks_dir = chunks_work_dir.join("src");
+        tokio::fs::create_dir_all(&src_chunks_dir)
+            .await
+            .map_err(|err| {
+                CoreError::Media(format!(
+                    "failed to create chunk split directory '{}': {err}",
+                    src_chunks_dir.display()
+                ))
+            })?;
+
+        let chunk_pattern = src_chunks_dir.join("chunk_%04d.mp4");
+        let split_args =
+            build_gop_split_args(&req.input_path, &chunk_pattern, req.chunk_segment_secs);
+        run_ffmpeg_subprocess(&split_args, None, cancel).await?;
+
+        let chunk_files = collect_sorted_chunks(&src_chunks_dir).await?;
+        if chunk_files.len() <= 1 {
+            tracing::debug!(
+                video_id = %req.video_id,
+                chunk_count = chunk_files.len(),
+                "GOP split produced <= 1 chunk; falling back to single-pass transcode"
+            );
+            return Ok(false);
+        }
+
+        if plan.include_audio {
+            let audio_out = req.output_dir.join("audio.m4a");
+            let audio_args =
+                build_audio_extract_args(&req.input_path, &audio_out, plan_audio_kbps(plan));
+            run_ffmpeg_subprocess(&audio_args, None, cancel).await?;
+            progress(5);
+        }
+
+        let max_parallel = req.chunk_max_parallel.max(1);
+        let semaphore = Arc::new(Semaphore::new(max_parallel));
+        let child_cancel = cancel.child_token();
+        let mut tasks = JoinSet::new();
+
+        for (idx, chunk_path) in chunk_files.iter().enumerate() {
+            let chunk_out_dir = chunks_work_dir.join(format!("out_{idx:04}"));
+            tokio::fs::create_dir_all(&chunk_out_dir)
+                .await
+                .map_err(|err| {
+                    CoreError::Media(format!(
+                        "failed to create chunk output directory '{}': {err}",
+                        chunk_out_dir.display()
+                    ))
+                })?;
+
+            let args = build_chunk_video_args(chunk_path, &chunk_out_dir, plan, encoder);
+            let task_sem = Arc::clone(&semaphore);
+            let task_cancel = child_cancel.clone();
+            tasks.spawn(async move {
+                let _permit = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => return Err(CoreError::Cancelled),
+                    res = task_sem.acquire_owned() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => return Err(CoreError::Cancelled),
+                    },
+                };
+                if task_cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                run_ffmpeg_subprocess(&args, None, &task_cancel).await
+            });
+        }
+
+        let total_chunks = chunk_files.len();
+        let mut completed_chunks = 0usize;
+        let base_pct = if plan.include_audio { 5.0 } else { 0.0 };
+        let mut last_pct = if plan.include_audio { 5u8 } else { 0u8 };
+        let mut first_err: Option<CoreError> = None;
+
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok(())) => {
+                    completed_chunks += 1;
+                    let pct = (base_pct
+                        + (completed_chunks as f64 / total_chunks as f64) * (90.0 - base_pct))
+                        .round()
+                        .clamp(1.0, 90.0) as u8;
+                    if pct > last_pct {
+                        last_pct = pct;
+                        progress(pct);
+                    }
+                }
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    child_cancel.cancel();
+                }
+                Err(join_err) => {
+                    if !join_err.is_cancelled() && first_err.is_none() {
+                        first_err = Some(CoreError::Media(format!(
+                            "chunk transcode task panicked: {join_err}"
+                        )));
+                    }
+                    child_cancel.cancel();
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        let rung_count = plan.rungs.len().max(1);
+        for (idx, rung) in plan.rungs.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let rung_chunks: Vec<PathBuf> = (0..total_chunks)
+                .map(|chunk_idx| {
+                    chunks_work_dir
+                        .join(format!("out_{chunk_idx:04}"))
+                        .join(format!("video_{}.mp4", rung.profile.name))
+                })
+                .collect();
+
+            let list_content = build_concat_list_content(&rung_chunks)?;
+            let list_file = chunks_work_dir.join(format!("concat_{}.txt", rung.profile.name));
+            tokio::fs::write(&list_file, list_content.as_bytes())
+                .await
+                .map_err(|err| {
+                    CoreError::Media(format!(
+                        "failed to write concat list '{}': {err}",
+                        list_file.display()
+                    ))
+                })?;
+
+            let out_mp4 = req
+                .output_dir
+                .join(format!("video_{}.mp4", rung.profile.name));
+            let concat_args = build_concat_args(&list_file, &out_mp4);
+            run_ffmpeg_subprocess(&concat_args, None, cancel).await?;
+
+            let pct = (90.0 + (((idx + 1) as f64) / (rung_count as f64)) * 9.0)
+                .round()
+                .clamp(90.0, 99.0) as u8;
+            if pct > last_pct {
+                last_pct = pct;
+                progress(pct);
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+async fn collect_sorted_chunks(src_chunks_dir: &Path) -> CoreResult<Vec<PathBuf>> {
+    let mut entries = tokio::fs::read_dir(src_chunks_dir).await.map_err(|err| {
+        CoreError::Media(format!(
+            "failed to read chunk split directory '{}': {err}",
+            src_chunks_dir.display()
+        ))
+    })?;
+
+    let mut chunks = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|err| {
+        CoreError::Media(format!(
+            "failed to iterate chunk split directory '{}': {err}",
+            src_chunks_dir.display()
+        ))
+    })? {
+        let path = entry.path();
+        let is_chunk = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("chunk_") && name.ends_with(".mp4"));
+        if !is_chunk {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata().await {
+            if meta.is_file() && meta.len() > 0 {
+                chunks.push(path);
+            }
+        }
+    }
+
+    chunks.sort_by_key(|p| (parse_chunk_index(p).unwrap_or(u64::MAX), p.clone()));
+    Ok(chunks)
 }
 
 #[async_trait]
@@ -160,13 +379,27 @@ impl TranscodeEngine for FfmpegTranscoder {
                 ))
             })?;
 
-        let transcode_args = build_ffmpeg_args(&req.input_path, &req.output_dir, &plan, encoder);
-        run_ffmpeg_subprocess(
-            &transcode_args,
-            Some((req.probe.duration_secs, &progress)),
-            &cancel,
-        )
-        .await?;
+        let used_chunked = if should_split_transcode(
+            req.probe.duration_secs,
+            req.chunk_split_min_duration_secs,
+            req.chunk_segment_secs,
+        ) {
+            self.transcode_chunked(&req, &plan, encoder, &progress, &cancel)
+                .await?
+        } else {
+            false
+        };
+
+        if !used_chunked {
+            let transcode_args =
+                build_ffmpeg_args(&req.input_path, &req.output_dir, &plan, encoder);
+            run_ffmpeg_subprocess(
+                &transcode_args,
+                Some((req.probe.duration_secs, &progress)),
+                &cancel,
+            )
+            .await?;
+        }
 
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -198,6 +431,7 @@ impl TranscodeEngine for FfmpegTranscoder {
                 audio_codec: plan.include_audio.then_some(AudioCodec::Aac),
                 width: rung.target_width,
                 height: rung.target_height,
+                fps: Some(f64::from(plan.target_fps)),
                 bitrate_kbps: rung.profile.maxrate_kbps,
                 audio_kbps: plan.include_audio.then_some(audio_kbps),
                 file_path,
@@ -223,21 +457,45 @@ pub fn build_ffmpeg_args(
     plan: &AbrPlan,
     encoder: DetectedEncoder,
 ) -> Vec<String> {
+    build_video_ladder_args(
+        input_path,
+        output_dir,
+        plan,
+        encoder,
+        plan.include_audio,
+        false,
+        true,
+    )
+}
+
+pub(crate) fn build_video_ladder_args(
+    input_path: &Path,
+    output_dir: &Path,
+    plan: &AbrPlan,
+    encoder: DetectedEncoder,
+    include_audio: bool,
+    explicit_no_audio: bool,
+    emit_progress: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-fflags".to_string(),
         "+genpts".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-nostats".to_string(),
-        "-y".to_string(),
     ];
+    if emit_progress {
+        args.extend(["-progress".to_string(), "pipe:1".to_string()]);
+    }
+    args.extend(["-nostats".to_string(), "-y".to_string()]);
 
     if encoder == DetectedEncoder::Vaapi {
         args.extend(["-vaapi_device".to_string(), vaapi_device()]);
     }
 
     args.extend(["-i".to_string(), input_path.to_string_lossy().into_owned()]);
+
+    if explicit_no_audio {
+        args.push("-an".to_string());
+    }
 
     if !plan.rungs.is_empty() {
         args.push("-filter_complex".to_string());
@@ -285,7 +543,7 @@ pub fn build_ffmpeg_args(
         ]);
     }
 
-    if plan.include_audio {
+    if include_audio {
         let audio_kbps = plan_audio_kbps(plan);
         args.extend([
             "-map".to_string(),
@@ -568,6 +826,8 @@ fn append_encoder_rate_control(
                 maxrate,
                 "-bufsize".to_string(),
                 bufsize,
+                "-allow_sw".to_string(),
+                "1".to_string(),
             ]);
         }
         DetectedEncoder::Nvenc => {
@@ -580,6 +840,10 @@ fn append_encoder_rate_control(
                 maxrate,
                 "-bufsize".to_string(),
                 bufsize,
+                "-rc".to_string(),
+                "vbr".to_string(),
+                "-b:v".to_string(),
+                "0".to_string(),
             ]);
         }
         DetectedEncoder::Qsv => {

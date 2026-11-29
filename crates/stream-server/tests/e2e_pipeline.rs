@@ -111,7 +111,9 @@ async fn e2e_tus_upload_transcode_cmaf_range_stream_and_delete() {
     });
 
     let server_shutdown = shutdown.clone();
-    let router = runtime.router;
+    let router = runtime
+        .router
+        .expect("router should be present in ServerMode::All");
     let server_handle = tokio::spawn(async move {
         axum::serve(listener, router)
             .with_graceful_shutdown(server_shutdown.cancelled_owned())

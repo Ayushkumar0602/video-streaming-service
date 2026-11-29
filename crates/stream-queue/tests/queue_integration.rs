@@ -367,3 +367,58 @@ async fn job_queue_heartbeat_checked_returns_cancel_requested_when_video_deleted
         .unwrap();
     assert_eq!(cancelled, HeartbeatOutcome::CancelRequested);
 }
+
+#[tokio::test]
+async fn job_queue_heartbeat_checked_returns_not_found_and_conflict_after_complete_or_fail() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    assert!(matches!(
+        queue.heartbeat_checked("missing_job", "worker_1", 60).await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // After complete(), heartbeat_checked returns Conflict.
+    let asset1 = VideoAsset::new_vod("vid_hb_complete", None, Some("a.mp4".into()), None);
+    meta.create_video(
+        &asset1,
+        &test_upload("up_hb_complete", "vid_hb_complete", 10),
+    )
+    .await
+    .unwrap();
+    meta.transition_video_status("vid_hb_complete", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    let job1 = queue.enqueue("vid_hb_complete", 2).await.unwrap();
+    let _ = queue.claim_next("worker_1", 60).await.unwrap().unwrap();
+    queue.complete(&job1, "worker_1").await.unwrap();
+    assert!(matches!(
+        queue.heartbeat_checked(&job1, "worker_1", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    // After fail() (both retryable -> pending and exhausted -> dead), heartbeat_checked returns Conflict.
+    let asset2 = VideoAsset::new_vod("vid_hb_fail", None, Some("b.mp4".into()), None);
+    meta.create_video(&asset2, &test_upload("up_hb_fail", "vid_hb_fail", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_hb_fail", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    let job2 = queue.enqueue("vid_hb_fail", 2).await.unwrap();
+    let _ = queue.claim_next("worker_1", 60).await.unwrap().unwrap();
+    queue.fail(&job2, "worker_1", "retryable", 0).await.unwrap();
+    assert!(matches!(
+        queue.heartbeat_checked(&job2, "worker_1", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    let _ = queue.claim_next("worker_1", 60).await.unwrap().unwrap();
+    queue.fail(&job2, "worker_1", "exhausted", 0).await.unwrap();
+    assert!(matches!(
+        queue.heartbeat_checked(&job2, "worker_1", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+}

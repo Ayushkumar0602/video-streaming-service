@@ -136,11 +136,54 @@ fn build_s3_operator(cfg: &StorageConfig) -> CoreResult<Operator> {
     Operator::new(builder).map_err(map_opendal_err)
 }
 
+/// RAII guard that aborts an uncommitted `put_stream` writer and deletes any partial object
+/// if the streaming upload fails or its future is cancelled/dropped before `close()` completes.
+struct PutStreamAbortGuard {
+    op: Operator,
+    key: String,
+    writer: Option<opendal::Writer>,
+    committed: bool,
+}
+
+impl PutStreamAbortGuard {
+    async fn abort_now(&mut self) {
+        self.committed = true;
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.abort().await;
+        }
+        let _ = self.op.delete(&self.key).await;
+    }
+}
+
+impl Drop for PutStreamAbortGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let op = self.op.clone();
+                let key = self.key.clone();
+                let writer = self.writer.take();
+                handle.spawn(async move {
+                    if let Some(mut writer) = writer {
+                        let _ = writer.abort().await;
+                    }
+                    let _ = op.delete(&key).await;
+                });
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl StorageBackend for OpenDalStorage {
     async fn put_stream(&self, key: &str, mut reader: BoxAsyncRead) -> CoreResult<u64> {
         let key = normalize_key(key)?;
-        let mut writer = self.op.writer(key).await.map_err(map_opendal_err)?;
+        let writer = self.op.writer(key).await.map_err(map_opendal_err)?;
+        let mut abort_guard = PutStreamAbortGuard {
+            op: self.op.clone(),
+            key: key.to_owned(),
+            writer: Some(writer),
+            committed: false,
+        };
         let mut buf = vec![0u8; IO_CHUNK_SIZE];
         let mut total_bytes: u64 = 0;
 
@@ -148,8 +191,7 @@ impl StorageBackend for OpenDalStorage {
             let n = match reader.read(&mut buf).await {
                 Ok(n) => n,
                 Err(err) => {
-                    let _ = writer.abort().await;
-                    let _ = self.op.delete(key).await;
+                    abort_guard.abort_now().await;
                     return Err(CoreError::Storage(format!(
                         "failed reading input stream for '{key}': {err}"
                     )));
@@ -160,19 +202,27 @@ impl StorageBackend for OpenDalStorage {
                 break;
             }
 
+            let writer = abort_guard
+                .writer
+                .as_mut()
+                .expect("put_stream writer must exist before close");
             if let Err(err) = writer.write(Bytes::copy_from_slice(&buf[..n])).await {
-                let _ = writer.abort().await;
-                let _ = self.op.delete(key).await;
+                abort_guard.abort_now().await;
                 return Err(map_opendal_err(err));
             }
             total_bytes += n as u64;
         }
 
+        let mut writer = abort_guard
+            .writer
+            .take()
+            .expect("put_stream writer must exist before close");
         if let Err(err) = writer.close().await {
             let _ = writer.abort().await;
-            let _ = self.op.delete(key).await;
+            abort_guard.abort_now().await;
             return Err(map_opendal_err(err));
         }
+        abort_guard.committed = true;
         Ok(total_bytes)
     }
 
@@ -356,7 +406,22 @@ impl StorageBackend for OpenDalStorage {
         }
         let root = self.local_root.as_deref()?;
         let clean = normalize_key(key).ok()?;
-        upload::join_validated_relative(root, clean).ok()
+        let path = upload::join_validated_relative(root, clean).ok()?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return None;
+                }
+                let canon_root = std::fs::canonicalize(root).ok()?;
+                let canon_path = std::fs::canonicalize(&path).ok()?;
+                if !canon_path.starts_with(&canon_root) {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        Some(path)
     }
 
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {

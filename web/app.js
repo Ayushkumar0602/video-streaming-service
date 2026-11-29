@@ -711,7 +711,7 @@
     if (!video || video.status !== 'ready' || !video.hls_url) return;
     if (state.prefetchedManifests.has(video.id)) return;
     state.prefetchedManifests.add(video.id);
-    apiFetch(video.hls_url).catch(() => {});
+    apiFetch(video.hls_url).catch(() => { });
   }
 
   async function pollSystemState(manual = false) {
@@ -756,14 +756,22 @@
   function renderHealth(health) {
     dom.healthMode.textContent = `${health.status || 'ok'} / ${health.mode || '—'}`;
     dom.healthStorage.textContent = health.storage_backend || '—';
-    dom.healthEncoder.textContent = health.encoder || '—';
-    dom.healthConcurrency.textContent = String(health.max_concurrent_jobs ?? '—');
 
-    dom.healthTools.replaceChildren(
-      makeToolBadge('ffmpeg', health.ffmpeg_available),
-      makeToolBadge('ffprobe', health.ffprobe_available),
-      makeToolBadge('shaka', health.shaka_available),
-    );
+    if (health.worker_enabled === false) {
+      dom.healthEncoder.textContent = 'disabled';
+      dom.healthConcurrency.textContent = 'disabled';
+      dom.healthTools.replaceChildren(
+        el('span', 'badge badge-info', 'worker: disabled (api mode)'),
+      );
+    } else {
+      dom.healthEncoder.textContent = health.encoder || '—';
+      dom.healthConcurrency.textContent = String(health.max_concurrent_jobs ?? '—');
+      dom.healthTools.replaceChildren(
+        makeToolBadge('ffmpeg', health.ffmpeg_available),
+        makeToolBadge('ffprobe', health.ffprobe_available),
+        makeToolBadge('shaka', health.shaka_available),
+      );
+    }
 
     const profiles = Array.isArray(health.profiles) ? health.profiles : [];
     dom.healthProfiles.replaceChildren(

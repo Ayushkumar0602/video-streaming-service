@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -623,9 +623,15 @@ impl PipelineOrchestrator {
         let input_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
         let input_path = staging_dir.join(format!("input.{input_ext}"));
 
-        self.stage_source(&job_storage, &source_key, &input_path, cancel)
-            .await
-            .map_err(&wrap_err)?;
+        self.stage_source(
+            &job_storage,
+            &job.video_id,
+            &source_key,
+            &input_path,
+            cancel,
+        )
+        .await
+        .map_err(&wrap_err)?;
         if matches!(
             self.check_active_state(job, worker_id, cancel, heartbeat)
                 .await
@@ -635,6 +641,8 @@ impl PipelineOrchestrator {
             return Ok(false);
         }
 
+        let _ =
+            persist_stage_progress(&*self.deps.metadata, &job.video_id, 12, Some("probing")).await;
         let probe = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(wrap_err(CoreError::Cancelled)),
@@ -647,6 +655,9 @@ impl PipelineOrchestrator {
         let planned_profiles: Vec<AbrProfile> =
             plan.rungs.iter().map(|r| r.profile.clone()).collect();
 
+        let _ =
+            persist_stage_progress(&*self.deps.metadata, &job.video_id, 15, Some("transcoding"))
+                .await;
         let transcode_dir = staging_dir.join("transcoded");
         let transcode_artifacts = self
             .run_transcode_with_progress(
@@ -681,6 +692,8 @@ impl PipelineOrchestrator {
             return Ok(false);
         }
 
+        let _ = persist_stage_progress(&*self.deps.metadata, &job.video_id, 88, Some("packaging"))
+            .await;
         let cmaf_dir = staging_dir.join("cmaf");
         let pkg_artifacts = self
             .deps
@@ -762,7 +775,12 @@ impl PipelineOrchestrator {
             }
         };
 
-        if self.config.storage.delete_raw_after_ready {
+        let should_delete_raw = self
+            .deps
+            .storage_resolver
+            .delete_raw_after_ready(&video.storage_location)
+            .unwrap_or(self.config.storage.delete_raw_after_ready);
+        if should_delete_raw {
             if let Ok(raw_prefix) = StorageKeys::raw_prefix(&job.video_id) {
                 if let Err(err) = job_storage.delete_prefix(&raw_prefix).await {
                     warn!(
@@ -791,6 +809,7 @@ impl PipelineOrchestrator {
     async fn stage_source(
         &self,
         storage: &Arc<dyn StorageBackend>,
+        video_id: &str,
         source_key: &str,
         input_path: &Path,
         cancel: &CancellationToken,
@@ -843,15 +862,29 @@ impl PipelineOrchestrator {
             }
         }
 
+        let _ = persist_stage_progress(
+            &*self.deps.metadata,
+            video_id,
+            1,
+            Some("downloading_source"),
+        )
+        .await;
+        let expected_size = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = storage.stat(source_key) => res.ok().map(|m| m.size),
+        };
         let byte_stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-            res = storage.open_read(source_key, None) => res?,
+            res = async {
+                match expected_size {
+                    Some(sz) => storage.open_read_known_size(source_key, sz, None).await,
+                    None => storage.open_read(source_key, None).await,
+                }
+            } => res?,
         };
 
-        let mut reader = StreamReader::new(
-            byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
-        );
         let mut file = tokio::fs::File::create(input_path).await.map_err(|err| {
             CoreError::Storage(format!(
                 "failed to create staged source '{}': {err}",
@@ -859,16 +892,53 @@ impl PipelineOrchestrator {
             ))
         })?;
 
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-            res = tokio::io::copy(&mut reader, &mut file) => {
-                res.map_err(|err| {
-                    CoreError::Storage(format!(
-                        "failed streaming source '{source_key}' to '{}': {err}",
-                        input_path.display()
-                    ))
-                })?;
+        let mut reader = StreamReader::new(
+            byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
+        );
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut copied: u64 = 0;
+        let mut last_reported_pct: u8 = 1;
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = tokio::io::AsyncReadExt::read(&mut reader, &mut buf) => {
+                    res.map_err(|err| {
+                        CoreError::Storage(format!(
+                            "failed streaming source '{source_key}' to '{}': {err}",
+                            input_path.display()
+                        ))
+                    })?
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = file.write_all(&buf[..n]) => {
+                    res.map_err(|err| {
+                        CoreError::Storage(format!(
+                            "failed writing staged source '{}': {err}",
+                            input_path.display()
+                        ))
+                    })?;
+                }
+            }
+            copied += n as u64;
+            if let Some(total) = expected_size.filter(|&s| s > 0) {
+                let pct = (1 + ((copied.min(total) * 9) / total)) as u8;
+                if pct >= last_reported_pct.saturating_add(2) || copied >= total {
+                    last_reported_pct = pct;
+                    let _ = persist_stage_progress(
+                        &*self.deps.metadata,
+                        video_id,
+                        pct.min(10),
+                        Some("downloading_source"),
+                    )
+                    .await;
+                }
             }
         }
 
@@ -888,21 +958,22 @@ impl PipelineOrchestrator {
     ) -> CoreResult<TranscodeArtifacts> {
         let (tx, mut rx) = mpsc::unbounded_channel::<u8>();
         let stop_progress = CancellationToken::new();
-        let last_pct = Arc::new(AtomicU8::new(0));
+        let last_pct = Arc::new(AtomicU8::new(15));
         let step = self.worker.progress_step_pct.max(1);
 
         let progress_sink: ProgressSink = Arc::new(move |pct| {
             let clamped = pct.min(100);
+            let mapped = 15 + ((u16::from(clamped) * 70) / 100) as u8;
             let mut prev = last_pct.load(Ordering::Acquire);
-            while clamped >= prev.saturating_add(step) {
+            while mapped >= prev.saturating_add(step) || (clamped == 100 && prev < 85) {
                 match last_pct.compare_exchange_weak(
                     prev,
-                    clamped,
+                    mapped,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        let _ = tx.send(clamped);
+                        let _ = tx.send(mapped);
                         break;
                     }
                     Err(actual) => prev = actual,
@@ -922,7 +993,7 @@ impl PipelineOrchestrator {
                     _ = task_cancel.cancelled() => break,
                     maybe_pct = rx.recv() => match maybe_pct {
                         Some(pct) => {
-                            if !persist_progress(&*metadata, &video_id, pct).await {
+                            if !persist_stage_progress(&*metadata, &video_id, pct, Some("transcoding")).await {
                                 break;
                             }
                         }
@@ -930,7 +1001,7 @@ impl PipelineOrchestrator {
                     },
                     _ = task_stop.cancelled() => {
                         while let Ok(pct) = rx.try_recv() {
-                            if task_cancel.is_cancelled() || !persist_progress(&*metadata, &video_id, pct).await {
+                            if task_cancel.is_cancelled() || !persist_stage_progress(&*metadata, &video_id, pct, Some("transcoding")).await {
                                 break;
                             }
                         }
@@ -1002,23 +1073,64 @@ impl PipelineOrchestrator {
             }
         }
 
+        let total_files =
+            (phase1_media.len() + phase2_playlists.len() + phase3_root_manifests.len()).max(1);
+        let completed_files = Arc::new(AtomicUsize::new(0));
+        let last_upload_pct = Arc::new(AtomicU8::new(90));
+        let _ = persist_stage_progress(
+            &*self.deps.metadata,
+            video_id,
+            90,
+            Some("uploading_artifacts"),
+        )
+        .await;
+
         // Phase 1: binary segments, init boxes, and thumbnails concurrently.
-        self.upload_artifact_batch(storage, phase1_media, cancel)
-            .await?;
+        self.upload_artifact_batch(
+            storage,
+            video_id,
+            phase1_media,
+            &completed_files,
+            total_files,
+            &last_upload_pct,
+            cancel,
+        )
+        .await?;
         // Phase 2: variant playlists and VTT after all binary media objects are durable.
-        self.upload_artifact_batch(storage, phase2_playlists, cancel)
-            .await?;
+        self.upload_artifact_batch(
+            storage,
+            video_id,
+            phase2_playlists,
+            &completed_files,
+            total_files,
+            &last_upload_pct,
+            cancel,
+        )
+        .await?;
         // Phase 3: root manifests (master.m3u8 / manifest.mpd) strictly last.
-        self.upload_artifact_batch(storage, phase3_root_manifests, cancel)
-            .await?;
+        self.upload_artifact_batch(
+            storage,
+            video_id,
+            phase3_root_manifests,
+            &completed_files,
+            total_files,
+            &last_upload_pct,
+            cancel,
+        )
+        .await?;
 
         Ok(uploaded_storyboard_key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_artifact_batch(
         &self,
         storage: &Arc<dyn StorageBackend>,
+        video_id: &str,
         items: Vec<(String, PathBuf)>,
+        completed_files: &Arc<AtomicUsize>,
+        total_files: usize,
+        last_upload_pct: &Arc<AtomicU8>,
         cancel: &CancellationToken,
     ) -> CoreResult<()> {
         if items.is_empty() {
@@ -1045,6 +1157,22 @@ impl PipelineOrchestrator {
             if let Err(err) = res {
                 batch_cancel.cancel();
                 return Err(err);
+            }
+            let done = completed_files.fetch_add(1, Ordering::AcqRel) + 1;
+            let pct = (90 + ((done.min(total_files) * 9) / total_files)) as u8;
+            let prev = last_upload_pct.load(Ordering::Acquire);
+            if pct > prev
+                && last_upload_pct
+                    .compare_exchange(prev, pct, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let _ = persist_stage_progress(
+                    &*self.deps.metadata,
+                    video_id,
+                    pct.min(99),
+                    Some("uploading_artifacts"),
+                )
+                .await;
             }
         }
 
@@ -1502,15 +1630,20 @@ impl Drop for TempDirGuard {
     }
 }
 
-async fn persist_progress(store: &dyn MetadataStore, video_id: &str, pct: u8) -> bool {
+async fn persist_stage_progress(
+    store: &dyn MetadataStore,
+    video_id: &str,
+    pct: u8,
+    stage_detail: Option<&str>,
+) -> bool {
     match store
-        .transition_video_status(video_id, VideoStatus::Processing, Some(pct), None)
+        .set_video_stage_progress(video_id, pct, stage_detail)
         .await
     {
         Ok(()) => true,
         Err(CoreError::InvalidState { .. } | CoreError::NotFound(_)) => false,
         Err(err) => {
-            warn!(video_id = %video_id, pct, error = %err, "failed to persist transcode progress");
+            warn!(video_id = %video_id, pct, stage = ?stage_detail, error = %err, "failed to persist transcode progress");
             true
         }
     }

@@ -50,6 +50,8 @@ struct ProcessingStatusResponse {
     video_id: String,
     status: VideoStatus,
     progress_pct: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_detail: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -528,6 +530,7 @@ async fn ensure_video_ready(
                 video_id: video.id,
                 status: video.status,
                 progress_pct: video.progress_pct,
+                stage_detail: video.stage_detail,
             };
             Ok(Err(
                 (StatusCode::ACCEPTED, headers, Json(payload)).into_response()

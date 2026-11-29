@@ -393,6 +393,35 @@ impl MetadataStore for InMemoryMetadata {
         Ok(())
     }
 
+    async fn set_video_stage_progress(
+        &self,
+        video_id: &str,
+        progress_pct: u8,
+        stage_detail: Option<&str>,
+    ) -> CoreResult<()> {
+        let mut videos = self.videos.lock().unwrap();
+        let video = videos
+            .get_mut(video_id)
+            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+        if video.status != VideoStatus::Processing {
+            return Err(CoreError::InvalidState {
+                from: video.status.as_str().to_string(),
+                to: VideoStatus::Processing.as_str().to_string(),
+            });
+        }
+        video.progress_pct = progress_pct;
+        if let Some(detail) = stage_detail {
+            video.stage_detail = Some(detail.to_string());
+        }
+        video.updated_at = Utc::now();
+        self.status_transitions.lock().unwrap().push((
+            VideoStatus::Processing,
+            Some(progress_pct),
+            stage_detail.map(ToOwned::to_owned),
+        ));
+        Ok(())
+    }
+
     async fn set_video_metadata(
         &self,
         video_id: &str,
@@ -1428,7 +1457,7 @@ async fn orchestrator_processes_job_uploads_cmaf_and_cleans_staging() {
         .is_some());
     assert!(ctx.storage.get("videos/vid_1/raw/source.mp4").is_some());
 
-    // Progress updates throttled to >=5% increments (2, 7, 38 skipped; 0, 5, 35, 100 emitted).
+    // Sub-stage progress updates remain monotonic and throttle intra-transcode updates to >=5% steps.
     let processing_pcts: Vec<u8> = ctx
         .meta
         .transitions()
@@ -1436,7 +1465,14 @@ async fn orchestrator_processes_job_uploads_cmaf_and_cleans_staging() {
         .filter(|(s, _, _)| *s == VideoStatus::Processing)
         .filter_map(|(_, pct, _)| pct)
         .collect();
-    assert_eq!(processing_pcts, vec![0, 5, 35, 100]);
+    assert_eq!(processing_pcts.first().copied(), Some(0));
+    assert!(processing_pcts.windows(2).all(|w| w[0] < w[1]));
+    assert!(processing_pcts.contains(&12)); // probing
+    assert!(processing_pcts.contains(&39)); // 35% transcoding -> 15 + (35*70/100)
+    assert!(!processing_pcts.contains(&41)); // 38% skipped due to 5% throttle
+    assert!(processing_pcts.contains(&85)); // 100% transcoding
+    assert!(processing_pcts.contains(&88)); // packaging
+    assert!(processing_pcts.last().copied().unwrap_or(0) >= 90);
 
     assert_eq!(
         ctx.queue.completed_jobs(),
@@ -2578,4 +2614,93 @@ async fn orchestrator_heartbeat_guard_cancels_token_on_lease_conflict() {
     assert!(matches!(res, Err(CoreError::Cancelled)));
     assert!(!ctx.staging_exists("job_1"));
     assert!(!ctx.cancellation.is_registered("vid_1"));
+}
+
+#[tokio::test]
+async fn orchestrator_reports_substage_progress_and_respects_resolver_delete_raw_override() {
+    struct DeleteRawOverrideResolver {
+        inner: Arc<dyn StorageBackend>,
+    }
+
+    #[async_trait]
+    impl stream_core::StorageResolver for DeleteRawOverrideResolver {
+        fn default_upload_location(&self) -> String {
+            "r2".to_string()
+        }
+        fn resolve(&self, _location: &str) -> CoreResult<Arc<dyn StorageBackend>> {
+            Ok(Arc::clone(&self.inner))
+        }
+        fn status(&self) -> stream_core::StorageRuntimeStatus {
+            stream_core::StorageRuntimeStatus {
+                default_backend: "local".to_string(),
+                active_upload_target: "r2".to_string(),
+                available_targets: vec!["local".into(), "r2".into()],
+                presigned_targets: vec!["r2".into()],
+                r2: stream_core::R2StatusSummary::default(),
+            }
+        }
+        fn delete_raw_after_ready(&self, location: &str) -> Option<bool> {
+            if location == "r2" {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    }
+
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_sub/raw/source.mp4", b"remote-r2-raw-bytes");
+    let meta = Arc::new(InMemoryMetadata::new());
+    let mut video = test_video("vid_sub");
+    video.storage_location = "r2".to_string();
+    meta.insert_video(video);
+    let queue = Arc::new(InMemoryQueue::new());
+
+    let mut cfg = AppConfig::default();
+    let staging = tempfile::tempdir().unwrap();
+    cfg.transcoder.raw_staging_dir = staging.path().to_string_lossy().into_owned();
+    cfg.storage.delete_raw_after_ready = false; // global is false, resolver override for r2 is true
+
+    let deps = OrchestratorDeps {
+        storage: Arc::clone(&storage) as Arc<dyn StorageBackend>,
+        storage_resolver: Arc::new(DeleteRawOverrideResolver {
+            inner: Arc::clone(&storage) as Arc<dyn StorageBackend>,
+        }),
+        metadata: Arc::clone(&meta) as Arc<dyn MetadataStore>,
+        queue: Arc::clone(&queue) as Arc<dyn JobQueue>,
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![20, 60, 100],
+                delay: Duration::from_millis(0),
+            },
+        }),
+        packager: Arc::new(MockPackager { has_dash: true }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let orchestrator = PipelineOrchestrator::new(deps, cfg);
+    orchestrator.process_job(test_job("vid_sub")).await.unwrap();
+
+    let transitions = meta.status_transitions.lock().unwrap().clone();
+    let stages: Vec<String> = transitions
+        .iter()
+        .filter_map(|(st, _, msg)| {
+            (*st == VideoStatus::Processing)
+                .then(|| msg.clone())
+                .flatten()
+        })
+        .collect();
+    assert!(stages.iter().any(|s| s == "downloading_source"));
+    assert!(stages.iter().any(|s| s == "probing"));
+    assert!(stages.iter().any(|s| s == "transcoding"));
+    assert!(stages.iter().any(|s| s == "packaging"));
+    assert!(stages.iter().any(|s| s == "uploading_artifacts"));
+    assert!(
+        storage
+            .keys_with_prefix(&StorageKeys::raw_prefix("vid_sub").unwrap())
+            .is_empty(),
+        "resolver delete_raw_after_ready override must purge raw/ prefix"
+    );
 }

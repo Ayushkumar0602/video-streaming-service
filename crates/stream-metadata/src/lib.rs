@@ -330,7 +330,7 @@ impl MetadataStore for SqliteMetadataStore {
         let row = sqlx::query(
             "SELECT
                 id, tenant_id, title, original_filename, source_type, manifest_mode,
-                status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                 poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                 webhook_url, error_message, storage_location, created_at, updated_at
             FROM videos
@@ -363,7 +363,7 @@ impl MetadataStore for SqliteMetadataStore {
                 sqlx::query(
                     "SELECT
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
-                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
@@ -385,7 +385,7 @@ impl MetadataStore for SqliteMetadataStore {
                 sqlx::query(
                     "SELECT
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
-                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
@@ -405,7 +405,7 @@ impl MetadataStore for SqliteMetadataStore {
                 sqlx::query(
                     "SELECT
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
-                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
@@ -425,7 +425,7 @@ impl MetadataStore for SqliteMetadataStore {
                 sqlx::query(
                     "SELECT
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
-                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
@@ -488,22 +488,32 @@ impl MetadataStore for SqliteMetadataStore {
             current.transition_to(next)?;
 
             let clear_error = error_message.is_none() && next == VideoStatus::Ready;
+            let next_stage = match next {
+                VideoStatus::Uploading => Some("uploading"),
+                VideoStatus::Queued => Some("queued"),
+                VideoStatus::Processing => None,
+                VideoStatus::Ready => Some("ready"),
+                VideoStatus::Failed => Some("failed"),
+                VideoStatus::Deleted => None,
+            };
             let now = to_sqlite_ts(Utc::now());
 
             sqlx::query(
                 "UPDATE videos
                 SET status = ?1,
                     progress_pct = COALESCE(?2, progress_pct),
+                    stage_detail = COALESCE(?3, stage_detail),
                     error_message = CASE
-                        WHEN ?3 IS NOT NULL THEN ?3
-                        WHEN ?4 = 1 THEN NULL
+                        WHEN ?4 IS NOT NULL THEN ?4
+                        WHEN ?5 = 1 THEN NULL
                         ELSE error_message
                     END,
-                    updated_at = ?5
-                WHERE id = ?6",
+                    updated_at = ?6
+                WHERE id = ?7",
             )
             .bind(next.as_str())
             .bind(progress_pct.map(i64::from))
+            .bind(next_stage)
             .bind(error_message)
             .bind(bool_to_i64(clear_error))
             .bind(now)
@@ -531,6 +541,51 @@ impl MetadataStore for SqliteMetadataStore {
                 Err(err)
             }
         }
+    }
+
+    async fn set_video_stage_progress(
+        &self,
+        video_id: &str,
+        progress_pct: u8,
+        stage_detail: Option<&str>,
+    ) -> CoreResult<()> {
+        if progress_pct > 100 {
+            return Err(CoreError::Validation(format!(
+                "progress_pct {progress_pct} exceeds 100"
+            )));
+        }
+        let now = to_sqlite_ts(Utc::now());
+        let res = sqlx::query(
+            "UPDATE videos
+            SET progress_pct = ?1,
+                stage_detail = COALESCE(?2, stage_detail),
+                updated_at = ?3
+            WHERE id = ?4 AND status = 'processing'",
+        )
+        .bind(i64::from(progress_pct))
+        .bind(stage_detail)
+        .bind(now)
+        .bind(video_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if res.rows_affected() == 0 {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM videos WHERE id = ?1")
+                    .bind(video_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            return match status {
+                None => Err(CoreError::NotFound(format!("video '{video_id}'"))),
+                Some(s) => Err(CoreError::InvalidState {
+                    from: s,
+                    to: VideoStatus::Processing.as_str().to_string(),
+                }),
+            };
+        }
+        Ok(())
     }
 
     async fn set_video_metadata(
@@ -1463,14 +1518,14 @@ async fn insert_video_and_upload_tx(
     sqlx::query(
         "INSERT INTO videos (
             id, tenant_id, title, original_filename, source_type, manifest_mode,
-            status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+            status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
             poster_key, storyboard_key, has_dash, duration_secs, source_width,
             source_height, webhook_url, error_message, storage_location, created_at, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, ?8, ?9, ?10, ?11,
-            ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, ?21, ?22
+            ?7, ?8, ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22, ?23
         )",
     )
     .bind(&asset.id)
@@ -1481,6 +1536,7 @@ async fn insert_video_and_upload_tx(
     .bind(asset.manifest_mode.as_str())
     .bind(asset.status.as_str())
     .bind(i64::from(asset.progress_pct))
+    .bind(&asset.stage_detail)
     .bind(&asset.source_key)
     .bind(&asset.hls_master_key)
     .bind(&asset.dash_manifest_key)
@@ -1710,6 +1766,7 @@ fn row_to_video_asset(row: &SqliteRow) -> CoreResult<VideoAsset> {
         manifest_mode: ManifestMode::from_str(&manifest_mode_raw)?,
         status: VideoStatus::from_str(&status_raw)?,
         progress_pct: i64_to_u8(progress_pct_raw, "progress_pct")?,
+        stage_detail: row.try_get("stage_detail").map_err(map_sqlx_err)?,
         source_key: row.try_get("source_key").map_err(map_sqlx_err)?,
         hls_master_key: row.try_get("hls_master_key").map_err(map_sqlx_err)?,
         dash_manifest_key: row.try_get("dash_manifest_key").map_err(map_sqlx_err)?,

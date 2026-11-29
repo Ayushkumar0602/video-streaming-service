@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS videos (
     manifest_mode TEXT NOT NULL,
     status TEXT NOT NULL,
     progress_pct INTEGER NOT NULL DEFAULT 0,
+    stage_detail TEXT,
     source_key TEXT,
     hls_master_key TEXT,
     dash_manifest_key TEXT,

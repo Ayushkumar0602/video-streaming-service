@@ -21,6 +21,8 @@ pub struct R2ConfigRequest {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub public_base_url: Option<String>,
+    #[serde(default)]
+    pub delete_raw_after_ready: bool,
     #[serde(default = "default_make_active")]
     pub make_active: bool,
 }
@@ -76,6 +78,7 @@ impl R2ConfigRequest {
                 .public_base_url
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            delete_raw_after_ready: self.delete_raw_after_ready,
         })
     }
 }

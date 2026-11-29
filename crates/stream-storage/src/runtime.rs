@@ -190,6 +190,17 @@ impl StorageResolver for RuntimeStorageResolver {
         build_status(self.default_backend, &guard)
     }
 
+    fn delete_raw_after_ready(&self, location: &str) -> Option<bool> {
+        if location.trim().eq_ignore_ascii_case("r2") {
+            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            return guard
+                .r2_config
+                .as_ref()
+                .map(|cfg| cfg.delete_raw_after_ready);
+        }
+        None
+    }
+
     async fn set_active_upload_target(&self, target: &str) -> CoreResult<StorageRuntimeStatus> {
         let normalized = target.trim().to_ascii_lowercase();
         let default_loc = self.default_backend.as_str();
@@ -284,8 +295,13 @@ impl StorageResolver for RuntimeStorageResolver {
 fn build_status(default_backend: StorageBackendKind, state: &RuntimeState) -> StorageRuntimeStatus {
     let default_str = default_backend.as_str().to_string();
     let mut available = vec![default_str.clone()];
+    let mut presigned_targets = Vec::new();
+    if default_backend == StorageBackendKind::S3 {
+        presigned_targets.push(default_str.clone());
+    }
     if state.r2_storage.is_some() {
         available.push("r2".to_string());
+        presigned_targets.push("r2".to_string());
     }
     let r2 = match &state.r2_config {
         Some(cfg) => R2StatusSummary {
@@ -295,6 +311,7 @@ fn build_status(default_backend: StorageBackendKind, state: &RuntimeState) -> St
             region: Some(cfg.region.clone()),
             public_base_url: cfg.public_base_url.clone(),
             access_key_id_masked: Some(mask_secret(&cfg.access_key_id)),
+            delete_raw_after_ready: cfg.delete_raw_after_ready,
             last_verified_at: state.last_verified_at,
         },
         None => R2StatusSummary::default(),
@@ -304,6 +321,7 @@ fn build_status(default_backend: StorageBackendKind, state: &RuntimeState) -> St
         default_backend: default_str,
         active_upload_target: state.active_target.clone(),
         available_targets: available,
+        presigned_targets,
         r2,
     }
 }
@@ -390,6 +408,7 @@ fn normalize_r2_config(
         access_key_id,
         secret_access_key,
         public_base_url,
+        delete_raw_after_ready: raw.delete_raw_after_ready,
     })
 }
 
@@ -446,6 +465,7 @@ mod tests {
             access_key_id: "AKIA1234567890WXYZ".into(),
             secret_access_key: "super-secret-value-987654".into(),
             public_base_url: Some("https://cdn.example.com/".into()),
+            delete_raw_after_ready: false,
         }
     }
 

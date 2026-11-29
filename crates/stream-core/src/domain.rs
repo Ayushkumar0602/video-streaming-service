@@ -393,6 +393,8 @@ pub struct VideoAsset {
     pub manifest_mode: ManifestMode,
     pub status: VideoStatus,
     pub progress_pct: u8,
+    #[serde(default)]
+    pub stage_detail: Option<String>,
     pub source_key: Option<String>,
     pub hls_master_key: Option<String>,
     pub dash_manifest_key: Option<String>,
@@ -427,6 +429,7 @@ impl VideoAsset {
             manifest_mode: ManifestMode::Vod,
             status: VideoStatus::Uploading,
             progress_pct: 0,
+            stage_detail: None,
             source_key: None,
             hls_master_key: None,
             dash_manifest_key: None,

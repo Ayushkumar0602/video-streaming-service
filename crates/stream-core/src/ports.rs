@@ -370,6 +370,16 @@ pub trait MetadataStore: Send + Sync {
         }
         Ok(())
     }
+    /// Updates `progress_pct` and `stage_detail` atomically only while the video remains `Processing`.
+    async fn set_video_stage_progress(
+        &self,
+        video_id: &str,
+        progress_pct: u8,
+        _stage_detail: Option<&str>,
+    ) -> CoreResult<()> {
+        self.transition_video_status(video_id, VideoStatus::Processing, Some(progress_pct), None)
+            .await
+    }
     async fn set_video_metadata(
         &self,
         video_id: &str,
@@ -802,6 +812,8 @@ pub struct RuntimeR2Config {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub public_base_url: Option<String>,
+    #[serde(default)]
+    pub delete_raw_after_ready: bool,
 }
 
 impl std::fmt::Debug for RuntimeR2Config {
@@ -814,6 +826,7 @@ impl std::fmt::Debug for RuntimeR2Config {
             .field("access_key_id", &mask_secret(&self.access_key_id))
             .field("secret_access_key", &"[redacted]")
             .field("public_base_url", &self.public_base_url)
+            .field("delete_raw_after_ready", &self.delete_raw_after_ready)
             .finish()
     }
 }
@@ -827,6 +840,8 @@ pub struct R2StatusSummary {
     pub region: Option<String>,
     pub public_base_url: Option<String>,
     pub access_key_id_masked: Option<String>,
+    #[serde(default)]
+    pub delete_raw_after_ready: bool,
     pub last_verified_at: Option<DateTime<Utc>>,
 }
 
@@ -836,6 +851,8 @@ pub struct StorageRuntimeStatus {
     pub default_backend: String,
     pub active_upload_target: String,
     pub available_targets: Vec<String>,
+    #[serde(default)]
+    pub presigned_targets: Vec<String>,
     pub r2: R2StatusSummary,
 }
 
@@ -865,6 +882,16 @@ pub trait StorageResolver: Send + Sync {
     fn default_upload_location(&self) -> String;
     fn resolve(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>>;
     fn status(&self) -> StorageRuntimeStatus;
+    fn delete_raw_after_ready(&self, _location: &str) -> Option<bool> {
+        None
+    }
+    fn supports_presigned(&self, location: &str) -> bool {
+        let normalized = location.trim().to_ascii_lowercase();
+        self.status()
+            .presigned_targets
+            .iter()
+            .any(|t| t == &normalized)
+    }
     async fn set_active_upload_target(&self, target: &str) -> CoreResult<StorageRuntimeStatus> {
         let normalized = target.trim().to_ascii_lowercase();
         let status = self.status();
@@ -933,10 +960,16 @@ impl StorageResolver for DefaultStorageResolver {
     }
 
     fn status(&self) -> StorageRuntimeStatus {
+        let presigned_targets = if self.location == "s3" {
+            vec!["s3".to_string()]
+        } else {
+            Vec::new()
+        };
         StorageRuntimeStatus {
             default_backend: self.location.clone(),
             active_upload_target: self.location.clone(),
             available_targets: vec![self.location.clone()],
+            presigned_targets,
             r2: R2StatusSummary::default(),
         }
     }

@@ -771,6 +771,33 @@ async fn assemble_s3_parts(
                 .map_err(map_opendal_err)?;
         }
         many => {
+            if op.info().capability().write_can_copy_from {
+                if let Some(copy_chunk_size) = uniform_s3_copy_part_size(many) {
+                    let mut writer = op
+                        .writer_with(target_key)
+                        .chunk(copy_chunk_size)
+                        .concurrent(4)
+                        .await
+                        .map_err(map_opendal_err)?;
+                    for (part_key, size_bytes) in many {
+                        if *size_bytes == 0 {
+                            continue;
+                        }
+                        if let Err(err) = writer.copy_from(part_key, 0..*size_bytes).await {
+                            let _ = writer.abort().await;
+                            let _ = op.delete(target_key).await;
+                            return Err(map_opendal_err(err));
+                        }
+                    }
+                    if let Err(err) = writer.close().await {
+                        let _ = writer.abort().await;
+                        let _ = op.delete(target_key).await;
+                        return Err(map_opendal_err(err));
+                    }
+                    return finalize_cleanup_after_assemble(op, upload_id, target_key).await;
+                }
+            }
+
             let mut writer = op
                 .writer_with(target_key)
                 .chunk(S3_MULTIPART_CHUNK_SIZE)
@@ -782,7 +809,7 @@ async fn assemble_s3_parts(
                 if *size_bytes == 0 {
                     continue;
                 }
-                let reader = match op.reader_with(part_key).chunk(IO_CHUNK_SIZE).await {
+                let reader = match op.reader(part_key).await {
                     Ok(reader) => reader,
                     Err(err) => {
                         let _ = writer.abort().await;
@@ -827,6 +854,35 @@ async fn assemble_s3_parts(
         }
     }
 
+    finalize_cleanup_after_assemble(op, upload_id, target_key).await
+}
+
+fn uniform_s3_copy_part_size(parts: &[(String, u64)]) -> Option<usize> {
+    const MIN_S3_PART_BYTES: u64 = 5 * 1024 * 1024;
+    const MAX_S3_COPY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+    if parts.len() < 2 {
+        return None;
+    }
+    let non_trailing = &parts[..parts.len() - 1];
+    let first_size = non_trailing[0].1;
+    if !(MIN_S3_PART_BYTES..=MAX_S3_COPY_BYTES).contains(&first_size) {
+        return None;
+    }
+    if non_trailing.iter().any(|(_, sz)| *sz != first_size) {
+        return None;
+    }
+    let trailing_size = parts[parts.len() - 1].1;
+    if trailing_size == 0 || trailing_size > MAX_S3_COPY_BYTES {
+        return None;
+    }
+    usize::try_from(first_size).ok()
+}
+
+async fn finalize_cleanup_after_assemble(
+    op: &Operator,
+    upload_id: &str,
+    target_key: &str,
+) -> CoreResult<()> {
     if let Err(err) = cleanup_s3_staging(op, upload_id).await {
         tracing::warn!(
             upload_id,
@@ -1355,5 +1411,41 @@ mod tests {
         coord.rollback_upload_chunk(&handle, 6, None).await.unwrap();
         let part_path = local_part_path(&local_staging_dir(dir.path(), "up_rb"));
         assert_eq!(tokio::fs::metadata(&part_path).await.unwrap().len(), 6);
+    }
+
+    #[test]
+    fn uniform_s3_copy_part_size_validates_bounds_and_equality() {
+        const FIVE_MIB: u64 = 5 * 1024 * 1024;
+        const EIGHT_MIB: u64 = 8 * 1024 * 1024;
+
+        // Single part uses op.copy, not multipart UploadPartCopy.
+        assert_eq!(uniform_s3_copy_part_size(&[("p1".into(), EIGHT_MIB)]), None);
+        // Non-trailing parts >= 5 MiB and equal, trailing <= 5 GiB -> eligible.
+        assert_eq!(
+            uniform_s3_copy_part_size(&[
+                ("p1".into(), EIGHT_MIB),
+                ("p2".into(), EIGHT_MIB),
+                ("p3".into(), 123_456),
+            ]),
+            Some(EIGHT_MIB as usize)
+        );
+        // Sub-5 MiB non-trailing part -> must fall back to buffered 8 MiB re-chunking.
+        assert_eq!(
+            uniform_s3_copy_part_size(&[
+                ("p1".into(), 2 * 1024 * 1024),
+                ("p2".into(), 2 * 1024 * 1024),
+                ("p3".into(), 100),
+            ]),
+            None
+        );
+        // Unequal non-trailing parts -> must fall back so Cloudflare R2 InvalidPart is impossible.
+        assert_eq!(
+            uniform_s3_copy_part_size(&[
+                ("p1".into(), EIGHT_MIB),
+                ("p2".into(), FIVE_MIB),
+                ("p3".into(), 100),
+            ]),
+            None
+        );
     }
 }

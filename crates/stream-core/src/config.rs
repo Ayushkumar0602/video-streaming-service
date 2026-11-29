@@ -542,6 +542,13 @@ impl AppConfig {
 
         Ok(resolved)
     }
+
+    /// Returns the effective presigned upload URL TTL, clamped safely below `server.upload_expiry_secs`
+    /// so signed upload URLs always expire before the incomplete-upload reaper runs.
+    pub fn effective_presigned_ttl_secs(&self) -> u64 {
+        let max_safe = (self.server.upload_expiry_secs / 2).max(1);
+        self.storage.signed_url_ttl_secs.min(max_safe).max(1)
+    }
 }
 
 fn validate_custom_profile(name: &str, custom: &CustomProfileConfig) -> CoreResult<()> {
@@ -914,5 +921,18 @@ audio_kbps = 128
         let _lock = ENV_LOCK.lock().unwrap();
         let cfg = AppConfig::load(None).unwrap();
         assert_eq!(cfg, AppConfig::default());
+    }
+
+    #[test]
+    fn effective_presigned_ttl_clamps_below_upload_expiry() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.effective_presigned_ttl_secs(), 300);
+
+        cfg.server.upload_expiry_secs = 120;
+        cfg.storage.signed_url_ttl_secs = 300;
+        assert_eq!(cfg.effective_presigned_ttl_secs(), 60);
+
+        cfg.server.upload_expiry_secs = 1;
+        assert_eq!(cfg.effective_presigned_ttl_secs(), 1);
     }
 }

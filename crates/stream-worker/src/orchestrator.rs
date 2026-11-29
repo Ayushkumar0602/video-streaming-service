@@ -174,52 +174,107 @@ impl PipelineOrchestrator {
                 }
             }
 
-            let transition_res = self
-                .deps
-                .metadata
-                .transition_video_status(
-                    &session.video_id,
-                    VideoStatus::Failed,
-                    None,
-                    Some("upload expired"),
-                )
-                .await;
+            let video = match self.deps.metadata.get_video(&session.video_id).await {
+                Ok(v) => v,
+                Err(CoreError::NotFound(_)) => {
+                    let _ = self
+                        .deps
+                        .metadata
+                        .release_upload_writer(&session.id, &reaper_token)
+                        .await;
+                    continue;
+                }
+                Err(err) => {
+                    warn!(
+                        upload_id = %session.id,
+                        video_id = %session.video_id,
+                        error = %err,
+                        "failed to load video for expired upload session"
+                    );
+                    let _ = self
+                        .deps
+                        .metadata
+                        .release_upload_writer(&session.id, &reaper_token)
+                        .await;
+                    continue;
+                }
+            };
 
-            match transition_res {
-                Ok(()) => {
-                    let handle = UploadHandle {
-                        upload_id: session.id.clone(),
-                        target_key: session.target_key.clone(),
-                        backend_upload_id: session.storage_upload_id.clone(),
-                    };
-                    if let Err(err) = self.deps.storage.abort_upload(&handle).await {
-                        warn!(
-                            upload_id = %session.id,
-                            video_id = %session.video_id,
-                            error = %err,
-                            "failed to abort expired upload storage handle"
-                        );
-                    }
-                    if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
-                        if let Err(err) = self.deps.storage.delete_prefix(&upload_prefix).await {
+            if video.status != VideoStatus::Uploading {
+                let _ = self
+                    .deps
+                    .metadata
+                    .release_upload_writer(&session.id, &reaper_token)
+                    .await;
+                continue;
+            }
+
+            // Clean storage BEFORE closing the upload session / marking Failed so any transient
+            // storage deletion error leaves the session eligible for retry on the next sweep.
+            let handle = UploadHandle {
+                upload_id: session.id.clone(),
+                target_key: session.target_key.clone(),
+                backend_upload_id: session.storage_upload_id.clone(),
+            };
+            let mut storage_ok = true;
+            if let Err(err) = self.deps.storage.abort_upload(&handle).await {
+                if !matches!(err, CoreError::NotFound(_)) {
+                    warn!(
+                        upload_id = %session.id,
+                        video_id = %session.video_id,
+                        error = %err,
+                        "failed to abort expired upload storage handle; will retry on next sweep"
+                    );
+                    storage_ok = false;
+                }
+            }
+            if storage_ok {
+                if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
+                    if let Err(err) = self.deps.storage.delete_prefix(&upload_prefix).await {
+                        if !matches!(err, CoreError::NotFound(_)) {
                             warn!(
                                 upload_id = %session.id,
                                 prefix = %upload_prefix,
                                 error = %err,
-                                "failed to delete expired upload staging prefix"
+                                "failed to delete expired upload staging prefix; will retry on next sweep"
                             );
+                            storage_ok = false;
                         }
                     }
-                    if let Ok(raw_prefix) = StorageKeys::raw_prefix(&session.video_id) {
-                        if let Err(err) = self.deps.storage.delete_prefix(&raw_prefix).await {
+                }
+            }
+            if storage_ok {
+                if let Ok(video_root) = StorageKeys::video_root(&session.video_id) {
+                    if let Err(err) = self.deps.storage.delete_prefix(&video_root).await {
+                        if !matches!(err, CoreError::NotFound(_)) {
                             warn!(
                                 video_id = %session.video_id,
-                                prefix = %raw_prefix,
+                                prefix = %video_root,
                                 error = %err,
-                                "failed to delete expired upload raw prefix"
+                                "failed to delete expired upload video root prefix; will retry on next sweep"
                             );
+                            storage_ok = false;
                         }
                     }
+                }
+            }
+
+            if !storage_ok {
+                let _ = self
+                    .deps
+                    .metadata
+                    .release_upload_writer(&session.id, &reaper_token)
+                    .await;
+                continue;
+            }
+
+            match self
+                .deps
+                .metadata
+                .mark_upload_expired(&session.id, &reaper_token)
+                .await
+            {
+                Ok(()) => {
                     cleaned += 1;
                     info!(
                         upload_id = %session.id,
@@ -227,22 +282,31 @@ impl PipelineOrchestrator {
                         "reaped expired incomplete upload"
                     );
                 }
-                Err(CoreError::InvalidState { .. } | CoreError::NotFound(_)) => {}
+                Err(
+                    CoreError::InvalidState { .. }
+                    | CoreError::NotFound(_)
+                    | CoreError::Conflict(_),
+                ) => {
+                    let _ = self
+                        .deps
+                        .metadata
+                        .release_upload_writer(&session.id, &reaper_token)
+                        .await;
+                }
                 Err(err) => {
                     warn!(
                         upload_id = %session.id,
                         video_id = %session.video_id,
                         error = %err,
-                        "failed to transition expired upload video to failed status"
+                        "failed to mark expired upload session failed"
                     );
+                    let _ = self
+                        .deps
+                        .metadata
+                        .release_upload_writer(&session.id, &reaper_token)
+                        .await;
                 }
             }
-
-            let _ = self
-                .deps
-                .metadata
-                .release_upload_writer(&session.id, &reaper_token)
-                .await;
         }
 
         Ok(cleaned)

@@ -51,6 +51,15 @@ pub async fn build_runtime_with_logs(
 ) -> CoreResult<ServerRuntime> {
     cfg.validate()?;
 
+    if cfg.server.upload_expiry_secs < cfg.storage.signed_url_ttl_secs {
+        tracing::warn!(
+            upload_expiry_secs = cfg.server.upload_expiry_secs,
+            signed_url_ttl_secs = cfg.storage.signed_url_ttl_secs,
+            effective_presigned_ttl_secs = cfg.effective_presigned_ttl_secs(),
+            "server.upload_expiry_secs is smaller than storage.signed_url_ttl_secs; clamping presigned upload URL TTL below upload_expiry_secs"
+        );
+    }
+
     if cfg.storage.redirect_segments_to_public_url
         && cfg
             .storage

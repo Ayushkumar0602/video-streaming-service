@@ -526,4 +526,29 @@ async fn presign_put_returns_none_for_local_and_signed_target_for_s3() {
     assert_eq!(presigned.method, "PUT");
     assert!(presigned.url.contains("videos/v1/raw/source.mp4"));
     assert!(presigned.url.contains("X-Amz-Signature="));
+
+    assert!(matches!(
+        s3_store.presign_put("videos/v1/raw/source.mp4", 0).await,
+        Err(CoreError::Validation(_))
+    ));
+
+    local
+        .put_bytes(
+            "uploads/up_copy/presigned",
+            Bytes::from_static(b"copied-bytes"),
+        )
+        .await
+        .unwrap();
+    local
+        .copy_object("uploads/up_copy/presigned", "videos/v10/raw/source.mp4")
+        .await
+        .unwrap();
+    let copied = collect_stream(
+        local
+            .open_read("videos/v10/raw/source.mp4", None)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(copied.as_ref(), b"copied-bytes");
 }

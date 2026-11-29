@@ -747,4 +747,56 @@ async fn metadata_find_expired_uploads_filters_by_age_status_and_active_lease() 
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].id, "up_old");
     assert_eq!(expired[0].video_id, "vid_old");
+
+    // Verify renew_upload_writer + record_upload_chunk (keeps lease & completed=0) + mark_upload_expired.
+    store
+        .renew_upload_writer("up_busy", "tok_busy", 120)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.renew_upload_writer("up_busy", "wrong_tok", 120).await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    let part_busy = UploadPartRecord {
+        upload_id: "up_busy".into(),
+        part_number: 1,
+        storage_key: StorageKeys::upload_part_unique("up_busy", 0, "tok_busy").unwrap(),
+        offset_start: 0,
+        size_bytes: 50,
+    };
+    store
+        .record_upload_chunk("up_busy", "tok_busy", 0, 50, Some(&part_busy))
+        .await
+        .unwrap();
+    let busy_session = store.get_upload_session("up_busy").await.unwrap();
+    assert_eq!(busy_session.received_bytes, 50);
+    assert!(!busy_session.completed);
+    // Lease must still be held after record_upload_chunk.
+    assert!(matches!(
+        store
+            .acquire_upload_writer("up_busy", 50, "tok_other", 60)
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    store
+        .release_upload_writer("up_busy", "tok_busy")
+        .await
+        .unwrap();
+
+    // Reaper acquires lease on up_old and atomically marks upload expired + video failed.
+    store
+        .acquire_upload_writer("up_old", 0, "reaper_tok", 60)
+        .await
+        .unwrap();
+    store
+        .mark_upload_expired("up_old", "reaper_tok")
+        .await
+        .unwrap();
+    let old_session = store.get_upload_session("up_old").await.unwrap();
+    assert!(old_session.completed);
+    let old_video = store.get_video("vid_old").await.unwrap();
+    assert_eq!(old_video.status, VideoStatus::Failed);
+    assert_eq!(old_video.error_message.as_deref(), Some("upload expired"));
 }

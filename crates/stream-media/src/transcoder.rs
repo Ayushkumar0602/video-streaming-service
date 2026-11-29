@@ -22,7 +22,10 @@ use crate::splitter::{
     build_audio_extract_args, build_chunk_video_args, build_concat_args, build_concat_list_content,
     build_gop_split_args, parse_chunk_index, should_split_transcode,
 };
-use crate::{probe_encoder_usable, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder};
+use crate::{
+    can_remux_compatible_rung, probe_encoder_usable, select_encoder, AbrLadderPlanner, AbrPlan,
+    DetectedEncoder,
+};
 
 const STDERR_TAIL_LINES: usize = 30;
 const DEFAULT_AUDIO_KBPS: u32 = 128;
@@ -505,26 +508,50 @@ impl TranscodeEngine for FfmpegTranscoder {
                 ))
             })?;
 
-        let used_chunked = if should_split_transcode(
-            req.probe.duration_secs,
-            req.chunk_split_min_duration_secs,
-            req.chunk_segment_secs,
-        ) {
-            self.transcode_chunked(&req, &plan, encoder, &progress, &cancel)
-                .await?
-        } else {
-            false
-        };
+        let remux_only = req.remux_if_compatible
+            && plan.rungs.len() == 1
+            && can_remux_compatible_rung(&req.probe, &plan.rungs[0]);
 
-        if !used_chunked {
-            let transcode_args =
-                build_ffmpeg_args(&req.input_path, &req.output_dir, &plan, encoder);
+        if remux_only {
+            tracing::info!(
+                video_id = %req.video_id,
+                profile = %plan.rungs[0].profile.name,
+                "remuxing compatible H.264/AAC source stream without re-encoding"
+            );
+            let remux_args = build_remux_copy_args(
+                &req.input_path,
+                &req.output_dir,
+                &plan.rungs[0].profile.name,
+                plan.include_audio,
+            );
             run_ffmpeg_subprocess(
-                &transcode_args,
+                &remux_args,
                 Some((req.probe.duration_secs, &progress)),
                 &cancel,
             )
             .await?;
+        } else {
+            let used_chunked = if should_split_transcode(
+                req.probe.duration_secs,
+                req.chunk_split_min_duration_secs,
+                req.chunk_segment_secs,
+            ) {
+                self.transcode_chunked(&req, &plan, encoder, &progress, &cancel)
+                    .await?
+            } else {
+                false
+            };
+
+            if !used_chunked {
+                let transcode_args =
+                    build_ffmpeg_args(&req.input_path, &req.output_dir, &plan, encoder);
+                run_ffmpeg_subprocess(
+                    &transcode_args,
+                    Some((req.probe.duration_secs, &progress)),
+                    &cancel,
+                )
+                .await?;
+            }
         }
 
         if cancel.is_cancelled() {
@@ -574,6 +601,47 @@ impl TranscodeEngine for FfmpegTranscoder {
             storyboard_vtt_path,
         })
     }
+}
+
+/// Builds an `ffmpeg` stream-copy argument list for lossless H.264/AAC remuxing (`-c copy`)
+/// when a single ABR rung matches the compatible source stream dimensions and codecs.
+pub fn build_remux_copy_args(
+    input_path: &Path,
+    output_dir: &Path,
+    profile_name: &str,
+    include_audio: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-y".to_string(),
+        "-nostats".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-i".to_string(),
+        input_path.to_string_lossy().into_owned(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-c:v".to_string(),
+        "copy".to_string(),
+        "-an".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        output_dir
+            .join(format!("video_{profile_name}.mp4"))
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    if include_audio {
+        args.extend([
+            "-map".to_string(),
+            "0:a:0".to_string(),
+            "-c:a".to_string(),
+            "copy".to_string(),
+            "-vn".to_string(),
+            output_dir.join("audio.m4a").to_string_lossy().into_owned(),
+        ]);
+    }
+    args
 }
 
 /// Builds the single-decode `ffmpeg` argument list for all ABR rungs and optional AAC audio.

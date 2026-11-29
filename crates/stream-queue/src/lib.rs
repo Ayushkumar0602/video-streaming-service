@@ -1,11 +1,13 @@
 //! Durable SQLite and PostgreSQL [`JobQueue`] implementations with timed worker leases and crash recovery.
 
+pub mod broker;
 pub mod postgres;
 
 use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+pub use broker::{BrokerBackedJobQueue, QueueBrokerTransport};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 pub use postgres::PostgresJobQueue;
 use sqlx::pool::PoolConnection;
@@ -224,6 +226,53 @@ impl JobQueue for SqliteJobQueue {
                 Err(err)
             }
         }
+    }
+
+    async fn claim_job_by_id(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        validate_non_empty(job_id, "job_id")?;
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let now = Utc::now();
+        let now_ts = to_sqlite_ts(now);
+        let lease_expires_ts = to_sqlite_ts(compute_future_ts(now, lease_secs));
+
+        let updated_row = sqlx::query(
+            "UPDATE jobs
+             SET status = 'leased',
+                 attempts = attempts + 1,
+                 claimed_by = ?1,
+                 lease_expires_at = ?2,
+                 updated_at = ?3
+             WHERE id = ?4
+               AND attempts < max_attempts
+               AND EXISTS (
+                   SELECT 1 FROM videos v WHERE v.id = jobs.video_id AND v.status != 'deleted'
+               )
+               AND (
+                   (status = 'pending' AND next_run_at <= ?3)
+                   OR (status = 'leased' AND lease_expires_at <= ?3)
+               )
+             RETURNING id, video_id, source_key, attempts, max_attempts,
+                       claimed_by, lease_expires_at, next_run_at, last_error,
+                       created_at, updated_at",
+        )
+        .bind(worker_id)
+        .bind(&lease_expires_ts)
+        .bind(&now_ts)
+        .bind(job_id)
+        .fetch_optional(tx.conn())
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let job = updated_row.as_ref().map(row_to_transcode_job).transpose()?;
+        tx.commit().await?;
+        Ok(job)
     }
 
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {

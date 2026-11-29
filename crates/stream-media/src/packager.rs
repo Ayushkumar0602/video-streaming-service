@@ -8,9 +8,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use stream_core::{
-    new_id, resolve_effective_packaging_layout, CoreError, CoreResult, EncodedTrack, ManifestMode,
-    PackageArtifacts, PackageRequest, Packager, PackagerMode, PackagingLayout, Rendition,
-    StorageKeys,
+    new_id, resolve_effective_packaging_layout, CoreError, CoreResult, EncodedTrack,
+    EncryptionSpec, ManifestMode, PackageArtifacts, PackageRequest, Packager, PackagerMode,
+    PackagingLayout, Rendition, StorageKeys,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -117,17 +117,25 @@ impl Packager for FfmpegHlsFallbackPackager {
         let layout = resolve_effective_packaging_layout(req.manifest_mode, req.packaging_layout);
         prepare_output_dirs(&req.output_dir, &req.tracks, false).await?;
 
+        let aes_key_guard = if let Some(ref enc) = req.encryption {
+            prepare_aes128_key_files(&req.output_dir, enc).await?
+        } else {
+            None
+        };
+        let key_info_path = aes_key_guard.as_ref().map(|g| g.key_info_path.clone());
+
         let child_cancel = cancel.child_token();
         let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_PACKAGER_TRACKS));
         let mut tasks = JoinSet::new();
 
         for track in &req.tracks {
-            let args = build_ffmpeg_packager_args_for_layout(
+            let args = build_ffmpeg_packager_args_with_encryption(
                 track,
                 audio_path.as_deref(),
                 &req.output_dir,
                 req.segment_duration_secs,
                 layout,
+                key_info_path.as_deref(),
             );
             let task_sem = Arc::clone(&semaphore);
             let task_cancel = child_cancel.clone();
@@ -174,6 +182,7 @@ impl Packager for FfmpegHlsFallbackPackager {
         if let Some(err) = first_err {
             return Err(err);
         }
+        drop(aes_key_guard);
 
         let master_playlist = build_hls_master_playlist(&req.tracks, audio_path.is_some());
         let master_path = req.output_dir.join("master.m3u8");
@@ -274,6 +283,13 @@ impl Packager for AutoPackager {
             }
             PackagerMode::Ffmpeg => FfmpegHlsFallbackPackager::new().package(req, cancel).await,
             PackagerMode::Auto => {
+                if req
+                    .encryption
+                    .as_ref()
+                    .is_some_and(|e| e.scheme.eq_ignore_ascii_case("aes-128"))
+                {
+                    return FfmpegHlsFallbackPackager::new().package(req, cancel).await;
+                }
                 let shaka_available = self.is_shaka_available(&cancel).await?;
                 if !shaka_available {
                     tracing::warn!(
@@ -457,6 +473,26 @@ pub fn build_ffmpeg_packager_args_for_layout(
     segment_duration_secs: u32,
     layout: PackagingLayout,
 ) -> Vec<String> {
+    build_ffmpeg_packager_args_with_encryption(
+        track,
+        audio_path,
+        out_dir,
+        segment_duration_secs,
+        layout,
+        None,
+    )
+}
+
+/// Builds the `ffmpeg` CLI argument list for packaging a single ABR track into fMP4 HLS
+/// with optional AES-128 `#EXT-X-KEY` key info file.
+pub fn build_ffmpeg_packager_args_with_encryption(
+    track: &EncodedTrack,
+    audio_path: Option<&Path>,
+    out_dir: &Path,
+    segment_duration_secs: u32,
+    layout: PackagingLayout,
+    key_info_path: Option<&Path>,
+) -> Vec<String> {
     let track_dir = out_dir.join(format!("v_{}", track.profile_name));
     let playlist_path = track_dir.join("playlist.m3u8");
 
@@ -521,8 +557,109 @@ pub fn build_ffmpeg_packager_args_for_layout(
         }
     }
 
+    if let Some(key_info) = key_info_path {
+        args.extend([
+            "-hls_key_info_file".to_string(),
+            key_info.to_string_lossy().into_owned(),
+        ]);
+    }
+
     args.push(playlist_path.to_string_lossy().into_owned());
     args
+}
+
+struct AesKeyFilesGuard {
+    key_path: PathBuf,
+    key_info_path: PathBuf,
+}
+
+impl Drop for AesKeyFilesGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.key_path);
+        let _ = std::fs::remove_file(&self.key_info_path);
+    }
+}
+
+async fn prepare_aes128_key_files(
+    output_dir: &Path,
+    enc: &EncryptionSpec,
+) -> CoreResult<Option<AesKeyFilesGuard>> {
+    if !enc.scheme.eq_ignore_ascii_case("aes-128") {
+        return Err(CoreError::Validation(format!(
+            "unsupported encryption scheme '{}' (expected 'aes-128')",
+            enc.scheme
+        )));
+    }
+    let key_hex = enc
+        .key_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("aes-128 encryption requires 16-byte key_hex".to_string())
+        })?;
+    let key_bytes = decode_hex_16(key_hex, "encryption.key_hex")?;
+    let key_uri = enc
+        .license_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "aes-128 encryption requires non-empty license_url (key URI)".to_string(),
+            )
+        })?;
+
+    let key_path = output_dir.join("_aes128.key");
+    let key_info_path = output_dir.join("_aes128.keyinfo");
+    tokio::fs::write(&key_path, &key_bytes)
+        .await
+        .map_err(|err| {
+            CoreError::Media(format!(
+                "failed writing temporary AES-128 key file '{}': {err}",
+                key_path.display()
+            ))
+        })?;
+    let mut info_txt = format!("{key_uri}\n{}\n", key_path.display());
+    if let Some(iv) = enc
+        .iv_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = decode_hex_16(iv, "encryption.iv_hex")?;
+        info_txt.push_str(iv);
+        info_txt.push('\n');
+    }
+    tokio::fs::write(&key_info_path, info_txt.as_bytes())
+        .await
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&key_path);
+            CoreError::Media(format!(
+                "failed writing temporary AES-128 keyinfo file '{}': {err}",
+                key_info_path.display()
+            ))
+        })?;
+
+    Ok(Some(AesKeyFilesGuard {
+        key_path,
+        key_info_path,
+    }))
+}
+
+fn decode_hex_16(raw: &str, field: &str) -> CoreResult<[u8; 16]> {
+    let trimmed = raw.strip_prefix("0x").unwrap_or(raw);
+    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::Validation(format!(
+            "{field} must be exactly 32 hex characters (16 bytes)"
+        )));
+    }
+    let mut out = [0u8; 16];
+    for (idx, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&trimmed[idx * 2..idx * 2 + 2], 16)
+            .map_err(|_| CoreError::Validation(format!("invalid hex byte in {field}")))?;
+    }
+    Ok(out)
 }
 
 /// Computes the RFC 6381 H.264 High Profile `CODECS` attribute for a track resolution and frame rate.
@@ -756,4 +893,62 @@ async fn run_packager_subprocess(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod aes128_tests {
+    use super::*;
+    use stream_core::{AudioCodec, Codec};
+
+    #[tokio::test]
+    async fn prepare_aes128_key_files_writes_keyinfo_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc = EncryptionSpec {
+            scheme: "aes-128".into(),
+            key_id: Some("k1".into()),
+            license_url: Some("/streams/vid1/encryption.key".into()),
+            key_hex: Some("00112233445566778899aabbccddeeff".into()),
+            iv_hex: Some("ffeeddccbbaa99887766554433221100".into()),
+        };
+        let guard = prepare_aes128_key_files(dir.path(), &enc)
+            .await
+            .unwrap()
+            .unwrap();
+        let info_txt = tokio::fs::read_to_string(&guard.key_info_path)
+            .await
+            .unwrap();
+        assert!(info_txt.starts_with("/streams/vid1/encryption.key\n"));
+        assert!(info_txt.contains("_aes128.key"));
+        assert!(info_txt.ends_with("ffeeddccbbaa99887766554433221100\n"));
+
+        let track = EncodedTrack {
+            profile_name: "720p".into(),
+            codec: Codec::H264,
+            audio_codec: Some(AudioCodec::Aac),
+            width: 1280,
+            height: 720,
+            fps: Some(30.0),
+            bitrate_kbps: 2800,
+            audio_kbps: Some(128),
+            file_path: dir.path().join("video_720p.mp4"),
+            size_bytes: Some(1024),
+        };
+        let args = build_ffmpeg_packager_args_with_encryption(
+            &track,
+            None,
+            dir.path(),
+            4,
+            PackagingLayout::MultiSegment,
+            Some(&guard.key_info_path),
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-hls_key_info_file" && w[1].ends_with("_aes128.keyinfo")));
+
+        let key_path = guard.key_path.clone();
+        let keyinfo_path = guard.key_info_path.clone();
+        drop(guard);
+        assert!(!key_path.exists());
+        assert!(!keyinfo_path.exists());
+    }
 }

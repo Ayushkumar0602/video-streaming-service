@@ -10,11 +10,12 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use stream_core::{
     new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead,
-    ClusterControlBus, ClusterEvent, CoreError, CoreResult, HeartbeatOutcome, JobQueue,
-    MediaInspector, MediaProbe, MetadataStore, MetricsRecorder, PackageArtifacts, PackageRequest,
-    Packager, ProgressSink, StagingDiskProbe, StorageBackend, StorageKeys, StorageResolver,
-    TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, VideoStatus,
-    WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
+    ClusterControlBus, ClusterEvent, CoreError, CoreResult, EncryptionKeyProvider, EncryptionSpec,
+    HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore, MetricsRecorder,
+    PackageArtifacts, PackageRequest, Packager, ProgressSink, StagingDiskProbe, StorageBackend,
+    StorageKeys, StorageResolver, TranscodeArtifacts, TranscodeEngine, TranscodeJob,
+    TranscodeRequest, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier, WebhookOutboxEntry,
+    WebhookOutboxStatus,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -105,6 +106,7 @@ pub struct PipelineOrchestrator {
     worker_loop_active: Arc<AtomicBool>,
     disk_probe: Arc<dyn StagingDiskProbe>,
     control_bus: Option<Arc<dyn ClusterControlBus>>,
+    encryption_provider: Option<Arc<dyn EncryptionKeyProvider>>,
 }
 
 impl PipelineOrchestrator {
@@ -129,6 +131,7 @@ impl PipelineOrchestrator {
             worker_loop_active: Arc::new(AtomicBool::new(false)),
             disk_probe: Arc::new(OsStagingDiskProbe),
             control_bus: None,
+            encryption_provider: None,
         }
     }
 
@@ -143,6 +146,33 @@ impl PipelineOrchestrator {
     pub fn with_control_bus(mut self, control_bus: Arc<dyn ClusterControlBus>) -> Self {
         self.control_bus = Some(control_bus);
         self
+    }
+
+    /// Attaches an [`EncryptionKeyProvider`] used when `transcoder.encryption_mode` is enabled.
+    pub fn with_encryption_provider(mut self, provider: Arc<dyn EncryptionKeyProvider>) -> Self {
+        self.encryption_provider = Some(provider);
+        self
+    }
+
+    /// Claims and executes a single job by `job_id` (`ServerMode::WorkerOnce`).
+    ///
+    /// Returns `Ok(true)` if the job was claimed and processed, or `Ok(false)` idempotently if
+    /// another worker has already completed or currently holds the lease on `job_id`.
+    pub async fn execute_single_job(&self, worker_id: &str, job_id: &str) -> CoreResult<bool> {
+        let lease_secs = self.worker.effective_lease_secs();
+        let Some(job) = self
+            .deps
+            .queue
+            .claim_job_by_id(job_id, worker_id, lease_secs)
+            .await?
+        else {
+            info!(job_id = %job_id, worker_id = %worker_id, "job already claimed or finished; worker-once exiting idempotently");
+            return Ok(false);
+        };
+        self.process_job_with_worker(job, worker_id.to_string())
+            .await?;
+        let _ = self.outbox.dispatch_due_once().await;
+        Ok(true)
     }
 
     /// Returns the shared [`OutboxDispatcher`].
@@ -806,6 +836,7 @@ impl PipelineOrchestrator {
                         .chunk_split_min_duration_secs,
                     chunk_segment_secs: self.config.transcoder.chunk_segment_secs,
                     chunk_max_parallel: self.config.transcoder.chunk_max_parallel,
+                    remux_if_compatible: self.config.transcoder.remux_if_compatible,
                     encryption: None,
                 },
                 cancel,
@@ -824,6 +855,21 @@ impl PipelineOrchestrator {
 
         let _ = persist_stage_progress(&*self.deps.metadata, &job.video_id, 88, Some("packaging"))
             .await;
+        let encryption = if let Some(ref provider) = self.encryption_provider {
+            provider
+                .issue_key(&job.video_id, &self.config.transcoder.encryption_mode)
+                .await
+                .map_err(&wrap_err)?
+                .map(|k| EncryptionSpec {
+                    scheme: k.scheme,
+                    key_id: Some(k.key_id),
+                    license_url: Some(k.key_uri),
+                    key_hex: Some(k.key_hex),
+                    iv_hex: k.iv_hex,
+                })
+        } else {
+            None
+        };
         let cmaf_dir = staging_dir.join("cmaf");
         let pkg_artifacts = self
             .deps
@@ -840,7 +886,7 @@ impl PipelineOrchestrator {
                         self.config.transcoder.packaging_layout,
                     ),
                     segment_duration_secs: self.config.transcoder.segment_duration_secs,
-                    encryption: None,
+                    encryption,
                 },
                 cancel.clone(),
             )

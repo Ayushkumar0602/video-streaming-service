@@ -3,12 +3,14 @@
 pub mod cipher;
 pub mod cluster;
 pub mod edge;
+pub mod factory;
 pub mod runtime;
 pub mod ssrf;
 mod upload;
 
 use std::ops::{Range, RangeInclusive};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -20,6 +22,9 @@ pub use cipher::{
 };
 pub use cluster::ClusterStorageResolver;
 pub use edge::{build_edge_url_signer, CloudFrontSignedUrlSigner, CloudflareHmacSigner};
+pub use factory::{
+    AzureBlobSasSigner, CustomObjectPresigner, GcsV4SignedUrlSigner, StorageProviderFactory,
+};
 use futures_util::StreamExt;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
@@ -52,6 +57,7 @@ pub struct OpenDalStorage {
     backend: StorageBackendKind,
     public_base_url: Option<String>,
     upload: UploadCoordinator,
+    custom_presigner: Option<Arc<dyn CustomObjectPresigner>>,
 }
 
 impl OpenDalStorage {
@@ -74,6 +80,8 @@ impl OpenDalStorage {
                 (op, Some(root))
             }
             StorageBackendKind::S3 => (build_s3_operator(cfg)?, None),
+            StorageBackendKind::Azblob => (factory::build_azblob_operator_from_config(cfg)?, None),
+            StorageBackendKind::Gcs => (factory::build_gcs_operator_from_config(cfg)?, None),
         };
 
         let op = base_op
@@ -88,6 +96,7 @@ impl OpenDalStorage {
             backend: cfg.backend,
             public_base_url,
             upload,
+            custom_presigner: None,
         })
     }
 
@@ -172,6 +181,7 @@ impl OpenDalStorage {
             backend: StorageBackendKind::S3,
             public_base_url: clean_public_url,
             upload,
+            custom_presigner: None,
         })
     }
 
@@ -517,15 +527,18 @@ impl StorageBackend for OpenDalStorage {
         key: &str,
         expires_in_secs: u64,
     ) -> CoreResult<Option<PresignedUploadTarget>> {
-        if self.backend != StorageBackendKind::S3 {
-            return Ok(None);
-        }
         if expires_in_secs == 0 {
             return Err(CoreError::Validation(
                 "presigned upload expiration must be greater than 0 seconds".to_string(),
             ));
         }
         let key = normalize_key(key)?;
+        if let Some(ref signer) = self.custom_presigner {
+            return signer.presign_put(key, expires_in_secs).await.map(Some);
+        }
+        if self.backend != StorageBackendKind::S3 {
+            return Ok(None);
+        }
         let req = self
             .op
             .presign_write(key, Duration::from_secs(expires_in_secs))
@@ -549,15 +562,18 @@ impl StorageBackend for OpenDalStorage {
     }
 
     async fn presign_get(&self, key: &str, expires_in_secs: u64) -> CoreResult<Option<String>> {
-        if self.backend != StorageBackendKind::S3 {
-            return Ok(None);
-        }
         if expires_in_secs == 0 {
             return Err(CoreError::Validation(
                 "presigned download expiration must be greater than 0 seconds".to_string(),
             ));
         }
         let key = normalize_key(key)?;
+        if let Some(ref signer) = self.custom_presigner {
+            return signer.presign_get(key, expires_in_secs).await.map(Some);
+        }
+        if self.backend != StorageBackendKind::S3 {
+            return Ok(None);
+        }
         let req = self
             .op
             .presign_read(key, Duration::from_secs(expires_in_secs))

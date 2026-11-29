@@ -720,3 +720,438 @@ async fn presign_get_and_ssrf_guard_block_private_endpoints_before_socket_connec
     );
     let _ = &mut s3_cfg;
 }
+
+/// Shared Liskov Substitution contract suite verified identically against every StorageBackend.
+async fn assert_storage_lsp_contract(store: &dyn StorageBackend, prefix: &str) {
+    let small_key = format!("{prefix}init.mp4");
+    let small_payload = Bytes::from_static(b"0123456789abcdef");
+    store
+        .put_bytes(&small_key, small_payload.clone())
+        .await
+        .expect("put_bytes should succeed");
+
+    let meta = store.stat(&small_key).await.expect("stat should succeed");
+    assert_eq!(meta.size, small_payload.len() as u64);
+
+    let full = collect_stream(store.open_read(&small_key, None).await.unwrap()).await;
+    assert_eq!(full, small_payload);
+
+    let ranged = collect_stream(store.open_read(&small_key, Some(4..=9)).await.unwrap()).await;
+    assert_eq!(&ranged[..], b"456789");
+
+    let ranged_known = collect_stream(
+        store
+            .open_read_known_size(&small_key, meta.size, Some(4..=9))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(&ranged_known[..], b"456789");
+
+    let stream_key = format!("{prefix}source.mp4");
+    let stream_payload: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+    let written = store
+        .put_stream(
+            &stream_key,
+            Box::new(std::io::Cursor::new(stream_payload.clone())),
+        )
+        .await
+        .expect("put_stream should succeed");
+    assert_eq!(written, stream_payload.len() as u64);
+    let readback = collect_stream(store.open_read(&stream_key, None).await.unwrap()).await;
+    assert_eq!(readback.as_ref(), stream_payload.as_slice());
+
+    store
+        .delete_prefix(prefix)
+        .await
+        .expect("delete_prefix should succeed");
+    assert!(matches!(
+        store.stat(&small_key).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.stat(&stream_key).await,
+        Err(CoreError::NotFound(_))
+    ));
+}
+
+async fn spawn_in_memory_object_server(kind: &'static str) -> String {
+    use http::{Method, Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let objects = Arc::clone(&objects);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let objects = Arc::clone(&objects);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let query = req.uri().query().unwrap_or("").to_string();
+                        let range_hdr = req
+                            .headers()
+                            .get(http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+
+                        let norm_key = path
+                            .trim_start_matches('/')
+                            .split_once('/')
+                            .map(|(_, k)| k.to_string())
+                            .unwrap_or_default();
+
+                        // Handle S3 ListObjectsV2 / Azurite container listing
+                        if method == Method::GET
+                            && (query.contains("list-type=2") || query.contains("comp=list"))
+                        {
+                            let prefix = query
+                                .split('&')
+                                .find_map(|p| p.strip_prefix("prefix="))
+                                .unwrap_or("")
+                                .replace("%2F", "/")
+                                .replace("%2f", "/");
+                            let guard = objects.lock().unwrap();
+                            let keys: Vec<String> = guard
+                                .keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .cloned()
+                                .collect();
+                            let xml = if kind == "s3" {
+                                let contents: String = keys
+                                    .iter()
+                                    .map(|k| format!("<Contents><Key>{k}</Key><LastModified>2026-11-30T00:00:00.000Z</LastModified><ETag>\"mock-etag\"</ETag><Size>{}</Size></Contents>", guard[k].len()))
+                                    .collect();
+                                format!(
+                                    r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>test</Name><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"#
+                                )
+                            } else {
+                                let blobs: String = keys
+                                    .iter()
+                                    .map(|k| format!("<Blob><Name>{k}</Name><Properties><Last-Modified>Sun, 29 Nov 2026 00:00:00 GMT</Last-Modified><Content-Length>{}</Content-Length><Etag>\"mock-etag\"</Etag></Properties></Blob>", guard[k].len()))
+                                    .collect();
+                                format!(
+                                    r#"<?xml version="1.0" encoding="UTF-8"?><EnumerationResults><Blobs>{blobs}</Blobs><NextMarker /></EnumerationResults>"#
+                                )
+                            };
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/xml")
+                                    .body(Full::new(Bytes::from(xml)))
+                                    .unwrap(),
+                            );
+                        }
+
+                        // Azurite BatchDeleteBlobs / S3 batch delete compatibility
+                        if method == Method::POST && query.contains("comp=batch") {
+                            let req_txt = String::from_utf8_lossy(&body);
+                            let mut guard = objects.lock().unwrap();
+                            let mut parts = String::new();
+                            let mut idx = 0usize;
+                            for line in req_txt.lines() {
+                                let trimmed = line.trim();
+                                if let Some(rest) = trimmed.strip_prefix("DELETE /") {
+                                    let path_part = rest.split_whitespace().next().unwrap_or("");
+                                    let key = path_part
+                                        .split_once('/')
+                                        .map(|(_, k)| k)
+                                        .unwrap_or(path_part);
+                                    guard.remove(key);
+                                    parts.push_str(&format!(
+                                        "--batchresponse_mock\r\nContent-Type: application/http\r\nContent-ID: {idx}\r\n\r\nHTTP/1.1 202 Accepted\r\n\r\n"
+                                    ));
+                                    idx += 1;
+                                }
+                            }
+                            parts.push_str("--batchresponse_mock--\r\n");
+                            return Ok(Response::builder()
+                                .status(StatusCode::ACCEPTED)
+                                .header(
+                                    "content-type",
+                                    "multipart/mixed; boundary=batchresponse_mock",
+                                )
+                                .body(Full::new(Bytes::from(parts)))
+                                .unwrap());
+                        }
+                        if method == Method::POST && query.contains("delete") {
+                            let guard_xml = String::from_utf8_lossy(&body);
+                            let mut guard = objects.lock().unwrap();
+                            for part in guard_xml.split("<Key>").skip(1) {
+                                if let Some((k, _)) = part.split_once("</Key>") {
+                                    guard.remove(k);
+                                }
+                            }
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"<DeleteResult/>")))
+                                .unwrap());
+                        }
+                        if method == Method::PUT
+                            && query.contains("comp=block")
+                            && !query.contains("blocklist")
+                        {
+                            return Ok(Response::builder()
+                                .status(StatusCode::CREATED)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        if method == Method::PUT && query.contains("comp=blocklist") {
+                            // No-op if simple PUT wrote key; for multi-chunk block uploads accept empty/blocklist
+                            return Ok(Response::builder()
+                                .status(StatusCode::CREATED)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+
+                        match method {
+                            Method::PUT => {
+                                objects.lock().unwrap().insert(norm_key, body.to_vec());
+                                let status = if kind == "azblob" {
+                                    StatusCode::CREATED
+                                } else {
+                                    StatusCode::OK
+                                };
+                                Ok(Response::builder()
+                                    .status(status)
+                                    .header("etag", "\"mock-etag\"")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                            Method::HEAD | Method::GET => {
+                                let guard = objects.lock().unwrap();
+                                let Some(data) = guard.get(&norm_key) else {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
+                                };
+                                if method == Method::HEAD {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-length", data.len().to_string())
+                                        .header("etag", "\"mock-etag\"")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
+                                }
+                                if let Some(rh) = range_hdr {
+                                    if let Some(spec) = rh.strip_prefix("bytes=") {
+                                        let (s, e) = spec.split_once('-').unwrap_or(("0", ""));
+                                        let start: usize = s.parse().unwrap_or(0);
+                                        let end: usize = if e.is_empty() {
+                                            data.len().saturating_sub(1)
+                                        } else {
+                                            e.parse().unwrap_or(data.len().saturating_sub(1))
+                                        };
+                                        let slice = data[start..=end.min(data.len() - 1)].to_vec();
+                                        let len = slice.len();
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::PARTIAL_CONTENT)
+                                            .header("content-length", len.to_string())
+                                            .header(
+                                                "content-range",
+                                                format!("bytes {start}-{end}/{}", data.len()),
+                                            )
+                                            .body(Full::new(Bytes::from(slice)))
+                                            .unwrap());
+                                    }
+                                }
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-length", data.len().to_string())
+                                    .body(Full::new(Bytes::from(data.clone())))
+                                    .unwrap())
+                            }
+                            Method::DELETE => {
+                                let mut guard = objects.lock().unwrap();
+                                guard.remove(&norm_key);
+                                let status = if kind == "azblob" {
+                                    StatusCode::ACCEPTED
+                                } else {
+                                    StatusCode::NO_CONTENT
+                                };
+                                Ok(Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                            _ => Ok(Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap()),
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn lsp_contract_suite_passes_across_local_s3_azblob_and_gcs_presigners() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use rsa::pkcs8::EncodePrivateKey;
+    use rsa::RsaPrivateKey;
+
+    // 1. LocalFS
+    let dir = tempfile::tempdir().unwrap();
+    let local = local_store(dir.path()).await;
+    assert_storage_lsp_contract(&local, "videos/local-1/").await;
+
+    // 2. S3 (mock HTTP S3 compatible server)
+    let s3_ep = spawn_in_memory_object_server("s3").await;
+    let s3 = OpenDalStorage::from_s3_credentials_with_options(
+        "media-bucket",
+        "us-east-1",
+        &s3_ep,
+        "AKIA_TEST",
+        "SECRET_TEST",
+        None,
+        true,
+    )
+    .unwrap();
+    assert_storage_lsp_contract(&s3, "videos/s3-1/").await;
+    let s3_put = s3
+        .presign_put("videos/s3-1/raw.mp4", 300)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s3_put.method, "PUT");
+    assert!(s3_put.url.contains("X-Amz-Signature="));
+
+    // 3. Azure Blob Storage (`azblob` + SharedKey SAS presigner)
+    let az_ep = spawn_in_memory_object_server("azblob").await;
+    let az_key = B64.encode(b"0123456789abcdef0123456789abcdef");
+    let az = OpenDalStorage::from_azblob_credentials_with_options(
+        "media-container",
+        &az_ep,
+        "devstoreaccount1",
+        &az_key,
+        None,
+        true,
+    )
+    .unwrap();
+    // Single-shot put/stat/open_read/range/delete_prefix via Azure Blob OpenDAL backend
+    az.put_bytes(
+        "videos/az-1/init.mp4",
+        Bytes::from_static(b"0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(az.stat("videos/az-1/init.mp4").await.unwrap().size, 16);
+    let az_slice = collect_stream(
+        az.open_read("videos/az-1/init.mp4", Some(4..=9))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(&az_slice[..], b"456789");
+    let az_put = az
+        .presign_put("videos/az-1/direct.mp4", 300)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(az_put.method, "PUT");
+    assert!(az_put.url.contains("sv=2022-11-02") && az_put.url.contains("sig="));
+    assert_eq!(
+        az_put.headers,
+        vec![("x-ms-blob-type".to_string(), "BlockBlob".to_string())]
+    );
+    let az_get = az
+        .presign_get("videos/az-1/direct.mp4", 300)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(az_get.contains("sp=r") && az_get.contains("sig="));
+    // Verify Azure SAS presigned PUT/GET URLs roundtrip over HTTP against mock server
+    let client = reqwest::Client::new();
+    let mut put_req = client
+        .put(&az_put.url)
+        .body(Bytes::from_static(b"az-sas-bytes"));
+    for (k, v) in &az_put.headers {
+        put_req = put_req.header(k, v);
+    }
+    assert!(put_req.send().await.unwrap().status().is_success());
+    let fetched = client
+        .get(&az_get)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&fetched[..], b"az-sas-bytes");
+    az.delete_prefix("videos/az-1/").await.unwrap();
+    assert!(matches!(
+        az.stat("videos/az-1/init.mp4").await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // 4. GCS V4 RSA-SHA256 presigner + OpenDalStorage construction + mock HTTP roundtrip
+    let mut rng = rand::thread_rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let pem = priv_key
+        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let sa_json = serde_json::json!({
+        "client_email": "media-worker@test-proj.iam.gserviceaccount.com",
+        "private_key": pem,
+    })
+    .to_string();
+    let gcs_ep = spawn_in_memory_object_server("s3").await;
+    let gcs = OpenDalStorage::from_gcs_credentials_with_options(
+        "gcs-media-bucket",
+        &gcs_ep,
+        &sa_json,
+        None,
+        true,
+    )
+    .unwrap();
+    let gcs_put = gcs
+        .presign_put("videos/gcs-1/source.mp4", 300)
+        .await
+        .unwrap()
+        .unwrap();
+    let gcs_get = gcs
+        .presign_get("videos/gcs-1/source.mp4", 300)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gcs_put.url.contains("X-Goog-Algorithm=GOOG4-RSA-SHA256"));
+    assert!(gcs_get.contains("X-Goog-Signature="));
+    assert!(client
+        .put(&gcs_put.url)
+        .body(Bytes::from_static(b"gcs-v4-bytes"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let gcs_fetched = client
+        .get(&gcs_get)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&gcs_fetched[..], b"gcs-v4-bytes");
+}

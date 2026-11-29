@@ -131,7 +131,9 @@ impl UploadCoordinator {
                 })?;
                 UploadStrategy::Local { root }
             }
-            StorageBackendKind::S3 => UploadStrategy::S3 { op },
+            StorageBackendKind::S3 | StorageBackendKind::Azblob | StorageBackendKind::Gcs => {
+                UploadStrategy::S3 { op }
+            }
         };
         Ok(Self {
             strategy,

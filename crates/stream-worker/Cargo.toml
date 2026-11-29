@@ -19,6 +19,7 @@ stream-media = { path = "../stream-media" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }

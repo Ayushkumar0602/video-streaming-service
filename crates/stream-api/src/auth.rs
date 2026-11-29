@@ -1,19 +1,26 @@
 //! Config-driven authentication policies (API keys, HS256 JWT) and HMAC playback token signing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
+use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
+use rsa::sha2::Sha256 as RsaSha256;
+use rsa::signature::Verifier as _;
+use rsa::{BigUint, RsaPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use stream_core::{
-    AllowAllAuthPolicy, ApiKeyEntry, AuthConfig, AuthContext, AuthMode, AuthPolicy, CoreError,
-    CoreResult, TenantScope, MIN_HMAC_SECRET_BYTES,
+    validate_webhook_target_url, AllowAllAuthPolicy, ApiKeyEntry, AuthConfig, AuthContext,
+    AuthMode, AuthPolicy, CoreError, CoreResult, TenantScope, MIN_HMAC_SECRET_BYTES,
 };
 use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex, RwLock};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -102,6 +109,8 @@ impl AuthPolicy for ApiKeyAuthPolicy {
 #[derive(Debug, Deserialize)]
 struct JwtHeader {
     alg: String,
+    #[serde(default)]
+    kid: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +139,8 @@ struct JwtClaims {
     aud: Option<JwtAudience>,
     exp: Option<i64>,
     nbf: Option<i64>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 /// [`AuthPolicy`] validating HS256-signed JWT bearer tokens.
@@ -287,6 +298,315 @@ pub fn build_auth_policy(cfg: &AuthConfig) -> CoreResult<Arc<dyn AuthPolicy>> {
                 cfg.jwt_audience.clone(),
             )?))
         }
+        AuthMode::Oidc => {
+            let jwks_uri = cfg.oidc_jwks_uri.as_deref().unwrap_or_default();
+            let allow_private = reqwest::Url::parse(jwks_uri.trim())
+                .ok()
+                .and_then(|u| u.host_str().map(stream_core::is_loopback_host))
+                .unwrap_or(false);
+            Ok(Arc::new(OidcJwksAuthPolicy::new(
+                jwks_uri,
+                cfg.jwt_issuer.clone(),
+                cfg.jwt_audience.clone(),
+                cfg.oidc_tenant_claim
+                    .clone()
+                    .unwrap_or_else(|| "tenant_id".to_string()),
+                allow_private,
+            )?))
+        }
+    }
+}
+
+const JWKS_CACHE_TTL_SECS: u64 = 300;
+const JWKS_DEFAULT_KEY_ID: &str = "_default_";
+
+#[derive(Debug, Deserialize)]
+struct JwkSetDoc {
+    keys: Vec<JwkEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JwkEntry {
+    kty: String,
+    #[serde(default)]
+    kid: Option<String>,
+    #[serde(default)]
+    alg: Option<String>,
+    #[serde(default)]
+    n: Option<String>,
+    #[serde(default)]
+    e: Option<String>,
+}
+
+#[derive(Default)]
+struct JwksCache {
+    keys: HashMap<String, RsaPublicKey>,
+    fetched_at: Option<Instant>,
+}
+
+/// OIDC JWKS [`AuthPolicy`] validating RS256 JWT signatures with JWKS caching and key-rotation refresh.
+pub struct OidcJwksAuthPolicy {
+    jwks_uri: String,
+    expected_issuer: Option<String>,
+    expected_audience: Option<String>,
+    tenant_claim: String,
+    http: reqwest::Client,
+    cache: RwLock<JwksCache>,
+    refresh_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for OidcJwksAuthPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcJwksAuthPolicy")
+            .field("jwks_uri", &self.jwks_uri)
+            .field("expected_issuer", &self.expected_issuer)
+            .field("expected_audience", &self.expected_audience)
+            .field("tenant_claim", &self.tenant_claim)
+            .finish()
+    }
+}
+
+impl OidcJwksAuthPolicy {
+    pub fn new(
+        jwks_uri: impl Into<String>,
+        expected_issuer: Option<String>,
+        expected_audience: Option<String>,
+        tenant_claim: impl Into<String>,
+        allow_private_endpoints: bool,
+    ) -> CoreResult<Self> {
+        let jwks_uri = jwks_uri.into().trim().to_string();
+        if jwks_uri.is_empty() {
+            return Err(CoreError::Validation(
+                "oidc_jwks_uri must not be empty when auth.mode is 'oidc'".into(),
+            ));
+        }
+        validate_webhook_target_url("auth.oidc_jwks_uri", &jwks_uri, allow_private_endpoints)?;
+        let claim = tenant_claim.into().trim().to_string();
+        Ok(Self {
+            jwks_uri,
+            expected_issuer: expected_issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            expected_audience: expected_audience
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            tenant_claim: if claim.is_empty() {
+                "tenant_id".to_string()
+            } else {
+                claim
+            },
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|err| {
+                    CoreError::External(format!("failed building OIDC client: {err}"))
+                })?,
+            cache: RwLock::new(JwksCache::default()),
+            refresh_lock: Mutex::new(()),
+        })
+    }
+
+    async fn resolve_public_key(&self, kid: Option<&str>) -> CoreResult<RsaPublicKey> {
+        let target_kid = kid.unwrap_or(JWKS_DEFAULT_KEY_ID);
+        {
+            let guard = self.cache.read().await;
+            let fresh = guard
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(JWKS_CACHE_TTL_SECS));
+            if fresh {
+                if let Some(key) = guard.keys.get(target_kid) {
+                    return Ok(key.clone());
+                }
+                if kid.is_none() && guard.keys.len() == 1 {
+                    if let Some(only) = guard.keys.values().next() {
+                        return Ok(only.clone());
+                    }
+                }
+            }
+        }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        // Re-check after acquiring lock in case a concurrent caller just refreshed JWKS.
+        {
+            let guard = self.cache.read().await;
+            if guard
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(JWKS_CACHE_TTL_SECS))
+            {
+                if let Some(key) = guard.keys.get(target_kid) {
+                    return Ok(key.clone());
+                }
+            }
+        }
+
+        let resp = self
+            .http
+            .get(&self.jwks_uri)
+            .send()
+            .await
+            .map_err(|err| CoreError::Unauthorized(format!("failed fetching JWKS: {err}")))?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Unauthorized(format!(
+                "JWKS endpoint returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let doc: JwkSetDoc = resp
+            .json()
+            .await
+            .map_err(|err| CoreError::Unauthorized(format!("invalid JWKS JSON: {err}")))?;
+
+        let mut parsed_keys = HashMap::new();
+        for entry in doc.keys {
+            if !entry.kty.eq_ignore_ascii_case("RSA") {
+                continue;
+            }
+            if let Some(ref alg) = entry.alg {
+                if !alg.eq_ignore_ascii_case("RS256") {
+                    continue;
+                }
+            }
+            let (Some(n_b64), Some(e_b64)) = (entry.n.as_deref(), entry.e.as_deref()) else {
+                continue;
+            };
+            let Ok(n_bytes) = decode_b64_url(n_b64) else {
+                continue;
+            };
+            let Ok(e_bytes) = decode_b64_url(e_b64) else {
+                continue;
+            };
+            let n = BigUint::from_bytes_be(&n_bytes);
+            let e = BigUint::from_bytes_be(&e_bytes);
+            if let Ok(rsa_pub) = RsaPublicKey::new(n, e) {
+                let id = entry
+                    .kid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(JWKS_DEFAULT_KEY_ID)
+                    .to_string();
+                parsed_keys.insert(id, rsa_pub);
+            }
+        }
+
+        {
+            let mut guard = self.cache.write().await;
+            guard.keys = parsed_keys;
+            guard.fetched_at = Some(Instant::now());
+            if let Some(key) = guard.keys.get(target_kid) {
+                return Ok(key.clone());
+            }
+            if kid.is_none() && guard.keys.len() == 1 {
+                if let Some(only) = guard.keys.values().next() {
+                    return Ok(only.clone());
+                }
+            }
+        }
+
+        Err(CoreError::Unauthorized(format!(
+            "unknown OIDC key id '{target_kid}' in JWKS"
+        )))
+    }
+}
+
+#[async_trait]
+impl AuthPolicy for OidcJwksAuthPolicy {
+    async fn authorize(&self, ctx: AuthContext) -> CoreResult<TenantScope> {
+        let token = ctx
+            .bearer_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Unauthorized("missing bearer token".to_string()))?;
+
+        let mut parts = token.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CoreError::Unauthorized("malformed JWT".to_string()));
+        };
+
+        let header_bytes = decode_b64_url(header_b64)
+            .map_err(|_| CoreError::Unauthorized("invalid JWT header encoding".to_string()))?;
+        let header: JwtHeader = serde_json::from_slice(&header_bytes)
+            .map_err(|_| CoreError::Unauthorized("invalid JWT header JSON".to_string()))?;
+        if header.alg != "RS256" {
+            return Err(CoreError::Unauthorized(format!(
+                "unsupported OIDC JWT algorithm '{}' (expected RS256)",
+                header.alg
+            )));
+        }
+
+        let pub_key = self.resolve_public_key(header.kid.as_deref()).await?;
+        let sig_bytes = decode_b64_url(sig_b64)
+            .map_err(|_| CoreError::Unauthorized("invalid JWT signature encoding".to_string()))?;
+        let sig = RsaSignature::try_from(sig_bytes.as_slice())
+            .map_err(|_| CoreError::Unauthorized("malformed RSA signature bytes".to_string()))?;
+        let verifying_key = RsaVerifyingKey::<RsaSha256>::new(pub_key);
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        verifying_key
+            .verify(signing_input.as_bytes(), &sig)
+            .map_err(|_| CoreError::Unauthorized("invalid OIDC JWT signature".to_string()))?;
+
+        let payload_bytes = decode_b64_url(payload_b64)
+            .map_err(|_| CoreError::Unauthorized("invalid JWT payload encoding".to_string()))?;
+        let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
+            .map_err(|_| CoreError::Unauthorized("invalid JWT claims JSON".to_string()))?;
+
+        let now = Utc::now().timestamp();
+        let exp = claims
+            .exp
+            .ok_or_else(|| CoreError::Unauthorized("JWT missing exp claim".to_string()))?;
+        if now >= exp {
+            return Err(CoreError::Unauthorized("JWT expired".to_string()));
+        }
+        if let Some(nbf) = claims.nbf {
+            if now < nbf {
+                return Err(CoreError::Unauthorized("JWT not yet valid".to_string()));
+            }
+        }
+        if let Some(expected_iss) = &self.expected_issuer {
+            if claims.iss.as_deref().map(str::trim) != Some(expected_iss.as_str()) {
+                return Err(CoreError::Unauthorized("invalid JWT issuer".to_string()));
+            }
+        }
+        if let Some(expected_aud) = &self.expected_audience {
+            let aud_ok = claims
+                .aud
+                .as_ref()
+                .is_some_and(|aud| aud.contains(expected_aud));
+            if !aud_ok {
+                return Err(CoreError::Unauthorized("invalid JWT audience".to_string()));
+            }
+        }
+
+        let roles = claims
+            .roles
+            .unwrap_or_else(|| claims.role.into_iter().collect());
+        let tenant_id = claims
+            .extra
+            .get(&self.tenant_claim)
+            .and_then(|v| v.as_str())
+            .or(claims.tenant_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let subject = claims
+            .sub
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        Ok(TenantScope {
+            tenant_id,
+            subject,
+            roles,
+        })
     }
 }
 

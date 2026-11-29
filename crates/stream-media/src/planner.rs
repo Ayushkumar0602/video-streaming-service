@@ -27,6 +27,32 @@ pub struct AbrPlan {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AbrLadderPlanner;
 
+/// Returns `true` when `rung` matches the exact unrotated source resolution and compatible
+/// H.264 + AAC (or silent) streams, allowing lossless `-c copy` remux instead of re-encoding.
+pub fn can_remux_compatible_rung(probe: &MediaProbe, rung: &PlannedRung) -> bool {
+    if probe.rotation_deg.rem_euclid(360) != 0 {
+        return false;
+    }
+    let video_ok = probe.video_codec.eq_ignore_ascii_case("h264")
+        || probe.video_codec.eq_ignore_ascii_case("avc1");
+    if !video_ok {
+        return false;
+    }
+    if probe.has_audio
+        && !probe
+            .audio_codec
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("aac"))
+    {
+        return false;
+    }
+    rung.profile.codec == stream_core::Codec::H264
+        && rung.target_width == probe.width
+        && rung.target_height == probe.height
+        && rung.target_width == probe.display_width
+        && rung.target_height == probe.display_height
+}
+
 impl AbrLadderPlanner {
     /// Plans an ABR ladder using `segment_duration_secs` and `keyframe_interval_secs` from `cfg`.
     pub fn plan(
@@ -187,4 +213,42 @@ fn make_even(value: u32) -> u32 {
     // Round down to an even pixel count (clamped to >= 2) so encoders never receive odd dimensions
     // and tiny odd sources are never upscaled past their source resolution.
     (value & !1).max(2)
+}
+
+#[cfg(test)]
+mod remux_tests {
+    use super::*;
+    use stream_core::built_in_profiles;
+
+    #[test]
+    fn can_remux_compatible_rung_only_for_unrotated_exact_h264_aac() {
+        let profiles = built_in_profiles();
+        let probe = MediaProbe {
+            width: 1280,
+            height: 720,
+            rotation_deg: 0,
+            display_width: 1280,
+            display_height: 720,
+            fps: 30.0,
+            duration_secs: 10.0,
+            has_audio: true,
+            video_codec: "h264".into(),
+            audio_codec: Some("aac".into()),
+        };
+        let plan = AbrLadderPlanner::plan_from_params(&probe, &profiles, 4, 2).unwrap();
+        let top = plan.rungs.first().unwrap();
+        assert!(can_remux_compatible_rung(&probe, top));
+
+        let mut rotated = probe.clone();
+        rotated.rotation_deg = 90;
+        assert!(!can_remux_compatible_rung(&rotated, top));
+
+        let mut hevc = probe.clone();
+        hevc.video_codec = "hevc".into();
+        assert!(!can_remux_compatible_rung(&hevc, top));
+
+        let mut opus_audio = probe;
+        opus_audio.audio_codec = Some("opus".into());
+        assert!(!can_remux_compatible_rung(&opus_audio, top));
+    }
 }

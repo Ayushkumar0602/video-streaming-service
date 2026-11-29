@@ -4,7 +4,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use stream_core::{DiagnosticLogEntry, ServerMode};
+use stream_core::{AuthMode, CoreError, DiagnosticLogEntry, ServerMode};
 
 use crate::error::ApiError;
 use crate::state::auth_context_from_headers;
@@ -62,10 +62,15 @@ pub async fn diagnostics_logs(
     headers: HeaderMap,
     Query(query): Query<DiagnosticsLogsQuery>,
 ) -> Result<Json<DiagnosticsLogsResponse>, ApiError> {
-    state
+    let scope = state
         .auth
         .authorize(auth_context_from_headers(&headers))
         .await?;
+    if state.config.auth.mode != AuthMode::Disabled && !scope.is_admin() {
+        return Err(ApiError(CoreError::Forbidden(
+            "admin role required to inspect diagnostic logs".into(),
+        )));
+    }
 
     let limit = query
         .limit

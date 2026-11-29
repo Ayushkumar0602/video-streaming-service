@@ -4,12 +4,16 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Redirect;
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    CoreError, ManifestMode, Rendition, SourceType, StorageKeys, VideoAsset, VideoStatus,
+    enforce_tenant_isolation, AuthMode, CoreError, ManifestMode, Rendition, SourceType,
+    StorageKeys, VideoAsset, VideoCursor, VideoStatus,
 };
 
+use crate::auth::PlaybackTokenSigner;
 use crate::error::ApiError;
 use crate::state::auth_context_from_headers;
 use crate::AppState;
@@ -22,12 +26,15 @@ const MAX_LIST_LIMIT: u32 = 200;
 pub struct ListVideosQuery {
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    pub cursor: Option<String>,
 }
 
 /// Paginated response payload for `GET /v1/videos`.
 #[derive(Debug, Serialize)]
 pub struct ListVideosResponse {
     pub videos: Vec<VideoResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// API representation of a video asset, stream delivery URLs, and optional renditions.
@@ -52,6 +59,8 @@ pub struct VideoResponse {
     pub watch_url: String,
     pub direct_hls_url: Option<String>,
     pub direct_dash_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_token: Option<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -90,6 +99,22 @@ impl VideoResponse {
 
         let hls_url = format!("/streams/{}/master.m3u8", video.id);
         let watch_url = format!("/watch/{}", video.id);
+        let playback_token = if !state.config.auth.allow_public_streams {
+            state
+                .config
+                .auth
+                .playback_signing_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|secret| {
+                    PlaybackTokenSigner::new(secret, state.config.auth.playback_token_ttl_secs)
+                        .ok()
+                        .and_then(|signer| signer.sign(&video.id, None).ok())
+                })
+        } else {
+            None
+        };
 
         Ok(Self {
             id: video.id,
@@ -111,6 +136,7 @@ impl VideoResponse {
             watch_url,
             direct_hls_url,
             direct_dash_url,
+            playback_token,
             error_message: video.error_message,
             created_at: video.created_at,
             updated_at: video.updated_at,
@@ -119,24 +145,59 @@ impl VideoResponse {
     }
 }
 
-/// `GET /v1/videos` lists non-deleted videos ordered newest-first with pagination.
+/// `GET /v1/videos` lists non-deleted videos ordered newest-first with keyset or offset pagination.
 pub async fn list_videos(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListVideosQuery>,
 ) -> Result<Json<ListVideosResponse>, ApiError> {
-    state
+    let scope = state
         .auth
         .authorize(auth_context_from_headers(&headers))
         .await?;
+
+    let tenant_filter: Option<&str> =
+        if state.config.auth.mode == AuthMode::Disabled || scope.is_admin() {
+            scope.tenant_id.as_deref()
+        } else {
+            let Some(tid) = scope.tenant_id.as_deref() else {
+                return Err(ApiError(CoreError::Forbidden(
+                    "caller lacks tenant_id or admin role".into(),
+                )));
+            };
+            Some(tid)
+        };
 
     let limit = query
         .limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
         .clamp(1, MAX_LIST_LIMIT);
     let offset = query.offset.unwrap_or(0);
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(decode_video_cursor)
+        .transpose()?;
 
-    let assets = state.metadata.list_videos(limit, offset).await?;
+    let fetch_limit = limit.saturating_add(1);
+    let mut assets = state
+        .metadata
+        .list_videos_scoped(tenant_filter, cursor.as_ref(), fetch_limit, offset)
+        .await?;
+
+    let has_more = assets.len() > limit as usize;
+    if has_more {
+        assets.truncate(limit as usize);
+    }
+
+    let next_cursor = if has_more {
+        assets.last().map(encode_video_cursor)
+    } else {
+        None
+    };
+
     let mut videos = Vec::with_capacity(assets.len());
     for asset in assets {
         if asset.status == VideoStatus::Deleted {
@@ -145,7 +206,10 @@ pub async fn list_videos(
         videos.push(VideoResponse::from_asset(&state, asset, None)?);
     }
 
-    Ok(Json(ListVideosResponse { videos }))
+    Ok(Json(ListVideosResponse {
+        videos,
+        next_cursor,
+    }))
 }
 
 /// `GET /v1/videos/{id}` returns full metadata, delivery URLs, and renditions for a video.
@@ -154,7 +218,7 @@ pub async fn get_video(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Json<VideoResponse>, ApiError> {
-    state
+    let scope = state
         .auth
         .authorize(auth_context_from_headers(&headers))
         .await?;
@@ -164,6 +228,12 @@ pub async fn get_video(
     if asset.status == VideoStatus::Deleted {
         return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
     }
+    enforce_tenant_isolation(
+        state.config.auth.mode,
+        &scope,
+        asset.tenant_id.as_deref(),
+        &format!("video '{id}'"),
+    )?;
 
     let renditions = state.metadata.get_renditions(&id).await?;
     Ok(Json(VideoResponse::from_asset(
@@ -179,7 +249,7 @@ pub async fn delete_video(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    state
+    let scope = state
         .auth
         .authorize(auth_context_from_headers(&headers))
         .await?;
@@ -189,6 +259,12 @@ pub async fn delete_video(
     if asset.status == VideoStatus::Deleted {
         return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
     }
+    enforce_tenant_isolation(
+        state.config.auth.mode,
+        &scope,
+        asset.tenant_id.as_deref(),
+        &format!("video '{id}'"),
+    )?;
 
     state.cancellations.cancel(&id);
     state
@@ -212,4 +288,27 @@ pub async fn delete_video(
 pub async fn watch_video(AxumPath(id): AxumPath<String>) -> Result<Redirect, ApiError> {
     StorageKeys::video_root(&id)?;
     Ok(Redirect::temporary(&format!("/?video={id}")))
+}
+
+fn encode_video_cursor(asset: &VideoAsset) -> String {
+    let cursor = VideoCursor {
+        created_at: asset.created_at,
+        id: asset.id.clone(),
+    };
+    let json = serde_json::to_vec(&cursor).unwrap_or_default();
+    URL_SAFE_NO_PAD.encode(json)
+}
+
+fn decode_video_cursor(raw: &str) -> Result<VideoCursor, ApiError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| ApiError(CoreError::Validation("invalid pagination cursor".into())))?;
+    let cursor: VideoCursor = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError(CoreError::Validation("invalid pagination cursor".into())))?;
+    if cursor.id.trim().is_empty() {
+        return Err(ApiError(CoreError::Validation(
+            "invalid pagination cursor".into(),
+        )));
+    }
+    Ok(cursor)
 }

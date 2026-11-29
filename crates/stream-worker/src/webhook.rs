@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use hmac::{Hmac, Mac};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, StatusCode};
@@ -12,6 +13,7 @@ use tracing::{debug, warn};
 
 const DEFAULT_BASE_DELAY_MS: u64 = 1_000;
 const SIGNATURE_HEADER: &str = "X-Stream-Signature";
+const TIMESTAMP_HEADER: &str = "X-Stream-Timestamp";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -90,12 +92,14 @@ impl WebhookNotifier for HttpWebhookNotifier {
 
         let max_attempts = self.cfg.max_retries.max(1);
         let mut last_error = String::new();
+        let timestamp = Utc::now().timestamp().to_string();
 
         for attempt_idx in 0..max_attempts {
             let mut req = self
                 .client
                 .post(url)
                 .header(CONTENT_TYPE, "application/json")
+                .header(TIMESTAMP_HEADER, &timestamp)
                 .body(body.clone());
 
             if let Some(sig) = &signature {

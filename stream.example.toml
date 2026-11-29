@@ -26,6 +26,10 @@ max_upload_bytes = 5368709120
 chunk_idle_timeout_secs = 30
 # Maximum lifetime in seconds for incomplete upload sessions before reaping (must be > 0).
 upload_expiry_secs = 86400
+# Control-plane token-bucket rate limit in requests/sec per tenant/IP (0 = disabled).
+rate_limit_rps = 0
+# Maximum token-bucket burst size on control-plane routes (must be > 0 when rate_limit_rps > 0).
+rate_limit_burst = 60
 
 [storage]
 # Storage backend: "local" (OpenDAL LocalFS) or "s3" (AWS S3, Cloudflare R2, MinIO).
@@ -92,3 +96,21 @@ raw_staging_dir = "./data/tmp"
 # secret = "replace-with-hmac-secret"
 # timeout_secs = 5
 # max_retries = 3
+
+[auth]
+# Authentication mode: "disabled" (local dev), "api_key", or "jwt" (HS256).
+mode = "disabled"
+# Allow unauthenticated playback on `/streams/{id}/*` (set false for private tenant streams).
+allow_public_streams = true
+# Optional HMAC-SHA256 secret for short-lived `?token=` playback URLs.
+# playback_signing_secret = "replace-with-playback-hmac-secret"
+# Default TTL in seconds for signed playback tokens (must be > 0).
+playback_token_ttl_secs = 3600
+# HS256 secret when `mode = "jwt"`.
+# jwt_hs256_secret = "replace-with-jwt-hs256-secret"
+#
+# Static API keys when `mode = "api_key"`:
+# [[auth.api_keys]]
+# key = "sk_tenant_a_secret"
+# tenant_id = "tenant_a"
+# roles = ["writer"]

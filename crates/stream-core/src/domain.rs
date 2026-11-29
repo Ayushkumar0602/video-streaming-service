@@ -500,6 +500,84 @@ pub struct TranscodeJob {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Keyset pagination cursor for listing [`VideoAsset`] records newest-first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: String,
+}
+
+/// Cached idempotent response entry persisted for `Idempotency-Key` deduplication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdempotencyRecord {
+    pub tenant_scope: String,
+    pub idempotency_key: String,
+    pub request_hash: String,
+    pub response_status: u16,
+    pub response_body: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Delivery lifecycle status of a [`WebhookOutboxEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookOutboxStatus {
+    #[default]
+    Pending,
+    Delivered,
+    DeadLetter,
+}
+
+impl WebhookOutboxStatus {
+    /// Returns the canonical snake_case status identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::DeadLetter => "dead_letter",
+        }
+    }
+}
+
+impl fmt::Display for WebhookOutboxStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WebhookOutboxStatus {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "delivered" => Ok(Self::Delivered),
+            "dead_letter" => Ok(Self::DeadLetter),
+            other => Err(CoreError::Validation(format!(
+                "unknown webhook_outbox status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Transactional outbox record for crash-safe webhook notification delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookOutboxEntry {
+    pub id: String,
+    pub video_id: String,
+    pub event_type: String,
+    pub target_url: String,
+    pub payload_json: String,
+    pub status: WebhookOutboxStatus,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub next_attempt_at: DateTime<Utc>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

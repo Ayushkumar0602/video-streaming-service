@@ -10,8 +10,9 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    AudioCodec, Codec, CoreError, CoreResult, ManifestMode, MetadataStore, Rendition, SourceType,
-    StorageKeys, UploadPartRecord, UploadSession, VideoAsset, VideoStatus,
+    AudioCodec, Codec, CoreError, CoreResult, IdempotencyRecord, ManifestMode, MetadataStore,
+    Rendition, SourceType, StorageKeys, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
+    VideoStatus, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -195,92 +196,77 @@ impl SqliteMetadataStore {
 #[async_trait]
 impl MetadataStore for SqliteMetadataStore {
     async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
-        if upload.video_id != asset.id {
-            return Err(CoreError::Validation(format!(
-                "upload session video_id '{}' does not match asset id '{}'",
-                upload.video_id, asset.id
-            )));
-        }
-        if asset.progress_pct > 100 {
-            return Err(CoreError::Validation(format!(
-                "progress_pct {} exceeds 100",
-                asset.progress_pct
-            )));
-        }
-
-        let total_bytes = u64_to_i64(upload.total_bytes, "total_bytes")?;
-        let received_bytes = u64_to_i64(upload.received_bytes, "received_bytes")?;
-        let completed_at = upload.completed.then(|| to_sqlite_ts(upload.updated_at));
+        validate_create_video_inputs(asset, upload)?;
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let res = async {
-            sqlx::query(
-                "INSERT INTO videos (
-                    id, tenant_id, title, original_filename, source_type, manifest_mode,
-                    status, progress_pct, source_key, hls_master_key, dash_manifest_key,
-                    poster_key, storyboard_key, has_dash, duration_secs, source_width,
-                    source_height, webhook_url, error_message, created_at, updated_at
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19, ?20, ?21
-                )",
-            )
-            .bind(&asset.id)
-            .bind(&asset.tenant_id)
-            .bind(&asset.title)
-            .bind(&asset.original_filename)
-            .bind(asset.source_type.as_str())
-            .bind(asset.manifest_mode.as_str())
-            .bind(asset.status.as_str())
-            .bind(i64::from(asset.progress_pct))
-            .bind(&asset.source_key)
-            .bind(&asset.hls_master_key)
-            .bind(&asset.dash_manifest_key)
-            .bind(&asset.poster_key)
-            .bind(&asset.storyboard_key)
-            .bind(bool_to_i64(asset.has_dash))
-            .bind(asset.duration_secs)
-            .bind(asset.source_width.map(i64::from))
-            .bind(asset.source_height.map(i64::from))
-            .bind(&asset.webhook_url)
-            .bind(&asset.error_message)
-            .bind(to_sqlite_ts(asset.created_at))
-            .bind(to_sqlite_ts(asset.updated_at))
-            .execute(tx.conn())
-            .await
-            .map_err(map_sqlx_err)?;
-
-            sqlx::query(
-                "INSERT INTO upload_sessions (
-                    id, video_id, target_key, storage_upload_id, total_bytes,
-                    received_bytes, completed, completed_at, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )
-            .bind(&upload.id)
-            .bind(&upload.video_id)
-            .bind(&upload.target_key)
-            .bind(&upload.storage_upload_id)
-            .bind(total_bytes)
-            .bind(received_bytes)
-            .bind(bool_to_i64(upload.completed))
-            .bind(completed_at)
-            .bind(to_sqlite_ts(upload.created_at))
-            .bind(to_sqlite_ts(upload.updated_at))
-            .execute(tx.conn())
-            .await
-            .map_err(map_sqlx_err)?;
-
-            Ok::<(), CoreError>(())
-        }
-        .await;
+        let res = insert_video_and_upload_tx(tx.conn(), asset, upload).await;
 
         match res {
             Ok(()) => {
                 tx.commit().await?;
                 debug!(video_id = %asset.id, upload_id = %upload.id, "created video and upload session");
                 Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn create_video_idempotent(
+        &self,
+        asset: &VideoAsset,
+        upload: &UploadSession,
+        idempotency: &IdempotencyRecord,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        validate_create_video_inputs(asset, upload)?;
+
+        let now_ts = to_sqlite_ts(Utc::now());
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let existing_row = sqlx::query(
+                "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+                FROM idempotency_keys
+                WHERE tenant_scope = ?1 AND idempotency_key = ?2",
+            )
+            .bind(&idempotency.tenant_scope)
+            .bind(&idempotency.idempotency_key)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if let Some(row) = existing_row {
+                let existing = row_to_idempotency_record(&row)?;
+                if existing.expires_at > Utc::now() {
+                    if existing.request_hash != idempotency.request_hash {
+                        return Err(CoreError::Conflict(
+                            "idempotency key already used with different request parameters"
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(Some(existing));
+                }
+                sqlx::query(
+                    "DELETE FROM idempotency_keys WHERE tenant_scope = ?1 AND idempotency_key = ?2",
+                )
+                .bind(&idempotency.tenant_scope)
+                .bind(&idempotency.idempotency_key)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
+            insert_video_and_upload_tx(tx.conn(), asset, upload).await?;
+            upsert_idempotency_record_tx(tx.conn(), idempotency, &now_ts).await?;
+            Ok(None)
+        }
+        .await;
+
+        match res {
+            Ok(replay) => {
+                tx.commit().await?;
+                Ok(replay)
             }
             Err(err) => {
                 tx.rollback().await;
@@ -311,22 +297,98 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>> {
-        let rows = sqlx::query(
-            "SELECT
-                id, tenant_id, title, original_filename, source_type, manifest_mode,
-                status, progress_pct, source_key, hls_master_key, dash_manifest_key,
-                poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                webhook_url, error_message, created_at, updated_at
-            FROM videos
-            WHERE status != 'deleted'
-            ORDER BY created_at DESC, id DESC
-            LIMIT ?1 OFFSET ?2",
-        )
-        .bind(i64::from(limit))
-        .bind(i64::from(offset))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        self.list_videos_scoped(None, None, limit, offset).await
+    }
+
+    async fn list_videos_scoped(
+        &self,
+        tenant_id: Option<&str>,
+        cursor: Option<&VideoCursor>,
+        limit: u32,
+        offset: u32,
+    ) -> CoreResult<Vec<VideoAsset>> {
+        let rows = match (tenant_id, cursor) {
+            (Some(tid), Some(cur)) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                      AND tenant_id = ?1
+                      AND (created_at, id) < (?2, ?3)
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?4",
+                )
+                .bind(tid)
+                .bind(to_sqlite_ts(cur.created_at))
+                .bind(&cur.id)
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, Some(cur)) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                      AND (created_at, id) < (?1, ?2)
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?3",
+                )
+                .bind(to_sqlite_ts(cur.created_at))
+                .bind(&cur.id)
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (Some(tid), None) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                      AND tenant_id = ?1
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?2 OFFSET ?3",
+                )
+                .bind(tid)
+                .bind(i64::from(limit))
+                .bind(i64::from(offset))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, None) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?1 OFFSET ?2",
+                )
+                .bind(i64::from(limit))
+                .bind(i64::from(offset))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+        };
 
         rows.iter().map(row_to_video_asset).collect()
     }
@@ -337,6 +399,18 @@ impl MetadataStore for SqliteMetadataStore {
         next: VideoStatus,
         progress_pct: Option<u8>,
         error_message: Option<&str>,
+    ) -> CoreResult<()> {
+        self.transition_video_status_with_outbox(video_id, next, progress_pct, error_message, None)
+            .await
+    }
+
+    async fn transition_video_status_with_outbox(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+        outbox: Option<&WebhookOutboxEntry>,
     ) -> CoreResult<()> {
         if let Some(pct) = progress_pct {
             if pct > 100 {
@@ -386,6 +460,10 @@ impl MetadataStore for SqliteMetadataStore {
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
+
+            if let Some(entry) = outbox {
+                insert_webhook_outbox_tx(tx.conn(), entry).await?;
+            }
 
             Ok::<(), CoreError>(())
         }
@@ -1009,6 +1087,357 @@ impl MetadataStore for SqliteMetadataStore {
 
         rows.iter().map(row_to_upload_session).collect()
     }
+
+    async fn get_idempotency_record(
+        &self,
+        tenant_scope: &str,
+        idempotency_key: &str,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        let row = sqlx::query(
+            "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+            FROM idempotency_keys
+            WHERE tenant_scope = ?1 AND idempotency_key = ?2",
+        )
+        .bind(tenant_scope)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let record = row_to_idempotency_record(&row)?;
+        if record.expires_at <= Utc::now() {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    async fn put_idempotency_record(&self, record: &IdempotencyRecord) -> CoreResult<()> {
+        let now = Utc::now();
+        let now_ts = to_sqlite_ts(now);
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let existing = sqlx::query(
+                "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+                FROM idempotency_keys
+                WHERE tenant_scope = ?1 AND idempotency_key = ?2",
+            )
+            .bind(&record.tenant_scope)
+            .bind(&record.idempotency_key)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if let Some(row) = existing {
+                let parsed = row_to_idempotency_record(&row)?;
+                if parsed.expires_at > now {
+                    return Err(CoreError::Conflict(
+                        "idempotency key already exists".to_string(),
+                    ));
+                }
+            }
+
+            upsert_idempotency_record_tx(tx.conn(), record, &now_ts).await
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn enqueue_webhook_outbox(&self, entry: &WebhookOutboxEntry) -> CoreResult<()> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = insert_webhook_outbox_tx(tx.conn(), entry).await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn claim_due_webhook_outbox(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<WebhookOutboxEntry>> {
+        let now_ts = to_sqlite_ts(now);
+        let claim_until_ts = to_sqlite_ts(now + chrono::Duration::seconds(60));
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let rows = sqlx::query(
+                "SELECT
+                    id, video_id, event_type, target_url, payload_json, status,
+                    attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at
+                FROM webhook_outbox
+                WHERE status = 'pending'
+                  AND next_attempt_at <= ?1
+                ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+                LIMIT ?2",
+            )
+            .bind(&now_ts)
+            .bind(i64::from(limit))
+            .fetch_all(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let mut entries = Vec::with_capacity(rows.len());
+            for row in &rows {
+                entries.push(row_to_webhook_outbox(row)?);
+            }
+
+            for entry in &entries {
+                sqlx::query(
+                    "UPDATE webhook_outbox
+                    SET next_attempt_at = ?1,
+                        updated_at = ?2
+                    WHERE id = ?3 AND status = 'pending'",
+                )
+                .bind(&claim_until_ts)
+                .bind(&now_ts)
+                .bind(&entry.id)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
+            Ok::<Vec<WebhookOutboxEntry>, CoreError>(entries)
+        }
+        .await;
+
+        match res {
+            Ok(entries) => {
+                tx.commit().await?;
+                Ok(entries)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn mark_webhook_delivered(&self, id: &str) -> CoreResult<()> {
+        let now_ts = to_sqlite_ts(Utc::now());
+        let result = sqlx::query(
+            "UPDATE webhook_outbox
+            SET status = 'delivered',
+                last_error = NULL,
+                updated_at = ?1
+            WHERE id = ?2",
+        )
+        .bind(&now_ts)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("webhook outbox '{id}'")));
+        }
+        Ok(())
+    }
+
+    async fn reschedule_webhook_outbox(
+        &self,
+        id: &str,
+        attempts: u32,
+        next_attempt_at: DateTime<Utc>,
+        last_error: &str,
+        dead_letter: bool,
+    ) -> CoreResult<()> {
+        let now_ts = to_sqlite_ts(Utc::now());
+        let next_ts = to_sqlite_ts(next_attempt_at);
+        let status = if dead_letter {
+            WebhookOutboxStatus::DeadLetter.as_str()
+        } else {
+            WebhookOutboxStatus::Pending.as_str()
+        };
+
+        let result = sqlx::query(
+            "UPDATE webhook_outbox
+            SET status = ?1,
+                attempts = ?2,
+                next_attempt_at = ?3,
+                last_error = ?4,
+                updated_at = ?5
+            WHERE id = ?6",
+        )
+        .bind(status)
+        .bind(i64::from(attempts))
+        .bind(&next_ts)
+        .bind(last_error)
+        .bind(&now_ts)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("webhook outbox '{id}'")));
+        }
+        Ok(())
+    }
+}
+
+fn validate_create_video_inputs(asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
+    if upload.video_id != asset.id {
+        return Err(CoreError::Validation(format!(
+            "upload session video_id '{}' does not match asset id '{}'",
+            upload.video_id, asset.id
+        )));
+    }
+    if asset.progress_pct > 100 {
+        return Err(CoreError::Validation(format!(
+            "progress_pct {} exceeds 100",
+            asset.progress_pct
+        )));
+    }
+    Ok(())
+}
+
+async fn insert_video_and_upload_tx(
+    conn: &mut SqliteConnection,
+    asset: &VideoAsset,
+    upload: &UploadSession,
+) -> CoreResult<()> {
+    let total_bytes = u64_to_i64(upload.total_bytes, "total_bytes")?;
+    let received_bytes = u64_to_i64(upload.received_bytes, "received_bytes")?;
+    let completed_at = upload.completed.then(|| to_sqlite_ts(upload.updated_at));
+
+    sqlx::query(
+        "INSERT INTO videos (
+            id, tenant_id, title, original_filename, source_type, manifest_mode,
+            status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+            poster_key, storyboard_key, has_dash, duration_secs, source_width,
+            source_height, webhook_url, error_message, created_at, updated_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16,
+            ?17, ?18, ?19, ?20, ?21
+        )",
+    )
+    .bind(&asset.id)
+    .bind(&asset.tenant_id)
+    .bind(&asset.title)
+    .bind(&asset.original_filename)
+    .bind(asset.source_type.as_str())
+    .bind(asset.manifest_mode.as_str())
+    .bind(asset.status.as_str())
+    .bind(i64::from(asset.progress_pct))
+    .bind(&asset.source_key)
+    .bind(&asset.hls_master_key)
+    .bind(&asset.dash_manifest_key)
+    .bind(&asset.poster_key)
+    .bind(&asset.storyboard_key)
+    .bind(bool_to_i64(asset.has_dash))
+    .bind(asset.duration_secs)
+    .bind(asset.source_width.map(i64::from))
+    .bind(asset.source_height.map(i64::from))
+    .bind(&asset.webhook_url)
+    .bind(&asset.error_message)
+    .bind(to_sqlite_ts(asset.created_at))
+    .bind(to_sqlite_ts(asset.updated_at))
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    sqlx::query(
+        "INSERT INTO upload_sessions (
+            id, video_id, target_key, storage_upload_id, total_bytes,
+            received_bytes, completed, completed_at, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )
+    .bind(&upload.id)
+    .bind(&upload.video_id)
+    .bind(&upload.target_key)
+    .bind(&upload.storage_upload_id)
+    .bind(total_bytes)
+    .bind(received_bytes)
+    .bind(bool_to_i64(upload.completed))
+    .bind(completed_at)
+    .bind(to_sqlite_ts(upload.created_at))
+    .bind(to_sqlite_ts(upload.updated_at))
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    Ok(())
+}
+
+async fn upsert_idempotency_record_tx(
+    conn: &mut SqliteConnection,
+    record: &IdempotencyRecord,
+    now_ts: &str,
+) -> CoreResult<()> {
+    sqlx::query(
+        "INSERT INTO idempotency_keys (
+            tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(tenant_scope, idempotency_key) DO UPDATE SET
+            request_hash = excluded.request_hash,
+            response_status = excluded.response_status,
+            response_body = excluded.response_body,
+            created_at = excluded.created_at,
+            expires_at = excluded.expires_at
+        WHERE idempotency_keys.expires_at <= ?8",
+    )
+    .bind(&record.tenant_scope)
+    .bind(&record.idempotency_key)
+    .bind(&record.request_hash)
+    .bind(i64::from(record.response_status))
+    .bind(&record.response_body)
+    .bind(to_sqlite_ts(record.created_at))
+    .bind(to_sqlite_ts(record.expires_at))
+    .bind(now_ts)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    Ok(())
+}
+
+async fn insert_webhook_outbox_tx(
+    conn: &mut SqliteConnection,
+    entry: &WebhookOutboxEntry,
+) -> CoreResult<()> {
+    sqlx::query(
+        "INSERT INTO webhook_outbox (
+            id, video_id, event_type, target_url, payload_json, status,
+            attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )
+    .bind(&entry.id)
+    .bind(&entry.video_id)
+    .bind(&entry.event_type)
+    .bind(&entry.target_url)
+    .bind(&entry.payload_json)
+    .bind(entry.status.as_str())
+    .bind(i64::from(entry.attempts))
+    .bind(i64::from(entry.max_attempts))
+    .bind(to_sqlite_ts(entry.next_attempt_at))
+    .bind(&entry.last_error)
+    .bind(to_sqlite_ts(entry.created_at))
+    .bind(to_sqlite_ts(entry.updated_at))
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
 }
 
 /// Write-lock-first SQLite transaction that rolls back if dropped before [`Self::commit`].
@@ -1218,5 +1647,47 @@ fn row_to_upload_part(row: &SqliteRow) -> CoreResult<UploadPartRecord> {
         storage_key: row.try_get("storage_key").map_err(map_sqlx_err)?,
         offset_start: i64_to_u64(offset_start_raw, "offset_start")?,
         size_bytes: i64_to_u64(size_bytes_raw, "size_bytes")?,
+    })
+}
+
+fn row_to_idempotency_record(row: &SqliteRow) -> CoreResult<IdempotencyRecord> {
+    let status_raw: i64 = row.try_get("response_status").map_err(map_sqlx_err)?;
+    let status = u16::try_from(status_raw)
+        .map_err(|_| CoreError::Database(format!("out-of-range response_status: {status_raw}")))?;
+    let created_at_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let expires_at_raw: String = row.try_get("expires_at").map_err(map_sqlx_err)?;
+
+    Ok(IdempotencyRecord {
+        tenant_scope: row.try_get("tenant_scope").map_err(map_sqlx_err)?,
+        idempotency_key: row.try_get("idempotency_key").map_err(map_sqlx_err)?,
+        request_hash: row.try_get("request_hash").map_err(map_sqlx_err)?,
+        response_status: status,
+        response_body: row.try_get("response_body").map_err(map_sqlx_err)?,
+        created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
+        expires_at: from_sqlite_ts(&expires_at_raw, "expires_at")?,
+    })
+}
+
+fn row_to_webhook_outbox(row: &SqliteRow) -> CoreResult<WebhookOutboxEntry> {
+    let status_raw: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let attempts_raw: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+    let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+    let next_attempt_raw: String = row.try_get("next_attempt_at").map_err(map_sqlx_err)?;
+    let created_at_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let updated_at_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+
+    Ok(WebhookOutboxEntry {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        event_type: row.try_get("event_type").map_err(map_sqlx_err)?,
+        target_url: row.try_get("target_url").map_err(map_sqlx_err)?,
+        payload_json: row.try_get("payload_json").map_err(map_sqlx_err)?,
+        status: WebhookOutboxStatus::from_str(&status_raw)?,
+        attempts: i64_to_u32(attempts_raw, "attempts")?,
+        max_attempts: i64_to_u32(max_attempts_raw, "max_attempts")?,
+        next_attempt_at: from_sqlite_ts(&next_attempt_raw, "next_attempt_at")?,
+        last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
+        updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
     })
 }

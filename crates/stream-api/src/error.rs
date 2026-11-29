@@ -29,6 +29,7 @@ impl IntoResponse for ApiError {
             CoreError::Validation(_) => StatusCode::BAD_REQUEST,
             CoreError::Conflict(_) | CoreError::InvalidState { .. } => StatusCode::CONFLICT,
             CoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            CoreError::Forbidden(_) => StatusCode::FORBIDDEN,
             CoreError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             CoreError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
             CoreError::Storage(_)

@@ -15,6 +15,7 @@ use stream_core::{
     PackageArtifacts, PackageRequest, Packager, ProgressSink, Rendition, StorageBackend,
     StorageKeys, TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle,
     UploadPartRecord, UploadSession, VideoAsset, VideoStatus, WebhookEvent, WebhookNotifier,
+    WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use stream_worker::{CancellationRegistry, OrchestratorDeps, PipelineOrchestrator, WorkerConfig};
 use tempfile::TempDir;
@@ -265,6 +266,7 @@ struct InMemoryMetadata {
     upload_parts: Mutex<HashMap<String, Vec<UploadPartRecord>>>,
     renditions: Mutex<HashMap<String, Vec<Rendition>>>,
     status_transitions: Mutex<Vec<TransitionRecord>>,
+    outbox: Mutex<Vec<WebhookOutboxEntry>>,
 }
 
 impl InMemoryMetadata {
@@ -666,6 +668,67 @@ impl MetadataStore for InMemoryMetadata {
         });
         expired.truncate(limit as usize);
         Ok(expired)
+    }
+
+    async fn enqueue_webhook_outbox(&self, entry: &WebhookOutboxEntry) -> CoreResult<()> {
+        self.outbox.lock().unwrap().push(entry.clone());
+        Ok(())
+    }
+
+    async fn claim_due_webhook_outbox(
+        &self,
+        now: chrono::DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<WebhookOutboxEntry>> {
+        let mut outbox = self.outbox.lock().unwrap();
+        let mut claimed = Vec::new();
+        for entry in outbox.iter_mut() {
+            if entry.status == WebhookOutboxStatus::Pending && entry.next_attempt_at <= now {
+                claimed.push(entry.clone());
+                entry.next_attempt_at = now + chrono::Duration::seconds(60);
+                if claimed.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(claimed)
+    }
+
+    async fn mark_webhook_delivered(&self, id: &str) -> CoreResult<()> {
+        let mut outbox = self.outbox.lock().unwrap();
+        let entry = outbox
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        entry.status = WebhookOutboxStatus::Delivered;
+        entry.last_error = None;
+        entry.updated_at = Utc::now();
+        Ok(())
+    }
+
+    async fn reschedule_webhook_outbox(
+        &self,
+        id: &str,
+        attempts: u32,
+        next_attempt_at: chrono::DateTime<Utc>,
+        last_error: &str,
+        dead_letter: bool,
+    ) -> CoreResult<()> {
+        let mut outbox = self.outbox.lock().unwrap();
+        let entry = outbox
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        entry.attempts = attempts;
+        entry.next_attempt_at = next_attempt_at;
+        entry.last_error = Some(last_error.to_string());
+        entry.status = if dead_letter {
+            WebhookOutboxStatus::DeadLetter
+        } else {
+            WebhookOutboxStatus::Pending
+        };
+        entry.updated_at = Utc::now();
+        Ok(())
     }
 }
 

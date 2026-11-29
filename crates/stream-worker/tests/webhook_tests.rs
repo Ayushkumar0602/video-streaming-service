@@ -346,3 +346,163 @@ fn sign_payload_matches_known_rfc4231_hmac_sha256_vector() {
         "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
 }
+
+#[tokio::test]
+async fn outbox_dispatcher_recovers_pending_event_after_simulated_crash_and_dead_letters_failures()
+{
+    use chrono::Utc;
+    use stream_core::{
+        MetadataStore, UploadSession, VideoAsset, VideoStatus, WebhookOutboxEntry,
+        WebhookOutboxStatus,
+    };
+    use stream_metadata::SqliteMetadataStore;
+    use stream_worker::OutboxDispatcher;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("crash.db").display()
+    );
+
+    // Simulate worker committing Ready + outbox event, then crashing before HTTP delivery.
+    let (addr, _attempts, mut rx, _handle) = spawn_mock_webhook_server(vec![]).await;
+    {
+        let store = SqliteMetadataStore::connect_and_migrate(&db_url)
+            .await
+            .unwrap();
+        let asset = VideoAsset::new_vod(
+            "vid_crash",
+            Some("Crash Test".into()),
+            None,
+            Some(format!("http://{addr}/recovered")),
+        );
+        let upload = UploadSession {
+            id: "up_crash".into(),
+            video_id: "vid_crash".into(),
+            target_key: "videos/vid_crash/raw/source.mp4".into(),
+            storage_upload_id: None,
+            total_bytes: 10,
+            received_bytes: 10,
+            completed: true,
+            created_at: asset.created_at,
+            updated_at: asset.updated_at,
+        };
+        store.create_video(&asset, &upload).await.unwrap();
+        store
+            .transition_video_status("vid_crash", VideoStatus::Queued, Some(0), None)
+            .await
+            .unwrap();
+        store
+            .transition_video_status("vid_crash", VideoStatus::Processing, Some(80), None)
+            .await
+            .unwrap();
+
+        let event = WebhookEvent::ready("vid_crash", Some(format!("http://{addr}/recovered")));
+        let now = Utc::now();
+        let outbox_entry = WebhookOutboxEntry {
+            id: "outbox_crash_1".into(),
+            video_id: "vid_crash".into(),
+            event_type: event.event_type.clone(),
+            target_url: format!("http://{addr}/recovered"),
+            payload_json: serde_json::to_string(&event).unwrap(),
+            status: WebhookOutboxStatus::Pending,
+            attempts: 0,
+            max_attempts: 3,
+            next_attempt_at: now,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .transition_video_status_with_outbox(
+                "vid_crash",
+                VideoStatus::Ready,
+                Some(100),
+                None,
+                Some(&outbox_entry),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Worker restarts against same SQLite DB and OutboxDispatcher delivers the recovered webhook.
+    let recovered_store = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&db_url)
+            .await
+            .unwrap(),
+    );
+    let notifier = Arc::new(HttpWebhookNotifier::with_backoff(
+        WebhookConfig {
+            url: None,
+            secret: Some("recovery-secret".into()),
+            timeout_secs: 2,
+            max_retries: 1,
+        },
+        10,
+    ));
+    let dispatcher = OutboxDispatcher::with_timing(
+        recovered_store.clone(),
+        notifier.clone(),
+        Duration::from_millis(50),
+        0,
+    );
+
+    let delivered = dispatcher.dispatch_due_once().await.unwrap();
+    assert_eq!(delivered, 1);
+
+    let req = rx.recv().await.unwrap();
+    assert_eq!(req.path, "/recovered");
+    assert_eq!(
+        req.signature.as_deref(),
+        Some(HttpWebhookNotifier::sign_payload("recovery-secret", &req.body).as_str())
+    );
+    let status_after: String =
+        sqlx::query_scalar("SELECT status FROM webhook_outbox WHERE id = 'outbox_crash_1'")
+            .fetch_one(recovered_store.pool())
+            .await
+            .unwrap();
+    assert_eq!(status_after, "delivered");
+
+    // Exhausted retries transition an outbox entry to dead_letter.
+    let (fail_addr, _, _fail_rx, _fail_handle) = spawn_mock_webhook_server(vec![
+        MockFailure::Status("400 Bad Request"),
+        MockFailure::Status("400 Bad Request"),
+    ])
+    .await;
+    let now = Utc::now();
+    let fail_event =
+        WebhookEvent::failed("vid_crash", "bad", Some(format!("http://{fail_addr}/dl")));
+    recovered_store
+        .enqueue_webhook_outbox(&WebhookOutboxEntry {
+            id: "outbox_dl_1".into(),
+            video_id: "vid_crash".into(),
+            event_type: fail_event.event_type.clone(),
+            target_url: format!("http://{fail_addr}/dl"),
+            payload_json: serde_json::to_string(&fail_event).unwrap(),
+            status: WebhookOutboxStatus::Pending,
+            attempts: 0,
+            max_attempts: 2,
+            next_attempt_at: now,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(dispatcher.dispatch_due_once().await.unwrap(), 0);
+    let mid_status: String =
+        sqlx::query_scalar("SELECT status FROM webhook_outbox WHERE id = 'outbox_dl_1'")
+            .fetch_one(recovered_store.pool())
+            .await
+            .unwrap();
+    assert_eq!(mid_status, "pending");
+
+    assert_eq!(dispatcher.dispatch_due_once().await.unwrap(), 0);
+    let dl_status: String =
+        sqlx::query_scalar("SELECT status FROM webhook_outbox WHERE id = 'outbox_dl_1'")
+            .fetch_one(recovered_store.pool())
+            .await
+            .unwrap();
+    assert_eq!(dl_status, "dead_letter");
+}

@@ -24,5 +24,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 serde_json = { workspace = true }
+sqlx = { workspace = true }
+stream-metadata = { path = "../stream-metadata" }
 tempfile = "3"
 tokio = { workspace = true }

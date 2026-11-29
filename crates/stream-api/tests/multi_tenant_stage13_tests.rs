@@ -555,7 +555,13 @@ impl MetadataStore for CountingMeta {
         outbox: Option<&WebhookOutboxEntry>,
     ) -> CoreResult<()> {
         self.inner
-            .transition_video_status_with_outbox(video_id, next, progress_pct, error_message, outbox)
+            .transition_video_status_with_outbox(
+                video_id,
+                next,
+                progress_pct,
+                error_message,
+                outbox,
+            )
             .await
     }
     async fn get_idempotency_record(
@@ -734,8 +740,16 @@ async fn private_streams_enforce_tenant_cache_and_hmac_playback_tokens() {
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    let jwt_a = make_jwt("jwt-secret-123-at-least-32-bytes!", Some("tenant-a"), vec!["viewer"]);
-    let jwt_b = make_jwt("jwt-secret-123-at-least-32-bytes!", Some("tenant-b"), vec!["viewer"]);
+    let jwt_a = make_jwt(
+        "jwt-secret-123-at-least-32-bytes!",
+        Some("tenant-a"),
+        vec!["viewer"],
+    );
+    let jwt_b = make_jwt(
+        "jwt-secret-123-at-least-32-bytes!",
+        Some("tenant-b"),
+        vec!["viewer"],
+    );
 
     // First request by Tenant A populates ReadyStatusCache (1 DB get_video call).
     let ok_a = h
@@ -1616,7 +1630,11 @@ async fn private_streams_cover_all_artifacts_cache_headers_invalidation_and_disa
         .create_video(&non_ready, &nr_up)
         .await
         .unwrap();
-    for next in [VideoStatus::Queued, VideoStatus::Processing, VideoStatus::Failed] {
+    for next in [
+        VideoStatus::Queued,
+        VideoStatus::Processing,
+        VideoStatus::Failed,
+    ] {
         if next != VideoStatus::Queued {
             h.state
                 .metadata
@@ -1660,7 +1678,11 @@ async fn private_streams_cover_all_artifacts_cache_headers_invalidation_and_disa
         created_at: asset.created_at,
         updated_at: asset.updated_at,
     };
-    h.state.metadata.create_video(&asset, &upload).await.unwrap();
+    h.state
+        .metadata
+        .create_video(&asset, &upload)
+        .await
+        .unwrap();
     h.state
         .metadata
         .transition_video_status("vid-full-priv", VideoStatus::Queued, Some(0), None)
@@ -1828,7 +1850,11 @@ async fn private_streams_cover_all_artifacts_cache_headers_invalidation_and_disa
         assert!(cc.starts_with("private, max-age="), "got {cc}");
         assert!(!cc.contains("public"));
         assert!(!cc.contains("immutable"));
-        let max_age: u64 = cc.strip_prefix("private, max-age=").unwrap().parse().unwrap();
+        let max_age: u64 = cc
+            .strip_prefix("private, max-age=")
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!(max_age <= 45, "max_age {max_age} exceeded token TTL 45");
     }
 
@@ -2338,7 +2364,11 @@ async fn cursor_pagination_tie_breaking_boundary_deletes_and_invalid_cursors() {
             created_at: asset.created_at,
             updated_at: asset.updated_at,
         };
-        h.state.metadata.create_video(&asset, &upload).await.unwrap();
+        h.state
+            .metadata
+            .create_video(&asset, &upload)
+            .await
+            .unwrap();
         sqlx::query("UPDATE videos SET created_at = ?1, updated_at = ?1 WHERE id = ?2")
             .bind(&fixed_ts)
             .bind(id)

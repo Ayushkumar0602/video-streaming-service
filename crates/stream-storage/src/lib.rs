@@ -350,6 +350,15 @@ impl StorageBackend for OpenDalStorage {
         }))
     }
 
+    fn local_file_path(&self, key: &str) -> Option<PathBuf> {
+        if self.backend != StorageBackendKind::Local {
+            return None;
+        }
+        let root = self.local_root.as_deref()?;
+        let clean = normalize_key(key).ok()?;
+        upload::join_validated_relative(root, clean).ok()
+    }
+
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
         self.upload.abort_upload(handle).await
     }

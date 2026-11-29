@@ -552,3 +552,46 @@ async fn presign_put_returns_none_for_local_and_signed_target_for_s3() {
     .await;
     assert_eq!(copied.as_ref(), b"copied-bytes");
 }
+
+#[tokio::test]
+async fn local_file_path_resolves_local_keys_and_rejects_s3_and_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = local_store(dir.path()).await;
+
+    assert_eq!(
+        local.local_file_path("videos/v1/raw/source.mp4"),
+        Some(dir.path().join("videos/v1/raw/source.mp4"))
+    );
+    assert_eq!(
+        local.local_file_path("/videos/v1/raw/source.mp4"),
+        Some(dir.path().join("videos/v1/raw/source.mp4"))
+    );
+
+    for bad_key in [
+        "",
+        "/",
+        "videos/v1/",
+        "../secret.mp4",
+        "videos/../secret.mp4",
+        "videos/./secret.mp4",
+        "videos\\secret.mp4",
+        "videos/v1/seg.m4s?exp=1",
+        "videos/v1/seg 1.m4s",
+    ] {
+        assert_eq!(
+            local.local_file_path(bad_key),
+            None,
+            "local_file_path must reject invalid key '{bad_key}'"
+        );
+    }
+
+    let s3_cfg = StorageConfig {
+        backend: StorageBackendKind::S3,
+        s3_bucket: Some("test-media-bucket".into()),
+        s3_region: Some("us-east-1".into()),
+        s3_endpoint: Some("http://localhost:9000".into()),
+        ..Default::default()
+    };
+    let s3 = OpenDalStorage::from_config(&s3_cfg).await.unwrap();
+    assert_eq!(s3.local_file_path("videos/v1/raw/source.mp4"), None);
+}

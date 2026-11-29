@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
-use stream_core::{CoreError, CoreResult, JobQueue, TranscodeJob, VideoStatus};
+use stream_core::{CoreError, CoreResult, HeartbeatOutcome, JobQueue, TranscodeJob, VideoStatus};
 use tracing::debug;
 
 /// Persistent SQLite transcode job queue implementing [`JobQueue`].
@@ -118,6 +118,29 @@ impl JobQueue for SqliteJobQueue {
     ) -> CoreResult<Option<TranscodeJob>> {
         validate_non_empty(worker_id, "worker_id")?;
 
+        // Lock-free WAL read check avoids acquiring a SQLite write lock when the queue is idle.
+        let probe_ts = to_sqlite_ts(Utc::now());
+        let has_claimable: Option<i64> = sqlx::query_scalar(
+            "SELECT 1
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE v.status != 'deleted'
+               AND j.attempts < j.max_attempts
+               AND (
+                   (j.status = 'pending' AND j.next_run_at <= ?1)
+                   OR (j.status = 'leased' AND j.lease_expires_at <= ?1)
+               )
+             LIMIT 1",
+        )
+        .bind(&probe_ts)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if has_claimable.is_none() {
+            return Ok(None);
+        }
+
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
             let now = Utc::now();
@@ -191,6 +214,17 @@ impl JobQueue for SqliteJobQueue {
     }
 
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
+        self.heartbeat_checked(job_id, worker_id, lease_secs)
+            .await
+            .map(|_| ())
+    }
+
+    async fn heartbeat_checked(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<HeartbeatOutcome> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
@@ -214,7 +248,22 @@ impl JobQueue for SqliteJobQueue {
             .map_err(map_sqlx_err)?;
 
             if result.rows_affected() == 1 {
-                Ok(())
+                let video_status: Option<String> = sqlx::query_scalar(
+                    "SELECT v.status
+                     FROM jobs j
+                     INNER JOIN videos v ON v.id = j.video_id
+                     WHERE j.id = ?1",
+                )
+                .bind(job_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+
+                if video_status.as_deref() == Some("deleted") {
+                    Ok(HeartbeatOutcome::CancelRequested)
+                } else {
+                    Ok(HeartbeatOutcome::Continue)
+                }
             } else {
                 Err(classify_lease_mismatch(tx.conn(), job_id, worker_id, "heartbeat").await)
             }
@@ -222,9 +271,9 @@ impl JobQueue for SqliteJobQueue {
         .await;
 
         match res {
-            Ok(()) => {
+            Ok(outcome) => {
                 tx.commit().await?;
-                Ok(())
+                Ok(outcome)
             }
             Err(err) => {
                 tx.rollback().await;

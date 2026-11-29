@@ -11,9 +11,9 @@ use chrono::Utc;
 use futures_util::stream;
 use stream_core::{
     AppConfig, AudioCodec, BoxAsyncRead, ByteStream, Codec, CoreError, CoreResult, EncodedTrack,
-    JobQueue, MediaInspector, MediaProbe, MetadataStore, ObjectMeta, PackageArtifacts,
-    PackageRequest, Packager, ProgressSink, Rendition, StorageBackend, StorageKeys,
-    TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle,
+    HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore, ObjectMeta,
+    PackageArtifacts, PackageRequest, Packager, ProgressSink, Rendition, StorageBackend,
+    StorageKeys, TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle,
     UploadPartRecord, UploadSession, VideoAsset, VideoStatus, WebhookEvent, WebhookNotifier,
 };
 use stream_worker::{CancellationRegistry, OrchestratorDeps, PipelineOrchestrator, WorkerConfig};
@@ -33,6 +33,12 @@ struct InMemoryStorage {
     fail_delete_prefix: Mutex<Option<String>>,
     fail_put_stream_after: Mutex<Option<usize>>,
     put_stream_calls: AtomicUsize,
+    put_stream_order: Mutex<Vec<String>>,
+    put_stream_delay: Mutex<Option<Duration>>,
+    put_stream_in_flight: AtomicUsize,
+    put_stream_max_in_flight: AtomicUsize,
+    open_read_calls: AtomicUsize,
+    local_root: Mutex<Option<PathBuf>>,
     on_put_stream_key_prefix: Mutex<Option<PutHook>>,
 }
 
@@ -66,6 +72,18 @@ impl InMemoryStorage {
         *self.fail_put_stream_after.lock().unwrap() = Some(count);
     }
 
+    fn set_put_stream_delay(&self, delay: Duration) {
+        *self.put_stream_delay.lock().unwrap() = Some(delay);
+    }
+
+    fn set_local_root(&self, root: PathBuf) {
+        *self.local_root.lock().unwrap() = Some(root);
+    }
+
+    fn put_stream_order(&self) -> Vec<String> {
+        self.put_stream_order.lock().unwrap().clone()
+    }
+
     fn set_on_put_prefix_hook<F>(&self, prefix: &str, hook: F)
     where
         F: Fn() + Send + Sync + 'static,
@@ -77,21 +95,30 @@ impl InMemoryStorage {
 #[async_trait]
 impl StorageBackend for InMemoryStorage {
     async fn put_stream(&self, key: &str, mut reader: BoxAsyncRead) -> CoreResult<u64> {
+        let in_flight = self.put_stream_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.put_stream_max_in_flight
+            .fetch_max(in_flight, Ordering::SeqCst);
+
         let call_num = self.put_stream_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(limit) = *self.fail_put_stream_after.lock().unwrap() {
             if call_num > limit {
+                self.put_stream_in_flight.fetch_sub(1, Ordering::SeqCst);
                 return Err(CoreError::Storage(format!(
                     "simulated upload failure at call {call_num} for '{key}'"
                 )));
             }
         }
+        let delay = *self.put_stream_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut buf = Vec::new();
-        reader
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let read_res = reader.read_to_end(&mut buf).await;
+        self.put_stream_in_flight.fetch_sub(1, Ordering::SeqCst);
+        read_res.map_err(|e| CoreError::Storage(e.to_string()))?;
         let len = buf.len() as u64;
         self.objects.lock().unwrap().insert(key.to_string(), buf);
+        self.put_stream_order.lock().unwrap().push(key.to_string());
 
         let hook = self.on_put_stream_key_prefix.lock().unwrap();
         if let Some((prefix, f)) = hook.as_ref() {
@@ -115,6 +142,7 @@ impl StorageBackend for InMemoryStorage {
         key: &str,
         _range: Option<RangeInclusive<u64>>,
     ) -> CoreResult<ByteStream> {
+        self.open_read_calls.fetch_add(1, Ordering::SeqCst);
         let data = self
             .objects
             .lock()
@@ -205,6 +233,14 @@ impl StorageBackend for InMemoryStorage {
 
     fn public_url(&self, _key: &str) -> Option<String> {
         None
+    }
+
+    fn local_file_path(&self, key: &str) -> Option<PathBuf> {
+        self.local_root
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|root| root.join(key))
     }
 }
 
@@ -627,6 +663,7 @@ struct InMemoryQueue {
     failed: Mutex<Vec<(String, String, String, i64)>>,
     heartbeats: Mutex<Vec<(String, String, i64)>>,
     claimed_count: AtomicUsize,
+    cancel_on_heartbeat: AtomicBool,
 }
 
 impl InMemoryQueue {
@@ -648,6 +685,10 @@ impl InMemoryQueue {
 
     fn heartbeats(&self) -> Vec<(String, String, i64)> {
         self.heartbeats.lock().unwrap().clone()
+    }
+
+    fn request_remote_cancel(&self) {
+        self.cancel_on_heartbeat.store(true, Ordering::SeqCst);
     }
 }
 
@@ -684,6 +725,20 @@ impl JobQueue for InMemoryQueue {
             lease_secs,
         ));
         Ok(())
+    }
+
+    async fn heartbeat_checked(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<HeartbeatOutcome> {
+        self.heartbeat(job_id, worker_id, lease_secs).await?;
+        if self.cancel_on_heartbeat.load(Ordering::SeqCst) {
+            Ok(HeartbeatOutcome::CancelRequested)
+        } else {
+            Ok(HeartbeatOutcome::Continue)
+        }
     }
 
     async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
@@ -1716,7 +1771,8 @@ async fn orchestrator_completes_duplicate_job_idempotently_when_video_already_re
 async fn orchestrator_preserves_ready_artifacts_if_another_worker_marks_ready_mid_failure() {
     let storage = Arc::new(InMemoryStorage::new());
     storage.seed("videos/vid_1/raw/source.mp4", b"raw-bytes");
-    storage.set_fail_put_stream_after(1);
+    // Phase 1 uploads 7 binary objects concurrently (poster + 3*(init + seg)); fail on Phase 2.
+    storage.set_fail_put_stream_after(7);
 
     let meta = Arc::new(InMemoryMetadata::new());
     meta.insert_video(test_video("vid_1"));
@@ -1958,13 +2014,12 @@ async fn cleanup_expired_uploads_retries_on_storage_failure_and_skips_active_lea
         ctx.meta.get_video("vid_retry_reap").await.unwrap().status,
         VideoStatus::Uploading
     );
-    assert!(
-        !ctx.meta
-            .get_upload_session("up_retry_reap")
-            .await
-            .unwrap()
-            .completed
-    );
+    assert!(!ctx
+        .meta
+        .get_upload_session("up_retry_reap")
+        .await
+        .unwrap()
+        .completed);
 
     // Once storage recovers, next sweep succeeds and marks completed + Failed.
     *storage.fail_delete_prefix.lock().unwrap() = None;
@@ -1972,11 +2027,203 @@ async fn cleanup_expired_uploads_retries_on_storage_failure_and_skips_active_lea
     let after = ctx.meta.get_video("vid_retry_reap").await.unwrap();
     assert_eq!(after.status, VideoStatus::Failed);
     assert_eq!(after.error_message.as_deref(), Some("upload expired"));
-    assert!(
-        ctx.meta
-            .get_upload_session("up_retry_reap")
+    assert!(ctx
+        .meta
+        .get_upload_session("up_retry_reap")
+        .await
+        .unwrap()
+        .completed);
+}
+
+struct HardlinkCheckInspector {
+    expected_source_path: PathBuf,
+    saw_hardlink: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl MediaInspector for HardlinkCheckInspector {
+    async fn probe(&self, input_path: &Path) -> CoreResult<MediaProbe> {
+        let staged_meta = tokio::fs::metadata(input_path)
             .await
-            .unwrap()
-            .completed
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        let src_meta = tokio::fs::metadata(&self.expected_source_path)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                staged_meta.ino(),
+                src_meta.ino(),
+                "staged input.mp4 should hardlink directly to raw/source.mp4 inode"
+            );
+            assert!(src_meta.nlink() >= 2);
+        }
+        assert_eq!(staged_meta.len(), src_meta.len());
+        self.saw_hardlink.store(true, Ordering::SeqCst);
+
+        Ok(MediaProbe {
+            width: 1280,
+            height: 720,
+            rotation_deg: 0,
+            display_width: 1280,
+            display_height: 720,
+            fps: 30.0,
+            duration_secs: 10.0,
+            has_audio: true,
+            video_codec: "h264".to_string(),
+            audio_codec: Some("aac".to_string()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_stages_via_local_hardlink_and_preserves_raw_source_on_cleanup() {
+    let local_root = TempDir::new().unwrap();
+    let raw_rel = "videos/vid_1/raw/source.mp4";
+    let raw_abs = local_root.path().join(raw_rel);
+    tokio::fs::create_dir_all(raw_abs.parent().unwrap())
+        .await
+        .unwrap();
+    let raw_bytes = b"hardlink-source-payload";
+    tokio::fs::write(&raw_abs, raw_bytes).await.unwrap();
+
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.set_local_root(local_root.path().to_path_buf());
+    storage.seed(raw_rel, raw_bytes);
+
+    let saw_hardlink = Arc::new(AtomicBool::new(false));
+    let inspector = Arc::new(HardlinkCheckInspector {
+        expected_source_path: raw_abs.clone(),
+        saw_hardlink: Arc::clone(&saw_hardlink),
+    });
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .with_inspector(inspector)
+        .with_delete_raw(false)
+        .build()
+        .await;
+
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    assert!(saw_hardlink.load(Ordering::SeqCst));
+    assert_eq!(
+        storage.open_read_calls.load(Ordering::SeqCst),
+        0,
+        "hardlink staging must bypass open_read streaming copy"
+    );
+    assert!(!ctx.staging_exists("job_1"));
+    assert_eq!(tokio::fs::read(&raw_abs).await.unwrap(), raw_bytes);
+}
+
+#[tokio::test]
+async fn orchestrator_uploads_segments_concurrently_before_playlists_and_root_manifests() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_1/raw/source.mp4", b"raw");
+    storage.set_put_stream_delay(Duration::from_millis(15));
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressFilesAndStoryboard {
+                progress_steps: vec![100],
+            },
+        }))
+        .build()
+        .await;
+
+    ctx.orchestrator
+        .process_job(test_job("vid_1"))
+        .await
+        .unwrap();
+
+    let order = storage.put_stream_order();
+    assert!(order.len() >= 12);
+
+    let max_in_flight = storage.put_stream_max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=8).contains(&max_in_flight),
+        "expected bounded concurrent uploads in 2..=8, observed {max_in_flight}"
+    );
+
+    let first_phase2_idx = order
+        .iter()
+        .position(|k| k.ends_with(".m3u8") || k.ends_with(".mpd") || k.ends_with(".vtt"))
+        .expect("expected playlist/manifest uploads");
+    let last_media_idx = order
+        .iter()
+        .rposition(|k| !k.ends_with(".m3u8") && !k.ends_with(".mpd") && !k.ends_with(".vtt"))
+        .expect("expected media object uploads");
+    assert!(
+        last_media_idx < first_phase2_idx,
+        "all binary objects must finish before any playlist/manifest: {order:?}"
+    );
+
+    let master_idx = order
+        .iter()
+        .position(|k| k == "videos/vid_1/cmaf/master.m3u8")
+        .unwrap();
+    let dash_idx = order
+        .iter()
+        .position(|k| k == "videos/vid_1/cmaf/manifest.mpd")
+        .unwrap();
+    let last_variant_idx = order
+        .iter()
+        .rposition(|k| {
+            (k.ends_with("/playlist.m3u8") || k.ends_with("/storyboard.vtt"))
+                && k != "videos/vid_1/cmaf/master.m3u8"
+        })
+        .unwrap();
+    assert!(
+        last_variant_idx < master_idx && last_variant_idx < dash_idx,
+        "variant playlists/vtt must finish before root manifests: {order:?}"
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_cancels_active_transcode_via_remote_heartbeat_outcome() {
+    let started = Arc::new(Notify::new());
+    let wcfg = WorkerConfig {
+        lease_secs: 3,
+        heartbeat_interval: Some(Duration::from_millis(20)),
+        ..WorkerConfig::default()
+    };
+
+    let ctx = TestHarness::builder()
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::WaitForCancellation {
+                started: Arc::clone(&started),
+            },
+        }))
+        .with_worker_config(wcfg)
+        .build()
+        .await;
+
+    let handle = tokio::spawn({
+        let orch = ctx.orchestrator.clone();
+        async move { orch.process_job(test_job("vid_1")).await }
+    });
+
+    started.notified().await;
+    // Simulate remote API pod deleting the video without touching worker's CancellationRegistry.
+    ctx.meta.mark_deleted_sync("vid_1");
+    ctx.queue.request_remote_cancel();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("remote heartbeat cancellation timed out")
+        .unwrap();
+    assert!(matches!(res, Err(CoreError::Cancelled)));
+    assert!(!ctx.storage_has_cmaf("vid_1"));
+    assert!(!ctx.staging_exists("job_1"));
+    assert!(!ctx.cancellation.is_registered("vid_1"));
+    assert!(ctx.webhook.events().is_empty());
+    assert_eq!(
+        ctx.queue.completed_jobs(),
+        vec![("job_1".into(), "worker-test".into())]
     );
 }

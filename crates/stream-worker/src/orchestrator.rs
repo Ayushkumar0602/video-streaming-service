@@ -9,10 +9,10 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use stream_core::{
     new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError,
-    CoreResult, JobQueue, MediaInspector, MediaProbe, MetadataStore, PackageArtifacts,
-    PackageRequest, Packager, ProgressSink, StorageBackend, StorageKeys, TranscodeArtifacts,
-    TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, VideoStatus, WebhookEvent,
-    WebhookNotifier,
+    CoreResult, HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore,
+    PackageArtifacts, PackageRequest, Packager, ProgressSink, StorageBackend, StorageKeys,
+    TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, VideoStatus,
+    WebhookEvent, WebhookNotifier,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -26,6 +26,8 @@ use crate::CancellationRegistry;
 
 const DEFAULT_LEASE_SECS: i64 = 60;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
+const MAX_IDLE_BACKOFF_MS: u64 = 4000;
+const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
 const DEFAULT_RETRY_AFTER_SECS: i64 = 10;
 const DEFAULT_PROGRESS_STEP_PCT: u8 = 5;
 const DEFAULT_EXPIRED_UPLOAD_SWEEP_INTERVAL_SECS: u64 = 300;
@@ -282,11 +284,7 @@ impl PipelineOrchestrator {
                         "reaped expired incomplete upload"
                     );
                 }
-                Err(
-                    CoreError::InvalidState { .. }
-                    | CoreError::NotFound(_)
-                    | CoreError::Conflict(_),
-                ) => {
+                Err(CoreError::InvalidState { .. } | CoreError::NotFound(_) | CoreError::Conflict(_)) => {
                     let _ = self
                         .deps
                         .metadata
@@ -321,6 +319,10 @@ impl PipelineOrchestrator {
         let lease_secs = self.worker.effective_lease_secs();
         let sweep_interval = Duration::from_secs(DEFAULT_EXPIRED_UPLOAD_SWEEP_INTERVAL_SECS);
         let mut next_reap_at = tokio::time::Instant::now() + sweep_interval;
+        let base_backoff = self.worker.poll_interval;
+        let max_backoff = Duration::from_millis(MAX_IDLE_BACKOFF_MS).max(base_backoff);
+        let mut idle_backoff = base_backoff;
+        let mut idle_attempt: u64 = 0;
 
         loop {
             while let Some(res) = tasks.try_join_next() {
@@ -350,6 +352,8 @@ impl PipelineOrchestrator {
 
             match self.deps.queue.claim_next(&worker_id, lease_secs).await {
                 Ok(Some(job)) => {
+                    idle_backoff = base_backoff;
+                    idle_attempt = 0;
                     let orchestrator = self.clone();
                     let task_worker_id = worker_id.clone();
                     tasks.spawn(async move {
@@ -370,19 +374,25 @@ impl PipelineOrchestrator {
                 }
                 Ok(None) => {
                     drop(permit);
+                    let sleep_dur = jittered_backoff(idle_backoff, &worker_id, idle_attempt);
+                    idle_attempt = idle_attempt.wrapping_add(1);
+                    idle_backoff = idle_backoff.saturating_mul(2).min(max_backoff);
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(self.worker.poll_interval) => {}
+                        _ = tokio::time::sleep(sleep_dur) => {}
                     }
                 }
                 Err(err) => {
                     drop(permit);
                     warn!(worker_id = %worker_id, error = %err, "failed to claim next transcode job");
+                    let sleep_dur = jittered_backoff(idle_backoff, &worker_id, idle_attempt);
+                    idle_attempt = idle_attempt.wrapping_add(1);
+                    idle_backoff = idle_backoff.saturating_mul(2).min(max_backoff);
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(self.worker.poll_interval) => {}
+                        _ = tokio::time::sleep(sleep_dur) => {}
                     }
                 }
             }
@@ -414,6 +424,7 @@ impl PipelineOrchestrator {
             worker_id.clone(),
             self.worker.effective_lease_secs(),
             self.worker.effective_heartbeat_interval(),
+            cancel.clone(),
         );
 
         let staging =
@@ -681,6 +692,39 @@ impl PipelineOrchestrator {
         input_path: &Path,
         cancel: &CancellationToken,
     ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        if let Some(src) = self.deps.storage.local_file_path(source_key) {
+            let is_file = tokio::fs::metadata(&src)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+            if is_file {
+                match tokio::fs::hard_link(&src, input_path).await {
+                    Ok(()) => {
+                        debug!(
+                            source_key,
+                            src = %src.display(),
+                            dest = %input_path.display(),
+                            "staged source via local hardlink"
+                        );
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        debug!(
+                            source_key,
+                            src = %src.display(),
+                            dest = %input_path.display(),
+                            error = %err,
+                            "hardlink staging failed; falling back to streaming copy"
+                        );
+                    }
+                }
+            }
+        }
+
         let byte_stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
@@ -798,17 +842,21 @@ impl PipelineOrchestrator {
         pkg_artifacts: &PackageArtifacts,
         cancel: &CancellationToken,
     ) -> CoreResult<Option<String>> {
+        let mut phase1_media = Vec::new();
+        let mut phase2_playlists = Vec::new();
+        let mut phase3_root_manifests = Vec::new();
+
         if let Some(poster) = poster_path {
             if tokio::fs::try_exists(poster).await.unwrap_or(false) {
                 let poster_key = StorageKeys::poster_thumbnail(video_id)?;
-                self.upload_file_stream(&poster_key, poster, cancel).await?;
+                phase1_media.push((poster_key, poster.to_path_buf()));
             }
         }
 
         if let Some(sprite) = storyboard_sprite_path {
             if tokio::fs::try_exists(sprite).await.unwrap_or(false) {
                 let sprite_key = StorageKeys::storyboard_sprite(video_id)?;
-                self.upload_file_stream(&sprite_key, sprite, cancel).await?;
+                phase1_media.push((sprite_key, sprite.to_path_buf()));
             }
         }
 
@@ -816,7 +864,7 @@ impl PipelineOrchestrator {
         if let Some(vtt) = storyboard_vtt_path {
             if tokio::fs::try_exists(vtt).await.unwrap_or(false) {
                 let vtt_key = StorageKeys::storyboard_vtt(video_id)?;
-                self.upload_file_stream(&vtt_key, vtt, cancel).await?;
+                phase2_playlists.push((vtt_key.clone(), vtt.to_path_buf()));
                 uploaded_storyboard_key = Some(vtt_key);
             }
         }
@@ -825,10 +873,54 @@ impl PipelineOrchestrator {
         for rel_path in files {
             let key = StorageKeys::cmaf_file(video_id, &rel_path)?;
             let full_path = pkg_artifacts.output_dir.join(&rel_path);
-            self.upload_file_stream(&key, &full_path, cancel).await?;
+            if is_root_manifest(&rel_path) {
+                phase3_root_manifests.push((key, full_path));
+            } else if is_playlist_or_manifest(&rel_path) {
+                phase2_playlists.push((key, full_path));
+            } else {
+                phase1_media.push((key, full_path));
+            }
         }
 
+        // Phase 1: binary segments, init boxes, and thumbnails concurrently.
+        self.upload_artifact_batch(phase1_media, cancel).await?;
+        // Phase 2: variant playlists and VTT after all binary media objects are durable.
+        self.upload_artifact_batch(phase2_playlists, cancel).await?;
+        // Phase 3: root manifests (master.m3u8 / manifest.mpd) strictly last.
+        self.upload_artifact_batch(phase3_root_manifests, cancel)
+            .await?;
+
         Ok(uploaded_storyboard_key)
+    }
+
+    async fn upload_artifact_batch(
+        &self,
+        items: Vec<(String, PathBuf)>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let batch_cancel = cancel.child_token();
+        let mut uploads = futures_util::stream::iter(items.into_iter().map(|(key, path)| {
+            let orchestrator = self.clone();
+            let task_cancel = batch_cancel.clone();
+            async move { orchestrator.upload_file_stream(&key, &path, &task_cancel).await }
+        }))
+        .buffer_unordered(MAX_CONCURRENT_ARTIFACT_UPLOADS);
+
+        while let Some(res) = uploads.next().await {
+            if let Err(err) = res {
+                batch_cancel.cancel();
+                return Err(err);
+            }
+        }
+
+        Ok(())
     }
 
     async fn upload_file_stream(
@@ -1116,6 +1208,7 @@ impl HeartbeatGuard {
         worker_id: String,
         lease_secs: i64,
         interval: Duration,
+        cancel: CancellationToken,
     ) -> Self {
         let stop_token = CancellationToken::new();
         let loop_token = stop_token.clone();
@@ -1129,9 +1222,21 @@ impl HeartbeatGuard {
                 tokio::select! {
                     biased;
                     _ = loop_token.cancelled() => break,
+                    _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        match queue.heartbeat(&job_id, &worker_id, lease_secs).await {
-                            Ok(()) => debug!(job_id = %job_id, worker_id = %worker_id, "renewed job lease"),
+                        match queue.heartbeat_checked(&job_id, &worker_id, lease_secs).await {
+                            Ok(HeartbeatOutcome::Continue) => {
+                                debug!(job_id = %job_id, worker_id = %worker_id, "renewed job lease");
+                            }
+                            Ok(HeartbeatOutcome::CancelRequested) => {
+                                info!(
+                                    job_id = %job_id,
+                                    worker_id = %worker_id,
+                                    "remote cancellation requested via heartbeat; cancelling active job"
+                                );
+                                cancel.cancel();
+                                break;
+                            }
                             Err(err @ (CoreError::Conflict(_) | CoreError::NotFound(_))) => {
                                 warn!(job_id = %job_id, worker_id = %worker_id, error = %err, "stopping heartbeat after lease loss");
                                 break;
@@ -1361,6 +1466,40 @@ async fn collect_relative_files(root: &Path) -> CoreResult<Vec<String>> {
     Ok(files)
 }
 
+fn is_root_manifest(rel_path: &str) -> bool {
+    matches!(rel_path, "master.m3u8" | "manifest.mpd")
+}
+
+fn is_playlist_or_manifest(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("m3u8")
+                || ext.eq_ignore_ascii_case("mpd")
+                || ext.eq_ignore_ascii_case("vtt")
+        })
+}
+
+fn jittered_backoff(delay: Duration, worker_id: &str, attempt: u64) -> Duration {
+    if delay.is_zero() {
+        return Duration::ZERO;
+    }
+    // Deterministic FNV-1a mix spreads worker poll wakeups across ±15% without RNG dependencies.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in worker_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in attempt.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let permille = u128::from(850 + (hash % 301));
+    let jittered_nanos = (delay.as_nanos().saturating_mul(permille)) / 1000;
+    Duration::from_nanos(jittered_nanos.min(u128::from(u64::MAX)) as u64)
+}
+
 fn log_spawned_job_exit(res: Result<(), JoinError>) {
     if let Err(err) = res {
         if err.is_panic() {
@@ -1389,5 +1528,23 @@ mod tests {
         }
 
         assert!(!expected_path.exists());
+    }
+
+    #[test]
+    fn jittered_backoff_stays_within_expected_bounds() {
+        assert_eq!(
+            jittered_backoff(Duration::ZERO, "worker-a", 0),
+            Duration::ZERO
+        );
+        let base = Duration::from_millis(500);
+        let min_bound = Duration::from_millis(425);
+        let max_bound = Duration::from_millis(575);
+        for attempt in 0..32 {
+            let d = jittered_backoff(base, "worker-1", attempt);
+            assert!(
+                d >= min_bound && d <= max_bound,
+                "jittered duration {d:?} out of ±15% bounds for attempt {attempt}"
+            );
+        }
     }
 }

@@ -99,7 +99,10 @@ async fn e2e_tus_upload_transcode_cmaf_range_stream_and_delete() {
 
     let shutdown = CancellationToken::new();
     let worker_shutdown = shutdown.clone();
-    let orchestrator = runtime.orchestrator.clone();
+    let orchestrator = runtime
+        .orchestrator
+        .clone()
+        .expect("orchestrator should be present in ServerMode::All");
     let worker_id = format!("e2e-worker-{}", new_id());
     let worker_handle = tokio::spawn(async move {
         orchestrator

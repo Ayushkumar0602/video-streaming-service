@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EC2_HOST="${1:-ubuntu@ec2-18-207-193-3.compute-1.amazonaws.com}"
+EC2_HOST="${1:-ubuntu@34.234.219.74}"
 KEY_PATH="${EC2_KEY:-$HOME/Downloads/test_aws_key_value.pem}"
 LOCAL_PORT="${TUNNEL_PORT:-18080}"
 REMOTE_PORT="${REMOTE_PORT:-8080}"

@@ -39,6 +39,11 @@ s3_region = "us-east-1"
 # public_base_url = "https://cdn.example.com"
 # When true, deletes the raw uploaded mezzanine file after CMAF packaging succeeds.
 delete_raw_after_ready = false
+# When true and `public_base_url` is set, binary segment/asset requests to `/streams/{id}/*`
+# respond with `307 Temporary Redirect` to the signed `public_base_url` edge URL.
+redirect_segments_to_public_url = false
+# TTL in seconds passed to `EdgeUrlSigner` when issuing signed segment redirects (must be > 0).
+signed_url_ttl_secs = 300
 
 [database]
 # SQLite connection string (auto-creates database file and runs migrations on startup).

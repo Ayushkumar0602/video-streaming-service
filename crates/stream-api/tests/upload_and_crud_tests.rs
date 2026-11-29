@@ -10,11 +10,12 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use stream_api::{base_api_router, AppState, BoundedManifestCache};
+use stream_api::{base_api_router, AppState, BoundedManifestCache, BoundedReadyStatusCache};
 use stream_core::{
     AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, Codec, CoreError,
     CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, MetadataStore, NoopDiagnosticsLogStore,
-    Rendition, StorageBackend, StorageBackendKind, StorageKeys, TenantScope, VideoStatus,
+    NoopEdgeUrlSigner, Rendition, StorageBackend, StorageBackendKind, StorageKeys, TenantScope,
+    VideoStatus,
 };
 use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
@@ -85,6 +86,8 @@ async fn test_harness_with_logs(
         capabilities,
         diagnostics_logs,
         manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
     };
     let router = base_api_router(state.clone());
 

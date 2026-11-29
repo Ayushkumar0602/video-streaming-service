@@ -208,6 +208,10 @@ impl Default for ServerConfig {
     }
 }
 
+fn default_signed_url_ttl_secs() -> u64 {
+    300
+}
+
 /// Object/filesystem storage configuration (`[storage]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -219,6 +223,10 @@ pub struct StorageConfig {
     pub s3_endpoint: Option<String>,
     pub public_base_url: Option<String>,
     pub delete_raw_after_ready: bool,
+    #[serde(default)]
+    pub redirect_segments_to_public_url: bool,
+    #[serde(default = "default_signed_url_ttl_secs")]
+    pub signed_url_ttl_secs: u64,
 }
 
 impl Default for StorageConfig {
@@ -231,6 +239,8 @@ impl Default for StorageConfig {
             s3_endpoint: None,
             public_base_url: None,
             delete_raw_after_ready: false,
+            redirect_segments_to_public_url: false,
+            signed_url_ttl_secs: default_signed_url_ttl_secs(),
         }
     }
 }
@@ -405,6 +415,11 @@ impl AppConfig {
 
         if let Some(url) = &self.storage.public_base_url {
             validate_http_url("storage.public_base_url", url)?;
+        }
+        if self.storage.signed_url_ttl_secs == 0 {
+            return Err(CoreError::Validation(
+                "storage.signed_url_ttl_secs must be greater than 0".to_string(),
+            ));
         }
 
         if self.database.url.trim().is_empty() {
@@ -633,6 +648,8 @@ mod tests {
         assert_eq!(cfg.storage.s3_endpoint, None);
         assert_eq!(cfg.storage.public_base_url, None);
         assert!(!cfg.storage.delete_raw_after_ready);
+        assert!(!cfg.storage.redirect_segments_to_public_url);
+        assert_eq!(cfg.storage.signed_url_ttl_secs, 300);
 
         assert_eq!(cfg.database.url, "sqlite://./data/stream.db?mode=rwc");
 
@@ -688,6 +705,10 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.storage.public_base_url = Some("https://cdn.example.com/media".into());
         assert!(cfg.validate().is_ok());
+
+        let mut cfg = AppConfig::default();
+        cfg.storage.signed_url_ttl_secs = 0;
+        assert!(cfg.validate().is_err());
 
         let mut cfg = AppConfig::default();
         cfg.transcoder.profiles.push("4k_unknown".into());

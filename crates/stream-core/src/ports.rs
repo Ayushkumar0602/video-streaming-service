@@ -182,6 +182,14 @@ pub trait StorageBackend: Send + Sync {
         key: &str,
         range: Option<RangeInclusive<u64>>,
     ) -> CoreResult<ByteStream>;
+    async fn open_read_known_size(
+        &self,
+        key: &str,
+        _known_size: u64,
+        range: Option<RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        self.open_read(key, range).await
+    }
     async fn stat(&self, key: &str) -> CoreResult<ObjectMeta>;
     async fn delete_prefix(&self, prefix: &str) -> CoreResult<()>;
     async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle>;
@@ -382,6 +390,52 @@ impl ManifestCache for NoopManifestCache {
     fn invalidate_video(&self, _video_id: &str) {}
 }
 
+/// Lightweight metadata summary cached for ready VOD videos on the hot playback path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyVideoSummary {
+    pub tenant_id: Option<String>,
+    pub manifest_mode: ManifestMode,
+    pub has_dash: bool,
+}
+
+/// Port for caching ready VOD video status summaries to eliminate per-segment DB lookups.
+pub trait ReadyStatusCache: Send + Sync {
+    fn get(&self, video_id: &str) -> Option<ReadyVideoSummary>;
+    fn put(&self, video_id: &str, summary: ReadyVideoSummary);
+    fn invalidate(&self, video_id: &str);
+}
+
+/// No-op [`ReadyStatusCache`] used when ready-status caching is disabled or in unit tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopReadyStatusCache;
+
+impl ReadyStatusCache for NoopReadyStatusCache {
+    fn get(&self, _video_id: &str) -> Option<ReadyVideoSummary> {
+        None
+    }
+
+    fn put(&self, _video_id: &str, _summary: ReadyVideoSummary) {}
+
+    fn invalidate(&self, _video_id: &str) {}
+}
+
+/// Port for signing CDN/edge URLs when redirecting segment requests to public storage/CDN origins.
+#[async_trait]
+pub trait EdgeUrlSigner: Send + Sync {
+    async fn sign_url(&self, raw_url: &str, expires_in_secs: u64) -> CoreResult<String>;
+}
+
+/// Default pass-through [`EdgeUrlSigner`] that returns the unsigned public URL unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopEdgeUrlSigner;
+
+#[async_trait]
+impl EdgeUrlSigner for NoopEdgeUrlSigner {
+    async fn sign_url(&self, raw_url: &str, _expires_in_secs: u64) -> CoreResult<String> {
+        Ok(raw_url.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -412,6 +466,31 @@ mod tests {
         let _webhook: Option<Arc<dyn WebhookNotifier>> = None;
         let _diagnostics: Option<Arc<dyn DiagnosticsLogStore>> = None;
         let _manifest_cache: Option<Arc<dyn ManifestCache>> = None;
+        let _ready_cache: Option<Arc<dyn ReadyStatusCache>> = None;
+        let _url_signer: Option<Arc<dyn EdgeUrlSigner>> = None;
+    }
+
+    #[tokio::test]
+    async fn noop_ready_cache_and_noop_url_signer_work_as_expected() {
+        let ready_cache = NoopReadyStatusCache;
+        assert!(ready_cache.get("vid_1").is_none());
+        ready_cache.put(
+            "vid_1",
+            ReadyVideoSummary {
+                tenant_id: Some("tenant_a".to_string()),
+                manifest_mode: ManifestMode::Vod,
+                has_dash: true,
+            },
+        );
+        assert!(ready_cache.get("vid_1").is_none());
+        ready_cache.invalidate("vid_1");
+
+        let signer = NoopEdgeUrlSigner;
+        let signed = signer
+            .sign_url("https://cdn.example.com/videos/vid_1/cmaf/seg.m4s", 300)
+            .await
+            .unwrap();
+        assert_eq!(signed, "https://cdn.example.com/videos/vid_1/cmaf/seg.m4s");
     }
 
     #[test]

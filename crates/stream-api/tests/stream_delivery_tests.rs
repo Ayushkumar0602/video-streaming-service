@@ -6,13 +6,14 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::Value;
-use stream_api::{build_router, AppState, BoundedManifestCache};
+use stream_api::{build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache};
 use stream_core::{
     AllowAllAuthPolicy, AppConfig, AuthContext, AuthPolicy, BoxAsyncRead, ByteStream, CoreError,
-    CoreResult, ManifestCacheKey, ManifestMode, MetadataStore, NoopDiagnosticsLogStore, ObjectMeta,
+    CoreResult, EdgeUrlSigner, ManifestCacheKey, ManifestMode, MetadataStore,
+    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, ObjectMeta, ReadyVideoSummary, Rendition,
     StorageBackend, StorageBackendKind, StorageKeys, TenantScope, UploadHandle, UploadSession,
     VideoAsset, VideoStatus,
 };
@@ -71,6 +72,8 @@ async fn test_harness(
         capabilities,
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
     };
     let router = build_router(state.clone(), web_dir);
 
@@ -1176,6 +1179,8 @@ async fn etag_vary_origin_and_if_none_match_304_work_for_manifests_and_segments(
 struct CountingStorage {
     inner: Arc<dyn StorageBackend>,
     open_read_calls: AtomicUsize,
+    open_read_known_size_calls: AtomicUsize,
+    stat_calls: AtomicUsize,
 }
 
 impl CountingStorage {
@@ -1183,11 +1188,21 @@ impl CountingStorage {
         Self {
             inner,
             open_read_calls: AtomicUsize::new(0),
+            open_read_known_size_calls: AtomicUsize::new(0),
+            stat_calls: AtomicUsize::new(0),
         }
     }
 
     fn read_count(&self) -> usize {
         self.open_read_calls.load(Ordering::SeqCst)
+    }
+
+    fn known_size_read_count(&self) -> usize {
+        self.open_read_known_size_calls.load(Ordering::SeqCst)
+    }
+
+    fn stat_count(&self) -> usize {
+        self.stat_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -1210,7 +1225,21 @@ impl StorageBackend for CountingStorage {
         self.inner.open_read(key, range).await
     }
 
+    async fn open_read_known_size(
+        &self,
+        key: &str,
+        known_size: u64,
+        range: Option<RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        self.open_read_known_size_calls
+            .fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .open_read_known_size(key, known_size, range)
+            .await
+    }
+
     async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
+        self.stat_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.stat(key).await
     }
 
@@ -1430,6 +1459,8 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         },
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
     };
     let router = build_router(state.clone(), None);
 
@@ -1761,4 +1792,600 @@ async fn storyboard_vtt_and_sprite_delivery_support_cdn_rewriting_etag_and_range
     );
     let partial = sprite_range.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(partial.as_ref(), b"SPRITE");
+}
+
+struct CountingMetadataStore {
+    inner: Arc<dyn MetadataStore>,
+    get_video_calls: AtomicUsize,
+}
+
+impl CountingMetadataStore {
+    fn new(inner: Arc<dyn MetadataStore>) -> Self {
+        Self {
+            inner,
+            get_video_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn get_video_count(&self) -> usize {
+        self.get_video_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MetadataStore for CountingMetadataStore {
+    async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
+        self.inner.create_video(asset, upload).await
+    }
+
+    async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
+        self.get_video_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_video(video_id).await
+    }
+
+    async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>> {
+        self.inner.list_videos(limit, offset).await
+    }
+
+    async fn transition_video_status(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+    ) -> CoreResult<()> {
+        self.inner
+            .transition_video_status(video_id, next, progress_pct, error_message)
+            .await
+    }
+
+    async fn set_video_metadata(
+        &self,
+        video_id: &str,
+        duration_secs: f64,
+        width: u32,
+        height: u32,
+        has_dash: bool,
+    ) -> CoreResult<()> {
+        self.inner
+            .set_video_metadata(video_id, duration_secs, width, height, has_dash)
+            .await
+    }
+
+    async fn set_storyboard_key(
+        &self,
+        video_id: &str,
+        storyboard_key: Option<&str>,
+    ) -> CoreResult<()> {
+        self.inner
+            .set_storyboard_key(video_id, storyboard_key)
+            .await
+    }
+
+    async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()> {
+        self.inner.save_renditions(video_id, renditions).await
+    }
+
+    async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
+        self.inner.get_renditions(video_id).await
+    }
+
+    async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
+        self.inner.get_upload_session(upload_id).await
+    }
+
+    async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>> {
+        self.inner.get_upload_by_video(video_id).await
+    }
+
+    async fn update_upload_offset(
+        &self,
+        upload_id: &str,
+        bytes_received: u64,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> CoreResult<()> {
+        self.inner
+            .update_upload_offset(upload_id, bytes_received, completed_at)
+            .await
+    }
+}
+
+struct QueryParamEdgeUrlSigner;
+
+#[async_trait]
+impl EdgeUrlSigner for QueryParamEdgeUrlSigner {
+    async fn sign_url(&self, raw_url: &str, expires_in_secs: u64) -> CoreResult<String> {
+        Ok(format!("{raw_url}?exp={expires_in_secs}&sig=test_sig"))
+    }
+}
+
+async fn custom_harness(
+    storage: Option<Arc<dyn StorageBackend>>,
+    metadata: Option<Arc<dyn MetadataStore>>,
+    url_signer: Option<Arc<dyn EdgeUrlSigner>>,
+    public_base_url: Option<&str>,
+    redirect_segments_to_public_url: bool,
+    signed_url_ttl_secs: u64,
+) -> (
+    TempDir,
+    AppState,
+    axum::Router,
+    Arc<CountingStorage>,
+    Arc<CountingMetadataStore>,
+) {
+    let dir = TempDir::new().unwrap();
+    let mut config = AppConfig::default();
+    config.storage.backend = StorageBackendKind::Local;
+    config.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    config.storage.public_base_url = public_base_url.map(ToOwned::to_owned);
+    config.storage.redirect_segments_to_public_url = redirect_segments_to_public_url;
+    config.storage.signed_url_ttl_secs = signed_url_ttl_secs;
+
+    let base_storage: Arc<dyn StorageBackend> = match storage {
+        Some(s) => s,
+        None => Arc::new(OpenDalStorage::from_config(&config.storage).await.unwrap()),
+    };
+    let counting_storage = Arc::new(CountingStorage::new(base_storage));
+
+    let base_metadata: Arc<dyn MetadataStore> = match metadata {
+        Some(m) => m,
+        None => {
+            let db_path = dir.path().join("test.sqlite");
+            Arc::new(
+                SqliteMetadataStore::connect_and_migrate(&format!(
+                    "sqlite://{}?mode=rwc",
+                    db_path.display()
+                ))
+                .await
+                .unwrap(),
+            )
+        }
+    };
+    let queue = Arc::new(SqliteJobQueue::new(
+        SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("queue.sqlite").display()
+        ))
+        .await
+        .unwrap()
+        .pool()
+        .clone(),
+    ));
+    let counting_metadata = Arc::new(CountingMetadataStore::new(base_metadata));
+
+    let state = AppState {
+        config,
+        storage: counting_storage.clone(),
+        metadata: counting_metadata.clone(),
+        queue,
+        auth: Arc::new(AllowAllAuthPolicy),
+        cancellations: Arc::new(CancellationRegistry::new()),
+        capabilities: MediaCapabilities {
+            ffmpeg_available: true,
+            ffprobe_available: true,
+            shaka_available: false,
+            encoder: DetectedEncoder::VideoToolbox,
+        },
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: url_signer.unwrap_or_else(|| Arc::new(NoopEdgeUrlSigner)),
+    };
+    let router = build_router(state.clone(), None);
+    (dir, state, router, counting_storage, counting_metadata)
+}
+
+#[tokio::test]
+async fn repeated_m4s_range_requests_hit_db_once_and_stat_once_per_range_request() {
+    let (_dir, state, router, counting_storage, counting_metadata) =
+        custom_harness(None, None, None, None, false, 300).await;
+
+    seed_video(&state, "vid-hot", VideoStatus::Ready, 100, false, None).await;
+    let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-hot", "v_360p/seg_00001.m4s").unwrap(),
+            Bytes::from(payload.clone()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(counting_metadata.get_video_count(), 0);
+    assert_eq!(counting_storage.stat_count(), 0);
+
+    // 10 consecutive 206 byte-range requests on Ready VOD video
+    for i in 0..10usize {
+        let start = i * 64;
+        let end = start + 63;
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/streams/vid-hot/v_360p/seg_00001.m4s")
+                    .header(header::RANGE, format!("bytes={start}-{end}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), &payload[start..=end]);
+    }
+
+    assert_eq!(
+        counting_metadata.get_video_count(),
+        1,
+        "ready_cache must serve requests 2..=10 with zero DB queries"
+    );
+    assert_eq!(
+        counting_storage.stat_count(),
+        10,
+        "each range request must call storage.stat exactly once"
+    );
+    assert_eq!(
+        counting_storage.known_size_read_count(),
+        10,
+        "each range request must use open_read_known_size"
+    );
+    assert_eq!(
+        counting_storage.read_count(),
+        0,
+        "range delivery must not call open_read (which triggers a duplicate stat)"
+    );
+
+    // Non-Ready (Processing) and LiveSlidingWindow videos must NEVER be cached in ready_cache
+    seed_video(
+        &state,
+        "vid-proc-nc",
+        VideoStatus::Processing,
+        25,
+        false,
+        None,
+    )
+    .await;
+    for _ in 0..3 {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/streams/vid-proc-nc/master.m3u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+    }
+    assert_eq!(counting_metadata.get_video_count(), 4);
+    assert!(state.ready_cache.get("vid-proc-nc").is_none());
+
+    let now = Utc::now();
+    let mut live_asset = VideoAsset::new_vod("vid-live-nc", None, None, None);
+    live_asset.manifest_mode = ManifestMode::LiveSlidingWindow;
+    let live_upload = UploadSession {
+        id: "up-vid-live-nc".to_string(),
+        video_id: "vid-live-nc".to_string(),
+        target_key: StorageKeys::raw_source("vid-live-nc", "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 10,
+        received_bytes: 10,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    state
+        .metadata
+        .create_video(&live_asset, &live_upload)
+        .await
+        .unwrap();
+    state
+        .metadata
+        .transition_video_status("vid-live-nc", VideoStatus::Queued, Some(0), None)
+        .await
+        .unwrap();
+    state
+        .metadata
+        .transition_video_status("vid-live-nc", VideoStatus::Processing, Some(50), None)
+        .await
+        .unwrap();
+    state
+        .metadata
+        .transition_video_status("vid-live-nc", VideoStatus::Ready, Some(100), None)
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-live-nc").unwrap(),
+            Bytes::from_static(b"#EXTM3U\n"),
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..3 {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/streams/vid-live-nc/master.m3u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert_eq!(counting_metadata.get_video_count(), 7);
+    assert!(state.ready_cache.get("vid-live-nc").is_none());
+}
+
+#[tokio::test]
+async fn delete_ready_cached_video_immediately_invalidates_ready_and_manifest_caches() {
+    let h = test_harness(None, vec!["*".into()], None, None).await;
+    seed_video(
+        &h.state,
+        "vid-del-cache",
+        VideoStatus::Ready,
+        100,
+        false,
+        None,
+    )
+    .await;
+
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8\n";
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-del-cache").unwrap(),
+            Bytes::from_static(master.as_bytes()),
+        )
+        .await
+        .unwrap();
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-del-cache", "v_360p/seg_00001.m4s").unwrap(),
+            Bytes::from_static(b"SEGMENT"),
+        )
+        .await
+        .unwrap();
+
+    // Populate both ready_cache and manifest_cache
+    let m_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-del-cache/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m_res.status(), StatusCode::OK);
+
+    let s_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-del-cache/v_360p/seg_00001.m4s")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_res.status(), StatusCode::OK);
+
+    let m_key = ManifestCacheKey {
+        video_id: "vid-del-cache".to_string(),
+        artifact_path: "master.m3u8".to_string(),
+        variant_key: String::new(),
+    };
+    assert_eq!(
+        h.state.ready_cache.get("vid-del-cache"),
+        Some(ReadyVideoSummary {
+            tenant_id: None,
+            manifest_mode: ManifestMode::Vod,
+            has_dash: false,
+        })
+    );
+    assert!(h.state.manifest_cache.get(&m_key).is_some());
+
+    // DELETE /v1/videos/{id}
+    let del_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/videos/vid-del-cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    assert!(h.state.ready_cache.get("vid-del-cache").is_none());
+    assert!(h.state.manifest_cache.get(&m_key).is_none());
+
+    // Subsequent playback requests must immediately return 404 Not Found
+    for uri in [
+        "/streams/vid-del-cache/master.m3u8",
+        "/streams/vid-del-cache/v_360p/seg_00001.m4s",
+    ] {
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 after deletion for {uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_manifest_exceeding_16_mib_is_rejected_cleanly() {
+    let h = test_harness(None, vec!["*".into()], None, None).await;
+    seed_video(
+        &h.state,
+        "vid-oversized",
+        VideoStatus::Ready,
+        100,
+        false,
+        None,
+    )
+    .await;
+
+    let oversized = vec![b'#'; (16 * 1024 * 1024) + 1024];
+    h.state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-oversized").unwrap(),
+            Bytes::from(oversized),
+        )
+        .await
+        .unwrap();
+
+    let res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-oversized/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = read_json(res).await;
+    assert_eq!(body["error"], "payload_too_large");
+}
+
+#[tokio::test]
+async fn redirect_segments_to_public_url_redirects_binary_assets_through_edge_url_signer() {
+    let (_dir, state, router, counting_storage, _counting_metadata) = custom_harness(
+        None,
+        None,
+        Some(Arc::new(QueryParamEdgeUrlSigner)),
+        Some("https://cdn.example.com/edge"),
+        true,
+        120,
+    )
+    .await;
+
+    seed_video(&state, "vid-redir", VideoStatus::Ready, 100, false, None).await;
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8\n";
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_master_hls("vid-redir").unwrap(),
+            Bytes::from_static(master.as_bytes()),
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_file("vid-redir", "v_360p/seg_00001.m4s").unwrap(),
+            Bytes::from_static(b"SEGMENTDATA"),
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::poster_thumbnail("vid-redir").unwrap(),
+            Bytes::from_static(b"\xff\xd8\xff\xe0JPEG"),
+        )
+        .await
+        .unwrap();
+
+    // Manifest still returns 200 OK (never redirected)
+    let master_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-redir/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(master_res.status(), StatusCode::OK);
+
+    let stat_before = counting_storage.stat_count();
+    let known_before = counting_storage.known_size_read_count();
+
+    // Segment .m4s returns 307 Temporary Redirect with signed URL and TTL-capped private Cache-Control
+    let seg_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-redir/v_360p/seg_00001.m4s")
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        seg_res.headers().get(header::LOCATION).unwrap(),
+        "https://cdn.example.com/edge/videos/vid-redir/cmaf/v_360p/seg_00001.m4s?exp=120&sig=test_sig"
+    );
+    let cc = seg_res
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cc.starts_with("private, max-age=") || cc == "no-store");
+    if let Some(secs) = cc.strip_prefix("private, max-age=") {
+        let parsed: u64 = secs.parse().unwrap();
+        assert!(parsed > 0 && parsed <= 120);
+    }
+
+    // Poster .jpg also redirects through EdgeUrlSigner
+    let poster_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-redir/poster.jpg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poster_res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        poster_res.headers().get(header::LOCATION).unwrap(),
+        "https://cdn.example.com/edge/videos/vid-redir/thumbnails/poster.jpg?exp=120&sig=test_sig"
+    );
+
+    // Zero storage stat/read calls during segment/poster redirects
+    assert_eq!(counting_storage.stat_count(), stat_before);
+    assert_eq!(counting_storage.known_size_read_count(), known_before);
 }

@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use axum::Router;
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
-use stream_api::{build_router, AppState, BoundedManifestCache};
+use stream_api::{build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache};
 use stream_core::{
     new_id, AllowAllAuthPolicy, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore,
-    JobQueue, ManifestCache, MediaInspector, MetadataStore, Packager, ServerMode, StorageBackend,
-    TranscodeEngine, WebhookNotifier,
+    EdgeUrlSigner, JobQueue, ManifestCache, MediaInspector, MetadataStore, NoopEdgeUrlSigner,
+    Packager, ReadyStatusCache, ServerMode, StorageBackend, TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
@@ -86,6 +86,8 @@ pub async fn build_runtime_with_logs(
     );
 
     let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
+    let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
+    let url_signer: Arc<dyn EdgeUrlSigner> = Arc::new(NoopEdgeUrlSigner);
 
     let state = AppState {
         config: cfg.clone(),
@@ -97,6 +99,8 @@ pub async fn build_runtime_with_logs(
         capabilities: capabilities.clone(),
         diagnostics_logs,
         manifest_cache,
+        ready_cache,
+        url_signer,
     };
 
     let router = build_router(state.clone(), web_dir);

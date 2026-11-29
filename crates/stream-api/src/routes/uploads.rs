@@ -967,7 +967,6 @@ pub async fn complete_upload(
             meta.size,
         )
         .await?;
-        state.metrics.record_upload_bytes("presigned", meta.size);
     }
 
     Ok((
@@ -1215,6 +1214,7 @@ async fn run_finalize_storage_action(
                     None,
                 )
                 .await?;
+            state.metrics.record_upload_bytes("presigned", size);
         }
         FinalizeStorageAction::AlreadyAtTarget => {}
     }

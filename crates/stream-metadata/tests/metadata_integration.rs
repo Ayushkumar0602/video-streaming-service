@@ -1079,4 +1079,72 @@ async fn postgres_metadata_store_contract_suite() {
         .await
         .unwrap();
     assert!(listed.iter().any(|v| v.id == vid));
+
+    // Concurrent create_video_idempotent race across 8 tasks produces 1 winner + 7 replays, no orphans.
+    let race_key = format!("race-key-{}", stream_core::new_id());
+    let mut race_handles = Vec::new();
+    for idx in 0..8 {
+        let s = store.clone();
+        let k = race_key.clone();
+        race_handles.push(tokio::spawn(async move {
+            let rvid = format!("pg_race_{}_{idx}", stream_core::new_id());
+            let rup = format!("pg_rup_{}_{idx}", stream_core::new_id());
+            let mut r_asset =
+                VideoAsset::new_vod(&rvid, Some("tenant-pg".into()), Some("r.mp4".into()), None);
+            r_asset.tenant_id = Some("tenant-pg".into());
+            let r_up = test_upload(&rup, &rvid, 512);
+            let r_idem = stream_core::IdempotencyRecord {
+                tenant_scope: "tenant:tenant-pg".into(),
+                idempotency_key: k,
+                request_hash: "same-hash".into(),
+                response_status: 201,
+                response_body: format!(r#"{{"video_id":"{rvid}"}}"#),
+                created_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+            };
+            let res = s
+                .create_video_idempotent(&r_asset, &r_up, &r_idem)
+                .await
+                .unwrap();
+            (rvid, res)
+        }));
+    }
+    let mut winners = 0usize;
+    let mut winning_bodies = std::collections::HashSet::new();
+    for h in race_handles {
+        let (rvid, replay) = h.await.unwrap();
+        match replay {
+            None => {
+                winners += 1;
+                winning_bodies.insert(format!(r#"{{"video_id":"{rvid}"}}"#));
+            }
+            Some(rec) => {
+                winning_bodies.insert(rec.response_body);
+            }
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(winning_bodies.len(), 1);
+
+    // save_renditions & commit_upload_chunk_and_release (None & Some completed_at) & outbox SKIP LOCKED
+    let r = test_rendition("pg_ren_1", &vid, "360p", 640, 360, 800);
+    store.save_renditions(&vid, &[r]).await.unwrap();
+    assert_eq!(store.get_renditions(&vid).await.unwrap().len(), 1);
+
+    store
+        .acquire_upload_writer(&up, 0, "tok-a", 60)
+        .await
+        .unwrap();
+    store
+        .commit_upload_chunk_and_release(&up, "tok-a", 0, 512, None, None)
+        .await
+        .unwrap();
+    store
+        .acquire_upload_writer(&up, 512, "tok-b", 60)
+        .await
+        .unwrap();
+    store
+        .commit_upload_chunk_and_release(&up, "tok-b", 512, 1024, Some(Utc::now()), None)
+        .await
+        .unwrap();
 }

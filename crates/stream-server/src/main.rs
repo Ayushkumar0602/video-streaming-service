@@ -28,6 +28,10 @@ struct Cli {
     /// Directory containing static web UI assets to serve as a fallback.
     #[arg(long, default_value = "./web")]
     web_dir: PathBuf,
+
+    /// Optional OpenTelemetry OTLP/HTTP trace endpoint (overrides `[observability].otlp_endpoint`).
+    #[arg(long)]
+    otlp_endpoint: Option<String>,
 }
 
 fn parse_server_mode(raw: &str) -> Result<ServerMode, String> {
@@ -46,6 +50,13 @@ async fn main() -> ExitCode {
     };
     if let Some(mode) = cli.mode {
         cfg.server.mode = mode;
+    }
+    if let Some(endpoint) = cli.otlp_endpoint {
+        cfg.observability.otlp_endpoint = Some(endpoint);
+        if let Err(err) = cfg.validate() {
+            eprintln!("invalid configuration: {err}");
+            return ExitCode::FAILURE;
+        }
     }
 
     let diagnostics_logs: Arc<dyn DiagnosticsLogStore> =

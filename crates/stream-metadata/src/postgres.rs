@@ -44,7 +44,7 @@ impl PostgresMetadataStore {
         let statement_timeout_ms = cfg
             .statement_timeout_secs
             .saturating_mul(1000)
-            .min(i64::MAX as u64);
+            .min(i32::MAX as u64);
         let pool = PgPoolOptions::new()
             .max_connections(cfg.max_connections.max(1))
             .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
@@ -249,8 +249,22 @@ impl MetadataStore for PostgresMetadataStore {
             .map_err(map_sqlx_err)?;
         }
 
+        if !upsert_idempotency_record_tx(&mut tx, idempotency, now).await? {
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            let winning = self
+                .get_idempotency_record(&idempotency.tenant_scope, &idempotency.idempotency_key)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::Conflict("concurrent idempotency key conflict".to_string())
+                })?;
+            if winning.request_hash != idempotency.request_hash {
+                return Err(CoreError::Conflict(
+                    "idempotency key already used with different request parameters".to_string(),
+                ));
+            }
+            return Ok(Some(winning));
+        }
         insert_video_and_upload_tx(&mut tx, asset, upload).await?;
-        upsert_idempotency_record_tx(&mut tx, idempotency, now).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(None)
     }
@@ -545,11 +559,12 @@ impl MetadataStore for PostgresMetadataStore {
         }
 
         let mut tx = self.begin_tx().await?;
-        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM videos WHERE id = $1")
-            .bind(video_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+        let exists: Option<String> =
+            sqlx::query_scalar("SELECT id FROM videos WHERE id = $1 FOR UPDATE")
+                .bind(video_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
 
         if exists.is_none() {
             return Err(CoreError::NotFound(format!("video '{video_id}'")));
@@ -1092,7 +1107,11 @@ impl MetadataStore for PostgresMetadataStore {
             }
         }
 
-        upsert_idempotency_record_tx(&mut tx, record, now).await?;
+        if !upsert_idempotency_record_tx(&mut tx, record, now).await? {
+            return Err(CoreError::Conflict(
+                "idempotency key already exists".to_string(),
+            ));
+        }
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
@@ -1353,8 +1372,8 @@ async fn upsert_idempotency_record_tx(
     conn: &mut PgConnection,
     record: &IdempotencyRecord,
     now: DateTime<Utc>,
-) -> CoreResult<()> {
-    sqlx::query(
+) -> CoreResult<bool> {
+    let result = sqlx::query(
         "INSERT INTO idempotency_keys (
             tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -1377,7 +1396,7 @@ async fn upsert_idempotency_record_tx(
     .execute(&mut *conn)
     .await
     .map_err(map_sqlx_err)?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 async fn insert_webhook_outbox_tx(

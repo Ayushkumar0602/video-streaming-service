@@ -110,7 +110,10 @@ impl PrometheusMetricsRecorder {
 impl MetricsRecorder for PrometheusMetricsRecorder {
     fn record_http_request(&self, route: &str, status: u16, duration_secs: f64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let route_key = bounded_label(route, &guard.http_requests, |(r, _)| r == route);
+        let route_norm = normalize_label(route);
+        let route_key = bounded_label(&route_norm, &guard.http_requests, |(r, _), target| {
+            r == target
+        });
         let key = (route_key, status);
         increment_counter(&mut guard.http_requests, key);
         guard.http_duration.observe(duration_secs);
@@ -118,7 +121,10 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
 
     fn record_cache_lookup(&self, cache: &str, hit: bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let cache_key = bounded_label(cache, &guard.cache_lookups, |(c, _)| c == cache);
+        let cache_norm = normalize_label(cache);
+        let cache_key = bounded_label(&cache_norm, &guard.cache_lookups, |(c, _), target| {
+            c == target
+        });
         let result = if hit { "hit" } else { "miss" };
         increment_counter(&mut guard.cache_lookups, (cache_key, result));
     }
@@ -141,12 +147,21 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
 
     fn record_transcode_job(&self, status: &str, encoder: &str, duration_secs: Option<f64>) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let enc_label = bounded_single_label(encoder, &guard.transcode_duration);
-        let key = (
-            bounded_label(status, &guard.transcode_jobs, |(s, _)| s == status),
-            enc_label.clone(),
-        );
-        increment_counter(&mut guard.transcode_jobs, key);
+        let status_norm = normalize_label(status);
+        let enc_norm = normalize_label(encoder);
+        let enc_label = if guard.transcode_jobs.keys().any(|(_, enc)| enc == &enc_norm)
+            || guard.transcode_duration.contains_key(&enc_norm)
+            || (guard.transcode_jobs.len() < MAX_LABEL_SERIES
+                && guard.transcode_duration.len() < MAX_LABEL_SERIES)
+        {
+            enc_norm
+        } else {
+            "other".to_string()
+        };
+        let status_label = bounded_label(&status_norm, &guard.transcode_jobs, |(s, _), target| {
+            s == target
+        });
+        increment_counter(&mut guard.transcode_jobs, (status_label, enc_label.clone()));
         if let Some(secs) = duration_secs {
             guard
                 .transcode_duration
@@ -309,27 +324,29 @@ fn increment_counter<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
     *entry = entry.saturating_add(1);
 }
 
-fn bounded_single_label<V>(raw: &str, map: &BTreeMap<String, V>) -> String {
+fn normalize_label(raw: &str) -> String {
     let normalized = raw.trim();
     if normalized.is_empty() {
-        return "unknown".to_string();
-    }
-    if map.contains_key(normalized) || map.len() < MAX_LABEL_SERIES {
+        "unknown".to_string()
+    } else {
         normalized.to_string()
+    }
+}
+
+fn bounded_single_label<V>(raw: &str, map: &BTreeMap<String, V>) -> String {
+    let normalized = normalize_label(raw);
+    if map.contains_key(&normalized) || map.len() < MAX_LABEL_SERIES {
+        normalized
     } else {
         "other".to_string()
     }
 }
 
-fn bounded_label<K, V, F>(raw: &str, map: &BTreeMap<K, V>, exists: F) -> String
+fn bounded_label<K, V, F>(normalized: &str, map: &BTreeMap<K, V>, exists: F) -> String
 where
-    F: Fn(&K) -> bool,
+    F: Fn(&K, &str) -> bool,
 {
-    let normalized = raw.trim();
-    if normalized.is_empty() {
-        return "unknown".to_string();
-    }
-    if map.len() < MAX_LABEL_SERIES || map.keys().any(exists) {
+    if map.len() < MAX_LABEL_SERIES || map.keys().any(|k| exists(k, normalized)) {
         normalized.to_string()
     } else {
         "other".to_string()
@@ -352,6 +369,8 @@ fn escape_label_value(value: &str) -> String {
             '\\' => escaped.push_str("\\\\"),
             '"' => escaped.push_str("\\\""),
             '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            c if c.is_control() => escaped.push(' '),
             _ => escaped.push(ch),
         }
     }
@@ -392,5 +411,29 @@ mod tests {
         assert!(rendered.contains("queue_claim_wait_seconds_count 1"));
         assert!(rendered.contains("webhook_outbox_total{outcome=\"delivered\"} 1"));
         assert!(rendered.contains(r#"storage_errors_total{op="put\"\\line\nx"} 1"#));
+    }
+
+    #[test]
+    fn prometheus_recorder_enforces_series_cap_escapes_controls_and_ignores_non_finite() {
+        let rec = PrometheusMetricsRecorder::new();
+
+        // Fill transcode_jobs without duration observations so MAX_LABEL_SERIES still caps it.
+        for idx in 0..=MAX_LABEL_SERIES + 10 {
+            rec.record_transcode_job("ready", &format!("enc_{idx}"), None);
+        }
+        // Trimmed vs untrimmed label hits the same series without duplicating or bypassing cap.
+        rec.record_http_request(" /v1/videos ", 200, f64::NAN);
+        rec.record_http_request("/v1/videos", 200, f64::INFINITY);
+        rec.record_http_request("/v1/videos", 200, -0.5);
+        rec.record_http_request("/v1/videos", 200, 0.005);
+        rec.record_storage_error("get\r\x07err");
+
+        let rendered = rec.render_prometheus();
+        assert!(rendered.contains("transcode_jobs_total{status=\"ready\",encoder=\"other\"} 11"));
+        assert!(rendered.contains("http_requests_total{route=\"/v1/videos\",status=\"200\"} 4"));
+        // Negative -0.5 clamped to 0.0 (+0.005) and NaN/Infinity ignored -> count = 2, bucket <=0.005 = 2.
+        assert!(rendered.contains("http_request_duration_seconds_bucket{le=\"0.005\"} 2"));
+        assert!(rendered.contains("http_request_duration_seconds_count 2"));
+        assert!(rendered.contains(r#"storage_errors_total{op="get\r err"} 1"#));
     }
 }

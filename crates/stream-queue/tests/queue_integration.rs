@@ -477,4 +477,30 @@ async fn postgres_job_queue_skip_locked_and_listen_notify_contract_suite() {
     for vid in created_videos {
         assert!(all_claimed.contains(&vid));
     }
+
+    // Verify LISTEN/NOTIFY wakes wait_until_ready well under fallback sleep duration.
+    let wake_q = queue.clone();
+    let vid_notify = format!("pg_notify_{}", stream_core::new_id());
+    let up_notify = format!("pg_nup_{}", stream_core::new_id());
+    let notify_asset = VideoAsset::new_vod(&vid_notify, None, Some("n.mp4".into()), None);
+    let notify_up = test_upload(&up_notify, &vid_notify, 100);
+    meta.create_video(&notify_asset, &notify_up).await.unwrap();
+    meta.transition_video_status(&vid_notify, VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+
+    let wait_task = tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        wake_q
+            .wait_until_ready(std::time::Duration::from_secs(5))
+            .await;
+        start.elapsed()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    queue.enqueue(&vid_notify, 2).await.unwrap();
+    let waited = wait_task.await.unwrap();
+    assert!(
+        waited < std::time::Duration::from_secs(1),
+        "expected LISTEN/NOTIFY wakeup, waited {waited:?}"
+    );
 }

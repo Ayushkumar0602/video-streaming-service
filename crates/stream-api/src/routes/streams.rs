@@ -303,7 +303,13 @@ pub async fn get_stream_artifact(
         }
     }
 
-    let meta = state.storage.stat(&storage_key).await?;
+    let meta = match state.storage.stat(&storage_key).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            record_storage_error_if_unexpected(&state.metrics, "stat", &err);
+            return Err(ApiError(err));
+        }
+    };
     let etag = artifact_etag(&meta);
     let content_type = mime_type_for_path(&path);
     let policy = artifact_cache_policy(&state, &path, &stream_auth);
@@ -359,13 +365,24 @@ pub async fn get_stream_artifact(
             }
         };
 
-        let byte_stream = state
+        let byte_stream = match state
             .storage
             .open_read_known_size(&storage_key, meta.size, Some(start..=end))
-            .await?;
-        let body = Body::from_stream(
-            byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
-        );
+            .await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                record_storage_error_if_unexpected(&state.metrics, "open_read", &err);
+                return Err(ApiError(err));
+            }
+        };
+        let metrics = Arc::clone(&state.metrics);
+        let body = Body::from_stream(byte_stream.map(move |res| {
+            res.map_err(|err| {
+                record_storage_error_if_unexpected(&metrics, "read_chunk", &err);
+                std::io::Error::other(err.to_string())
+            })
+        }));
         let content_len = end - start + 1;
 
         let mut resp_headers = artifact_headers(content_type, content_len, &policy, &etag)?;
@@ -385,13 +402,24 @@ pub async fn get_stream_artifact(
 
         Ok((StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response())
     } else {
-        let byte_stream = state
+        let byte_stream = match state
             .storage
             .open_read_known_size(&storage_key, meta.size, None)
-            .await?;
-        let body = Body::from_stream(
-            byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
-        );
+            .await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                record_storage_error_if_unexpected(&state.metrics, "open_read", &err);
+                return Err(ApiError(err));
+            }
+        };
+        let metrics = Arc::clone(&state.metrics);
+        let body = Body::from_stream(byte_stream.map(move |res| {
+            res.map_err(|err| {
+                record_storage_error_if_unexpected(&metrics, "read_chunk", &err);
+                std::io::Error::other(err.to_string())
+            })
+        }));
         let resp_headers = artifact_headers(content_type, meta.size, &policy, &etag)?;
 
         log_stream_delivery(&id, &path, StatusCode::OK, "-", meta.size, false, started);
@@ -531,11 +559,21 @@ async fn ensure_video_ready(
     }
 }
 
+fn record_storage_error_if_unexpected(
+    metrics: &Arc<dyn stream_core::MetricsRecorder>,
+    op: &str,
+    err: &CoreError,
+) {
+    if !matches!(err, CoreError::NotFound(_)) {
+        metrics.record_storage_error(op);
+    }
+}
+
 async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiError> {
     let meta = match state.storage.stat(key).await {
         Ok(meta) => meta,
         Err(err) => {
-            state.metrics.record_storage_error("stat");
+            record_storage_error_if_unexpected(&state.metrics, "stat", &err);
             return Err(ApiError(err));
         }
     };
@@ -553,7 +591,7 @@ async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiErr
     {
         Ok(stream) => stream,
         Err(err) => {
-            state.metrics.record_storage_error("open_read");
+            record_storage_error_if_unexpected(&state.metrics, "open_read", &err);
             return Err(ApiError(err));
         }
     };
@@ -562,7 +600,7 @@ async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiErr
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(err) => {
-                state.metrics.record_storage_error("read_chunk");
+                record_storage_error_if_unexpected(&state.metrics, "read_chunk", &err);
                 return Err(ApiError(err));
             }
         };

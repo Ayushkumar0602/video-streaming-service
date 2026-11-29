@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::StreamExt;
-use stream_core::{CoreResult, MetadataStore, WebhookEvent, WebhookNotifier, WebhookOutboxEntry};
+use stream_core::{
+    CoreResult, MetadataStore, MetricsRecorder, NoopMetricsRecorder, WebhookEvent, WebhookNotifier,
+    WebhookOutboxEntry,
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -22,6 +25,7 @@ const MAX_OUTBOX_BACKOFF_SECS: u64 = 900;
 pub struct OutboxDispatcher {
     metadata: Arc<dyn MetadataStore>,
     webhook: Arc<dyn WebhookNotifier>,
+    metrics: Arc<dyn MetricsRecorder>,
     wake: Arc<Notify>,
     batch_limit: u32,
     poll_interval: Duration,
@@ -34,6 +38,7 @@ impl OutboxDispatcher {
         Self {
             metadata,
             webhook,
+            metrics: Arc::new(NoopMetricsRecorder),
             wake: Arc::new(Notify::new()),
             batch_limit: DEFAULT_OUTBOX_BATCH_LIMIT,
             poll_interval: Duration::from_secs(DEFAULT_OUTBOX_POLL_INTERVAL_SECS),
@@ -51,11 +56,18 @@ impl OutboxDispatcher {
         Self {
             metadata,
             webhook,
+            metrics: Arc::new(NoopMetricsRecorder),
             wake: Arc::new(Notify::new()),
             batch_limit: DEFAULT_OUTBOX_BATCH_LIMIT,
             poll_interval,
             base_backoff_secs,
         }
+    }
+
+    /// Attaches a [`MetricsRecorder`] for webhook outbox delivery/retry counters.
+    pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Wakes the background dispatcher loop immediately after committing a new outbox event.
@@ -156,6 +168,7 @@ impl OutboxDispatcher {
                 .await
             {
                 Ok(true) => {
+                    self.metrics.record_webhook_outbox("delivered");
                     debug!(
                         outbox_id = %entry.id,
                         video_id = %entry.video_id,
@@ -208,6 +221,7 @@ impl OutboxDispatcher {
                     .await
                 {
                     Ok(true) if dead_letter => {
+                        self.metrics.record_webhook_outbox("dead_letter");
                         warn!(
                             outbox_id = %entry.id,
                             video_id = %entry.video_id,
@@ -216,7 +230,9 @@ impl OutboxDispatcher {
                             "webhook outbox entry moved to dead_letter"
                         );
                     }
-                    Ok(true) => {}
+                    Ok(true) => {
+                        self.metrics.record_webhook_outbox("rescheduled");
+                    }
                     Ok(false) => {
                         warn!(
                             outbox_id = %entry.id,

@@ -422,3 +422,59 @@ async fn job_queue_heartbeat_checked_returns_not_found_and_conflict_after_comple
         Err(CoreError::Conflict(_))
     ));
 }
+
+#[tokio::test]
+#[ignore = "requires running PostgreSQL instance pointed to by TEST_POSTGRES_URL"]
+async fn postgres_job_queue_skip_locked_and_listen_notify_contract_suite() {
+    let pg_url = std::env::var("TEST_POSTGRES_URL")
+        .expect("TEST_POSTGRES_URL must be set to run Postgres tests");
+    let cfg = stream_core::DatabaseConfig {
+        url: pg_url,
+        ..Default::default()
+    };
+    let backend = stream_metadata::connect_metadata_backend(&cfg)
+        .await
+        .unwrap();
+    let meta = backend.store();
+    let queue = stream_queue::connect_job_queue(&backend);
+
+    let mut handles = Vec::new();
+    let mut created_videos = Vec::new();
+    for idx in 0..8 {
+        let vid = format!("pg_q_{}_{idx}", stream_core::new_id());
+        let up = format!("pg_qup_{}_{idx}", stream_core::new_id());
+        let asset = VideoAsset::new_vod(&vid, None, Some("clip.mp4".into()), None);
+        let upload = test_upload(&up, &vid, 100);
+        meta.create_video(&asset, &upload).await.unwrap();
+        meta.transition_video_status(&vid, VideoStatus::Queued, None, None)
+            .await
+            .unwrap();
+        queue.enqueue(&vid, 2).await.unwrap();
+        created_videos.push(vid);
+    }
+
+    for worker_idx in 0..20 {
+        let q = queue.clone();
+        handles.push(tokio::spawn(async move {
+            let mut claimed = Vec::new();
+            while let Some(job) = q
+                .claim_next(&format!("pg-worker-{worker_idx}"), 30)
+                .await
+                .unwrap()
+            {
+                claimed.push(job.video_id);
+            }
+            claimed
+        }));
+    }
+
+    let mut all_claimed = std::collections::HashSet::new();
+    for h in handles {
+        for vid in h.await.unwrap() {
+            assert!(all_claimed.insert(vid), "duplicate claim across workers");
+        }
+    }
+    for vid in created_videos {
+        assert!(all_claimed.contains(&vid));
+    }
+}

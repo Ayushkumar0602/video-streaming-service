@@ -6,10 +6,13 @@ pub mod uploads;
 pub mod videos;
 
 use std::path::PathBuf;
+use std::time::Instant;
 
-use axum::extract::DefaultBodyLimit;
-use axum::http::{header, HeaderName, HeaderValue, Method, Response, StatusCode};
-use axum::middleware;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, MatchedPath, State};
+use axum::http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response as AxumResponse;
 use axum::routing::{get, options, post};
 use axum::Router;
 use tower_http::compression::{CompressionLayer, Predicate};
@@ -57,9 +60,16 @@ pub fn base_api_router(state: AppState) -> Router {
 
     Router::new()
         .route("/healthz", get(health::healthz))
+        .route("/healthz/live", get(health::healthz_live))
+        .route("/healthz/ready", get(health::healthz_ready))
+        .route("/metrics", get(health::metrics))
         .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
         .route("/watch/{id}", get(videos::watch_video))
         .merge(control_plane_routes)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            http_metrics_middleware,
+        ))
         .with_state(state)
 }
 
@@ -72,6 +82,10 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/streams/{id}/master.m3u8", get(streams::get_master_m3u8))
         .route("/streams/{id}/manifest.mpd", get(streams::get_manifest_mpd))
         .route("/streams/{id}/{*path}", get(streams::get_stream_artifact))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            http_metrics_middleware,
+        ))
         .with_state(state.clone());
 
     let mut router = base_api_router(state).merge(stream_routes);
@@ -120,6 +134,27 @@ impl Predicate for CompressTextAndManifests {
                 .get(..5)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
     }
+}
+
+async fn http_metrics_middleware(
+    State(state): State<AppState>,
+    matched_path: Option<MatchedPath>,
+    req: Request<Body>,
+    next: Next,
+) -> AxumResponse {
+    let route = matched_path
+        .as_ref()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unmatched")
+        .to_string();
+    let started = Instant::now();
+    let response = next.run(req).await;
+    state.metrics.record_http_request(
+        &route,
+        response.status().as_u16(),
+        started.elapsed().as_secs_f64(),
+    );
+    response
 }
 
 fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {

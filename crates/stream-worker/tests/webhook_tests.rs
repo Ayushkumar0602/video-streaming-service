@@ -896,6 +896,7 @@ async fn orchestrator_terminal_failure_and_upload_expiry_commit_video_failed_out
             packager: Arc::new(DummyPackager),
             webhook,
             cancellation: Arc::new(CancellationRegistry::new()),
+            metrics: Arc::new(stream_core::NoopMetricsRecorder),
         },
         cfg,
     );

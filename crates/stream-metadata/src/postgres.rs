@@ -1,0 +1,1569 @@
+//! PostgreSQL-backed [`MetadataStore`] implementation with embedded migrations and row-level locking.
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use stream_core::{
+    new_id, AudioCodec, Codec, CoreError, CoreResult, DatabaseConfig, IdempotencyRecord,
+    ManifestMode, MetadataStore, Rendition, SourceType, StorageKeys, UploadPartRecord,
+    UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry,
+    WebhookOutboxStatus,
+};
+use tracing::{debug, info};
+
+use crate::{
+    i64_to_u64, map_sqlx_err, u64_to_i64, validate_create_video_inputs, OUTBOX_LEASE_SECS,
+};
+
+static PG_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations_postgres");
+
+/// Internal parameter object for [`PostgresMetadataStore::commit_upload_chunk_inner`].
+struct PgChunkCommit<'a> {
+    upload_id: &'a str,
+    writer_token: &'a str,
+    expected_offset: u64,
+    new_offset: u64,
+    completed_at: Option<DateTime<Utc>>,
+    part: Option<&'a UploadPartRecord>,
+    release_lease: bool,
+}
+
+/// Persistent PostgreSQL metadata store implementing [`MetadataStore`].
+#[derive(Debug, Clone)]
+pub struct PostgresMetadataStore {
+    pool: PgPool,
+}
+
+impl PostgresMetadataStore {
+    /// Connects using [`DatabaseConfig`] pool/timeout settings and applies PostgreSQL migrations.
+    pub async fn connect_and_migrate(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        let statement_timeout_ms = cfg
+            .statement_timeout_secs
+            .saturating_mul(1000)
+            .min(i64::MAX as u64);
+        let pool = PgPoolOptions::new()
+            .max_connections(cfg.max_connections.max(1))
+            .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
+            .after_connect(move |conn, _meta| {
+                Box::pin(async move {
+                    let sql = format!("SET statement_timeout = {statement_timeout_ms}");
+                    sqlx::query(&sql).execute(conn).await.map(|_| ())
+                })
+            })
+            .connect(cfg.url.trim())
+            .await
+            .map_err(map_sqlx_err)?;
+
+        PG_MIGRATOR.run(&pool).await.map_err(|err| {
+            CoreError::Database(format!("failed to run postgres migrations: {err}"))
+        })?;
+
+        info!(
+            max_connections = cfg.max_connections,
+            acquire_timeout_secs = cfg.acquire_timeout_secs,
+            statement_timeout_secs = cfg.statement_timeout_secs,
+            "postgres metadata store ready"
+        );
+        Ok(Self { pool })
+    }
+
+    /// Convenience helper connecting directly from a PostgreSQL URL using default pool tuning.
+    pub async fn connect_url_and_migrate(database_url: &str) -> CoreResult<Self> {
+        let cfg = DatabaseConfig {
+            url: database_url.to_string(),
+            ..DatabaseConfig::default()
+        };
+        Self::connect_and_migrate(&cfg).await
+    }
+
+    /// Returns a reference to the underlying PostgreSQL connection pool.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    async fn begin_tx(&self) -> CoreResult<Transaction<'_, Postgres>> {
+        self.pool.begin().await.map_err(map_sqlx_err)
+    }
+
+    async fn commit_upload_chunk_inner(&self, commit: PgChunkCommit<'_>) -> CoreResult<()> {
+        let PgChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at,
+            part,
+            release_lease,
+        } = commit;
+
+        if writer_token.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "writer_token must not be empty".to_string(),
+            ));
+        }
+        let expected_i64 = u64_to_i64(expected_offset, "expected_offset")?;
+        let new_i64 = u64_to_i64(new_offset, "new_offset")?;
+        if let Some(p) = part {
+            if p.upload_id != upload_id {
+                return Err(CoreError::Validation(format!(
+                    "upload part upload_id '{}' does not match '{upload_id}'",
+                    p.upload_id
+                )));
+            }
+            u32_to_i32(p.part_number, "part_number")?;
+            u64_to_i64(p.offset_start, "offset_start")?;
+            u64_to_i64(p.size_bytes, "size_bytes")?;
+        }
+
+        let now = Utc::now();
+        let mut tx = self.begin_tx().await?;
+
+        let result = sqlx::query(
+            "UPDATE upload_sessions
+            SET received_bytes = $1,
+                completed = CASE WHEN $2::timestamptz IS NOT NULL THEN TRUE ELSE completed END,
+                completed_at = COALESCE($2, completed_at),
+                in_flight_token = CASE WHEN $7 THEN NULL ELSE in_flight_token END,
+                in_flight_expires_at = CASE WHEN $7 THEN NULL ELSE in_flight_expires_at END,
+                updated_at = $3
+            WHERE id = $4
+              AND completed = FALSE
+              AND received_bytes = $5
+              AND in_flight_token = $6",
+        )
+        .bind(new_i64)
+        .bind(completed_at)
+        .bind(now)
+        .bind(upload_id)
+        .bind(expected_i64)
+        .bind(writer_token)
+        .bind(release_lease)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            let exists: Option<String> =
+                sqlx::query_scalar("SELECT id FROM upload_sessions WHERE id = $1")
+                    .bind(upload_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            return if exists.is_none() {
+                Err(CoreError::NotFound(format!("upload session '{upload_id}'")))
+            } else {
+                Err(CoreError::Conflict(format!(
+                    "upload '{upload_id}' writer lease lost or state changed"
+                )))
+            };
+        }
+
+        if let Some(p) = part {
+            let part_number = u32_to_i32(p.part_number, "part_number")?;
+            let offset_start = u64_to_i64(p.offset_start, "offset_start")?;
+            let size_bytes = u64_to_i64(p.size_bytes, "size_bytes")?;
+
+            sqlx::query(
+                "INSERT INTO upload_parts (
+                    upload_id, part_number, storage_key, offset_start, size_bytes, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT(upload_id, part_number) DO UPDATE SET
+                    storage_key = EXCLUDED.storage_key,
+                    offset_start = EXCLUDED.offset_start,
+                    size_bytes = EXCLUDED.size_bytes,
+                    created_at = EXCLUDED.created_at",
+            )
+            .bind(&p.upload_id)
+            .bind(part_number)
+            .bind(&p.storage_key)
+            .bind(offset_start)
+            .bind(size_bytes)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MetadataStore for PostgresMetadataStore {
+    async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
+        validate_create_video_inputs(asset, upload)?;
+        let mut tx = self.begin_tx().await?;
+        insert_video_and_upload_tx(&mut tx, asset, upload).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        debug!(video_id = %asset.id, upload_id = %upload.id, "created video and upload session (pg)");
+        Ok(())
+    }
+
+    async fn create_video_idempotent(
+        &self,
+        asset: &VideoAsset,
+        upload: &UploadSession,
+        idempotency: &IdempotencyRecord,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        validate_create_video_inputs(asset, upload)?;
+
+        let now = Utc::now();
+        let mut tx = self.begin_tx().await?;
+
+        let existing_row = sqlx::query(
+            "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+            FROM idempotency_keys
+            WHERE tenant_scope = $1 AND idempotency_key = $2
+            FOR UPDATE",
+        )
+        .bind(&idempotency.tenant_scope)
+        .bind(&idempotency.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if let Some(row) = existing_row {
+            let existing = row_to_idempotency_record(&row)?;
+            if existing.expires_at > now {
+                if existing.request_hash != idempotency.request_hash {
+                    return Err(CoreError::Conflict(
+                        "idempotency key already used with different request parameters"
+                            .to_string(),
+                    ));
+                }
+                tx.commit().await.map_err(map_sqlx_err)?;
+                return Ok(Some(existing));
+            }
+            sqlx::query(
+                "DELETE FROM idempotency_keys WHERE tenant_scope = $1 AND idempotency_key = $2",
+            )
+            .bind(&idempotency.tenant_scope)
+            .bind(&idempotency.idempotency_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        insert_video_and_upload_tx(&mut tx, asset, upload).await?;
+        upsert_idempotency_record_tx(&mut tx, idempotency, now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(None)
+    }
+
+    async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
+        let row = sqlx::query(
+            "SELECT
+                id, tenant_id, title, original_filename, source_type, manifest_mode,
+                status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                webhook_url, error_message, created_at, updated_at
+            FROM videos
+            WHERE id = $1",
+        )
+        .bind(video_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        match row {
+            Some(row) => row_to_video_asset(&row),
+            None => Err(CoreError::NotFound(format!("video '{video_id}'"))),
+        }
+    }
+
+    async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>> {
+        self.list_videos_scoped(None, None, limit, offset).await
+    }
+
+    async fn list_videos_scoped(
+        &self,
+        tenant_id: Option<&str>,
+        cursor: Option<&VideoCursor>,
+        limit: u32,
+        offset: u32,
+    ) -> CoreResult<Vec<VideoAsset>> {
+        let rows = match (tenant_id, cursor) {
+            (Some(tid), Some(cur)) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                      AND tenant_id = $1
+                      AND (created_at, id) < ($2, $3)
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT $4",
+                )
+                .bind(tid)
+                .bind(cur.created_at)
+                .bind(&cur.id)
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, Some(cur)) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                      AND (created_at, id) < ($1, $2)
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT $3",
+                )
+                .bind(cur.created_at)
+                .bind(&cur.id)
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (Some(tid), None) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                      AND tenant_id = $1
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT $2 OFFSET $3",
+                )
+                .bind(tid)
+                .bind(i64::from(limit))
+                .bind(i64::from(offset))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, None) => {
+                sqlx::query(
+                    "SELECT
+                        id, tenant_id, title, original_filename, source_type, manifest_mode,
+                        status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+                        poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
+                        webhook_url, error_message, created_at, updated_at
+                    FROM videos
+                    WHERE status != 'deleted'
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT $1 OFFSET $2",
+                )
+                .bind(i64::from(limit))
+                .bind(i64::from(offset))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+        };
+
+        rows.iter().map(row_to_video_asset).collect()
+    }
+
+    async fn transition_video_status(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+    ) -> CoreResult<()> {
+        self.transition_video_status_with_outbox(video_id, next, progress_pct, error_message, None)
+            .await
+    }
+
+    async fn transition_video_status_with_outbox(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+        outbox: Option<&WebhookOutboxEntry>,
+    ) -> CoreResult<()> {
+        if let Some(pct) = progress_pct {
+            if pct > 100 {
+                return Err(CoreError::Validation(format!(
+                    "progress_pct {pct} exceeds 100"
+                )));
+            }
+        }
+
+        let mut tx = self.begin_tx().await?;
+        let current_str: Option<String> =
+            sqlx::query_scalar("SELECT status FROM videos WHERE id = $1 FOR UPDATE")
+                .bind(video_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+
+        let Some(current_str) = current_str else {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        };
+
+        let current = VideoStatus::from_str(&current_str)?;
+        current.transition_to(next)?;
+
+        let clear_error = error_message.is_none() && next == VideoStatus::Ready;
+        let now = Utc::now();
+
+        sqlx::query(
+            "UPDATE videos
+            SET status = $1,
+                progress_pct = COALESCE($2, progress_pct),
+                error_message = CASE
+                    WHEN $3::text IS NOT NULL THEN $3
+                    WHEN $4 THEN NULL
+                    ELSE error_message
+                END,
+                updated_at = $5
+            WHERE id = $6",
+        )
+        .bind(next.as_str())
+        .bind(progress_pct.map(i32::from))
+        .bind(error_message)
+        .bind(clear_error)
+        .bind(now)
+        .bind(video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if let Some(entry) = outbox {
+            insert_webhook_outbox_tx(&mut tx, entry).await?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        debug!(
+            video_id,
+            next = next.as_str(),
+            "transitioned video status (pg)"
+        );
+        Ok(())
+    }
+
+    async fn set_video_metadata(
+        &self,
+        video_id: &str,
+        duration_secs: f64,
+        width: u32,
+        height: u32,
+        has_dash: bool,
+    ) -> CoreResult<()> {
+        if !duration_secs.is_finite() || duration_secs < 0.0 {
+            return Err(CoreError::Validation(format!(
+                "invalid duration_secs '{duration_secs}'"
+            )));
+        }
+
+        let hls_master_key = StorageKeys::cmaf_master_hls(video_id)?;
+        let dash_manifest_key = if has_dash {
+            Some(StorageKeys::cmaf_manifest_dash(video_id)?)
+        } else {
+            None
+        };
+        let poster_key = StorageKeys::poster_thumbnail(video_id)?;
+        let width_i32 = u32_to_i32(width, "source_width")?;
+        let height_i32 = u32_to_i32(height, "source_height")?;
+        let now = Utc::now();
+
+        let result = sqlx::query(
+            "UPDATE videos
+            SET duration_secs = $1,
+                source_width = $2,
+                source_height = $3,
+                has_dash = $4,
+                hls_master_key = $5,
+                dash_manifest_key = $6,
+                poster_key = $7,
+                updated_at = $8
+            WHERE id = $9",
+        )
+        .bind(duration_secs)
+        .bind(width_i32)
+        .bind(height_i32)
+        .bind(has_dash)
+        .bind(hls_master_key)
+        .bind(dash_manifest_key)
+        .bind(poster_key)
+        .bind(now)
+        .bind(video_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        }
+        Ok(())
+    }
+
+    async fn set_storyboard_key(
+        &self,
+        video_id: &str,
+        storyboard_key: Option<&str>,
+    ) -> CoreResult<()> {
+        let now = Utc::now();
+        let result = sqlx::query(
+            "UPDATE videos
+            SET storyboard_key = $1,
+                updated_at = $2
+            WHERE id = $3",
+        )
+        .bind(storyboard_key)
+        .bind(now)
+        .bind(video_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        }
+        Ok(())
+    }
+
+    async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()> {
+        for rendition in renditions {
+            if rendition.video_id != video_id {
+                return Err(CoreError::Validation(format!(
+                    "rendition '{}' belongs to video '{}', expected '{video_id}'",
+                    rendition.id, rendition.video_id
+                )));
+            }
+        }
+
+        let mut tx = self.begin_tx().await?;
+        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM videos WHERE id = $1")
+            .bind(video_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        if exists.is_none() {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        }
+
+        sqlx::query("DELETE FROM renditions WHERE video_id = $1")
+            .bind(video_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        for rendition in renditions {
+            let size_bytes = rendition
+                .size_bytes
+                .map(|bytes| u64_to_i64(bytes, "size_bytes"))
+                .transpose()?;
+            let width = u32_to_i32(rendition.width, "width")?;
+            let height = u32_to_i32(rendition.height, "height")?;
+            let bitrate_kbps = u32_to_i32(rendition.bitrate_kbps, "bitrate_kbps")?;
+            let audio_kbps = rendition
+                .audio_kbps
+                .map(|v| u32_to_i32(v, "audio_kbps"))
+                .transpose()?;
+
+            sqlx::query(
+                "INSERT INTO renditions (
+                    id, video_id, profile_name, codec, audio_codec, width, height,
+                    bitrate_kbps, audio_kbps, playlist_key, size_bytes, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            )
+            .bind(&rendition.id)
+            .bind(&rendition.video_id)
+            .bind(&rendition.profile_name)
+            .bind(rendition.codec.as_str())
+            .bind(rendition.audio_codec.map(|c| c.as_str()))
+            .bind(width)
+            .bind(height)
+            .bind(bitrate_kbps)
+            .bind(audio_kbps)
+            .bind(&rendition.playlist_key)
+            .bind(size_bytes)
+            .bind(rendition.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        debug!(
+            video_id,
+            count = renditions.len(),
+            "saved video renditions (pg)"
+        );
+        Ok(())
+    }
+
+    async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
+        let rows = sqlx::query(
+            "SELECT
+                id, video_id, profile_name, codec, audio_codec, width, height,
+                bitrate_kbps, audio_kbps, playlist_key, size_bytes, created_at
+            FROM renditions
+            WHERE video_id = $1
+            ORDER BY height ASC, bitrate_kbps ASC, id ASC",
+        )
+        .bind(video_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_rendition).collect()
+    }
+
+    async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
+        let row = sqlx::query(
+            "SELECT
+                id, video_id, target_key, storage_upload_id, total_bytes,
+                received_bytes, completed, created_at, updated_at
+            FROM upload_sessions
+            WHERE id = $1",
+        )
+        .bind(upload_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        match row {
+            Some(row) => row_to_upload_session(&row),
+            None => Err(CoreError::NotFound(format!("upload session '{upload_id}'"))),
+        }
+    }
+
+    async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>> {
+        let row = sqlx::query(
+            "SELECT
+                id, video_id, target_key, storage_upload_id, total_bytes,
+                received_bytes, completed, created_at, updated_at
+            FROM upload_sessions
+            WHERE video_id = $1
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1",
+        )
+        .bind(video_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(row_to_upload_session).transpose()
+    }
+
+    async fn update_upload_offset(
+        &self,
+        upload_id: &str,
+        bytes_received: u64,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> CoreResult<()> {
+        let received_bytes = u64_to_i64(bytes_received, "bytes_received")?;
+        let now = Utc::now();
+
+        let result = sqlx::query(
+            "UPDATE upload_sessions
+            SET received_bytes = $1,
+                completed = CASE WHEN $2::timestamptz IS NOT NULL THEN TRUE ELSE completed END,
+                completed_at = COALESCE($2, completed_at),
+                updated_at = $3
+            WHERE id = $4",
+        )
+        .bind(received_bytes)
+        .bind(completed_at)
+        .bind(now)
+        .bind(upload_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+        }
+        Ok(())
+    }
+
+    async fn acquire_upload_writer(
+        &self,
+        upload_id: &str,
+        expected_offset: u64,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()> {
+        if writer_token.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "writer_token must not be empty".to_string(),
+            ));
+        }
+        let expected_i64 = u64_to_i64(expected_offset, "expected_offset")?;
+        let now = Utc::now();
+        let expires_at = now + chrono::Duration::seconds(lease_secs);
+
+        let mut tx = self.begin_tx().await?;
+        let result = sqlx::query(
+            "UPDATE upload_sessions
+            SET in_flight_token = $1,
+                in_flight_expires_at = $2,
+                updated_at = $3
+            WHERE id = $4
+              AND completed = FALSE
+              AND received_bytes = $5
+              AND (in_flight_token IS NULL OR in_flight_expires_at <= $3)",
+        )
+        .bind(writer_token)
+        .bind(expires_at)
+        .bind(now)
+        .bind(upload_id)
+        .bind(expected_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 1 {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(());
+        }
+
+        let row = sqlx::query(
+            "SELECT completed, received_bytes, in_flight_token
+            FROM upload_sessions
+            WHERE id = $1",
+        )
+        .bind(upload_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(row) = row else {
+            return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+        };
+
+        let completed: bool = row.try_get("completed").map_err(map_sqlx_err)?;
+        let received_bytes: i64 = row.try_get("received_bytes").map_err(map_sqlx_err)?;
+        let active_token: Option<String> = row.try_get("in_flight_token").map_err(map_sqlx_err)?;
+
+        if completed {
+            return Err(CoreError::Conflict(format!(
+                "upload '{upload_id}' is already completed"
+            )));
+        }
+        if received_bytes != expected_i64 {
+            return Err(CoreError::Conflict(format!(
+                "upload offset mismatch: expected {received_bytes}, got {expected_offset}"
+            )));
+        }
+        if active_token.is_some() {
+            return Err(CoreError::Conflict(format!(
+                "upload '{upload_id}' already has an active writer"
+            )));
+        }
+        Err(CoreError::Conflict(format!(
+            "upload '{upload_id}' writer lease could not be acquired"
+        )))
+    }
+
+    async fn renew_upload_writer(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> CoreResult<()> {
+        if writer_token.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "writer_token must not be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let expires_at = now + chrono::Duration::seconds(lease_secs);
+
+        let mut tx = self.begin_tx().await?;
+        let result = sqlx::query(
+            "UPDATE upload_sessions
+            SET in_flight_expires_at = $1,
+                updated_at = $2
+            WHERE id = $3
+              AND completed = FALSE
+              AND in_flight_token = $4",
+        )
+        .bind(expires_at)
+        .bind(now)
+        .bind(upload_id)
+        .bind(writer_token)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 1 {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(());
+        }
+
+        let exists: Option<String> =
+            sqlx::query_scalar("SELECT id FROM upload_sessions WHERE id = $1")
+                .bind(upload_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        if exists.is_none() {
+            Err(CoreError::NotFound(format!("upload session '{upload_id}'")))
+        } else {
+            Err(CoreError::Conflict(format!(
+                "upload '{upload_id}' writer lease lost or already completed"
+            )))
+        }
+    }
+
+    async fn record_upload_chunk(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_inner(PgChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at: None,
+            part,
+            release_lease: false,
+        })
+        .await
+    }
+
+    async fn commit_upload_chunk_and_release(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        completed_at: Option<DateTime<Utc>>,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_inner(PgChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at,
+            part,
+            release_lease: true,
+        })
+        .await
+    }
+
+    async fn release_upload_writer(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+        if writer_token.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "writer_token must not be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        sqlx::query(
+            "UPDATE upload_sessions
+            SET in_flight_token = NULL,
+                in_flight_expires_at = NULL,
+                updated_at = $1
+            WHERE id = $2 AND in_flight_token = $3",
+        )
+        .bind(now)
+        .bind(upload_id)
+        .bind(writer_token)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+        if writer_token.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "writer_token must not be empty".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let mut tx = self.begin_tx().await?;
+
+        let row = sqlx::query(
+            "SELECT video_id, completed, in_flight_token
+            FROM upload_sessions
+            WHERE id = $1
+            FOR UPDATE",
+        )
+        .bind(upload_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(row) = row else {
+            return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+        };
+
+        let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
+        let completed: bool = row.try_get("completed").map_err(map_sqlx_err)?;
+        let active_token: Option<String> = row.try_get("in_flight_token").map_err(map_sqlx_err)?;
+
+        if completed || active_token.as_deref() != Some(writer_token) {
+            return Err(CoreError::Conflict(format!(
+                "upload '{upload_id}' writer lease lost or already completed"
+            )));
+        }
+
+        let video_row =
+            sqlx::query("SELECT status, webhook_url FROM videos WHERE id = $1 FOR UPDATE")
+                .bind(&video_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let Some(video_row) = video_row else {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        };
+        let status_raw: String = video_row.try_get("status").map_err(map_sqlx_err)?;
+        let webhook_url: Option<String> = video_row.try_get("webhook_url").map_err(map_sqlx_err)?;
+        let status = VideoStatus::from_str(&status_raw)?;
+        status.transition_to(VideoStatus::Failed)?;
+
+        sqlx::query(
+            "UPDATE upload_sessions
+            SET completed = TRUE,
+                completed_at = COALESCE(completed_at, $1),
+                in_flight_token = NULL,
+                in_flight_expires_at = NULL,
+                updated_at = $1
+            WHERE id = $2
+              AND completed = FALSE
+              AND in_flight_token = $3",
+        )
+        .bind(now)
+        .bind(upload_id)
+        .bind(writer_token)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "UPDATE videos
+            SET status = 'failed',
+                error_message = 'upload expired',
+                updated_at = $1
+            WHERE id = $2 AND status = 'uploading'",
+        )
+        .bind(now)
+        .bind(&video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if let Some(target_url) = webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let event =
+                WebhookEvent::failed(&video_id, "upload expired", Some(target_url.to_string()));
+            let payload_json = serde_json::to_string(&event).map_err(|err| {
+                CoreError::External(format!("failed to serialize webhook event: {err}"))
+            })?;
+            let outbox_entry = WebhookOutboxEntry {
+                id: new_id(),
+                video_id,
+                event_type: event.event_type,
+                target_url: target_url.to_string(),
+                payload_json,
+                status: WebhookOutboxStatus::Pending,
+                attempts: 0,
+                max_attempts: 8,
+                next_attempt_at: now,
+                lease_token: None,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            };
+            insert_webhook_outbox_tx(&mut tx, &outbox_entry).await?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
+        let rows = sqlx::query(
+            "SELECT upload_id, part_number, storage_key, offset_start, size_bytes
+            FROM upload_parts
+            WHERE upload_id = $1
+            ORDER BY part_number ASC",
+        )
+        .bind(upload_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_upload_part).collect()
+    }
+
+    async fn find_expired_uploads(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<UploadSession>> {
+        let now = Utc::now();
+        let rows = sqlx::query(
+            "SELECT
+                u.id, u.video_id, u.target_key, u.storage_upload_id, u.total_bytes,
+                u.received_bytes, u.completed, u.created_at, u.updated_at
+            FROM upload_sessions u
+            INNER JOIN videos v ON v.id = u.video_id
+            WHERE u.completed = FALSE
+              AND v.status = 'uploading'
+              AND u.updated_at < $1
+              AND (u.in_flight_token IS NULL OR u.in_flight_expires_at <= $2)
+            ORDER BY u.updated_at ASC, u.id ASC
+            LIMIT $3",
+        )
+        .bind(older_than)
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_upload_session).collect()
+    }
+
+    async fn get_idempotency_record(
+        &self,
+        tenant_scope: &str,
+        idempotency_key: &str,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        let row = sqlx::query(
+            "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+            FROM idempotency_keys
+            WHERE tenant_scope = $1 AND idempotency_key = $2",
+        )
+        .bind(tenant_scope)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let record = row_to_idempotency_record(&row)?;
+        if record.expires_at <= Utc::now() {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    async fn put_idempotency_record(&self, record: &IdempotencyRecord) -> CoreResult<()> {
+        let now = Utc::now();
+        let mut tx = self.begin_tx().await?;
+
+        let existing = sqlx::query(
+            "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+            FROM idempotency_keys
+            WHERE tenant_scope = $1 AND idempotency_key = $2
+            FOR UPDATE",
+        )
+        .bind(&record.tenant_scope)
+        .bind(&record.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if let Some(row) = existing {
+            let parsed = row_to_idempotency_record(&row)?;
+            if parsed.expires_at > now {
+                return Err(CoreError::Conflict(
+                    "idempotency key already exists".to_string(),
+                ));
+            }
+        }
+
+        upsert_idempotency_record_tx(&mut tx, record, now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn prune_expired_idempotency_keys(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM idempotency_keys
+            WHERE (tenant_scope, idempotency_key) IN (
+                SELECT tenant_scope, idempotency_key
+                FROM idempotency_keys
+                WHERE expires_at <= $1
+                LIMIT $2
+            )",
+        )
+        .bind(now)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(result.rows_affected())
+    }
+
+    async fn enqueue_webhook_outbox(&self, entry: &WebhookOutboxEntry) -> CoreResult<()> {
+        let mut tx = self.begin_tx().await?;
+        insert_webhook_outbox_tx(&mut tx, entry).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn claim_due_webhook_outbox(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<WebhookOutboxEntry>> {
+        let claim_until = now + chrono::Duration::seconds(OUTBOX_LEASE_SECS);
+        let mut tx = self.begin_tx().await?;
+
+        sqlx::query(
+            "UPDATE webhook_outbox
+            SET status = 'dead_letter',
+                lease_token = NULL,
+                last_error = 'video deleted',
+                updated_at = $1
+            WHERE status = 'pending'
+              AND video_id IN (SELECT id FROM videos WHERE status = 'deleted')",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let rows = sqlx::query(
+            "SELECT
+                w.id, w.video_id, w.event_type, w.target_url, w.payload_json, w.status,
+                w.attempts, w.max_attempts, w.next_attempt_at, w.lease_token, w.last_error,
+                w.created_at, w.updated_at
+            FROM webhook_outbox w
+            INNER JOIN videos v ON v.id = w.video_id
+            WHERE w.status = 'pending'
+              AND w.next_attempt_at <= $1
+              AND v.status != 'deleted'
+            ORDER BY w.next_attempt_at ASC, w.created_at ASC, w.id ASC
+            FOR UPDATE OF w SKIP LOCKED
+            LIMIT $2",
+        )
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut entry = row_to_webhook_outbox(row)?;
+            let lease_token = new_id();
+            sqlx::query(
+                "UPDATE webhook_outbox
+                SET next_attempt_at = $1,
+                    lease_token = $2,
+                    updated_at = $3
+                WHERE id = $4 AND status = 'pending'",
+            )
+            .bind(claim_until)
+            .bind(&lease_token)
+            .bind(now)
+            .bind(&entry.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            entry.next_attempt_at = claim_until;
+            entry.lease_token = Some(lease_token);
+            entry.updated_at = now;
+            entries.push(entry);
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(entries)
+    }
+
+    async fn mark_webhook_delivered(&self, id: &str, lease_token: &str) -> CoreResult<bool> {
+        let now = Utc::now();
+        let result = sqlx::query(
+            "UPDATE webhook_outbox
+            SET status = 'delivered',
+                lease_token = NULL,
+                last_error = NULL,
+                updated_at = $1
+            WHERE id = $2
+              AND status = 'pending'
+              AND lease_token = $3",
+        )
+        .bind(now)
+        .bind(id)
+        .bind(lease_token)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn reschedule_webhook_outbox(
+        &self,
+        id: &str,
+        lease_token: &str,
+        attempts: u32,
+        next_attempt_at: DateTime<Utc>,
+        last_error: &str,
+        dead_letter: bool,
+    ) -> CoreResult<bool> {
+        let now = Utc::now();
+        let attempts_i32 = u32_to_i32(attempts, "attempts")?;
+        let status = if dead_letter {
+            WebhookOutboxStatus::DeadLetter.as_str()
+        } else {
+            WebhookOutboxStatus::Pending.as_str()
+        };
+
+        let result = sqlx::query(
+            "UPDATE webhook_outbox
+            SET status = $1,
+                attempts = $2,
+                next_attempt_at = $3,
+                lease_token = NULL,
+                last_error = $4,
+                updated_at = $5
+            WHERE id = $6
+              AND status = 'pending'
+              AND lease_token = $7",
+        )
+        .bind(status)
+        .bind(attempts_i32)
+        .bind(next_attempt_at)
+        .bind(last_error)
+        .bind(now)
+        .bind(id)
+        .bind(lease_token)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn health_check(&self) -> CoreResult<()> {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(map_sqlx_err)
+    }
+}
+
+async fn insert_video_and_upload_tx(
+    conn: &mut PgConnection,
+    asset: &VideoAsset,
+    upload: &UploadSession,
+) -> CoreResult<()> {
+    let total_bytes = u64_to_i64(upload.total_bytes, "total_bytes")?;
+    let received_bytes = u64_to_i64(upload.received_bytes, "received_bytes")?;
+    let completed_at = upload.completed.then_some(upload.updated_at);
+    let source_width = asset
+        .source_width
+        .map(|v| u32_to_i32(v, "source_width"))
+        .transpose()?;
+    let source_height = asset
+        .source_height
+        .map(|v| u32_to_i32(v, "source_height"))
+        .transpose()?;
+
+    sqlx::query(
+        "INSERT INTO videos (
+            id, tenant_id, title, original_filename, source_type, manifest_mode,
+            status, progress_pct, source_key, hls_master_key, dash_manifest_key,
+            poster_key, storyboard_key, has_dash, duration_secs, source_width,
+            source_height, webhook_url, error_message, created_at, updated_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, $10, $11,
+            $12, $13, $14, $15, $16,
+            $17, $18, $19, $20, $21
+        )",
+    )
+    .bind(&asset.id)
+    .bind(&asset.tenant_id)
+    .bind(&asset.title)
+    .bind(&asset.original_filename)
+    .bind(asset.source_type.as_str())
+    .bind(asset.manifest_mode.as_str())
+    .bind(asset.status.as_str())
+    .bind(i32::from(asset.progress_pct))
+    .bind(&asset.source_key)
+    .bind(&asset.hls_master_key)
+    .bind(&asset.dash_manifest_key)
+    .bind(&asset.poster_key)
+    .bind(&asset.storyboard_key)
+    .bind(asset.has_dash)
+    .bind(asset.duration_secs)
+    .bind(source_width)
+    .bind(source_height)
+    .bind(&asset.webhook_url)
+    .bind(&asset.error_message)
+    .bind(asset.created_at)
+    .bind(asset.updated_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    sqlx::query(
+        "INSERT INTO upload_sessions (
+            id, video_id, target_key, storage_upload_id, total_bytes,
+            received_bytes, completed, completed_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(&upload.id)
+    .bind(&upload.video_id)
+    .bind(&upload.target_key)
+    .bind(&upload.storage_upload_id)
+    .bind(total_bytes)
+    .bind(received_bytes)
+    .bind(upload.completed)
+    .bind(completed_at)
+    .bind(upload.created_at)
+    .bind(upload.updated_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    Ok(())
+}
+
+async fn upsert_idempotency_record_tx(
+    conn: &mut PgConnection,
+    record: &IdempotencyRecord,
+    now: DateTime<Utc>,
+) -> CoreResult<()> {
+    sqlx::query(
+        "INSERT INTO idempotency_keys (
+            tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT(tenant_scope, idempotency_key) DO UPDATE SET
+            request_hash = EXCLUDED.request_hash,
+            response_status = EXCLUDED.response_status,
+            response_body = EXCLUDED.response_body,
+            created_at = EXCLUDED.created_at,
+            expires_at = EXCLUDED.expires_at
+        WHERE idempotency_keys.expires_at <= $8",
+    )
+    .bind(&record.tenant_scope)
+    .bind(&record.idempotency_key)
+    .bind(&record.request_hash)
+    .bind(i32::from(record.response_status))
+    .bind(&record.response_body)
+    .bind(record.created_at)
+    .bind(record.expires_at)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+async fn insert_webhook_outbox_tx(
+    conn: &mut PgConnection,
+    entry: &WebhookOutboxEntry,
+) -> CoreResult<()> {
+    let attempts = u32_to_i32(entry.attempts, "attempts")?;
+    let max_attempts = u32_to_i32(entry.max_attempts, "max_attempts")?;
+
+    sqlx::query(
+        "INSERT INTO webhook_outbox (
+            id, video_id, event_type, target_url, payload_json, status,
+            attempts, max_attempts, next_attempt_at, lease_token, last_error, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    )
+    .bind(&entry.id)
+    .bind(&entry.video_id)
+    .bind(&entry.event_type)
+    .bind(&entry.target_url)
+    .bind(&entry.payload_json)
+    .bind(entry.status.as_str())
+    .bind(attempts)
+    .bind(max_attempts)
+    .bind(entry.next_attempt_at)
+    .bind(&entry.lease_token)
+    .bind(&entry.last_error)
+    .bind(entry.created_at)
+    .bind(entry.updated_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+fn u32_to_i32(value: u32, field: &str) -> CoreResult<i32> {
+    i32::try_from(value)
+        .map_err(|_| CoreError::Validation(format!("{field} value {value} exceeds i32::MAX")))
+}
+
+fn i32_to_u8(value: i32, field: &str) -> CoreResult<u8> {
+    u8::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u8 in '{field}': {value}")))
+}
+
+fn i32_to_u16(value: i32, field: &str) -> CoreResult<u16> {
+    u16::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u16 in '{field}': {value}")))
+}
+
+fn i32_to_u32(value: i32, field: &str) -> CoreResult<u32> {
+    u32::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u32 in '{field}': {value}")))
+}
+
+fn row_to_video_asset(row: &PgRow) -> CoreResult<VideoAsset> {
+    let source_type_raw: String = row.try_get("source_type").map_err(map_sqlx_err)?;
+    let manifest_mode_raw: String = row.try_get("manifest_mode").map_err(map_sqlx_err)?;
+    let status_raw: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let progress_pct_raw: i32 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
+    let source_width_raw: Option<i32> = row.try_get("source_width").map_err(map_sqlx_err)?;
+    let source_height_raw: Option<i32> = row.try_get("source_height").map_err(map_sqlx_err)?;
+
+    Ok(VideoAsset {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        title: row.try_get("title").map_err(map_sqlx_err)?,
+        original_filename: row.try_get("original_filename").map_err(map_sqlx_err)?,
+        source_type: SourceType::from_str(&source_type_raw)?,
+        manifest_mode: ManifestMode::from_str(&manifest_mode_raw)?,
+        status: VideoStatus::from_str(&status_raw)?,
+        progress_pct: i32_to_u8(progress_pct_raw, "progress_pct")?,
+        source_key: row.try_get("source_key").map_err(map_sqlx_err)?,
+        hls_master_key: row.try_get("hls_master_key").map_err(map_sqlx_err)?,
+        dash_manifest_key: row.try_get("dash_manifest_key").map_err(map_sqlx_err)?,
+        poster_key: row.try_get("poster_key").map_err(map_sqlx_err)?,
+        storyboard_key: row.try_get("storyboard_key").map_err(map_sqlx_err)?,
+        has_dash: row.try_get("has_dash").map_err(map_sqlx_err)?,
+        duration_secs: row.try_get("duration_secs").map_err(map_sqlx_err)?,
+        source_width: source_width_raw
+            .map(|v| i32_to_u32(v, "source_width"))
+            .transpose()?,
+        source_height: source_height_raw
+            .map(|v| i32_to_u32(v, "source_height"))
+            .transpose()?,
+        webhook_url: row.try_get("webhook_url").map_err(map_sqlx_err)?,
+        error_message: row.try_get("error_message").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
+}
+
+fn row_to_rendition(row: &PgRow) -> CoreResult<Rendition> {
+    let codec_raw: String = row.try_get("codec").map_err(map_sqlx_err)?;
+    let audio_codec_raw: Option<String> = row.try_get("audio_codec").map_err(map_sqlx_err)?;
+    let width_raw: i32 = row.try_get("width").map_err(map_sqlx_err)?;
+    let height_raw: i32 = row.try_get("height").map_err(map_sqlx_err)?;
+    let bitrate_raw: i32 = row.try_get("bitrate_kbps").map_err(map_sqlx_err)?;
+    let audio_kbps_raw: Option<i32> = row.try_get("audio_kbps").map_err(map_sqlx_err)?;
+    let size_bytes_raw: Option<i64> = row.try_get("size_bytes").map_err(map_sqlx_err)?;
+
+    Ok(Rendition {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        profile_name: row.try_get("profile_name").map_err(map_sqlx_err)?,
+        codec: Codec::from_str(&codec_raw)?,
+        audio_codec: audio_codec_raw
+            .as_deref()
+            .map(AudioCodec::from_str)
+            .transpose()?,
+        width: i32_to_u32(width_raw, "width")?,
+        height: i32_to_u32(height_raw, "height")?,
+        bitrate_kbps: i32_to_u32(bitrate_raw, "bitrate_kbps")?,
+        audio_kbps: audio_kbps_raw
+            .map(|v| i32_to_u32(v, "audio_kbps"))
+            .transpose()?,
+        playlist_key: row.try_get("playlist_key").map_err(map_sqlx_err)?,
+        size_bytes: size_bytes_raw
+            .map(|v| i64_to_u64(v, "size_bytes"))
+            .transpose()?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+    })
+}
+
+fn row_to_upload_session(row: &PgRow) -> CoreResult<UploadSession> {
+    let total_bytes_raw: i64 = row.try_get("total_bytes").map_err(map_sqlx_err)?;
+    let received_bytes_raw: i64 = row.try_get("received_bytes").map_err(map_sqlx_err)?;
+
+    Ok(UploadSession {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        target_key: row.try_get("target_key").map_err(map_sqlx_err)?,
+        storage_upload_id: row.try_get("storage_upload_id").map_err(map_sqlx_err)?,
+        total_bytes: i64_to_u64(total_bytes_raw, "total_bytes")?,
+        received_bytes: i64_to_u64(received_bytes_raw, "received_bytes")?,
+        completed: row.try_get("completed").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
+}
+
+fn row_to_upload_part(row: &PgRow) -> CoreResult<UploadPartRecord> {
+    let part_number_raw: i32 = row.try_get("part_number").map_err(map_sqlx_err)?;
+    let offset_start_raw: i64 = row.try_get("offset_start").map_err(map_sqlx_err)?;
+    let size_bytes_raw: i64 = row.try_get("size_bytes").map_err(map_sqlx_err)?;
+
+    Ok(UploadPartRecord {
+        upload_id: row.try_get("upload_id").map_err(map_sqlx_err)?,
+        part_number: i32_to_u32(part_number_raw, "part_number")?,
+        storage_key: row.try_get("storage_key").map_err(map_sqlx_err)?,
+        offset_start: i64_to_u64(offset_start_raw, "offset_start")?,
+        size_bytes: i64_to_u64(size_bytes_raw, "size_bytes")?,
+    })
+}
+
+fn row_to_idempotency_record(row: &PgRow) -> CoreResult<IdempotencyRecord> {
+    let status_raw: i32 = row.try_get("response_status").map_err(map_sqlx_err)?;
+
+    Ok(IdempotencyRecord {
+        tenant_scope: row.try_get("tenant_scope").map_err(map_sqlx_err)?,
+        idempotency_key: row.try_get("idempotency_key").map_err(map_sqlx_err)?,
+        request_hash: row.try_get("request_hash").map_err(map_sqlx_err)?,
+        response_status: i32_to_u16(status_raw, "response_status")?,
+        response_body: row.try_get("response_body").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_sqlx_err)?,
+    })
+}
+
+fn row_to_webhook_outbox(row: &PgRow) -> CoreResult<WebhookOutboxEntry> {
+    let status_raw: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
+    let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+
+    Ok(WebhookOutboxEntry {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        event_type: row.try_get("event_type").map_err(map_sqlx_err)?,
+        target_url: row.try_get("target_url").map_err(map_sqlx_err)?,
+        payload_json: row.try_get("payload_json").map_err(map_sqlx_err)?,
+        status: WebhookOutboxStatus::from_str(&status_raw)?,
+        attempts: i32_to_u32(attempts_raw, "attempts")?,
+        max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
+        next_attempt_at: row.try_get("next_attempt_at").map_err(map_sqlx_err)?,
+        lease_token: row.try_get("lease_token").map_err(map_sqlx_err)?,
+        last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
+}

@@ -11,9 +11,9 @@ use futures_util::StreamExt;
 use stream_core::{
     new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError,
     CoreResult, HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore,
-    PackageArtifacts, PackageRequest, Packager, ProgressSink, StorageBackend, StorageKeys,
-    TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, VideoStatus,
-    WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
+    MetricsRecorder, PackageArtifacts, PackageRequest, Packager, ProgressSink, StorageBackend,
+    StorageKeys, TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle,
+    VideoStatus, WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -89,6 +89,7 @@ pub struct OrchestratorDeps {
     pub packager: Arc<dyn Packager>,
     pub webhook: Arc<dyn WebhookNotifier>,
     pub cancellation: Arc<CancellationRegistry>,
+    pub metrics: Arc<dyn MetricsRecorder>,
 }
 
 /// Coordinates end-to-end transcode job execution, lease heartbeats, cancellation, and storage cleanup.
@@ -113,7 +114,8 @@ impl PipelineOrchestrator {
         config: AppConfig,
         worker: WorkerConfig,
     ) -> Self {
-        let outbox = OutboxDispatcher::new(Arc::clone(&deps.metadata), Arc::clone(&deps.webhook));
+        let outbox = OutboxDispatcher::new(Arc::clone(&deps.metadata), Arc::clone(&deps.webhook))
+            .with_metrics(Arc::clone(&deps.metrics));
         Self {
             deps,
             config,
@@ -405,6 +407,9 @@ impl PipelineOrchestrator {
                 Ok(Some(job)) => {
                     idle_backoff = base_backoff;
                     idle_attempt = 0;
+                    let wait_secs =
+                        (Utc::now() - job.next_run_at).num_milliseconds().max(0) as f64 / 1000.0;
+                    self.deps.metrics.record_queue_claim_wait(wait_secs);
                     let orchestrator = self.clone();
                     let task_worker_id = worker_id.clone();
                     tasks.spawn(async move {
@@ -431,7 +436,7 @@ impl PipelineOrchestrator {
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(sleep_dur) => {}
+                        _ = self.deps.queue.wait_until_ready(sleep_dur) => {}
                     }
                 }
                 Err(err) => {
@@ -465,6 +470,7 @@ impl PipelineOrchestrator {
         job: TranscodeJob,
         worker_id: String,
     ) -> CoreResult<()> {
+        let job_started = std::time::Instant::now();
         validate_path_segment(&job.id, "job.id")?;
         StorageKeys::cmaf_master_hls(&job.video_id)?;
 
@@ -510,7 +516,7 @@ impl PipelineOrchestrator {
 
         heartbeat.stop_and_await().await;
 
-        match outcome {
+        let final_res = match outcome {
             Ok(has_outbox_event) => {
                 if has_outbox_event {
                     self.dispatch_or_wake_outbox().await;
@@ -521,7 +527,19 @@ impl PipelineOrchestrator {
                 self.handle_pipeline_failure(&job, &worker_id, &cancel, upload_started, failure)
                     .await
             }
-        }
+        };
+
+        let status_label = match &final_res {
+            Ok(()) => "ready",
+            Err(CoreError::Cancelled) => "cancelled",
+            Err(_) => "failed",
+        };
+        self.deps.metrics.record_transcode_job(
+            status_label,
+            self.config.transcoder.accel.as_str(),
+            Some(job_started.elapsed().as_secs_f64()),
+        );
+        final_res
     }
 
     async fn execute_pipeline(

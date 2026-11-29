@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -494,6 +495,10 @@ pub trait MetadataStore: Send + Sync {
     ) -> CoreResult<bool> {
         Ok(true)
     }
+    /// Verifies database connectivity for readiness probes.
+    async fn health_check(&self) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -534,6 +539,10 @@ pub trait JobQueue: Send + Sync {
         error: &str,
         retry_after_secs: i64,
     ) -> CoreResult<()>;
+    /// Waits up to `max_wait` for a newly enqueued job signal (push wake via `LISTEN/NOTIFY` or fallback sleep).
+    async fn wait_until_ready(&self, max_wait: Duration) {
+        tokio::time::sleep(max_wait).await;
+    }
 }
 
 /// Port for inspecting source media streams and geometry (e.g., via `ffprobe`).
@@ -761,6 +770,27 @@ impl EdgeUrlSigner for NoopEdgeUrlSigner {
     }
 }
 
+/// Port for recording runtime HTTP, cache, upload, transcode, queue, and outbox metrics.
+pub trait MetricsRecorder: Send + Sync {
+    fn record_http_request(&self, _route: &str, _status: u16, _duration_secs: f64) {}
+    fn record_cache_lookup(&self, _cache: &str, _hit: bool) {}
+    fn record_rate_limit_rejected(&self, _scope_kind: &str) {}
+    fn record_upload_bytes(&self, _method: &str, _bytes: u64) {}
+    fn record_transcode_job(&self, _status: &str, _encoder: &str, _duration_secs: Option<f64>) {}
+    fn record_queue_claim_wait(&self, _wait_secs: f64) {}
+    fn record_webhook_outbox(&self, _outcome: &str) {}
+    fn record_storage_error(&self, _op: &str) {}
+    fn render_prometheus(&self) -> String {
+        String::new()
+    }
+}
+
+/// Default no-op [`MetricsRecorder`] for lightweight test harnesses and CLI defaults.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopMetricsRecorder;
+
+impl MetricsRecorder for NoopMetricsRecorder {}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -793,6 +823,21 @@ mod tests {
         let _manifest_cache: Option<Arc<dyn ManifestCache>> = None;
         let _ready_cache: Option<Arc<dyn ReadyStatusCache>> = None;
         let _url_signer: Option<Arc<dyn EdgeUrlSigner>> = None;
+        let _metrics: Option<Arc<dyn MetricsRecorder>> = None;
+    }
+
+    #[test]
+    fn noop_metrics_recorder_is_safe_and_empty() {
+        let recorder = NoopMetricsRecorder;
+        recorder.record_http_request("/v1/videos", 200, 0.012);
+        recorder.record_cache_lookup("manifest", true);
+        recorder.record_rate_limit_rejected("tenant");
+        recorder.record_upload_bytes("tus", 1024);
+        recorder.record_transcode_job("ready", "cpu", Some(1.5));
+        recorder.record_queue_claim_wait(0.005);
+        recorder.record_webhook_outbox("delivered");
+        recorder.record_storage_error("put");
+        assert!(recorder.render_prometheus().is_empty());
     }
 
     #[tokio::test]

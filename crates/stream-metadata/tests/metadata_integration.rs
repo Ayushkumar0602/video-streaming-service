@@ -1014,3 +1014,69 @@ async fn metadata_webhook_outbox_atomic_commit_claim_retry_and_dead_letter() {
             .unwrap();
     assert_eq!(row_status, "dead_letter");
 }
+
+#[tokio::test]
+async fn metadata_connect_backend_dispatches_sqlite_and_checks_health() {
+    let mut cfg = stream_core::DatabaseConfig {
+        url: "sqlite::memory:".into(),
+        ..Default::default()
+    };
+    let backend = stream_metadata::connect_metadata_backend(&cfg)
+        .await
+        .unwrap();
+    backend.store().health_check().await.unwrap();
+
+    cfg.url = "mysql://user@localhost/db".into();
+    let err = stream_metadata::connect_metadata_backend(&cfg)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Validation(_)));
+}
+
+#[tokio::test]
+#[ignore = "requires running PostgreSQL instance pointed to by TEST_POSTGRES_URL"]
+async fn postgres_metadata_store_contract_suite() {
+    let pg_url = std::env::var("TEST_POSTGRES_URL")
+        .expect("TEST_POSTGRES_URL must be set to run Postgres tests");
+    let cfg = stream_core::DatabaseConfig {
+        url: pg_url,
+        ..Default::default()
+    };
+    let backend = stream_metadata::connect_metadata_backend(&cfg)
+        .await
+        .unwrap();
+    let store = backend.store();
+    store.health_check().await.unwrap();
+
+    let vid = format!("pg_vid_{}", stream_core::new_id());
+    let up = format!("pg_up_{}", stream_core::new_id());
+    let mut asset =
+        VideoAsset::new_vod(&vid, Some("tenant-pg".into()), Some("pg.mp4".into()), None);
+    asset.tenant_id = Some("tenant-pg".into());
+    let upload = test_upload(&up, &vid, 1024);
+    let idem = stream_core::IdempotencyRecord {
+        tenant_scope: "tenant:tenant-pg".into(),
+        idempotency_key: format!("idem-{vid}"),
+        request_hash: "hash1".into(),
+        response_status: 201,
+        response_body: r#"{"ok":true}"#.into(),
+        created_at: Utc::now(),
+        expires_at: Utc::now() + chrono::Duration::hours(1),
+    };
+    assert!(store
+        .create_video_idempotent(&asset, &upload, &idem)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .create_video_idempotent(&asset, &upload, &idem)
+        .await
+        .unwrap()
+        .is_some());
+
+    let listed = store
+        .list_videos_scoped(Some("tenant-pg"), None, 10, 0)
+        .await
+        .unwrap();
+    assert!(listed.iter().any(|v| v.id == vid));
+}

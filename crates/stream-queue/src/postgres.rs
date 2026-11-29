@@ -1,0 +1,483 @@
+//! Durable PostgreSQL-backed [`JobQueue`] implementation using `FOR UPDATE SKIP LOCKED`
+//! and `LISTEN`/`NOTIFY` sub-millisecond worker wakeups.
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use sqlx::postgres::{PgListener, PgPoolOptions, PgRow};
+use sqlx::{PgConnection, PgPool, Row};
+use stream_core::{
+    CoreError, CoreResult, DatabaseConfig, HeartbeatOutcome, JobQueue, TranscodeJob, VideoStatus,
+};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+use crate::{compute_future_ts, map_sqlx_err, validate_non_empty};
+
+const JOB_ENQUEUED_CHANNEL: &str = "job_enqueued";
+
+struct PgJobSignal {
+    wake: Notify,
+    cancel: CancellationToken,
+}
+
+impl Drop for PgJobSignal {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Persistent PostgreSQL transcode job queue implementing [`JobQueue`].
+#[derive(Clone)]
+pub struct PostgresJobQueue {
+    pool: PgPool,
+    signal: Arc<PgJobSignal>,
+}
+
+impl std::fmt::Debug for PostgresJobQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresJobQueue")
+            .field("pool", &self.pool)
+            .finish()
+    }
+}
+
+impl PostgresJobQueue {
+    /// Creates a new [`PostgresJobQueue`] backed by the provided PostgreSQL connection pool
+    /// and spawns a background `LISTEN job_enqueued` task that stops cleanly when all clones drop.
+    pub fn new(pool: PgPool) -> Self {
+        let cancel = CancellationToken::new();
+        let signal = Arc::new(PgJobSignal {
+            wake: Notify::new(),
+            cancel: cancel.clone(),
+        });
+        spawn_listener_task(pool.clone(), Arc::clone(&signal), cancel);
+        Self { pool, signal }
+    }
+
+    /// Connects a dedicated PostgreSQL pool from [`DatabaseConfig`] (useful in standalone tests).
+    pub async fn connect(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(cfg.max_connections.max(1))
+            .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
+            .connect(cfg.url.trim())
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(Self::new(pool))
+    }
+
+    /// Wakes any local waiter immediately (primarily used in tests).
+    pub fn notify_local_waiters(&self) {
+        self.signal.wake.notify_waiters();
+    }
+}
+
+fn spawn_listener_task(pool: PgPool, signal: Arc<PgJobSignal>, cancel: CancellationToken) {
+    let weak_signal = Arc::downgrade(&signal);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let mut listener = match PgListener::connect_with(&pool).await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        warn!(error = %err, "postgres job listener connect failed; retrying");
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
+                    }
+                };
+
+                if let Err(err) = listener.listen(JOB_ENQUEUED_CHANNEL).await {
+                    warn!(error = %err, "postgres job LISTEN failed; reconnecting");
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        recv = listener.recv() => match recv {
+                            Ok(_) => {
+                                if let Some(sig) = weak_signal.upgrade() {
+                                    sig.wake.notify_waiters();
+                                } else {
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "postgres job listener stream error; reconnecting");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl JobQueue for PostgresJobQueue {
+    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+        validate_non_empty(video_id, "video_id")?;
+        if max_attempts == 0 {
+            return Err(CoreError::Validation(
+                "max_attempts must be at least 1".to_string(),
+            ));
+        }
+        let max_attempts_i32 = u32_to_i32(max_attempts, "max_attempts")?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let video_row = sqlx::query("SELECT status, source_key FROM videos WHERE id = $1")
+            .bind(video_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+
+        let status_raw: String = video_row.try_get("status").map_err(map_sqlx_err)?;
+        let status = VideoStatus::from_str(&status_raw)?;
+        if status == VideoStatus::Deleted {
+            return Err(CoreError::InvalidState {
+                from: VideoStatus::Deleted.as_str().to_string(),
+                to: VideoStatus::Queued.as_str().to_string(),
+            });
+        }
+
+        let video_source_key: Option<String> =
+            video_row.try_get("source_key").map_err(map_sqlx_err)?;
+        let source_key = match video_source_key.filter(|s| !s.trim().is_empty()) {
+            Some(key) => key,
+            None => sqlx::query_scalar::<_, String>(
+                "SELECT target_key FROM upload_sessions
+                 WHERE video_id = $1
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+            )
+            .bind(video_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!("video '{video_id}' has no source_key"))
+            })?,
+        };
+
+        let job_id = stream_core::new_id();
+        let now = Utc::now();
+
+        sqlx::query(
+            "INSERT INTO jobs (
+                id, video_id, source_key, status, attempts, max_attempts,
+                claimed_by, lease_expires_at, next_run_at, last_error,
+                created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, 'pending', 0, $4,
+                NULL, NULL, $5, NULL,
+                $5, $5
+            )",
+        )
+        .bind(&job_id)
+        .bind(video_id)
+        .bind(&source_key)
+        .bind(max_attempts_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(JOB_ENQUEUED_CHANNEL)
+            .bind(&job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        debug!(job_id = %job_id, video_id = %video_id, max_attempts, "enqueued transcode job (pg)");
+        Ok(job_id)
+    }
+
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let now = Utc::now();
+        let lease_expires_at = compute_future_ts(now, lease_secs);
+
+        let updated_row = sqlx::query(
+            "WITH candidate AS (
+                 SELECT j.id
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE v.status != 'deleted'
+                   AND j.attempts < j.max_attempts
+                   AND (
+                       (j.status = 'pending' AND j.next_run_at <= $2)
+                       OR (j.status = 'leased' AND j.lease_expires_at <= $2)
+                   )
+                 ORDER BY j.created_at ASC, j.id ASC
+                 FOR UPDATE OF j SKIP LOCKED
+                 LIMIT 1
+             )
+             UPDATE jobs
+             SET status = 'leased',
+                 attempts = attempts + 1,
+                 claimed_by = $1,
+                 lease_expires_at = $3,
+                 updated_at = $2
+             FROM candidate
+             WHERE jobs.id = candidate.id
+             RETURNING jobs.id, jobs.video_id, jobs.source_key, jobs.attempts, jobs.max_attempts,
+                       jobs.claimed_by, jobs.lease_expires_at, jobs.next_run_at, jobs.last_error,
+                       jobs.created_at, jobs.updated_at",
+        )
+        .bind(worker_id)
+        .bind(now)
+        .bind(lease_expires_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(row) = updated_row else {
+            return Ok(None);
+        };
+
+        let job = row_to_transcode_job(&row)?;
+        debug!(
+            job_id = %job.id,
+            video_id = %job.video_id,
+            worker_id = %worker_id,
+            attempts = job.attempts,
+            "claimed transcode job (pg)"
+        );
+        Ok(Some(job))
+    }
+
+    async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
+        self.heartbeat_checked(job_id, worker_id, lease_secs)
+            .await
+            .map(|_| ())
+    }
+
+    async fn heartbeat_checked(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<HeartbeatOutcome> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let now = Utc::now();
+        let lease_expires_at = compute_future_ts(now, lease_secs);
+
+        let result = sqlx::query(
+            "UPDATE jobs
+             SET lease_expires_at = $1,
+                 updated_at = $2
+             WHERE id = $3 AND status = 'leased' AND claimed_by = $4",
+        )
+        .bind(lease_expires_at)
+        .bind(now)
+        .bind(job_id)
+        .bind(worker_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let outcome = if result.rows_affected() == 1 {
+            let video_status: Option<String> = sqlx::query_scalar(
+                "SELECT v.status
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE j.id = $1",
+            )
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if video_status.as_deref() == Some("deleted") {
+                HeartbeatOutcome::CancelRequested
+            } else {
+                HeartbeatOutcome::Continue
+            }
+        } else {
+            return Err(classify_lease_mismatch(&mut tx, job_id, worker_id, "heartbeat").await);
+        };
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(outcome)
+    }
+
+    async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let now = Utc::now();
+
+        let result = sqlx::query(
+            "UPDATE jobs
+             SET status = 'completed',
+                 lease_expires_at = NULL,
+                 updated_at = $1
+             WHERE id = $2 AND status = 'leased' AND claimed_by = $3",
+        )
+        .bind(now)
+        .bind(job_id)
+        .bind(worker_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if result.rows_affected() == 1 {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            debug!(job_id = %job_id, worker_id = %worker_id, "completed transcode job (pg)");
+            Ok(())
+        } else {
+            Err(classify_lease_mismatch(&mut tx, job_id, worker_id, "complete").await)
+        }
+    }
+
+    async fn fail(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> CoreResult<()> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let row = sqlx::query(
+            "SELECT status, claimed_by, attempts, max_attempts FROM jobs WHERE id = $1 FOR UPDATE",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
+
+        let status: String = row.try_get("status").map_err(map_sqlx_err)?;
+        let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
+        if status != "leased" || claimed_by.as_deref() != Some(worker_id) {
+            return Err(CoreError::Conflict(format!(
+                "job '{job_id}' cannot be failed by '{worker_id}' (status={status}, claimed_by={claimed_by:?})"
+            )));
+        }
+
+        let attempts: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
+        let max_attempts: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+
+        let now = Utc::now();
+        let (next_status, next_run_at) = if attempts < max_attempts {
+            ("pending", compute_future_ts(now, retry_after_secs))
+        } else {
+            ("dead", now)
+        };
+
+        sqlx::query(
+            "UPDATE jobs
+             SET status = $1,
+                 last_error = $2,
+                 claimed_by = NULL,
+                 lease_expires_at = NULL,
+                 next_run_at = $3,
+                 updated_at = $4
+             WHERE id = $5 AND status = 'leased' AND claimed_by = $6",
+        )
+        .bind(next_status)
+        .bind(error)
+        .bind(next_run_at)
+        .bind(now)
+        .bind(job_id)
+        .bind(worker_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        debug!(
+            job_id = %job_id,
+            worker_id = %worker_id,
+            next_status,
+            attempts,
+            max_attempts,
+            "recorded transcode job failure (pg)"
+        );
+        Ok(())
+    }
+
+    async fn wait_until_ready(&self, max_wait: Duration) {
+        let notified = self.signal.wake.notified();
+        tokio::pin!(notified);
+        let _ = tokio::time::timeout(max_wait, notified).await;
+    }
+}
+
+async fn classify_lease_mismatch(
+    conn: &mut PgConnection,
+    job_id: &str,
+    worker_id: &str,
+    action: &str,
+) -> CoreError {
+    match sqlx::query("SELECT status, claimed_by FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_optional(conn)
+        .await
+    {
+        Ok(Some(row)) => {
+            let status: String = row.try_get("status").unwrap_or_default();
+            let claimed_by: Option<String> = row.try_get("claimed_by").unwrap_or(None);
+            CoreError::Conflict(format!(
+                "job '{job_id}' cannot be {action} by '{worker_id}' (status={status}, claimed_by={claimed_by:?})"
+            ))
+        }
+        Ok(None) => CoreError::NotFound(format!("job '{job_id}'")),
+        Err(err) => map_sqlx_err(err),
+    }
+}
+
+fn u32_to_i32(value: u32, field: &str) -> CoreResult<i32> {
+    i32::try_from(value)
+        .map_err(|_| CoreError::Validation(format!("{field} value {value} exceeds i32::MAX")))
+}
+
+fn i32_to_u32(value: i32, field: &str) -> CoreResult<u32> {
+    u32::try_from(value)
+        .map_err(|_| CoreError::Database(format!("out-of-range u32 in '{field}': {value}")))
+}
+
+fn row_to_transcode_job(row: &PgRow) -> CoreResult<TranscodeJob> {
+    let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
+    let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+
+    Ok(TranscodeJob {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        source_key: row.try_get("source_key").map_err(map_sqlx_err)?,
+        attempts: i32_to_u32(attempts_raw, "attempts")?,
+        max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
+        claimed_by: row.try_get("claimed_by").map_err(map_sqlx_err)?,
+        lease_expires_at: row.try_get("lease_expires_at").map_err(map_sqlx_err)?,
+        next_run_at: row.try_get("next_run_at").map_err(map_sqlx_err)?,
+        last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
+}

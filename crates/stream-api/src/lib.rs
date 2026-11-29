@@ -4,6 +4,7 @@ pub mod auth;
 pub mod cache;
 pub mod error;
 pub mod manifest;
+pub mod metrics;
 pub mod range;
 pub mod rate_limit;
 pub mod routes;
@@ -19,6 +20,7 @@ pub use manifest::{
     filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
     rewrite_storyboard_vtt,
 };
+pub use metrics::PrometheusMetricsRecorder;
 pub use range::{parse_http_range, RangeError};
 pub use rate_limit::TokenBucketRateLimiter;
 pub use routes::{base_api_router, build_router};

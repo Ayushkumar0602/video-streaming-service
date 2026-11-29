@@ -689,6 +689,7 @@ async fn patch_upload_inner(
             return Err(ApiError(err));
         }
         writer_lease.mark_released();
+        state.metrics.record_upload_bytes("tus", chunk_bytes);
     } else {
         // Record the final part without setting `completed = 1` or releasing the writer lease yet;
         // `completed = 1` is only persisted after storage finalization, status transition, and enqueue succeed.
@@ -711,6 +712,7 @@ async fn patch_upload_inner(
                 writer_lease.release().await;
                 return Err(ApiError(err));
             }
+            state.metrics.record_upload_bytes("tus", chunk_bytes);
         }
 
         finalize_and_queue_upload(
@@ -830,6 +832,8 @@ pub async fn put_upload(
         writer_lease.release().await;
         return Err(ApiError(err));
     }
+
+    state.metrics.record_upload_bytes("put", total_written);
 
     if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
         let _ = state.storage.delete_prefix(&upload_prefix).await;
@@ -963,6 +967,7 @@ pub async fn complete_upload(
             meta.size,
         )
         .await?;
+        state.metrics.record_upload_bytes("presigned", meta.size);
     }
 
     Ok((

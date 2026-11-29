@@ -32,6 +32,10 @@ rate_limit_rps = 0
 rate_limit_burst = 60
 # Trusted reverse-proxy IPs or CIDRs allowed to supply X-Forwarded-For / X-Real-IP headers.
 trusted_proxies = []
+# Graceful HTTP connection drain timeout in seconds on SIGTERM/SIGINT (must be > 0).
+shutdown_grace_secs = 15
+# Database readiness probe timeout in milliseconds for GET /healthz/ready (must be > 0).
+readiness_timeout_ms = 1000
 
 [storage]
 # Storage backend: "local" (OpenDAL LocalFS) or "s3" (AWS S3, Cloudflare R2, MinIO).
@@ -56,8 +60,14 @@ redirect_segments_to_public_url = false
 signed_url_ttl_secs = 300
 
 [database]
-# SQLite connection string (auto-creates database file and runs migrations on startup).
+# Database connection URL: SQLite (`sqlite://...`) or PostgreSQL (`postgres://...` / `postgresql://...`).
 url = "sqlite://./data/stream.db?mode=rwc"
+# Maximum connection pool size (must be > 0).
+max_connections = 16
+# Connection pool acquisition timeout in seconds (must be > 0).
+acquire_timeout_secs = 5
+# Per-statement timeout in seconds applied on PostgreSQL connections (must be > 0).
+statement_timeout_secs = 30
 
 [transcoder]
 # Hardware acceleration: "auto", "videotoolbox", "nvenc", "qsv", "vaapi", or "cpu".
@@ -120,3 +130,13 @@ playback_token_ttl_secs = 3600
 # key = "sk_tenant_a_secret"
 # tenant_id = "tenant_a"
 # roles = ["writer"]
+
+[observability]
+# Enable Prometheus exposition on GET /metrics.
+metrics_enabled = true
+# Optional bearer token required on GET /metrics when exposed publicly.
+# metrics_auth_token = "replace-with-prometheus-scrape-token"
+# Optional OpenTelemetry OTLP/HTTP trace exporter endpoint (e.g. "http://127.0.0.1:4318/v1/traces").
+# otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+# Logical OpenTelemetry `service.name` resource attribute.
+service_name = "video-streaming-service"

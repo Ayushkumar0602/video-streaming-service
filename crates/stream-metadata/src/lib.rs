@@ -1,20 +1,56 @@
-//! SQLite-backed [`MetadataStore`] implementation with embedded migrations.
+//! SQLite and PostgreSQL [`MetadataStore`] implementations with embedded migrations.
+
+pub mod postgres;
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
+pub use postgres::PostgresMetadataStore;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    new_id, AudioCodec, Codec, CoreError, CoreResult, IdempotencyRecord, ManifestMode,
-    MetadataStore, Rendition, SourceType, StorageKeys, UploadPartRecord, UploadSession, VideoAsset,
-    VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    new_id, AudioCodec, Codec, CoreError, CoreResult, DatabaseBackendKind, DatabaseConfig,
+    IdempotencyRecord, ManifestMode, MetadataStore, Rendition, SourceType, StorageKeys,
+    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent,
+    WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
+
+pub(crate) const OUTBOX_LEASE_SECS: i64 = 60;
+
+/// Connected database metadata backend dispatching transparently between SQLite and PostgreSQL.
+#[derive(Debug, Clone)]
+pub enum MetadataBackend {
+    Sqlite(SqliteMetadataStore),
+    Postgres(PostgresMetadataStore),
+}
+
+impl MetadataBackend {
+    /// Returns the concrete backend wrapped as a trait-object [`MetadataStore`].
+    pub fn store(&self) -> Arc<dyn MetadataStore> {
+        match self {
+            Self::Sqlite(store) => Arc::new(store.clone()),
+            Self::Postgres(store) => Arc::new(store.clone()),
+        }
+    }
+}
+
+/// Connects and migrates the metadata backend indicated by [`DatabaseConfig::url`].
+pub async fn connect_metadata_backend(cfg: &DatabaseConfig) -> CoreResult<MetadataBackend> {
+    match cfg.backend_kind()? {
+        DatabaseBackendKind::Sqlite => Ok(MetadataBackend::Sqlite(
+            SqliteMetadataStore::connect_with_config(cfg).await?,
+        )),
+        DatabaseBackendKind::Postgres => Ok(MetadataBackend::Postgres(
+            PostgresMetadataStore::connect_and_migrate(cfg).await?,
+        )),
+    }
+}
 
 /// Internal parameter object for [`SqliteMetadataStore::commit_upload_chunk_inner`].
 struct ChunkCommit<'a> {
@@ -37,6 +73,16 @@ impl SqliteMetadataStore {
     /// Connects to a SQLite database URL, configures WAL/foreign keys/busy timeout,
     /// creates missing parent directories for file-backed URLs, and runs embedded migrations.
     pub async fn connect_and_migrate(database_url: &str) -> CoreResult<Self> {
+        let cfg = DatabaseConfig {
+            url: database_url.to_string(),
+            ..DatabaseConfig::default()
+        };
+        Self::connect_with_config(&cfg).await
+    }
+
+    /// Connects using [`DatabaseConfig`] pool tuning and runs embedded SQLite migrations.
+    pub async fn connect_with_config(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        let database_url = cfg.url.trim();
         let mut options = SqliteConnectOptions::from_str(database_url)
             .map_err(|err| CoreError::Validation(format!("invalid sqlite database URL: {err}")))?;
 
@@ -63,9 +109,14 @@ impl SqliteMetadataStore {
 
         // Keep in-memory SQLite databases on a single pooled connection so `:memory:`
         // state is never fragmented across isolated connections.
-        let max_connections = if is_memory { 1 } else { 16 };
+        let max_connections = if is_memory {
+            1
+        } else {
+            cfg.max_connections.max(1)
+        };
         let pool = SqlitePoolOptions::new()
             .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
             .connect_with(options)
             .await
             .map_err(map_sqlx_err)?;
@@ -1229,7 +1280,7 @@ impl MetadataStore for SqliteMetadataStore {
         limit: u32,
     ) -> CoreResult<Vec<WebhookOutboxEntry>> {
         let now_ts = to_sqlite_ts(now);
-        let claim_until = now + chrono::Duration::seconds(60);
+        let claim_until = now + chrono::Duration::seconds(OUTBOX_LEASE_SECS);
         let claim_until_ts = to_sqlite_ts(claim_until);
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
@@ -1371,9 +1422,20 @@ impl MetadataStore for SqliteMetadataStore {
 
         Ok(result.rows_affected() == 1)
     }
+
+    async fn health_check(&self) -> CoreResult<()> {
+        sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(map_sqlx_err)
+    }
 }
 
-fn validate_create_video_inputs(asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
+pub(crate) fn validate_create_video_inputs(
+    asset: &VideoAsset,
+    upload: &UploadSession,
+) -> CoreResult<()> {
     if upload.video_id != asset.id {
         return Err(CoreError::Validation(format!(
             "upload session video_id '{}' does not match asset id '{}'",
@@ -1575,7 +1637,7 @@ fn is_in_memory_sqlite(database_url: &str, options: &SqliteConnectOptions) -> bo
         || options.get_filename() == Path::new(":memory:")
 }
 
-fn map_sqlx_err(err: sqlx::Error) -> CoreError {
+pub(crate) fn map_sqlx_err(err: sqlx::Error) -> CoreError {
     match err {
         sqlx::Error::RowNotFound => CoreError::NotFound("record not found".to_string()),
         sqlx::Error::Database(db_err) => {
@@ -1603,7 +1665,7 @@ fn bool_to_i64(value: bool) -> i64 {
     i64::from(value)
 }
 
-fn u64_to_i64(value: u64, field: &str) -> CoreResult<i64> {
+pub(crate) fn u64_to_i64(value: u64, field: &str) -> CoreResult<i64> {
     i64::try_from(value)
         .map_err(|_| CoreError::Validation(format!("{field} value {value} exceeds i64::MAX")))
 }
@@ -1618,7 +1680,7 @@ fn i64_to_u32(value: i64, field: &str) -> CoreResult<u32> {
         .map_err(|_| CoreError::Database(format!("out-of-range u32 in '{field}': {value}")))
 }
 
-fn i64_to_u64(value: i64, field: &str) -> CoreResult<u64> {
+pub(crate) fn i64_to_u64(value: i64, field: &str) -> CoreResult<u64> {
     u64::try_from(value)
         .map_err(|_| CoreError::Database(format!("out-of-range u64 in '{field}': {value}")))
 }

@@ -1,14 +1,27 @@
-//! Durable SQLite-backed [`JobQueue`] implementation with timed worker leases and crash recovery.
+//! Durable SQLite and PostgreSQL [`JobQueue`] implementations with timed worker leases and crash recovery.
+
+pub mod postgres;
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
+pub use postgres::PostgresJobQueue;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{CoreError, CoreResult, HeartbeatOutcome, JobQueue, TranscodeJob, VideoStatus};
+use stream_metadata::MetadataBackend;
 use tracing::debug;
+
+/// Creates the backend-appropriate [`JobQueue`] sharing the pool owned by [`MetadataBackend`].
+pub fn connect_job_queue(backend: &MetadataBackend) -> Arc<dyn JobQueue> {
+    match backend {
+        MetadataBackend::Sqlite(store) => Arc::new(SqliteJobQueue::new(store.pool().clone())),
+        MetadataBackend::Postgres(store) => Arc::new(PostgresJobQueue::new(store.pool().clone())),
+    }
+}
 
 /// Persistent SQLite transcode job queue implementing [`JobQueue`].
 #[derive(Debug, Clone)]
@@ -481,14 +494,14 @@ async fn classify_lease_mismatch(
     }
 }
 
-fn validate_non_empty(value: &str, field: &str) -> CoreResult<()> {
+pub(crate) fn validate_non_empty(value: &str, field: &str) -> CoreResult<()> {
     if value.trim().is_empty() {
         return Err(CoreError::Validation(format!("{field} must not be empty")));
     }
     Ok(())
 }
 
-fn compute_future_ts(now: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
+pub(crate) fn compute_future_ts(now: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
     if secs <= 0 {
         now
     } else {
@@ -511,7 +524,7 @@ fn i64_to_u32(value: i64, field: &str) -> CoreResult<u32> {
         .map_err(|_| CoreError::Database(format!("out-of-range u32 in '{field}': {value}")))
 }
 
-fn map_sqlx_err(err: sqlx::Error) -> CoreError {
+pub(crate) fn map_sqlx_err(err: sqlx::Error) -> CoreError {
     match err {
         sqlx::Error::RowNotFound => CoreError::NotFound("record not found".to_string()),
         sqlx::Error::Database(db_err) => {

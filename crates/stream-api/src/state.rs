@@ -1,11 +1,13 @@
 //! Shared application state and request authentication context extraction.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use axum::http::{header, HeaderMap};
 use stream_core::{
     AppConfig, AuthConfig, AuthContext, AuthPolicy, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
-    JobQueue, ManifestCache, MetadataStore, ReadyStatusCache, StorageBackend, TenantScope,
+    JobQueue, ManifestCache, MetadataStore, MetricsRecorder, ReadyStatusCache, StorageBackend,
+    TenantScope,
 };
 use stream_media::MediaCapabilities;
 use stream_worker::CancellationRegistry;
@@ -69,6 +71,8 @@ pub struct AppState {
     pub rate_limiter: Arc<TokenBucketRateLimiter>,
     pub idempotency_locks: IdempotencyLockPool,
     pub playback_signer: Option<PlaybackTokenSigner>,
+    pub metrics: Arc<dyn MetricsRecorder>,
+    pub shutting_down: Arc<AtomicBool>,
 }
 
 impl AppState {

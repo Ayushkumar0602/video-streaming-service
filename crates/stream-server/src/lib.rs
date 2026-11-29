@@ -1,31 +1,37 @@
 //! Runtime composition root and lifecycle management for `stream-server`.
 
 pub mod diagnostics;
+pub mod telemetry;
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{
     build_auth_policy, build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache,
-    IdempotencyLockPool, TokenBucketRateLimiter,
+    IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
 };
 use stream_core::{
     new_id, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
-    JobQueue, ManifestCache, MediaInspector, MetadataStore, NoopEdgeUrlSigner, Packager,
-    ReadyStatusCache, ServerMode, StorageBackend, TranscodeEngine, WebhookNotifier,
+    JobQueue, ManifestCache, MediaInspector, MetadataStore, MetricsRecorder, NoopEdgeUrlSigner,
+    NoopMetricsRecorder, Packager, ReadyStatusCache, ServerMode, StorageBackend, TranscodeEngine,
+    WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
 };
-use stream_metadata::SqliteMetadataStore;
-use stream_queue::SqliteJobQueue;
+use stream_metadata::connect_metadata_backend;
+use stream_queue::connect_job_queue;
 use stream_storage::OpenDalStorage;
 use stream_worker::{
     CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps, PipelineOrchestrator,
 };
+pub use telemetry::{init_tracing, OtelGuard};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -37,6 +43,7 @@ pub struct ServerRuntime {
     pub router: Option<Router>,
     pub orchestrator: Option<PipelineOrchestrator>,
     pub capabilities: MediaCapabilities,
+    pub shutting_down: Arc<AtomicBool>,
 }
 
 struct CoreRuntimeDeps {
@@ -45,6 +52,8 @@ struct CoreRuntimeDeps {
     queue: Arc<dyn JobQueue>,
     auth: Arc<dyn AuthPolicy>,
     cancellations: Arc<CancellationRegistry>,
+    metrics: Arc<dyn MetricsRecorder>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 /// Initializes storage, database, queue, media capabilities, worker orchestrator, and Axum router.
@@ -112,6 +121,7 @@ pub async fn build_runtime_with_logs(
         router,
         orchestrator,
         capabilities,
+        shutting_down: core.shutting_down,
     })
 }
 
@@ -119,12 +129,18 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
     let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
 
-    let metadata_store = SqliteMetadataStore::connect_and_migrate(&cfg.database.url).await?;
-    let queue: Arc<dyn JobQueue> = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
-    let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+    let db_backend = connect_metadata_backend(&cfg.database).await?;
+    let queue = connect_job_queue(&db_backend);
+    let metadata = db_backend.store();
 
     let auth = build_auth_policy(&cfg.auth)?;
     let cancellations = Arc::new(CancellationRegistry::new());
+    let metrics: Arc<dyn MetricsRecorder> = if cfg.observability.metrics_enabled {
+        Arc::new(PrometheusMetricsRecorder::new())
+    } else {
+        Arc::new(NoopMetricsRecorder)
+    };
+    let shutting_down = Arc::new(AtomicBool::new(false));
 
     Ok(CoreRuntimeDeps {
         storage,
@@ -132,6 +148,8 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
         queue,
         auth,
         cancellations,
+        metrics,
+        shutting_down,
     })
 }
 
@@ -159,6 +177,7 @@ fn build_worker_orchestrator(
             packager,
             webhook,
             cancellation: Arc::clone(&core.cancellations),
+            metrics: Arc::clone(&core.metrics),
         },
         cfg.clone(),
     )
@@ -191,12 +210,16 @@ fn build_api_state(
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer,
+        metrics: Arc::clone(&core.metrics),
+        shutting_down: Arc::clone(&core.shutting_down),
     }
 }
 
 /// Runs the configured server mode (`all`, `api`, or `worker`) until `shutdown` is cancelled.
 pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) -> CoreResult<()> {
     let mode = runtime.config.server.mode;
+    let grace_secs = runtime.config.server.shutdown_grace_secs;
+    let shutting_down = Arc::clone(&runtime.shutting_down);
     if mode == ServerMode::Api {
         info!(
             mode = mode.as_str(),
@@ -225,7 +248,7 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
                 .router
                 .ok_or_else(|| CoreError::External("router missing in ServerMode::Api".into()))?;
             let listener = bind_http_listener(&runtime.config).await?;
-            serve_http(listener, router, shutdown).await
+            serve_http(listener, router, shutdown, shutting_down, grace_secs).await
         }
         ServerMode::Worker => {
             let orchestrator = runtime.orchestrator.ok_or_else(|| {
@@ -251,7 +274,14 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
                     .await;
             });
 
-            let api_res = serve_http(listener, router, shutdown.clone()).await;
+            let api_res = serve_http(
+                listener,
+                router,
+                shutdown.clone(),
+                shutting_down,
+                grace_secs,
+            )
+            .await;
             shutdown.cancel();
             let _ = worker_handle.await;
             api_res
@@ -277,14 +307,36 @@ async fn serve_http(
     listener: TcpListener,
     router: Router,
     shutdown: CancellationToken,
+    shutting_down: Arc<AtomicBool>,
+    grace_secs: u64,
 ) -> CoreResult<()> {
-    axum::serve(
+    let drain_flag = Arc::clone(&shutting_down);
+    let shutdown_signal = shutdown.clone();
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown.cancelled_owned())
-    .await
-    .map_err(|err| CoreError::External(format!("HTTP server exited with error: {err}")))
+    .with_graceful_shutdown(async move {
+        shutdown_signal.cancelled().await;
+        drain_flag.store(true, Ordering::SeqCst);
+    });
+
+    let mut server_fut = std::pin::pin!(server.into_future());
+    tokio::select! {
+        res = &mut server_fut => {
+            res.map_err(|err| CoreError::External(format!("HTTP server exited with error: {err}")))
+        }
+        _ = shutdown.cancelled() => {
+            shutting_down.store(true, Ordering::SeqCst);
+            match tokio::time::timeout(Duration::from_secs(grace_secs.max(1)), server_fut).await {
+                Ok(res) => res.map_err(|err| CoreError::External(format!("HTTP server exited with error: {err}"))),
+                Err(_) => {
+                    tracing::warn!(grace_secs, "HTTP graceful shutdown timed out; terminating remaining connections");
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -483,5 +535,89 @@ mod tests {
             .expect("run_runtime graceful shutdown timed out")
             .expect("run_runtime task should not panic");
         assert!(exit.is_ok(), "run_runtime returned error: {exit:?}");
+    }
+
+    #[tokio::test]
+    async fn run_runtime_exposes_metrics_probes_and_flips_shutting_down_on_cancel() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Api, "stream_stage14_probes.db");
+        cfg.server.host = "127.0.0.1".to_string();
+
+        let diagnostics_logs = Arc::new(RingDiagnosticsLogStore::default());
+        let diagnostics_trait: Arc<dyn DiagnosticsLogStore> = diagnostics_logs.clone();
+        let mut runtime = build_runtime_with_logs(cfg, None, Arc::clone(&diagnostics_trait))
+            .await
+            .unwrap();
+        runtime.config.server.port = 0;
+        let draining_flag = Arc::clone(&runtime.shutting_down);
+
+        let subscriber =
+            tracing_subscriber::registry().with(RingLogLayer::new(Arc::clone(&diagnostics_trait)));
+        let shutdown = CancellationToken::new();
+        let server_task =
+            tokio::spawn(run_runtime(runtime, shutdown.clone()).with_subscriber(subscriber));
+
+        let bound_addr: SocketAddr = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(addr) = diagnostics_logs.recent(20).into_iter().find_map(|entry| {
+                    let marker = "HTTP server listening [address=";
+                    let start = entry.message.find(marker)? + marker.len();
+                    let rest = &entry.message[start..];
+                    let end = rest.find(']')?;
+                    rest[..end].parse::<SocketAddr>().ok()
+                }) {
+                    return addr;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for listening address");
+
+        let client = reqwest::Client::new();
+        let live = client
+            .get(format!("http://{bound_addr}/healthz/live"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live.status(), reqwest::StatusCode::OK);
+
+        let ready = client
+            .get(format!("http://{bound_addr}/healthz/ready"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), reqwest::StatusCode::OK);
+
+        let metrics = client
+            .get(format!("http://{bound_addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(metrics.status(), reqwest::StatusCode::OK);
+        let body = metrics.text().await.unwrap();
+        assert!(body.contains("http_requests_total"));
+
+        assert!(!draining_flag.load(Ordering::Acquire));
+        shutdown.cancel();
+        let exit = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("graceful drain timed out")
+            .expect("server task should not panic");
+        assert!(exit.is_ok());
+        assert!(draining_flag.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn init_tracing_with_otlp_endpoint_initializes_and_shuts_down_without_blocking() {
+        let obs = stream_core::ObservabilityConfig {
+            otlp_endpoint: Some("http://127.0.0.1:4318/v1/traces".into()),
+            service_name: "test-video-service".into(),
+            ..Default::default()
+        };
+        let logs: Arc<dyn DiagnosticsLogStore> = Arc::new(RingDiagnosticsLogStore::default());
+        let guard = init_tracing(logs, &obs);
+        assert!(guard.is_otlp_enabled());
+        drop(guard);
     }
 }

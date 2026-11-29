@@ -6,12 +6,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 use stream_core::{AppConfig, CoreResult, DiagnosticsLogStore, ServerMode};
-use stream_server::{build_runtime_with_logs, run_runtime, RingDiagnosticsLogStore, RingLogLayer};
+use stream_server::{build_runtime_with_logs, init_tracing, run_runtime, RingDiagnosticsLogStore};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -39,11 +36,23 @@ fn parse_server_mode(raw: &str) -> Result<ServerMode, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let mut cfg = match AppConfig::load(cli.config.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("failed to load configuration: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(mode) = cli.mode {
+        cfg.server.mode = mode;
+    }
+
     let diagnostics_logs: Arc<dyn DiagnosticsLogStore> =
         Arc::new(RingDiagnosticsLogStore::default());
-    init_tracing(Arc::clone(&diagnostics_logs));
+    let _otel_guard = init_tracing(Arc::clone(&diagnostics_logs), &cfg.observability);
 
-    if let Err(err) = async_main(diagnostics_logs).await {
+    if let Err(err) = async_main(cfg, cli.web_dir, diagnostics_logs).await {
         error!(error = %err, "stream-server terminated with error");
         return ExitCode::FAILURE;
     }
@@ -51,14 +60,12 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn async_main(diagnostics_logs: Arc<dyn DiagnosticsLogStore>) -> CoreResult<()> {
-    let cli = Cli::parse();
-    let mut cfg = AppConfig::load(cli.config.as_deref())?;
-    if let Some(mode) = cli.mode {
-        cfg.server.mode = mode;
-    }
-
-    let runtime = build_runtime_with_logs(cfg, Some(cli.web_dir), diagnostics_logs).await?;
+async fn async_main(
+    cfg: AppConfig,
+    web_dir: PathBuf,
+    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
+) -> CoreResult<()> {
+    let runtime = build_runtime_with_logs(cfg, Some(web_dir), diagnostics_logs).await?;
     let shutdown = CancellationToken::new();
     let signal_task = tokio::spawn(wait_for_shutdown_signal(shutdown.clone()));
 
@@ -67,15 +74,6 @@ async fn async_main(diagnostics_logs: Arc<dyn DiagnosticsLogStore>) -> CoreResul
     signal_task.abort();
     let _ = signal_task.await;
     res
-}
-
-fn init_tracing(diagnostics_logs: Arc<dyn DiagnosticsLogStore>) {
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::registry()
-        .with(env_filter)
-        .with(tracing_subscriber::fmt::layer())
-        .with(RingLogLayer::new(diagnostics_logs))
-        .try_init();
 }
 
 async fn wait_for_shutdown_signal(shutdown: CancellationToken) {

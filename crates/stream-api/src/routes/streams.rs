@@ -470,6 +470,7 @@ async fn ensure_video_ready(
 ) -> Result<Result<Arc<ReadyVideoSummary>, Response>, ApiError> {
     StorageKeys::video_root(id)?;
     if let Some(summary) = state.ready_cache.get(id) {
+        state.metrics.record_cache_lookup("ready_status", true);
         if let Some(caller) = scope {
             authorize_tenant_access(
                 caller,
@@ -479,6 +480,7 @@ async fn ensure_video_ready(
         }
         return Ok(Ok(summary));
     }
+    state.metrics.record_cache_lookup("ready_status", false);
 
     let epoch = state.ready_cache.generation(id);
     let video = state.metadata.get_video(id).await?;
@@ -530,7 +532,13 @@ async fn ensure_video_ready(
 }
 
 async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiError> {
-    let meta = state.storage.stat(key).await?;
+    let meta = match state.storage.stat(key).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            state.metrics.record_storage_error("stat");
+            return Err(ApiError(err));
+        }
+    };
     if meta.size > MAX_MANIFEST_BYTES as u64 {
         return Err(ApiError(CoreError::PayloadTooLarge(format!(
             "manifest '{key}' size {} exceeds maximum size of {MAX_MANIFEST_BYTES} bytes",
@@ -538,13 +546,26 @@ async fn read_storage_utf8(state: &AppState, key: &str) -> Result<String, ApiErr
         ))));
     }
 
-    let mut stream = state
+    let mut stream = match state
         .storage
         .open_read_known_size(key, meta.size, None)
-        .await?;
+        .await
+    {
+        Ok(stream) => stream,
+        Err(err) => {
+            state.metrics.record_storage_error("open_read");
+            return Err(ApiError(err));
+        }
+    };
     let mut buf = Vec::with_capacity(meta.size as usize);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                state.metrics.record_storage_error("read_chunk");
+                return Err(ApiError(err));
+            }
+        };
         if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
             return Err(ApiError(CoreError::PayloadTooLarge(format!(
                 "manifest '{key}' exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"
@@ -797,10 +818,12 @@ where
 
     if use_cache {
         if let Some(cached) = state.manifest_cache.get(&cache_key) {
+            state.metrics.record_cache_lookup("manifest", true);
             let (resp, status, bytes_served) =
                 cached_manifest_response(req_headers, &cached, policy)?;
             return Ok((resp, status, bytes_served, true));
         }
+        state.metrics.record_cache_lookup("manifest", false);
     }
 
     let manifest_epoch = state.manifest_cache.generation(&cache_key.video_id);

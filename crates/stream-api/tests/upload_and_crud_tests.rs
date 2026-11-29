@@ -96,6 +96,8 @@ async fn test_harness_with_logs(
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let router = base_api_router(state.clone());
 

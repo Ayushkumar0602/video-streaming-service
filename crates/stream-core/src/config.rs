@@ -198,6 +198,14 @@ fn default_rate_limit_burst() -> u32 {
     60
 }
 
+fn default_shutdown_grace_secs() -> u64 {
+    15
+}
+
+fn default_readiness_timeout_ms() -> u64 {
+    1000
+}
+
 /// HTTP API and runtime server configuration (`[server]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -217,6 +225,10 @@ pub struct ServerConfig {
     pub rate_limit_burst: u32,
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    #[serde(default = "default_shutdown_grace_secs")]
+    pub shutdown_grace_secs: u64,
+    #[serde(default = "default_readiness_timeout_ms")]
+    pub readiness_timeout_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -232,6 +244,8 @@ impl Default for ServerConfig {
             rate_limit_rps: 0,
             rate_limit_burst: default_rate_limit_burst(),
             trusted_proxies: Vec::new(),
+            shutdown_grace_secs: default_shutdown_grace_secs(),
+            readiness_timeout_ms: default_readiness_timeout_ms(),
         }
     }
 }
@@ -273,18 +287,86 @@ impl Default for StorageConfig {
     }
 }
 
+/// Supported relational metadata/queue database backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseBackendKind {
+    #[default]
+    Sqlite,
+    Postgres,
+}
+
+impl DatabaseBackendKind {
+    /// Returns the canonical lowercase database backend identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
+impl fmt::Display for DatabaseBackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn default_database_max_connections() -> u32 {
+    16
+}
+
+fn default_database_acquire_timeout_secs() -> u64 {
+    5
+}
+
+fn default_database_statement_timeout_secs() -> u64 {
+    30
+}
+
 /// Metadata & queue database configuration (`[database]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DatabaseConfig {
     pub url: String,
+    #[serde(default = "default_database_max_connections")]
+    pub max_connections: u32,
+    #[serde(default = "default_database_acquire_timeout_secs")]
+    pub acquire_timeout_secs: u64,
+    #[serde(default = "default_database_statement_timeout_secs")]
+    pub statement_timeout_secs: u64,
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             url: "sqlite://./data/stream.db?mode=rwc".to_string(),
+            max_connections: default_database_max_connections(),
+            acquire_timeout_secs: default_database_acquire_timeout_secs(),
+            statement_timeout_secs: default_database_statement_timeout_secs(),
         }
+    }
+}
+
+impl DatabaseConfig {
+    /// Detects the relational database backend implied by `url`.
+    pub fn backend_kind(&self) -> CoreResult<DatabaseBackendKind> {
+        let trimmed = self.url.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation(
+                "database.url must not be empty".to_string(),
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+            return Ok(DatabaseBackendKind::Postgres);
+        }
+        if lower.starts_with("sqlite:") || lower == ":memory:" || !trimmed.contains("://") {
+            return Ok(DatabaseBackendKind::Sqlite);
+        }
+        Err(CoreError::Validation(format!(
+            "unsupported database.url scheme in '{trimmed}' (expected sqlite:// or postgres://)"
+        )))
     }
 }
 
@@ -469,6 +551,37 @@ impl Default for AuthConfig {
     }
 }
 
+fn default_metrics_enabled() -> bool {
+    true
+}
+
+fn default_service_name() -> String {
+    "video-streaming-service".to_string()
+}
+
+/// Metrics and distributed tracing configuration (`[observability]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    #[serde(default = "default_metrics_enabled")]
+    pub metrics_enabled: bool,
+    pub metrics_auth_token: Option<String>,
+    pub otlp_endpoint: Option<String>,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            metrics_enabled: default_metrics_enabled(),
+            metrics_auth_token: None,
+            otlp_endpoint: None,
+            service_name: default_service_name(),
+        }
+    }
+}
+
 /// Root layered configuration for the video streaming service.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -479,6 +592,7 @@ pub struct AppConfig {
     pub transcoder: TranscoderConfig,
     pub webhooks: WebhookConfig,
     pub auth: AuthConfig,
+    pub observability: ObservabilityConfig,
 }
 
 impl AppConfig {
@@ -547,6 +661,16 @@ impl AppConfig {
                     .to_string(),
             ));
         }
+        if self.server.shutdown_grace_secs == 0 {
+            return Err(CoreError::Validation(
+                "server.shutdown_grace_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.server.readiness_timeout_ms == 0 {
+            return Err(CoreError::Validation(
+                "server.readiness_timeout_ms must be greater than 0".to_string(),
+            ));
+        }
         for (idx, entry) in self.server.trusted_proxies.iter().enumerate() {
             let trimmed = entry.trim();
             if trimmed.is_empty() {
@@ -591,9 +715,20 @@ impl AppConfig {
             ));
         }
 
-        if self.database.url.trim().is_empty() {
+        self.database.backend_kind()?;
+        if self.database.max_connections == 0 {
             return Err(CoreError::Validation(
-                "database.url must not be empty".to_string(),
+                "database.max_connections must be greater than 0".to_string(),
+            ));
+        }
+        if self.database.acquire_timeout_secs == 0 {
+            return Err(CoreError::Validation(
+                "database.acquire_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.database.statement_timeout_secs == 0 {
+            return Err(CoreError::Validation(
+                "database.statement_timeout_secs must be greater than 0".to_string(),
             ));
         }
 
@@ -783,6 +918,22 @@ impl AppConfig {
                         .to_string(),
                 ));
             }
+        }
+
+        if let Some(token) = &self.observability.metrics_auth_token {
+            if token.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "observability.metrics_auth_token must not be empty when set".to_string(),
+                ));
+            }
+        }
+        if let Some(endpoint) = &self.observability.otlp_endpoint {
+            validate_http_url("observability.otlp_endpoint", endpoint)?;
+        }
+        if self.observability.service_name.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "observability.service_name must not be empty".to_string(),
+            ));
         }
 
         Ok(())
@@ -1689,5 +1840,54 @@ audio_kbps = 128
 
         cfg.server.upload_expiry_secs = 1;
         assert_eq!(cfg.effective_presigned_ttl_secs(), 1);
+    }
+
+    #[test]
+    fn database_backend_kind_and_observability_config_validate() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.database.backend_kind().unwrap(),
+            DatabaseBackendKind::Sqlite
+        );
+
+        cfg.database.url = "postgres://user:pass@localhost:5432/stream".into();
+        assert_eq!(
+            cfg.database.backend_kind().unwrap(),
+            DatabaseBackendKind::Postgres
+        );
+        cfg.validate().unwrap();
+
+        cfg.database.url = "postgresql://user@db:5432/stream".into();
+        assert_eq!(
+            cfg.database.backend_kind().unwrap(),
+            DatabaseBackendKind::Postgres
+        );
+        cfg.validate().unwrap();
+
+        cfg.database.url = "mysql://user@db/stream".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.database.url = "sqlite://./data/stream.db".into();
+        cfg.database.max_connections = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.database.max_connections = 16;
+        cfg.observability.otlp_endpoint = Some("ftp://collector:4318".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.observability.otlp_endpoint = Some("http://127.0.0.1:4318/v1/traces".into());
+        cfg.observability.metrics_auth_token = Some("   ".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.observability.metrics_auth_token = Some("scrape-secret".into());
+        cfg.server.shutdown_grace_secs = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.server.shutdown_grace_secs = 15;
+        cfg.server.readiness_timeout_ms = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.server.readiness_timeout_ms = 1000;
+        cfg.validate().unwrap();
     }
 }

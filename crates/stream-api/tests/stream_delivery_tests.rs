@@ -81,6 +81,8 @@ async fn test_harness(
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let router = build_router(state.clone(), web_dir);
 
@@ -1476,6 +1478,8 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let router = build_router(state.clone(), None);
 
@@ -2075,6 +2079,8 @@ async fn custom_harness(
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let router = build_router(state.clone(), None);
     (dir, state, router, counting_storage, counting_metadata)

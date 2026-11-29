@@ -178,6 +178,15 @@ pub async fn rate_limit_middleware(
         return next.run(req).await;
     }
 
+    let scope_kind = if key.starts_with("tenant:") {
+        "tenant"
+    } else if key.starts_with("subject:") {
+        "subject"
+    } else {
+        "ip"
+    };
+    state.metrics.record_rate_limit_rejected(scope_kind);
+
     let is_tus = req.headers().contains_key("tus-resumable");
     let mut resp = json_error_response(
         StatusCode::TOO_MANY_REQUESTS,

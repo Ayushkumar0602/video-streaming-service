@@ -9,10 +9,11 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 sqlx = { workspace = true }
 stream-core = { path = "../stream-core" }
+stream-metadata = { path = "../stream-metadata" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-stream-metadata = { path = "../stream-metadata" }
 tempfile = "3"
 tokio = { workspace = true }

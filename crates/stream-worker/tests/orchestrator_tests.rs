@@ -1359,6 +1359,7 @@ impl HarnessBuilder {
             packager,
             webhook: webhook.clone(),
             cancellation: cancellation.clone(),
+            metrics: Arc::new(stream_core::NoopMetricsRecorder),
         };
 
         let orchestrator = match self.worker_config {

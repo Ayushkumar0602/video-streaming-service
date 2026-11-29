@@ -106,6 +106,8 @@ async fn build_harness(
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer,
+        metrics: Arc::new(stream_api::PrometheusMetricsRecorder::new()),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let router = build_router(state.clone(), None);
 

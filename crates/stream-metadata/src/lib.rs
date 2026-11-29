@@ -10,9 +10,9 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    AudioCodec, Codec, CoreError, CoreResult, IdempotencyRecord, ManifestMode, MetadataStore,
-    Rendition, SourceType, StorageKeys, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
-    VideoStatus, WebhookOutboxEntry, WebhookOutboxStatus,
+    new_id, AudioCodec, Codec, CoreError, CoreResult, IdempotencyRecord, ManifestMode,
+    MetadataStore, Rendition, SourceType, StorageKeys, UploadPartRecord, UploadSession, VideoAsset,
+    VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -956,7 +956,8 @@ impl MetadataStore for SqliteMetadataStore {
             ));
         }
 
-        let now_ts = to_sqlite_ts(Utc::now());
+        let now = Utc::now();
+        let now_ts = to_sqlite_ts(now);
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
             let row = sqlx::query(
@@ -984,15 +985,17 @@ impl MetadataStore for SqliteMetadataStore {
                 )));
             }
 
-            let status_raw: Option<String> =
-                sqlx::query_scalar("SELECT status FROM videos WHERE id = ?1")
-                    .bind(&video_id)
-                    .fetch_optional(tx.conn())
-                    .await
-                    .map_err(map_sqlx_err)?;
-            let Some(status_raw) = status_raw else {
+            let video_row = sqlx::query("SELECT status, webhook_url FROM videos WHERE id = ?1")
+                .bind(&video_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            let Some(video_row) = video_row else {
                 return Err(CoreError::NotFound(format!("video '{video_id}'")));
             };
+            let status_raw: String = video_row.try_get("status").map_err(map_sqlx_err)?;
+            let webhook_url: Option<String> =
+                video_row.try_get("webhook_url").map_err(map_sqlx_err)?;
             let status = VideoStatus::from_str(&status_raw)?;
             status.transition_to(VideoStatus::Failed)?;
 
@@ -1026,6 +1029,34 @@ impl MetadataStore for SqliteMetadataStore {
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
+
+            if let Some(target_url) = webhook_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                let event =
+                    WebhookEvent::failed(&video_id, "upload expired", Some(target_url.to_string()));
+                let payload_json = serde_json::to_string(&event).map_err(|err| {
+                    CoreError::External(format!("failed to serialize webhook event: {err}"))
+                })?;
+                let outbox_entry = WebhookOutboxEntry {
+                    id: new_id(),
+                    video_id,
+                    event_type: event.event_type,
+                    target_url: target_url.to_string(),
+                    payload_json,
+                    status: WebhookOutboxStatus::Pending,
+                    attempts: 0,
+                    max_attempts: 8,
+                    next_attempt_at: now,
+                    lease_token: None,
+                    last_error: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                insert_webhook_outbox_tx(tx.conn(), &outbox_entry).await?;
+            }
 
             Ok::<(), CoreError>(())
         }
@@ -1155,6 +1186,28 @@ impl MetadataStore for SqliteMetadataStore {
         }
     }
 
+    async fn prune_expired_idempotency_keys(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<u64> {
+        let now_ts = to_sqlite_ts(now);
+        let result = sqlx::query(
+            "DELETE FROM idempotency_keys
+            WHERE rowid IN (
+                SELECT rowid FROM idempotency_keys
+                WHERE expires_at <= ?1
+                LIMIT ?2
+            )",
+        )
+        .bind(&now_ts)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(result.rows_affected())
+    }
+
     async fn enqueue_webhook_outbox(&self, entry: &WebhookOutboxEntry) -> CoreResult<()> {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = insert_webhook_outbox_tx(tx.conn(), entry).await;
@@ -1176,17 +1229,35 @@ impl MetadataStore for SqliteMetadataStore {
         limit: u32,
     ) -> CoreResult<Vec<WebhookOutboxEntry>> {
         let now_ts = to_sqlite_ts(now);
-        let claim_until_ts = to_sqlite_ts(now + chrono::Duration::seconds(60));
+        let claim_until = now + chrono::Duration::seconds(60);
+        let claim_until_ts = to_sqlite_ts(claim_until);
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
+            sqlx::query(
+                "UPDATE webhook_outbox
+                SET status = 'dead_letter',
+                    lease_token = NULL,
+                    last_error = 'video deleted',
+                    updated_at = ?1
+                WHERE status = 'pending'
+                  AND video_id IN (SELECT id FROM videos WHERE status = 'deleted')",
+            )
+            .bind(&now_ts)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
             let rows = sqlx::query(
                 "SELECT
-                    id, video_id, event_type, target_url, payload_json, status,
-                    attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at
-                FROM webhook_outbox
-                WHERE status = 'pending'
-                  AND next_attempt_at <= ?1
-                ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+                    w.id, w.video_id, w.event_type, w.target_url, w.payload_json, w.status,
+                    w.attempts, w.max_attempts, w.next_attempt_at, w.lease_token, w.last_error,
+                    w.created_at, w.updated_at
+                FROM webhook_outbox w
+                INNER JOIN videos v ON v.id = w.video_id
+                WHERE w.status = 'pending'
+                  AND w.next_attempt_at <= ?1
+                  AND v.status != 'deleted'
+                ORDER BY w.next_attempt_at ASC, w.created_at ASC, w.id ASC
                 LIMIT ?2",
             )
             .bind(&now_ts)
@@ -1197,22 +1268,27 @@ impl MetadataStore for SqliteMetadataStore {
 
             let mut entries = Vec::with_capacity(rows.len());
             for row in &rows {
-                entries.push(row_to_webhook_outbox(row)?);
-            }
-
-            for entry in &entries {
+                let mut entry = row_to_webhook_outbox(row)?;
+                let lease_token = new_id();
                 sqlx::query(
                     "UPDATE webhook_outbox
                     SET next_attempt_at = ?1,
-                        updated_at = ?2
-                    WHERE id = ?3 AND status = 'pending'",
+                        lease_token = ?2,
+                        updated_at = ?3
+                    WHERE id = ?4 AND status = 'pending'",
                 )
                 .bind(&claim_until_ts)
+                .bind(&lease_token)
                 .bind(&now_ts)
                 .bind(&entry.id)
                 .execute(tx.conn())
                 .await
                 .map_err(map_sqlx_err)?;
+
+                entry.next_attempt_at = claim_until;
+                entry.lease_token = Some(lease_token);
+                entry.updated_at = now;
+                entries.push(entry);
             }
 
             Ok::<Vec<WebhookOutboxEntry>, CoreError>(entries)
@@ -1231,35 +1307,37 @@ impl MetadataStore for SqliteMetadataStore {
         }
     }
 
-    async fn mark_webhook_delivered(&self, id: &str) -> CoreResult<()> {
+    async fn mark_webhook_delivered(&self, id: &str, lease_token: &str) -> CoreResult<bool> {
         let now_ts = to_sqlite_ts(Utc::now());
         let result = sqlx::query(
             "UPDATE webhook_outbox
             SET status = 'delivered',
+                lease_token = NULL,
                 last_error = NULL,
                 updated_at = ?1
-            WHERE id = ?2",
+            WHERE id = ?2
+              AND status = 'pending'
+              AND lease_token = ?3",
         )
         .bind(&now_ts)
         .bind(id)
+        .bind(lease_token)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
 
-        if result.rows_affected() == 0 {
-            return Err(CoreError::NotFound(format!("webhook outbox '{id}'")));
-        }
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     async fn reschedule_webhook_outbox(
         &self,
         id: &str,
+        lease_token: &str,
         attempts: u32,
         next_attempt_at: DateTime<Utc>,
         last_error: &str,
         dead_letter: bool,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<bool> {
         let now_ts = to_sqlite_ts(Utc::now());
         let next_ts = to_sqlite_ts(next_attempt_at);
         let status = if dead_letter {
@@ -1273,9 +1351,12 @@ impl MetadataStore for SqliteMetadataStore {
             SET status = ?1,
                 attempts = ?2,
                 next_attempt_at = ?3,
+                lease_token = NULL,
                 last_error = ?4,
                 updated_at = ?5
-            WHERE id = ?6",
+            WHERE id = ?6
+              AND status = 'pending'
+              AND lease_token = ?7",
         )
         .bind(status)
         .bind(i64::from(attempts))
@@ -1283,14 +1364,12 @@ impl MetadataStore for SqliteMetadataStore {
         .bind(last_error)
         .bind(&now_ts)
         .bind(id)
+        .bind(lease_token)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
 
-        if result.rows_affected() == 0 {
-            return Err(CoreError::NotFound(format!("webhook outbox '{id}'")));
-        }
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 }
 
@@ -1419,8 +1498,8 @@ async fn insert_webhook_outbox_tx(
     sqlx::query(
         "INSERT INTO webhook_outbox (
             id, video_id, event_type, target_url, payload_json, status,
-            attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            attempts, max_attempts, next_attempt_at, lease_token, last_error, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )
     .bind(&entry.id)
     .bind(&entry.video_id)
@@ -1431,6 +1510,7 @@ async fn insert_webhook_outbox_tx(
     .bind(i64::from(entry.attempts))
     .bind(i64::from(entry.max_attempts))
     .bind(to_sqlite_ts(entry.next_attempt_at))
+    .bind(&entry.lease_token)
     .bind(&entry.last_error)
     .bind(to_sqlite_ts(entry.created_at))
     .bind(to_sqlite_ts(entry.updated_at))
@@ -1686,6 +1766,7 @@ fn row_to_webhook_outbox(row: &SqliteRow) -> CoreResult<WebhookOutboxEntry> {
         attempts: i64_to_u32(attempts_raw, "attempts")?,
         max_attempts: i64_to_u32(max_attempts_raw, "max_attempts")?,
         next_attempt_at: from_sqlite_ts(&next_attempt_raw, "next_attempt_at")?,
+        lease_token: row.try_get("lease_token").map_err(map_sqlx_err)?,
         last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
         created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,

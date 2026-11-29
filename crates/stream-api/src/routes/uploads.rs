@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -19,15 +19,15 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stream_core::{
-    enforce_tenant_isolation, new_id, AuthMode, BoxAsyncRead, CoreError, IdempotencyRecord,
-    MetadataStore, PresignedUploadTarget, StorageKeys, TenantScope, UploadHandle, UploadPartRecord,
-    UploadSession, VideoAsset, VideoStatus,
+    enforce_tenant_isolation, new_id, validate_webhook_target_url, BoxAsyncRead, CoreError,
+    IdempotencyRecord, MetadataStore, PresignedUploadTarget, StorageKeys, TenantScope,
+    UploadHandle, UploadPartRecord, UploadSession, VideoAsset, VideoStatus,
 };
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{json_error_response, ApiError};
-use crate::state::auth_context_from_headers;
+use crate::state::{auth_context_from_headers, authorize_request};
 use crate::AppState;
 
 const TUS_VERSION: &str = "1.0.0";
@@ -89,9 +89,16 @@ pub async fn tus_options(State(state): State<AppState>) -> Response {
 pub async fn create_video(
     State(state): State<AppState>,
     headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let scope = match authorize_tus_aware(&state, &headers).await {
+    let scope = match authorize_tus_aware(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await
+    {
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
     };
@@ -171,7 +178,7 @@ async fn create_video_inner(
 
     if let Some(url) = &webhook_url {
         validate_max_len("webhook_url", url, MAX_WEBHOOK_URL_LEN)?;
-        validate_webhook_url(url)?;
+        validate_webhook_target_url("webhook_url", url, state.config.webhooks.allow_private_urls)?;
     }
 
     let strategy = parse_upload_strategy(json_req.upload_strategy.as_deref())?;
@@ -207,7 +214,7 @@ async fn create_video_inner(
     };
 
     let auth_ctx = auth_context_from_headers(headers);
-    let effective_tenant_id = if state.config.auth.mode == AuthMode::Disabled || scope.is_admin() {
+    let effective_tenant_id = if !state.auth.is_enforced() || scope.is_admin() {
         auth_ctx.tenant_hint.or_else(|| scope.tenant_id.clone())
     } else {
         let Some(tid) = scope.tenant_id.clone() else {
@@ -385,8 +392,15 @@ pub async fn head_upload(
     State(state): State<AppState>,
     AxumPath(upload_id): AxumPath<String>,
     headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Response, ApiError> {
-    let scope = match authorize_tus_aware(&state, &headers).await {
+    let scope = match authorize_tus_aware(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await
+    {
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
     };
@@ -422,9 +436,16 @@ pub async fn patch_upload(
     State(state): State<AppState>,
     AxumPath(upload_id): AxumPath<String>,
     headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
     body: Body,
 ) -> Result<Response, ApiError> {
-    let scope = match authorize_tus_aware(&state, &headers).await {
+    let scope = match authorize_tus_aware(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await
+    {
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
     };
@@ -714,9 +735,16 @@ pub async fn put_upload(
     State(state): State<AppState>,
     AxumPath(upload_id): AxumPath<String>,
     headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
     body: Body,
 ) -> Result<Response, ApiError> {
-    let scope = match authorize_tus_aware(&state, &headers).await {
+    let scope = match authorize_tus_aware(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await
+    {
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
     };
@@ -831,8 +859,15 @@ pub async fn complete_upload(
     State(state): State<AppState>,
     AxumPath(upload_id): AxumPath<String>,
     headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Response, ApiError> {
-    let scope = match authorize_tus_aware(&state, &headers).await {
+    let scope = match authorize_tus_aware(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await
+    {
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
     };
@@ -1065,10 +1100,9 @@ fn max_chunk_duration(state: &AppState) -> Duration {
 async fn authorize_tus_aware(
     state: &AppState,
     headers: &HeaderMap,
+    cached_scope: Option<&TenantScope>,
 ) -> Result<TenantScope, Box<Response>> {
-    state
-        .auth
-        .authorize(auth_context_from_headers(headers))
+    authorize_request(state, headers, cached_scope)
         .await
         .map_err(|err| {
             let resp = ApiError(err).into_response();
@@ -1095,7 +1129,7 @@ async fn load_active_upload_session(
         ))));
     }
     enforce_tenant_isolation(
-        state.config.auth.mode,
+        state.auth.is_enforced(),
         scope,
         video.tenant_id.as_deref(),
         &format!("upload session '{upload_id}'"),
@@ -1640,22 +1674,6 @@ fn sanitize_extension(filename: Option<&str>) -> String {
 
 fn normalize_opt_string(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn validate_webhook_url(value: &str) -> Result<(), ApiError> {
-    let rest = value
-        .strip_prefix("http://")
-        .or_else(|| value.strip_prefix("https://"));
-    match rest {
-        Some(after_scheme)
-            if !after_scheme.is_empty() && !value.chars().any(char::is_whitespace) =>
-        {
-            Ok(())
-        }
-        _ => Err(ApiError(CoreError::Validation(format!(
-            "webhook_url must start with 'http://' or 'https://' and have a host: '{value}'"
-        )))),
-    }
 }
 
 fn header_u64(value: u64) -> Result<HeaderValue, ApiError> {

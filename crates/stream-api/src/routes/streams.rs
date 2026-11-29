@@ -10,6 +10,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
+use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use stream_core::{
@@ -17,7 +18,7 @@ use stream_core::{
     ObjectMeta, ReadyVideoSummary, StorageKeys, TenantScope, VideoStatus,
 };
 
-use crate::auth::verify_playback_token;
+use crate::auth::verify_playback_token_with_exp;
 use crate::error::{json_error_response, ApiError};
 use crate::manifest::{
     filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
@@ -51,6 +52,18 @@ struct ProcessingStatusResponse {
     progress_pct: u8,
 }
 
+#[derive(Debug, Clone)]
+struct StreamAuth {
+    scope: Option<TenantScope>,
+    via_token_exp: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct StreamCachePolicy {
+    cache_control: Option<String>,
+    vary: &'static str,
+}
+
 /// `GET /streams/{id}/master.m3u8` returns the HLS multivariant master playlist or `202` while processing.
 pub async fn get_master_m3u8(
     State(state): State<AppState>,
@@ -59,9 +72,10 @@ pub async fn get_master_m3u8(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    let scope = authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
+    let stream_auth =
+        authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
 
-    let video = match ensure_video_ready(&state, &id, scope.as_ref()).await? {
+    let video = match ensure_video_ready(&state, &id, stream_auth.scope.as_ref()).await? {
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
@@ -74,10 +88,12 @@ pub async fn get_master_m3u8(
         artifact_path: "master.m3u8".to_string(),
         variant_key,
     };
+    let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
         &state,
         &headers,
         video.manifest_mode,
+        &policy,
         cache_key,
         &key,
         "application/vnd.apple.mpegurl",
@@ -113,9 +129,10 @@ pub async fn get_manifest_mpd(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    let scope = authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
+    let stream_auth =
+        authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
 
-    let video = match ensure_video_ready(&state, &id, scope.as_ref()).await? {
+    let video = match ensure_video_ready(&state, &id, stream_auth.scope.as_ref()).await? {
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
@@ -135,10 +152,12 @@ pub async fn get_manifest_mpd(
         artifact_path: "manifest.mpd".to_string(),
         variant_key: String::new(),
     };
+    let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
         &state,
         &headers,
         video.manifest_mode,
+        &policy,
         cache_key,
         &key,
         "application/dash+xml",
@@ -168,9 +187,10 @@ pub async fn get_stream_artifact(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    let scope = authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
+    let stream_auth =
+        authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
 
-    let video = match ensure_video_ready(&state, &id, scope.as_ref()).await? {
+    let video = match ensure_video_ready(&state, &id, stream_auth.scope.as_ref()).await? {
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
@@ -199,10 +219,12 @@ pub async fn get_stream_artifact(
             artifact_path: path.clone(),
             variant_key: String::new(),
         };
+        let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
             &state,
             &headers,
             video.manifest_mode,
+            &policy,
             cache_key,
             &storage_key,
             "application/vnd.apple.mpegurl",
@@ -220,10 +242,12 @@ pub async fn get_stream_artifact(
             artifact_path: "storyboard.vtt".to_string(),
             variant_key: String::new(),
         };
+        let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
             &state,
             &headers,
             video.manifest_mode,
+            &policy,
             cache_key,
             &storage_key,
             "text/vtt; charset=utf-8",
@@ -254,13 +278,15 @@ pub async fn get_stream_artifact(
                     "invalid signed redirect URL header: {err}"
                 )))
             })?;
+            let policy = redirect_cache_policy(&state, &stream_auth);
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::LOCATION, location);
-            resp_headers.insert(
-                header::CACHE_CONTROL,
-                redirect_cache_control(state.config.storage.signed_url_ttl_secs),
-            );
-            resp_headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            if let Some(cc) = policy.cache_control {
+                if let Ok(val) = HeaderValue::from_str(&cc) {
+                    resp_headers.insert(header::CACHE_CONTROL, val);
+                }
+            }
+            resp_headers.insert(header::VARY, HeaderValue::from_static(policy.vary));
 
             log_stream_delivery(
                 &id,
@@ -280,10 +306,10 @@ pub async fn get_stream_artifact(
     let meta = state.storage.stat(&storage_key).await?;
     let etag = artifact_etag(&meta);
     let content_type = mime_type_for_path(&path);
-    let cache_control = cache_control_for_path(&path);
+    let policy = artifact_cache_policy(&state, &path, &stream_auth);
 
     if if_none_match_matches(&headers, &etag) {
-        let resp_headers = cache_headers(&etag, cache_control)?;
+        let resp_headers = cache_headers(&etag, &policy)?;
         log_stream_delivery(
             &id,
             &path,
@@ -342,7 +368,7 @@ pub async fn get_stream_artifact(
         );
         let content_len = end - start + 1;
 
-        let mut resp_headers = artifact_headers(content_type, content_len, cache_control, &etag)?;
+        let mut resp_headers = artifact_headers(content_type, content_len, &policy, &etag)?;
         if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", meta.size)) {
             resp_headers.insert(header::CONTENT_RANGE, val);
         }
@@ -366,7 +392,7 @@ pub async fn get_stream_artifact(
         let body = Body::from_stream(
             byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
         );
-        let resp_headers = artifact_headers(content_type, meta.size, cache_control, &etag)?;
+        let resp_headers = artifact_headers(content_type, meta.size, &policy, &etag)?;
 
         log_stream_delivery(&id, &path, StatusCode::OK, "-", meta.size, false, started);
 
@@ -379,17 +405,20 @@ async fn authorize_stream_access(
     video_id: &str,
     headers: &HeaderMap,
     query_token: Option<&str>,
-) -> Result<Option<TenantScope>, ApiError> {
+) -> Result<StreamAuth, ApiError> {
     StorageKeys::video_root(video_id)?;
 
     if state.config.auth.allow_public_streams {
-        if state.config.auth.mode == AuthMode::Disabled {
+        if state.config.auth.mode == AuthMode::Disabled && state.auth.is_enforced() {
             let _ = state
                 .auth
                 .authorize(auth_context_from_headers(headers))
                 .await?;
         }
-        return Ok(None);
+        return Ok(StreamAuth {
+            scope: None,
+            via_token_exp: None,
+        });
     }
 
     if let Some(raw_token) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
@@ -405,15 +434,33 @@ async fn authorize_stream_access(
                 "playback token authentication is not configured".into(),
             )));
         };
-        verify_playback_token(secret, video_id, raw_token)?;
-        return Ok(None);
+        let exp_unix = verify_playback_token_with_exp(secret, video_id, raw_token)?;
+        return Ok(StreamAuth {
+            scope: None,
+            via_token_exp: Some(exp_unix),
+        });
+    }
+
+    if !state.auth.is_enforced() {
+        return Err(ApiError(CoreError::Unauthorized(
+            "authentication or signed playback token required".into(),
+        )));
     }
 
     let scope = state
         .auth
         .authorize(auth_context_from_headers(headers))
         .await?;
-    Ok(Some(scope))
+    if scope.tenant_id.is_none() && !scope.is_admin() {
+        return Err(ApiError(CoreError::Unauthorized(
+            "authenticated tenant or admin scope required for private stream".into(),
+        )));
+    }
+
+    Ok(StreamAuth {
+        scope: Some(scope),
+        via_token_exp: None,
+    })
 }
 
 async fn ensure_video_ready(
@@ -546,10 +593,102 @@ fn parse_profiles_query(raw: Option<&str>) -> Result<(Option<Vec<String>>, Strin
     }
 }
 
-fn manifest_cache_control(mode: ManifestMode) -> &'static str {
-    match mode {
-        ManifestMode::Vod => "public, max-age=300",
-        ManifestMode::LiveSlidingWindow => "no-cache",
+fn private_token_cache_control(exp_unix: i64, intended_ttl: u64) -> String {
+    let remaining_secs = (exp_unix - Utc::now().timestamp()).max(0) as u64;
+    let capped = remaining_secs.min(intended_ttl);
+    if capped == 0 {
+        "private, no-store".to_string()
+    } else {
+        format!("private, max-age={capped}")
+    }
+}
+
+fn manifest_cache_policy(
+    state: &AppState,
+    mode: ManifestMode,
+    stream_auth: &StreamAuth,
+) -> StreamCachePolicy {
+    if state.config.auth.allow_public_streams {
+        let cc = match mode {
+            ManifestMode::Vod => "public, max-age=300",
+            ManifestMode::LiveSlidingWindow => "no-cache",
+        };
+        return StreamCachePolicy {
+            cache_control: Some(cc.to_string()),
+            vary: "Origin",
+        };
+    }
+
+    match stream_auth.via_token_exp {
+        Some(exp_unix) => {
+            let cc = match mode {
+                ManifestMode::Vod => private_token_cache_control(exp_unix, 300),
+                ManifestMode::LiveSlidingWindow => "private, no-cache".to_string(),
+            };
+            StreamCachePolicy {
+                cache_control: Some(cc),
+                vary: "Origin",
+            }
+        }
+        None => StreamCachePolicy {
+            cache_control: Some("private, no-store".to_string()),
+            vary: "Origin, Authorization, X-API-Key",
+        },
+    }
+}
+
+fn artifact_cache_policy(
+    state: &AppState,
+    path: &str,
+    stream_auth: &StreamAuth,
+) -> StreamCachePolicy {
+    if state.config.auth.allow_public_streams {
+        return StreamCachePolicy {
+            cache_control: cache_control_for_path(path).map(ToOwned::to_owned),
+            vary: "Origin",
+        };
+    }
+
+    match stream_auth.via_token_exp {
+        Some(exp_unix) => {
+            let cc = match intended_ttl_for_path(path) {
+                Some(intended_ttl) => private_token_cache_control(exp_unix, intended_ttl),
+                None => "private, no-store".to_string(),
+            };
+            StreamCachePolicy {
+                cache_control: Some(cc),
+                vary: "Origin",
+            }
+        }
+        None => StreamCachePolicy {
+            cache_control: Some("private, no-store".to_string()),
+            vary: "Origin, Authorization, X-API-Key",
+        },
+    }
+}
+
+fn redirect_cache_policy(state: &AppState, stream_auth: &StreamAuth) -> StreamCachePolicy {
+    if state.config.auth.allow_public_streams {
+        return StreamCachePolicy {
+            cache_control: Some(redirect_cache_control_str(
+                state.config.storage.signed_url_ttl_secs,
+            )),
+            vary: "Origin",
+        };
+    }
+
+    match stream_auth.via_token_exp {
+        Some(exp_unix) => {
+            let intended_ttl = (state.config.storage.signed_url_ttl_secs / 2).min(60);
+            StreamCachePolicy {
+                cache_control: Some(private_token_cache_control(exp_unix, intended_ttl)),
+                vary: "Origin",
+            }
+        }
+        None => StreamCachePolicy {
+            cache_control: Some("private, no-store".to_string()),
+            vary: "Origin, Authorization, X-API-Key",
+        },
     }
 }
 
@@ -615,14 +754,19 @@ fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
     false
 }
 
-fn cache_headers(etag: &str, cache_control: Option<&'static str>) -> Result<HeaderMap, ApiError> {
+fn cache_headers(etag: &str, policy: &StreamCachePolicy) -> Result<HeaderMap, ApiError> {
     let mut headers = HeaderMap::new();
     let etag_val = HeaderValue::from_str(etag)
         .map_err(|err| ApiError(CoreError::Storage(format!("invalid etag header: {err}"))))?;
     headers.insert(header::ETAG, etag_val);
-    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-    if let Some(cc) = cache_control {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+    headers.insert(header::VARY, HeaderValue::from_static(policy.vary));
+    if let Some(cc) = &policy.cache_control {
+        let cc_val = HeaderValue::from_str(cc).map_err(|err| {
+            ApiError(CoreError::Storage(format!(
+                "invalid cache-control header: {err}"
+            )))
+        })?;
+        headers.insert(header::CACHE_CONTROL, cc_val);
     }
     Ok(headers)
 }
@@ -635,10 +779,12 @@ impl AsRef<[u8]> for ArcStrBytes {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_cached_or_render_manifest<F>(
     state: &AppState,
     req_headers: &HeaderMap,
     manifest_mode: ManifestMode,
+    policy: &StreamCachePolicy,
     cache_key: ManifestCacheKey,
     storage_key: &str,
     content_type: &'static str,
@@ -647,13 +793,12 @@ async fn serve_cached_or_render_manifest<F>(
 where
     F: FnOnce(&str) -> Result<String, ApiError>,
 {
-    let cache_control = manifest_cache_control(manifest_mode);
     let use_cache = manifest_mode == ManifestMode::Vod;
 
     if use_cache {
         if let Some(cached) = state.manifest_cache.get(&cache_key) {
             let (resp, status, bytes_served) =
-                cached_manifest_response(req_headers, &cached, cache_control)?;
+                cached_manifest_response(req_headers, &cached, policy)?;
             return Ok((resp, status, bytes_served, true));
         }
     }
@@ -675,17 +820,16 @@ where
             .put_if_unchanged(cache_key, cached.clone(), manifest_epoch);
     }
 
-    let (resp, status, bytes_served) =
-        cached_manifest_response(req_headers, &cached, cache_control)?;
+    let (resp, status, bytes_served) = cached_manifest_response(req_headers, &cached, policy)?;
     Ok((resp, status, bytes_served, false))
 }
 
 fn cached_manifest_response(
     req_headers: &HeaderMap,
     cached: &CachedManifest,
-    cache_control: &'static str,
+    policy: &StreamCachePolicy,
 ) -> Result<(Response, StatusCode, u64), ApiError> {
-    let mut headers = cache_headers(&cached.etag, Some(cache_control))?;
+    let mut headers = cache_headers(&cached.etag, policy)?;
     if if_none_match_matches(req_headers, &cached.etag) {
         return Ok((
             (StatusCode::NOT_MODIFIED, headers, Body::empty()).into_response(),
@@ -710,10 +854,10 @@ fn cached_manifest_response(
 fn artifact_headers(
     content_type: &'static str,
     content_length: u64,
-    cache_control: Option<&'static str>,
+    policy: &StreamCachePolicy,
     etag: &str,
 ) -> Result<HeaderMap, ApiError> {
-    let mut headers = cache_headers(etag, cache_control)?;
+    let mut headers = cache_headers(etag, policy)?;
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     let len_header = HeaderValue::from_str(&content_length.to_string()).map_err(|err| {
@@ -781,13 +925,12 @@ fn is_manifest_or_vtt_path(path: &str) -> bool {
     })
 }
 
-fn redirect_cache_control(ttl_secs: u64) -> HeaderValue {
+fn redirect_cache_control_str(ttl_secs: u64) -> String {
     let max_age = (ttl_secs / 2).min(60);
     if max_age == 0 {
-        HeaderValue::from_static("no-store")
+        "no-store".to_string()
     } else {
-        HeaderValue::from_str(&format!("private, max-age={max_age}"))
-            .unwrap_or_else(|_| HeaderValue::from_static("no-store"))
+        format!("private, max-age={max_age}")
     }
 }
 
@@ -809,6 +952,22 @@ fn mime_type_for_path(path: &str) -> &'static str {
         "image/jpeg"
     } else {
         "application/octet-stream"
+    }
+}
+
+fn intended_ttl_for_path(path: &str) -> Option<u64> {
+    let ext = path_extension(path)?;
+    if ext.eq_ignore_ascii_case("m4s") || ext.eq_ignore_ascii_case("mp4") {
+        Some(31_536_000)
+    } else if ext.eq_ignore_ascii_case("m3u8")
+        || ext.eq_ignore_ascii_case("mpd")
+        || ext.eq_ignore_ascii_case("vtt")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+    {
+        Some(300)
+    } else {
+        None
     }
 }
 

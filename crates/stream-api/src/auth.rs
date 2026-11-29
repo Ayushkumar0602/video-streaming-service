@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -11,21 +11,15 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use stream_core::{
     AllowAllAuthPolicy, ApiKeyEntry, AuthConfig, AuthContext, AuthMode, AuthPolicy, CoreError,
-    CoreResult, TenantScope,
+    CoreResult, TenantScope, MIN_HMAC_SECRET_BYTES,
 };
+use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Constant-time byte-slice equality check without early return on byte mismatch.
+/// Constant-time byte-slice equality check using [`subtle::ConstantTimeEq`].
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
 #[derive(Debug, Clone)]
@@ -88,7 +82,7 @@ impl AuthPolicy for ApiKeyAuthPolicy {
 
         let mut matched: Option<&HashedApiKey> = None;
         for entry in &self.entries {
-            if constant_time_eq(&candidate_digest, &entry.digest) {
+            if bool::from(candidate_digest.ct_eq(&entry.digest)) {
                 matched = Some(entry);
             }
         }
@@ -111,11 +105,29 @@ struct JwtHeader {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JwtAudience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl JwtAudience {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::One(s) => s.trim() == expected,
+            Self::Many(list) => list.iter().any(|s| s.trim() == expected),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct JwtClaims {
     sub: Option<String>,
     tenant_id: Option<String>,
     roles: Option<Vec<String>>,
     role: Option<String>,
+    iss: Option<String>,
+    aud: Option<JwtAudience>,
     exp: Option<i64>,
     nbf: Option<i64>,
 }
@@ -124,19 +136,46 @@ struct JwtClaims {
 #[derive(Debug, Clone)]
 pub struct JwtAuthPolicy {
     secret: Vec<u8>,
+    expected_issuer: Option<String>,
+    expected_audience: Option<String>,
 }
 
 impl JwtAuthPolicy {
     /// Creates a new [`JwtAuthPolicy`] using the given HS256 shared secret.
     pub fn new(secret: impl AsRef<str>) -> CoreResult<Self> {
+        Self::with_claims(secret, None, None)
+    }
+
+    /// Creates a new [`JwtAuthPolicy`] with optional expected `iss` and `aud` validation.
+    pub fn with_claims(
+        secret: impl AsRef<str>,
+        expected_issuer: Option<String>,
+        expected_audience: Option<String>,
+    ) -> CoreResult<Self> {
         let secret = secret.as_ref();
-        if secret.trim().is_empty() {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
             return Err(CoreError::Validation(
                 "jwt_hs256_secret must not be empty".to_string(),
             ));
         }
+        if trimmed.len() < MIN_HMAC_SECRET_BYTES {
+            return Err(CoreError::Validation(format!(
+                "jwt_hs256_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes"
+            )));
+        }
         Ok(Self {
             secret: secret.as_bytes().to_vec(),
+            expected_issuer: expected_issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            expected_audience: expected_audience
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
         })
     }
 }
@@ -176,11 +215,8 @@ impl AuthPolicy for JwtAuthPolicy {
         let mut mac =
             HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts keys of any length");
         mac.update(signing_input.as_bytes());
-        let expected_sig = mac.finalize().into_bytes();
-
-        if !constant_time_eq(&expected_sig, &sig_bytes) {
-            return Err(CoreError::Unauthorized("invalid JWT signature".to_string()));
-        }
+        mac.verify_slice(&sig_bytes)
+            .map_err(|_| CoreError::Unauthorized("invalid JWT signature".to_string()))?;
 
         let payload_bytes = decode_b64_url(payload_b64)
             .map_err(|_| CoreError::Unauthorized("invalid JWT payload encoding".to_string()))?;
@@ -197,6 +233,20 @@ impl AuthPolicy for JwtAuthPolicy {
         if let Some(nbf) = claims.nbf {
             if now < nbf {
                 return Err(CoreError::Unauthorized("JWT not yet valid".to_string()));
+            }
+        }
+        if let Some(expected_iss) = &self.expected_issuer {
+            if claims.iss.as_deref().map(str::trim) != Some(expected_iss.as_str()) {
+                return Err(CoreError::Unauthorized("invalid JWT issuer".to_string()));
+            }
+        }
+        if let Some(expected_aud) = &self.expected_audience {
+            let aud_ok = claims
+                .aud
+                .as_ref()
+                .is_some_and(|aud| aud.contains(expected_aud));
+            if !aud_ok {
+                return Err(CoreError::Unauthorized("invalid JWT audience".to_string()));
             }
         }
 
@@ -231,7 +281,11 @@ pub fn build_auth_policy(cfg: &AuthConfig) -> CoreResult<Arc<dyn AuthPolicy>> {
         AuthMode::ApiKey => Ok(Arc::new(ApiKeyAuthPolicy::from_config(&cfg.api_keys)?)),
         AuthMode::Jwt => {
             let secret = cfg.jwt_hs256_secret.as_deref().unwrap_or_default();
-            Ok(Arc::new(JwtAuthPolicy::new(secret)?))
+            Ok(Arc::new(JwtAuthPolicy::with_claims(
+                secret,
+                cfg.jwt_issuer.clone(),
+                cfg.jwt_audience.clone(),
+            )?))
         }
     }
 }
@@ -247,10 +301,16 @@ impl PlaybackTokenSigner {
     /// Creates a new [`PlaybackTokenSigner`] with a signing secret and default TTL in seconds.
     pub fn new(secret: impl Into<String>, default_ttl_secs: u64) -> CoreResult<Self> {
         let secret = secret.into();
-        if secret.trim().is_empty() {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
             return Err(CoreError::Validation(
                 "playback_signing_secret must not be empty".to_string(),
             ));
+        }
+        if trimmed.len() < MIN_HMAC_SECRET_BYTES {
+            return Err(CoreError::Validation(format!(
+                "playback_signing_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes"
+            )));
         }
         if default_ttl_secs == 0 {
             return Err(CoreError::Validation(
@@ -290,6 +350,15 @@ pub fn sign_playback_token_at(secret: &str, video_id: &str, exp_unix: i64) -> St
 
 /// Verifies a signed playback token `{exp_unix}.{hex_hmac_sha256}` bound to `video_id`.
 pub fn verify_playback_token(secret: &str, video_id: &str, token: &str) -> CoreResult<()> {
+    verify_playback_token_with_exp(secret, video_id, token).map(|_| ())
+}
+
+/// Verifies a signed playback token and returns its expiration Unix timestamp on success.
+pub fn verify_playback_token_with_exp(
+    secret: &str,
+    video_id: &str,
+    token: &str,
+) -> CoreResult<i64> {
     let trimmed = token.trim();
     let Some((exp_str, sig_hex)) = trimmed.split_once('.') else {
         return Err(CoreError::Unauthorized(
@@ -312,13 +381,8 @@ pub fn verify_playback_token(secret: &str, video_id: &str, token: &str) -> CoreR
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
     mac.update(payload.as_bytes());
-    let expected = mac.finalize().into_bytes();
-
-    if !constant_time_eq(&expected, &sig_bytes) {
-        return Err(CoreError::Unauthorized(
-            "invalid playback token signature".to_string(),
-        ));
-    }
+    mac.verify_slice(&sig_bytes)
+        .map_err(|_| CoreError::Unauthorized("invalid playback token signature".to_string()))?;
 
     if Utc::now().timestamp() >= exp_unix {
         return Err(CoreError::Unauthorized(
@@ -326,15 +390,11 @@ pub fn verify_playback_token(secret: &str, video_id: &str, token: &str) -> CoreR
         ));
     }
 
-    Ok(())
+    Ok(exp_unix)
 }
 
 fn decode_b64_url(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
-    if raw.contains('=') {
-        URL_SAFE.decode(raw)
-    } else {
-        URL_SAFE_NO_PAD.decode(raw)
-    }
+    URL_SAFE_NO_PAD.decode(raw)
 }
 
 #[cfg(test)]
@@ -421,8 +481,9 @@ mod tests {
 
     #[tokio::test]
     async fn jwt_policy_validates_alg_signature_and_exp() {
-        let secret = "super-jwt-secret";
+        let secret = "super-jwt-secret-at-least-32-bytes-long!";
         let policy = JwtAuthPolicy::new(secret).unwrap();
+        assert!(JwtAuthPolicy::new("too-short").is_err());
         let future = Utc::now().timestamp() + 600;
         let past = Utc::now().timestamp() - 60;
 
@@ -492,7 +553,7 @@ mod tests {
         );
 
         let wrong_sig = make_hs256_jwt(
-            "other-secret",
+            "other-secret-at-least-32-bytes-long!!",
             "HS256",
             &TestClaims {
                 sub: Some("user_1"),
@@ -514,9 +575,174 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn jwt_policy_edge_cases_nbf_missing_exp_role_iss_aud_and_malformed() {
+        use base64::engine::general_purpose::URL_SAFE;
+        use serde_json::json;
+
+        let secret = "jwt-edge-case-secret-at-least-32-bytes!";
+        let sign_raw = |h_b64: &str, p_b64: &str| -> String {
+            let input = format!("{h_b64}.{p_b64}");
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(input.as_bytes());
+            let s_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+            format!("{input}.{s_b64}")
+        };
+        let sign_json = |payload: serde_json::Value| -> String {
+            let h_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+            let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+            sign_raw(&h_b64, &p_b64)
+        };
+
+        let policy = JwtAuthPolicy::with_claims(
+            secret,
+            Some("https://issuer.test".into()),
+            Some("stream-api".into()),
+        )
+        .unwrap();
+        let future = Utc::now().timestamp() + 600;
+
+        // 1. nbf in future -> rejected
+        let not_yet = sign_json(json!({
+            "sub": "u1",
+            "tenant_id": "t1",
+            "iss": "https://issuer.test",
+            "aud": "stream-api",
+            "nbf": Utc::now().timestamp() + 120,
+            "exp": future
+        }));
+        assert_eq!(
+            policy
+                .authorize(AuthContext {
+                    bearer_token: Some(not_yet),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            "unauthorized"
+        );
+
+        // 2. missing exp -> rejected
+        let no_exp = sign_json(json!({
+            "sub": "u1",
+            "tenant_id": "t1",
+            "iss": "https://issuer.test",
+            "aud": "stream-api"
+        }));
+        assert_eq!(
+            policy
+                .authorize(AuthContext {
+                    bearer_token: Some(no_exp),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            "unauthorized"
+        );
+
+        // 3. iss / aud mismatch -> rejected
+        let bad_iss = sign_json(json!({
+            "tenant_id": "t1",
+            "iss": "https://evil.test",
+            "aud": "stream-api",
+            "exp": future
+        }));
+        assert_eq!(
+            policy
+                .authorize(AuthContext {
+                    bearer_token: Some(bad_iss),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            "unauthorized"
+        );
+
+        let bad_aud = sign_json(json!({
+            "tenant_id": "t1",
+            "iss": "https://issuer.test",
+            "aud": ["other-service"],
+            "exp": future
+        }));
+        assert_eq!(
+            policy
+                .authorize(AuthContext {
+                    bearer_token: Some(bad_aud),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            "unauthorized"
+        );
+
+        // 4. singular `role` fallback and array `aud` accepted
+        let singular_role = sign_json(json!({
+            "sub": "u2",
+            "tenant_id": "t2",
+            "role": "admin",
+            "iss": "https://issuer.test",
+            "aud": ["other", "stream-api"],
+            "nbf": Utc::now().timestamp() - 5,
+            "exp": future
+        }));
+        let scope = policy
+            .authorize(AuthContext {
+                bearer_token: Some(singular_role),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(scope.is_admin());
+        assert_eq!(scope.tenant_id.as_deref(), Some("t2"));
+        assert_eq!(scope.subject.as_deref(), Some("u2"));
+
+        // 5. malformed segment counts, invalid base64url, padded base64url, invalid JSON
+        let padded_header = URL_SAFE.encode(br#"{"alg":"HS256","a":12}"#);
+        let valid_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(
+                &json!({ "exp": future, "iss": "https://issuer.test", "aud": "stream-api" }),
+            )
+            .unwrap(),
+        );
+        let padded_jwt = sign_raw(&padded_header, &valid_payload);
+        assert!(padded_header.contains('='));
+        let invalid_json_jwt = sign_raw(
+            &URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256"}"#),
+            &URL_SAFE_NO_PAD.encode(b"{not-json"),
+        );
+
+        for bad in [
+            "onlyonepart",
+            "two.parts",
+            "a.b.c.d",
+            "!!!.bbb.ccc",
+            &padded_jwt,
+            &invalid_json_jwt,
+        ] {
+            assert_eq!(
+                policy
+                    .authorize(AuthContext {
+                        bearer_token: Some(bad.to_string()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "unauthorized",
+                "expected JWT '{bad}' to be rejected"
+            );
+        }
+    }
+
     #[test]
     fn playback_token_signer_verifies_video_binding_and_expiry() {
-        let signer = PlaybackTokenSigner::new("play-secret", 300).unwrap();
+        let play_secret = "play-secret-at-least-32-bytes-long!";
+        assert!(PlaybackTokenSigner::new("short", 300).is_err());
+        let signer = PlaybackTokenSigner::new(play_secret, 300).unwrap();
         let tok = signer.sign("vid_1", None).unwrap();
         assert!(signer.verify("vid_1", &tok).is_ok());
         assert_eq!(
@@ -524,16 +750,16 @@ mod tests {
             "unauthorized"
         );
 
-        let expired = sign_playback_token_at("play-secret", "vid_1", Utc::now().timestamp() - 10);
+        let expired = sign_playback_token_at(play_secret, "vid_1", Utc::now().timestamp() - 10);
         assert_eq!(
-            verify_playback_token("play-secret", "vid_1", &expired)
+            verify_playback_token(play_secret, "vid_1", &expired)
                 .unwrap_err()
                 .code(),
             "unauthorized"
         );
 
         assert_eq!(
-            verify_playback_token("play-secret", "vid_1", "bad-token")
+            verify_playback_token(play_secret, "vid_1", "bad-token")
                 .unwrap_err()
                 .code(),
             "unauthorized"

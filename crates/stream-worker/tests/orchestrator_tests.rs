@@ -680,12 +680,21 @@ impl MetadataStore for InMemoryMetadata {
         now: chrono::DateTime<Utc>,
         limit: u32,
     ) -> CoreResult<Vec<WebhookOutboxEntry>> {
+        let videos = self.videos.lock().unwrap();
         let mut outbox = self.outbox.lock().unwrap();
         let mut claimed = Vec::new();
         for entry in outbox.iter_mut() {
-            if entry.status == WebhookOutboxStatus::Pending && entry.next_attempt_at <= now {
-                claimed.push(entry.clone());
+            let not_deleted = videos
+                .get(&entry.video_id)
+                .is_none_or(|v| v.status != VideoStatus::Deleted);
+            if not_deleted
+                && entry.status == WebhookOutboxStatus::Pending
+                && entry.next_attempt_at <= now
+            {
+                let lease_token = stream_core::new_id();
+                entry.lease_token = Some(lease_token);
                 entry.next_attempt_at = now + chrono::Duration::seconds(60);
+                claimed.push(entry.clone());
                 if claimed.len() >= limit as usize {
                     break;
                 }
@@ -694,33 +703,44 @@ impl MetadataStore for InMemoryMetadata {
         Ok(claimed)
     }
 
-    async fn mark_webhook_delivered(&self, id: &str) -> CoreResult<()> {
+    async fn mark_webhook_delivered(&self, id: &str, lease_token: &str) -> CoreResult<bool> {
         let mut outbox = self.outbox.lock().unwrap();
-        let entry = outbox
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        let Some(entry) = outbox.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        if entry.status != WebhookOutboxStatus::Pending
+            || entry.lease_token.as_deref() != Some(lease_token)
+        {
+            return Ok(false);
+        }
         entry.status = WebhookOutboxStatus::Delivered;
+        entry.lease_token = None;
         entry.last_error = None;
         entry.updated_at = Utc::now();
-        Ok(())
+        Ok(true)
     }
 
     async fn reschedule_webhook_outbox(
         &self,
         id: &str,
+        lease_token: &str,
         attempts: u32,
         next_attempt_at: chrono::DateTime<Utc>,
         last_error: &str,
         dead_letter: bool,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<bool> {
         let mut outbox = self.outbox.lock().unwrap();
-        let entry = outbox
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        let Some(entry) = outbox.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        if entry.status != WebhookOutboxStatus::Pending
+            || entry.lease_token.as_deref() != Some(lease_token)
+        {
+            return Ok(false);
+        }
         entry.attempts = attempts;
         entry.next_attempt_at = next_attempt_at;
+        entry.lease_token = None;
         entry.last_error = Some(last_error.to_string());
         entry.status = if dead_letter {
             WebhookOutboxStatus::DeadLetter
@@ -728,7 +748,7 @@ impl MetadataStore for InMemoryMetadata {
             WebhookOutboxStatus::Pending
         };
         entry.updated_at = Utc::now();
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -123,6 +123,7 @@ fn validate_id(value: &str, field: &str) -> CoreResult<()> {
     }
     if value == "."
         || value.contains('/')
+        || value.contains(':')
         || value.contains("..")
         || has_forbidden_url_or_control_chars(value)
     {
@@ -286,6 +287,7 @@ mod tests {
             "vid 1",
             "vid\n1",
             "vid\x1f1",
+            "vid:1",
         ] {
             assert!(matches!(
                 StorageKeys::video_root(bad_id),

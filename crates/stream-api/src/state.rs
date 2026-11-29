@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use axum::http::{header, HeaderMap};
 use stream_core::{
-    AppConfig, AuthContext, AuthPolicy, DiagnosticsLogStore, EdgeUrlSigner, JobQueue,
-    ManifestCache, MetadataStore, ReadyStatusCache, StorageBackend,
+    AppConfig, AuthConfig, AuthContext, AuthPolicy, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
+    JobQueue, ManifestCache, MetadataStore, ReadyStatusCache, StorageBackend, TenantScope,
 };
 use stream_media::MediaCapabilities;
 use stream_worker::CancellationRegistry;
 
+use crate::auth::PlaybackTokenSigner;
 use crate::rate_limit::TokenBucketRateLimiter;
 
 const IDEMPOTENCY_LOCK_SHARDS: usize = 128;
@@ -67,6 +68,34 @@ pub struct AppState {
     pub url_signer: Arc<dyn EdgeUrlSigner>,
     pub rate_limiter: Arc<TokenBucketRateLimiter>,
     pub idempotency_locks: IdempotencyLockPool,
+    pub playback_signer: Option<PlaybackTokenSigner>,
+}
+
+impl AppState {
+    /// Builds an [`PlaybackTokenSigner`] from [`AuthConfig`] when `playback_signing_secret` is valid.
+    pub fn build_playback_signer(auth: &AuthConfig) -> Option<PlaybackTokenSigner> {
+        auth.playback_signing_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|secret| PlaybackTokenSigner::new(secret, auth.playback_token_ttl_secs).ok())
+    }
+}
+
+/// Resolves the caller's [`TenantScope`], reusing any scope cached by `rate_limit_middleware`
+/// so `state.auth.authorize` is never invoked twice per HTTP request.
+pub async fn authorize_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    cached_scope: Option<&TenantScope>,
+) -> CoreResult<TenantScope> {
+    if let Some(scope) = cached_scope {
+        return Ok(scope.clone());
+    }
+    state
+        .auth
+        .authorize(auth_context_from_headers(headers))
+        .await
 }
 
 /// Extracts caller authentication credentials and tenant hints from HTTP headers.

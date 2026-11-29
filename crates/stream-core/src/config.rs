@@ -1,7 +1,8 @@
 //! Layered configuration loading (`figment`) and startup validation for `stream-core`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -214,6 +215,8 @@ pub struct ServerConfig {
     pub rate_limit_rps: u32,
     #[serde(default = "default_rate_limit_burst")]
     pub rate_limit_burst: u32,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -228,6 +231,7 @@ impl Default for ServerConfig {
             upload_expiry_secs: default_upload_expiry_secs(),
             rate_limit_rps: 0,
             rate_limit_burst: default_rate_limit_burst(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -356,6 +360,8 @@ pub struct WebhookConfig {
     pub secret: Option<String>,
     pub timeout_secs: u64,
     pub max_retries: u32,
+    #[serde(default)]
+    pub allow_private_urls: bool,
 }
 
 impl Default for WebhookConfig {
@@ -365,6 +371,7 @@ impl Default for WebhookConfig {
             secret: None,
             timeout_secs: 5,
             max_retries: 3,
+            allow_private_urls: false,
         }
     }
 }
@@ -428,6 +435,9 @@ fn default_playback_token_ttl_secs() -> u64 {
     3600
 }
 
+/// Minimum byte length required for HMAC-SHA256 secrets (`jwt_hs256_secret`, `playback_signing_secret`).
+pub const MIN_HMAC_SECRET_BYTES: usize = 32;
+
 /// Multi-tenant authentication and signed playback token configuration (`[auth]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -435,6 +445,8 @@ pub struct AuthConfig {
     pub mode: AuthMode,
     pub api_keys: Vec<ApiKeyEntry>,
     pub jwt_hs256_secret: Option<String>,
+    pub jwt_issuer: Option<String>,
+    pub jwt_audience: Option<String>,
     #[serde(default = "default_allow_public_streams")]
     pub allow_public_streams: bool,
     pub playback_signing_secret: Option<String>,
@@ -448,6 +460,8 @@ impl Default for AuthConfig {
             mode: AuthMode::Disabled,
             api_keys: Vec::new(),
             jwt_hs256_secret: None,
+            jwt_issuer: None,
+            jwt_audience: None,
             allow_public_streams: default_allow_public_streams(),
             playback_signing_secret: None,
             playback_token_ttl_secs: default_playback_token_ttl_secs(),
@@ -532,6 +546,17 @@ impl AppConfig {
                 "server.rate_limit_burst must be greater than 0 when server.rate_limit_rps > 0"
                     .to_string(),
             ));
+        }
+        for (idx, entry) in self.server.trusted_proxies.iter().enumerate() {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "server.trusted_proxies[{idx}] must not be empty"
+                )));
+            }
+            IpCidr::from_str(trimmed).map_err(|err| {
+                CoreError::Validation(format!("server.trusted_proxies[{idx}]: {err}"))
+            })?;
         }
 
         match self.storage.backend {
@@ -644,7 +669,7 @@ impl AppConfig {
         }
 
         if let Some(url) = &self.webhooks.url {
-            validate_http_url("webhooks.url", url)?;
+            validate_webhook_target_url("webhooks.url", url, self.webhooks.allow_private_urls)?;
         }
         if self.webhooks.timeout_secs == 0 {
             return Err(CoreError::Validation(
@@ -660,33 +685,71 @@ impl AppConfig {
                         "auth.api_keys must not be empty when auth.mode is 'api_key'".to_string(),
                     ));
                 }
+                let mut seen_keys = HashSet::with_capacity(self.auth.api_keys.len());
                 for (idx, entry) in self.auth.api_keys.iter().enumerate() {
-                    if entry.key.trim().is_empty() {
+                    let trimmed_key = entry.key.trim();
+                    if trimmed_key.is_empty() {
                         return Err(CoreError::Validation(format!(
                             "auth.api_keys[{idx}].key must not be empty"
                         )));
                     }
-                    if let Some(tid) = &entry.tenant_id {
-                        if tid.trim().is_empty() {
+                    if !seen_keys.insert(trimmed_key) {
+                        return Err(CoreError::Validation(format!(
+                            "auth.api_keys[{idx}].key duplicates an earlier API key"
+                        )));
+                    }
+                    match entry.tenant_id.as_deref() {
+                        Some(tid) if tid.trim().is_empty() => {
                             return Err(CoreError::Validation(format!(
                                 "auth.api_keys[{idx}].tenant_id must not be empty when set"
                             )));
                         }
+                        None if !entry
+                            .roles
+                            .iter()
+                            .any(|r| r.trim().eq_ignore_ascii_case("admin")) =>
+                        {
+                            return Err(CoreError::Validation(format!(
+                                "auth.api_keys[{idx}] without tenant_id must have the 'admin' role"
+                            )));
+                        }
+                        _ => {}
                     }
                 }
             }
             AuthMode::Jwt => {
-                let has_secret = self
+                let secret = self
                     .auth
                     .jwt_hs256_secret
                     .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !has_secret {
-                    return Err(CoreError::Validation(
-                        "auth.jwt_hs256_secret must be non-empty when auth.mode is 'jwt'"
-                            .to_string(),
-                    ));
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "auth.jwt_hs256_secret must be non-empty when auth.mode is 'jwt'"
+                                .to_string(),
+                        )
+                    })?;
+                if secret.len() < MIN_HMAC_SECRET_BYTES {
+                    return Err(CoreError::Validation(format!(
+                        "auth.jwt_hs256_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes for HS256 security"
+                    )));
                 }
+            }
+        }
+
+        if let Some(iss) = &self.auth.jwt_issuer {
+            if iss.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "auth.jwt_issuer must not be empty when set".to_string(),
+                ));
+            }
+        }
+        if let Some(aud) = &self.auth.jwt_audience {
+            if aud.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "auth.jwt_audience must not be empty when set".to_string(),
+                ));
             }
         }
 
@@ -696,10 +759,16 @@ impl AppConfig {
             ));
         }
         if let Some(secret) = &self.auth.playback_signing_secret {
-            if secret.trim().is_empty() {
+            let trimmed = secret.trim();
+            if trimmed.is_empty() {
                 return Err(CoreError::Validation(
                     "auth.playback_signing_secret must not be empty when set".to_string(),
                 ));
+            }
+            if trimmed.len() < MIN_HMAC_SECRET_BYTES {
+                return Err(CoreError::Validation(format!(
+                    "auth.playback_signing_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes for HMAC-SHA256 security"
+                )));
             }
         }
         if !self.auth.allow_public_streams {
@@ -863,6 +932,293 @@ fn is_valid_hostname(host: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+/// Parsed IPv4 or IPv6 CIDR range for trusted proxy matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl IpCidr {
+    /// Returns `true` when `ip` falls inside this CIDR range (normalizing IPv4-mapped IPv6).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
+        match (*self, ip) {
+            (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = CoreError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(CoreError::Validation("CIDR/IP cannot be empty".to_string()));
+        }
+        match s.split_once('/') {
+            Some((addr_str, prefix_str)) => {
+                let ip: IpAddr = addr_str.trim().parse().map_err(|_| {
+                    CoreError::Validation(format!("invalid IP address in CIDR '{s}'"))
+                })?;
+                let prefix: u32 = prefix_str.trim().parse().map_err(|_| {
+                    CoreError::Validation(format!("invalid prefix length in CIDR '{s}'"))
+                })?;
+                match normalize_ip(ip) {
+                    IpAddr::V4(v4) => {
+                        if prefix > 32 {
+                            return Err(CoreError::Validation(format!(
+                                "IPv4 CIDR prefix /{prefix} exceeds 32 in '{s}'"
+                            )));
+                        }
+                        let mask = if prefix == 0 {
+                            0u32
+                        } else {
+                            !0u32 << (32 - prefix)
+                        };
+                        Ok(Self::V4 {
+                            net: u32::from(v4) & mask,
+                            mask,
+                        })
+                    }
+                    IpAddr::V6(v6) => {
+                        if prefix > 128 {
+                            return Err(CoreError::Validation(format!(
+                                "IPv6 CIDR prefix /{prefix} exceeds 128 in '{s}'"
+                            )));
+                        }
+                        let mask = if prefix == 0 {
+                            0u128
+                        } else {
+                            !0u128 << (128 - prefix)
+                        };
+                        Ok(Self::V6 {
+                            net: u128::from(v6) & mask,
+                            mask,
+                        })
+                    }
+                }
+            }
+            None => {
+                let ip: IpAddr = s
+                    .parse()
+                    .map_err(|_| CoreError::Validation(format!("invalid IP address '{s}'")))?;
+                match normalize_ip(ip) {
+                    IpAddr::V4(v4) => Ok(Self::V4 {
+                        net: u32::from(v4),
+                        mask: u32::MAX,
+                    }),
+                    IpAddr::V6(v6) => Ok(Self::V6 {
+                        net: u128::from(v6),
+                        mask: u128::MAX,
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to [`IpAddr::V4`].
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Returns `true` if `ip` is loopback, private, link-local, metadata, multicast, or reserved.
+pub fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => is_forbidden_ssrf_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ssrf_ipv6(v6),
+    }
+}
+
+fn is_forbidden_ssrf_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let addr = u32::from(v4);
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        // 0.0.0.0/8 ("this network")
+        || o[0] == 0
+        // 100.64.0.0/10 (Carrier-grade NAT / shared address space)
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        // 192.0.0.0/24 (IETF protocol assignments)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 198.18.0.0/15 (Benchmarking)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        // 240.0.0.0/4 (Reserved for future use)
+        || (addr & 0xf000_0000) == 0xf000_0000
+}
+
+fn is_forbidden_ssrf_ipv6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        // Unique local address fc00::/7
+        || (segs[0] & 0xfe00) == 0xfc00
+        // Link-local unicast fe80::/10
+        || (segs[0] & 0xffc0) == 0xfe80
+        // Site-local (deprecated) fec0::/10
+        || (segs[0] & 0xffc0) == 0xfec0
+        // Documentation 2001:db8::/32
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        // Teredo 2001::/32
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        // 6to4 2002::/16 (can embed private IPv4)
+        || segs[0] == 0x2002
+}
+
+/// Validated HTTP(S) webhook destination with extracted host and port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedWebhookUrl {
+    pub host: String,
+    pub port: u16,
+    pub is_https: bool,
+}
+
+/// Validates a webhook target URL for syntax, forbidden characters, and SSRF host/IP safety.
+pub fn validate_webhook_target_url(
+    field: &str,
+    value: &str,
+    allow_private_urls: bool,
+) -> CoreResult<ParsedWebhookUrl> {
+    let (is_https, rest) = if let Some(rest) = value.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = value.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(CoreError::Validation(format!(
+            "{field} must start with 'http://' or 'https://': '{value}'"
+        )));
+    };
+
+    if value.bytes().any(|b| {
+        matches!(b, b'#' | b'@' | b'\\') || b.is_ascii_whitespace() || b.is_ascii_control()
+    }) || value.chars().any(char::is_whitespace)
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} contains forbidden URL characters (userinfo, fragment, whitespace, or control chars): '{value}'"
+        )));
+    }
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if !is_valid_http_authority(authority) {
+        return Err(CoreError::Validation(format!(
+            "{field} must contain a valid non-empty host[:port]: '{value}'"
+        )));
+    }
+
+    let (host, port_opt) = split_authority_host_port(authority)?;
+    let port = port_opt.unwrap_or(if is_https { 443 } else { 80 });
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !allow_private_urls && is_forbidden_ssrf_ip(ip) {
+            return Err(CoreError::Validation(format!(
+                "{field} points to a disallowed private/loopback/link-local IP address: '{value}'"
+            )));
+        }
+        return Ok(ParsedWebhookUrl {
+            host: host.to_string(),
+            port,
+            is_https,
+        });
+    }
+
+    // Reject obfuscated numeric IPv4 hostnames (hex/octal/shortened like 127.1 or 0177.0.0.1).
+    if looks_like_noncanonical_ip_literal(host) {
+        return Err(CoreError::Validation(format!(
+            "{field} contains a non-canonical IP host literal: '{value}'"
+        )));
+    }
+
+    if !allow_private_urls && is_internal_hostname(host) {
+        return Err(CoreError::Validation(format!(
+            "{field} points to a disallowed internal hostname: '{value}'"
+        )));
+    }
+
+    Ok(ParsedWebhookUrl {
+        host: host.to_string(),
+        port,
+        is_https,
+    })
+}
+
+fn split_authority_host_port(authority: &str) -> CoreResult<(&str, Option<u16>)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, remainder)) = after_open.split_once(']') else {
+            return Err(CoreError::Validation("invalid IPv6 host".to_string()));
+        };
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            return Err(CoreError::Validation(format!(
+                "invalid IPv6 literal '[{ipv6}]'"
+            )));
+        }
+        let port = match remainder {
+            "" => None,
+            port_part => {
+                let p = port_part
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| CoreError::Validation("invalid port in URL".to_string()))?;
+                Some(p)
+            }
+        };
+        return Ok((ipv6, port));
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => {
+            let parsed = p
+                .parse::<u16>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| CoreError::Validation("invalid port in URL".to_string()))?;
+            (h, Some(parsed))
+        }
+        None => (authority, None),
+    };
+    Ok((host, port))
+}
+
+fn looks_like_noncanonical_ip_literal(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    !labels.is_empty()
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && (label.bytes().all(|b| b.is_ascii_digit())
+                    || label.starts_with("0x")
+                    || label.starts_with("0X"))
+        })
+}
+
+fn is_internal_hostname(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost"
+        || lower == "ip6-localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".localdomain")
+        || lower.ends_with(".arpa")
+        || !lower.contains('.')
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -958,6 +1314,7 @@ mod tests {
         assert_eq!(cfg.server.upload_expiry_secs, 86_400);
         assert_eq!(cfg.server.rate_limit_rps, 0);
         assert_eq!(cfg.server.rate_limit_burst, 60);
+        assert!(cfg.server.trusted_proxies.is_empty());
 
         assert_eq!(cfg.storage.backend, StorageBackendKind::Local);
         assert_eq!(cfg.storage.local_root, "./data/storage");
@@ -994,10 +1351,13 @@ mod tests {
         assert_eq!(cfg.webhooks.secret, None);
         assert_eq!(cfg.webhooks.timeout_secs, 5);
         assert_eq!(cfg.webhooks.max_retries, 3);
+        assert!(!cfg.webhooks.allow_private_urls);
 
         assert_eq!(cfg.auth.mode, AuthMode::Disabled);
         assert!(cfg.auth.api_keys.is_empty());
         assert_eq!(cfg.auth.jwt_hs256_secret, None);
+        assert_eq!(cfg.auth.jwt_issuer, None);
+        assert_eq!(cfg.auth.jwt_audience, None);
         assert!(cfg.auth.allow_public_streams);
         assert_eq!(cfg.auth.playback_signing_secret, None);
         assert_eq!(cfg.auth.playback_token_ttl_secs, 3600);
@@ -1009,6 +1369,15 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.rate_limit_rps = 10;
         cfg.server.rate_limit_burst = 0;
+        assert!(cfg.validate().is_err());
+
+        // Trusted proxies CIDR/IP validation
+        let mut cfg = AppConfig::default();
+        cfg.server.trusted_proxies = vec!["10.0.0.0/8".into(), "::1".into(), "192.168.1.5".into()];
+        assert!(cfg.validate().is_ok());
+        cfg.server.trusted_proxies = vec!["10.0.0.0/33".into()];
+        assert!(cfg.validate().is_err());
+        cfg.server.trusted_proxies = vec!["not-an-ip".into()];
         assert!(cfg.validate().is_err());
 
         let mut cfg = AppConfig::default();
@@ -1023,6 +1392,21 @@ mod tests {
         cfg.auth.api_keys[0].key = "k-123".into();
         cfg.auth.api_keys[0].tenant_id = Some(" ".into());
         assert!(cfg.validate().is_err());
+        // Non-admin API key without tenant_id is rejected
+        cfg.auth.api_keys[0].tenant_id = None;
+        cfg.auth.api_keys[0].roles = vec!["writer".into()];
+        assert!(cfg.validate().is_err());
+        // Admin API key without tenant_id is accepted
+        cfg.auth.api_keys[0].roles = vec!["admin".into()];
+        assert!(cfg.validate().is_ok());
+        // Duplicate API keys rejected
+        cfg.auth.api_keys.push(ApiKeyEntry {
+            key: "k-123".into(),
+            tenant_id: Some("tenant-b".into()),
+            roles: vec![],
+        });
+        assert!(cfg.validate().is_err());
+        cfg.auth.api_keys.pop();
         cfg.auth.api_keys[0].tenant_id = Some("tenant-a".into());
         assert!(cfg.validate().is_ok());
 
@@ -1031,7 +1415,9 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.auth.jwt_hs256_secret = Some("".into());
         assert!(cfg.validate().is_err());
-        cfg.auth.jwt_hs256_secret = Some("jwt-secret".into());
+        cfg.auth.jwt_hs256_secret = Some("too-short".into());
+        assert!(cfg.validate().is_err());
+        cfg.auth.jwt_hs256_secret = Some("jwt-secret-at-least-32-bytes-long!".into());
         assert!(cfg.validate().is_ok());
 
         let mut cfg = AppConfig::default();
@@ -1039,11 +1425,55 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.auth.playback_signing_secret = Some("  ".into());
         assert!(cfg.validate().is_err());
-        cfg.auth.playback_signing_secret = Some("play-secret".into());
+        cfg.auth.playback_signing_secret = Some("too-short".into());
+        assert!(cfg.validate().is_err());
+        cfg.auth.playback_signing_secret = Some("play-secret-at-least-32-bytes-long!".into());
         assert!(cfg.validate().is_ok());
 
         cfg.auth.playback_token_ttl_secs = 0;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn config_ssrf_and_cidr_helpers_reject_internal_targets() {
+        for bad_hook in [
+            "http://127.0.0.1:8080/hook",
+            "http://localhost/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/hook",
+            "http://172.16.0.1/hook",
+            "http://192.168.1.1/hook",
+            "http://100.64.0.1/hook",
+            "http://[::1]:8080/hook",
+            "http://[fc00::1]/hook",
+            "http://[fe80::1]/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://redis/hook",
+            "http://127.1/hook",
+            "http://0177.0.0.1/hook",
+            "https://user:pass@example.com/hook",
+            "https://example.com/hook#frag",
+            "https://example.com/hook\n",
+        ] {
+            assert!(
+                validate_webhook_target_url("webhook_url", bad_hook, false).is_err(),
+                "expected SSRF URL '{bad_hook}' to be rejected"
+            );
+        }
+
+        assert!(
+            validate_webhook_target_url("webhook_url", "https://example.com/hook?v=1", false)
+                .is_ok()
+        );
+        assert!(
+            validate_webhook_target_url("webhook_url", "http://127.0.0.1:9000/hook", true).is_ok()
+        );
+
+        let cidr: IpCidr = "10.20.0.0/16".parse().unwrap();
+        assert!(cidr.contains("10.20.1.5".parse().unwrap()));
+        assert!(!cidr.contains("10.21.1.5".parse().unwrap()));
+        assert!(cidr.contains("::ffff:10.20.1.5".parse().unwrap()));
     }
 
     #[test]

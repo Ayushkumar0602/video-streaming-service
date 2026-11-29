@@ -19,6 +19,7 @@ sha2 = { workspace = true }
 stream-core = { path = "../stream-core" }
 stream-media = { path = "../stream-media" }
 stream-worker = { path = "../stream-worker" }
+subtle = "2.6"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

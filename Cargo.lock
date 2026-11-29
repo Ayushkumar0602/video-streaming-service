@@ -3091,6 +3091,7 @@ dependencies = [
  "stream-queue",
  "stream-storage",
  "stream-worker",
+ "subtle",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3137,6 +3138,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "serde_json",
  "sqlx",
  "stream-core",
  "tempfile",

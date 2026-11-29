@@ -573,6 +573,8 @@ pub struct WebhookOutboxEntry {
     pub attempts: u32,
     pub max_attempts: u32,
     pub next_attempt_at: DateTime<Utc>,
+    #[serde(default)]
+    pub lease_token: Option<String>,
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

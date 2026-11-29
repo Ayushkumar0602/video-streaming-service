@@ -4,7 +4,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use stream_core::DiagnosticLogEntry;
+use stream_core::{DiagnosticLogEntry, ServerMode};
 
 use crate::error::ApiError;
 use crate::state::auth_context_from_headers;
@@ -18,6 +18,7 @@ const MAX_DIAGNOSTICS_LOGS_LIMIT: usize = 500;
 pub struct HealthResponse {
     pub status: &'static str,
     pub mode: &'static str,
+    pub worker_enabled: bool,
     pub storage_backend: &'static str,
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
@@ -44,6 +45,7 @@ pub async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         mode: state.config.server.mode.as_str(),
+        worker_enabled: state.config.server.mode != ServerMode::Api,
         storage_backend: state.config.storage.backend.as_str(),
         ffmpeg_available: state.capabilities.ffmpeg_available,
         ffprobe_available: state.capabilities.ffprobe_available,

@@ -27,13 +27,21 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-/// Fully wired application state, HTTP router, media capabilities, and worker orchestrator.
+/// Fully wired application state, HTTP router, media capabilities, and optional worker orchestrator.
 pub struct ServerRuntime {
     pub config: AppConfig,
     pub state: AppState,
     pub router: Router,
-    pub orchestrator: PipelineOrchestrator,
+    pub orchestrator: Option<PipelineOrchestrator>,
     pub capabilities: MediaCapabilities,
+}
+
+struct CoreRuntimeDeps {
+    storage: Arc<dyn StorageBackend>,
+    metadata: Arc<dyn MetadataStore>,
+    queue: Arc<dyn JobQueue>,
+    auth: Arc<dyn AuthPolicy>,
+    cancellations: Arc<CancellationRegistry>,
 }
 
 /// Initializes storage, database, queue, media capabilities, worker orchestrator, and Axum router.
@@ -74,58 +82,19 @@ pub async fn build_runtime_with_logs(
         );
     }
 
-    let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
-    let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
+    let core = build_core_deps(&cfg).await?;
 
-    let metadata_store = SqliteMetadataStore::connect_and_migrate(&cfg.database.url).await?;
-    let queue: Arc<dyn JobQueue> = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
-    let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
-
-    let auth: Arc<dyn AuthPolicy> = Arc::new(AllowAllAuthPolicy);
-    let cancellations = Arc::new(CancellationRegistry::new());
-    let capabilities = detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
-
-    let inspector: Arc<dyn MediaInspector> = Arc::new(FfprobeInspector::new());
-    let transcoder: Arc<dyn TranscodeEngine> =
-        Arc::new(FfmpegTranscoder::with_encoder(capabilities.encoder));
-    let packager: Arc<dyn Packager> = Arc::new(AutoPackager::with_shaka_available(
-        capabilities.shaka_available,
-    ));
-    let webhook: Arc<dyn WebhookNotifier> =
-        Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
-
-    let orchestrator = PipelineOrchestrator::new(
-        OrchestratorDeps {
-            storage: Arc::clone(&storage),
-            metadata: Arc::clone(&metadata),
-            queue: Arc::clone(&queue),
-            inspector,
-            transcoder,
-            packager,
-            webhook,
-            cancellation: Arc::clone(&cancellations),
-        },
-        cfg.clone(),
-    );
-
-    let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
-    let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
-    let url_signer: Arc<dyn EdgeUrlSigner> = Arc::new(NoopEdgeUrlSigner);
-
-    let state = AppState {
-        config: cfg.clone(),
-        storage,
-        metadata,
-        queue,
-        auth,
-        cancellations,
-        capabilities: capabilities.clone(),
-        diagnostics_logs,
-        manifest_cache,
-        ready_cache,
-        url_signer,
+    let (capabilities, orchestrator) = match cfg.server.mode {
+        ServerMode::Api => (MediaCapabilities::default(), None),
+        ServerMode::Worker | ServerMode::All => {
+            let capabilities =
+                detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
+            let orchestrator = build_worker_orchestrator(&cfg, &core, &capabilities);
+            (capabilities, Some(orchestrator))
+        }
     };
 
+    let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs);
     let router = build_router(state.clone(), web_dir);
 
     Ok(ServerRuntime {
@@ -137,19 +106,104 @@ pub async fn build_runtime_with_logs(
     })
 }
 
+async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
+    let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
+    let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
+
+    let metadata_store = SqliteMetadataStore::connect_and_migrate(&cfg.database.url).await?;
+    let queue: Arc<dyn JobQueue> = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+
+    let auth: Arc<dyn AuthPolicy> = Arc::new(AllowAllAuthPolicy);
+    let cancellations = Arc::new(CancellationRegistry::new());
+
+    Ok(CoreRuntimeDeps {
+        storage,
+        metadata,
+        queue,
+        auth,
+        cancellations,
+    })
+}
+
+fn build_worker_orchestrator(
+    cfg: &AppConfig,
+    core: &CoreRuntimeDeps,
+    capabilities: &MediaCapabilities,
+) -> PipelineOrchestrator {
+    let inspector: Arc<dyn MediaInspector> = Arc::new(FfprobeInspector::new());
+    let transcoder: Arc<dyn TranscodeEngine> =
+        Arc::new(FfmpegTranscoder::with_encoder(capabilities.encoder));
+    let packager: Arc<dyn Packager> = Arc::new(AutoPackager::with_shaka_available(
+        capabilities.shaka_available,
+    ));
+    let webhook: Arc<dyn WebhookNotifier> =
+        Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
+
+    PipelineOrchestrator::new(
+        OrchestratorDeps {
+            storage: Arc::clone(&core.storage),
+            metadata: Arc::clone(&core.metadata),
+            queue: Arc::clone(&core.queue),
+            inspector,
+            transcoder,
+            packager,
+            webhook,
+            cancellation: Arc::clone(&core.cancellations),
+        },
+        cfg.clone(),
+    )
+}
+
+fn build_api_state(
+    cfg: &AppConfig,
+    core: &CoreRuntimeDeps,
+    capabilities: &MediaCapabilities,
+    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
+) -> AppState {
+    let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
+    let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
+    let url_signer: Arc<dyn EdgeUrlSigner> = Arc::new(NoopEdgeUrlSigner);
+
+    AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&core.storage),
+        metadata: Arc::clone(&core.metadata),
+        queue: Arc::clone(&core.queue),
+        auth: Arc::clone(&core.auth),
+        cancellations: Arc::clone(&core.cancellations),
+        capabilities: capabilities.clone(),
+        diagnostics_logs,
+        manifest_cache,
+        ready_cache,
+        url_signer,
+    }
+}
+
 /// Runs the configured server mode (`all`, `api`, or `worker`) until `shutdown` is cancelled.
 pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) -> CoreResult<()> {
     let mode = runtime.config.server.mode;
-    info!(
-        mode = mode.as_str(),
-        host = %runtime.config.server.host,
-        port = runtime.config.server.port,
-        ffmpeg_available = runtime.capabilities.ffmpeg_available,
-        ffprobe_available = runtime.capabilities.ffprobe_available,
-        shaka_available = runtime.capabilities.shaka_available,
-        encoder = runtime.capabilities.encoder.as_str(),
-        "starting stream-server"
-    );
+    if mode == ServerMode::Api {
+        info!(
+            mode = mode.as_str(),
+            host = %runtime.config.server.host,
+            port = runtime.config.server.port,
+            worker_enabled = false,
+            "starting stream-server"
+        );
+    } else {
+        info!(
+            mode = mode.as_str(),
+            host = %runtime.config.server.host,
+            port = runtime.config.server.port,
+            worker_enabled = true,
+            ffmpeg_available = runtime.capabilities.ffmpeg_available,
+            ffprobe_available = runtime.capabilities.ffprobe_available,
+            shaka_available = runtime.capabilities.shaka_available,
+            encoder = runtime.capabilities.encoder.as_str(),
+            "starting stream-server"
+        );
+    }
 
     match mode {
         ServerMode::Api => {
@@ -157,18 +211,20 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
             serve_http(listener, runtime.router, shutdown).await
         }
         ServerMode::Worker => {
+            let orchestrator = runtime.orchestrator.ok_or_else(|| {
+                CoreError::External("worker orchestrator missing in ServerMode::Worker".into())
+            })?;
             let worker_id = format!("worker-{}", new_id());
-            runtime
-                .orchestrator
-                .run_worker_loop(worker_id, shutdown)
-                .await;
+            orchestrator.run_worker_loop(worker_id, shutdown).await;
             Ok(())
         }
         ServerMode::All => {
+            let orchestrator = runtime.orchestrator.clone().ok_or_else(|| {
+                CoreError::External("worker orchestrator missing in ServerMode::All".into())
+            })?;
             let listener = bind_http_listener(&runtime.config).await?;
             let worker_id = format!("worker-{}", new_id());
             let worker_shutdown = shutdown.clone();
-            let orchestrator = runtime.orchestrator.clone();
             let worker_handle = tokio::spawn(async move {
                 orchestrator
                     .run_worker_loop(worker_id, worker_shutdown)
@@ -249,6 +305,47 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["status"], "ok");
         assert_eq!(body["mode"], "all");
+        assert_eq!(body["worker_enabled"], true);
         assert_eq!(body["storage_backend"], "local");
+        assert!(runtime.orchestrator.is_some());
+    }
+
+    #[tokio::test]
+    async fn build_runtime_api_mode_skips_worker_and_reports_worker_disabled() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.server.mode = ServerMode::Api;
+        cfg.storage.backend = StorageBackendKind::Local;
+        cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+        cfg.database.url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("stream_api.db").display()
+        );
+        cfg.transcoder.raw_staging_dir = dir.path().join("tmp").to_string_lossy().into_owned();
+
+        let runtime = build_runtime(cfg, None).await.unwrap();
+        assert!(runtime.orchestrator.is_none());
+        assert_eq!(runtime.capabilities, MediaCapabilities::default());
+
+        let res = runtime
+            .router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["mode"], "api");
+        assert_eq!(body["worker_enabled"], false);
+        assert_eq!(body["ffmpeg_available"], false);
+        assert_eq!(body["ffprobe_available"], false);
+        assert_eq!(body["shaka_available"], false);
     }
 }

@@ -29,7 +29,7 @@ pub fn vaapi_device() -> String {
 }
 
 /// Selected H.264 video encoder backend for FFmpeg transcoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DetectedEncoder {
     #[serde(rename = "h264_videotoolbox")]
     VideoToolbox,
@@ -39,6 +39,7 @@ pub enum DetectedEncoder {
     Qsv,
     #[serde(rename = "h264_vaapi")]
     Vaapi,
+    #[default]
     #[serde(rename = "libx264")]
     Libx264,
 }
@@ -63,7 +64,7 @@ impl fmt::Display for DetectedEncoder {
 }
 
 /// Runtime availability of external media tooling and the selected H.264 encoder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MediaCapabilities {
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,

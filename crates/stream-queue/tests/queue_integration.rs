@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use chrono::Utc;
 use sqlx::Row;
 use stream_core::{
-    CoreError, JobQueue, MetadataStore, StorageKeys, UploadSession, VideoAsset, VideoStatus,
+    CoreError, HeartbeatOutcome, JobQueue, MetadataStore, StorageKeys, UploadSession, VideoAsset,
+    VideoStatus,
 };
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
@@ -283,4 +284,86 @@ async fn job_queue_concurrent_workers_on_file_db_claim_each_job_once() {
     assert_eq!(all_claimed.len(), 10);
     let unique: HashSet<String> = all_claimed.into_iter().collect();
     assert_eq!(unique, expected_ids);
+}
+
+#[tokio::test]
+async fn job_queue_16_concurrent_pollers_on_empty_wal_db_succeed_without_lock_errors() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("queue_empty_16.sqlite");
+    let meta = SqliteMetadataStore::connect_and_migrate(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    let mut poller_handles = Vec::new();
+    for w in 0..16 {
+        let q = queue.clone();
+        poller_handles.push(tokio::spawn(async move {
+            let worker_id = format!("poller_{w}");
+            for _ in 0..25 {
+                let claimed = q.claim_next(&worker_id, 60).await.unwrap();
+                assert!(claimed.is_none());
+            }
+        }));
+    }
+
+    // Run concurrent metadata writes alongside the 16 empty-queue pollers.
+    let meta_clone = meta.clone();
+    let writer_handle = tokio::spawn(async move {
+        for i in 0..10 {
+            let vid = format!("vid_empty_concurrent_{i}");
+            let asset = VideoAsset::new_vod(&vid, None, None, None);
+            meta_clone
+                .create_video(&asset, &test_upload(&format!("up_ec_{i}"), &vid, 10))
+                .await
+                .unwrap();
+        }
+    });
+
+    writer_handle.await.unwrap();
+    for handle in poller_handles {
+        handle.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn job_queue_heartbeat_checked_returns_cancel_requested_when_video_deleted() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let asset = VideoAsset::new_vod("vid_hb_cancel", None, Some("hb.mp4".into()), None);
+    meta.create_video(&asset, &test_upload("up_hb_cancel", "vid_hb_cancel", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_hb_cancel", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    let job_id = queue.enqueue("vid_hb_cancel", 3).await.unwrap();
+    let claimed = queue.claim_next("worker_hb", 0).await.unwrap().unwrap();
+    assert_eq!(claimed.id, job_id);
+
+    let active = queue
+        .heartbeat_checked(&job_id, "worker_hb", 60)
+        .await
+        .unwrap();
+    assert_eq!(active, HeartbeatOutcome::Continue);
+
+    // Wrong worker still receives Conflict rather than CancelRequested.
+    assert!(matches!(
+        queue.heartbeat_checked(&job_id, "worker_other", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    // Deleting the video remotely flips heartbeat_checked to CancelRequested.
+    meta.transition_video_status("vid_hb_cancel", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+
+    let cancelled = queue
+        .heartbeat_checked(&job_id, "worker_hb", 60)
+        .await
+        .unwrap();
+    assert_eq!(cancelled, HeartbeatOutcome::CancelRequested);
 }

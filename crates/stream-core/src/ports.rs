@@ -253,6 +253,11 @@ pub trait StorageBackend: Send + Sync {
     ) -> CoreResult<Option<PresignedUploadTarget>> {
         Ok(None)
     }
+    /// Returns the local filesystem path for `key` when backed by local disk storage,
+    /// enabling zero-copy hardlink staging. Returns `None` for remote object stores.
+    fn local_file_path(&self, _key: &str) -> Option<PathBuf> {
+        None
+    }
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()>;
     fn public_url(&self, key: &str) -> Option<String>;
 }
@@ -335,6 +340,14 @@ pub trait MetadataStore: Send + Sync {
     ) -> CoreResult<Vec<UploadSession>>;
 }
 
+/// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
+/// continue executing or abort due to remote cancellation/deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatOutcome {
+    Continue,
+    CancelRequested,
+}
+
 /// Port for durable transcode job queueing and lease-based worker execution.
 #[async_trait]
 pub trait JobQueue: Send + Sync {
@@ -345,6 +358,18 @@ pub trait JobQueue: Send + Sync {
         lease_secs: i64,
     ) -> CoreResult<Option<TranscodeJob>>;
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()>;
+    /// Renews the worker lease for `job_id` and checks whether the parent video was deleted or
+    /// cancelled remotely, returning [`HeartbeatOutcome::CancelRequested`] if so.
+    async fn heartbeat_checked(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<HeartbeatOutcome> {
+        self.heartbeat(job_id, worker_id, lease_secs)
+            .await
+            .map(|()| HeartbeatOutcome::Continue)
+    }
     async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()>;
     async fn fail(
         &self,

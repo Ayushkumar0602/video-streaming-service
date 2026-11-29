@@ -495,3 +495,35 @@ async fn open_read_known_size_validates_bounds_without_extra_stat_and_streams_ra
         }
     }
 }
+
+#[tokio::test]
+async fn presign_put_returns_none_for_local_and_signed_target_for_s3() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = local_store(dir.path()).await;
+    assert_eq!(
+        local
+            .presign_put("videos/v1/raw/source.mp4", 300)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let s3_cfg = StorageConfig {
+        backend: StorageBackendKind::S3,
+        s3_bucket: Some("test-media-bucket".into()),
+        s3_region: Some("us-east-1".into()),
+        s3_endpoint: Some("http://localhost:9000".into()),
+        ..Default::default()
+    };
+    std::env::set_var("AWS_ACCESS_KEY_ID", "test-access-key");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "test-secret-key");
+    let s3_store = OpenDalStorage::from_config(&s3_cfg).await.unwrap();
+    let presigned = s3_store
+        .presign_put("videos/v1/raw/source.mp4", 300)
+        .await
+        .unwrap()
+        .expect("S3 backend should generate presigned PUT target");
+    assert_eq!(presigned.method, "PUT");
+    assert!(presigned.url.contains("videos/v1/raw/source.mp4"));
+    assert!(presigned.url.contains("X-Amz-Signature="));
+}

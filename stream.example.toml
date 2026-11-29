@@ -22,6 +22,10 @@ mode = "all"
 cors_allowed_origins = ["*"]
 # Maximum allowed upload size in bytes (default: 5 GiB = 5368709120).
 max_upload_bytes = 5368709120
+# Per-chunk idle read timeout in seconds before aborting stalled upload streams (must be > 0).
+chunk_idle_timeout_secs = 30
+# Maximum lifetime in seconds for incomplete upload sessions before reaping (must be > 0).
+upload_expiry_secs = 86400
 
 [storage]
 # Storage backend: "local" (OpenDAL LocalFS) or "s3" (AWS S3, Cloudflare R2, MinIO).

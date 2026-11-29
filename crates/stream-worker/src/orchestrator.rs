@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use stream_core::{
-    resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError, CoreResult,
-    JobQueue, MediaInspector, MediaProbe, MetadataStore, PackageArtifacts, PackageRequest,
-    Packager, ProgressSink, StorageBackend, StorageKeys, TranscodeArtifacts, TranscodeEngine,
-    TranscodeJob, TranscodeRequest, VideoStatus, WebhookEvent, WebhookNotifier,
+    new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError,
+    CoreResult, JobQueue, MediaInspector, MediaProbe, MetadataStore, PackageArtifacts,
+    PackageRequest, Packager, ProgressSink, StorageBackend, StorageKeys, TranscodeArtifacts,
+    TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, VideoStatus, WebhookEvent,
+    WebhookNotifier,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -27,6 +28,8 @@ const DEFAULT_LEASE_SECS: i64 = 60;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
 const DEFAULT_RETRY_AFTER_SECS: i64 = 10;
 const DEFAULT_PROGRESS_STEP_PCT: u8 = 5;
+const DEFAULT_EXPIRED_UPLOAD_SWEEP_INTERVAL_SECS: u64 = 300;
+const DEFAULT_EXPIRED_UPLOAD_BATCH_LIMIT: u32 = 50;
 
 /// Runtime tuning parameters for [`PipelineOrchestrator`] lease renewal, polling, and retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +141,113 @@ impl PipelineOrchestrator {
         self.process_job_with_worker(job, worker_id).await
     }
 
+    /// Reaps incomplete upload sessions older than `server.upload_expiry_secs`,
+    /// aborts staged storage uploads, deletes orphan prefixes, and marks videos failed.
+    pub async fn cleanup_expired_uploads(&self) -> CoreResult<u64> {
+        let expiry_secs = i64::try_from(self.config.server.upload_expiry_secs).unwrap_or(i64::MAX);
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(expiry_secs);
+        let expired = self
+            .deps
+            .metadata
+            .find_expired_uploads(cutoff, DEFAULT_EXPIRED_UPLOAD_BATCH_LIMIT)
+            .await?;
+
+        let mut cleaned: u64 = 0;
+        for session in expired {
+            let reaper_token = new_id();
+            match self
+                .deps
+                .metadata
+                .acquire_upload_writer(&session.id, session.received_bytes, &reaper_token, 60)
+                .await
+            {
+                Ok(()) => {}
+                Err(CoreError::Conflict(_) | CoreError::NotFound(_)) => continue,
+                Err(err) => {
+                    warn!(
+                        upload_id = %session.id,
+                        video_id = %session.video_id,
+                        error = %err,
+                        "failed to lock expired upload session for reaping"
+                    );
+                    continue;
+                }
+            }
+
+            let transition_res = self
+                .deps
+                .metadata
+                .transition_video_status(
+                    &session.video_id,
+                    VideoStatus::Failed,
+                    None,
+                    Some("upload expired"),
+                )
+                .await;
+
+            match transition_res {
+                Ok(()) => {
+                    let handle = UploadHandle {
+                        upload_id: session.id.clone(),
+                        target_key: session.target_key.clone(),
+                        backend_upload_id: session.storage_upload_id.clone(),
+                    };
+                    if let Err(err) = self.deps.storage.abort_upload(&handle).await {
+                        warn!(
+                            upload_id = %session.id,
+                            video_id = %session.video_id,
+                            error = %err,
+                            "failed to abort expired upload storage handle"
+                        );
+                    }
+                    if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
+                        if let Err(err) = self.deps.storage.delete_prefix(&upload_prefix).await {
+                            warn!(
+                                upload_id = %session.id,
+                                prefix = %upload_prefix,
+                                error = %err,
+                                "failed to delete expired upload staging prefix"
+                            );
+                        }
+                    }
+                    if let Ok(raw_prefix) = StorageKeys::raw_prefix(&session.video_id) {
+                        if let Err(err) = self.deps.storage.delete_prefix(&raw_prefix).await {
+                            warn!(
+                                video_id = %session.video_id,
+                                prefix = %raw_prefix,
+                                error = %err,
+                                "failed to delete expired upload raw prefix"
+                            );
+                        }
+                    }
+                    cleaned += 1;
+                    info!(
+                        upload_id = %session.id,
+                        video_id = %session.video_id,
+                        "reaped expired incomplete upload"
+                    );
+                }
+                Err(CoreError::InvalidState { .. } | CoreError::NotFound(_)) => {}
+                Err(err) => {
+                    warn!(
+                        upload_id = %session.id,
+                        video_id = %session.video_id,
+                        error = %err,
+                        "failed to transition expired upload video to failed status"
+                    );
+                }
+            }
+
+            let _ = self
+                .deps
+                .metadata
+                .release_upload_writer(&session.id, &reaper_token)
+                .await;
+        }
+
+        Ok(cleaned)
+    }
+
     /// Polls `JobQueue::claim_next` up to `max_concurrent_jobs` concurrently until `shutdown`
     /// is cancelled, then drains all active job tasks gracefully before returning.
     pub async fn run_worker_loop(&self, worker_id: String, shutdown: CancellationToken) {
@@ -145,10 +255,19 @@ impl PipelineOrchestrator {
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
         let mut tasks = JoinSet::new();
         let lease_secs = self.worker.effective_lease_secs();
+        let sweep_interval = Duration::from_secs(DEFAULT_EXPIRED_UPLOAD_SWEEP_INTERVAL_SECS);
+        let mut next_reap_at = tokio::time::Instant::now() + sweep_interval;
 
         loop {
             while let Some(res) = tasks.try_join_next() {
                 log_spawned_job_exit(res);
+            }
+
+            if tokio::time::Instant::now() >= next_reap_at {
+                next_reap_at = tokio::time::Instant::now() + sweep_interval;
+                if let Err(err) = self.cleanup_expired_uploads().await {
+                    warn!(worker_id = %worker_id, error = %err, "expired upload reaper sweep failed");
+                }
             }
 
             let permit = tokio::select! {

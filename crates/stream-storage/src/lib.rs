@@ -4,7 +4,7 @@ mod upload;
 
 use std::ops::{Range, RangeInclusive};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -14,8 +14,8 @@ use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
 use opendal::{ErrorKind, Operator};
 use stream_core::{
-    BoxAsyncRead, ByteStream, CoreError, CoreResult, ObjectMeta, StorageBackend,
-    StorageBackendKind, StorageConfig, UploadHandle,
+    BoxAsyncRead, ByteStream, CoreError, CoreResult, ObjectMeta, PresignedUploadTarget,
+    StorageBackend, StorageBackendKind, StorageConfig, UploadHandle, UploadPartRecord,
 };
 use tokio::io::AsyncReadExt;
 
@@ -149,6 +149,7 @@ impl StorageBackend for OpenDalStorage {
                 Ok(n) => n,
                 Err(err) => {
                     let _ = writer.abort().await;
+                    let _ = self.op.delete(key).await;
                     return Err(CoreError::Storage(format!(
                         "failed reading input stream for '{key}': {err}"
                     )));
@@ -161,12 +162,17 @@ impl StorageBackend for OpenDalStorage {
 
             if let Err(err) = writer.write(Bytes::copy_from_slice(&buf[..n])).await {
                 let _ = writer.abort().await;
+                let _ = self.op.delete(key).await;
                 return Err(map_opendal_err(err));
             }
             total_bytes += n as u64;
         }
 
-        writer.close().await.map_err(map_opendal_err)?;
+        if let Err(err) = writer.close().await {
+            let _ = writer.abort().await;
+            let _ = self.op.delete(key).await;
+            return Err(map_opendal_err(err));
+        }
         Ok(total_bytes)
     }
 
@@ -262,6 +268,53 @@ impl StorageBackend for OpenDalStorage {
 
     async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
         self.upload.finalize_upload(handle, target_key).await
+    }
+
+    async fn finalize_upload_from_parts(
+        &self,
+        handle: &UploadHandle,
+        target_key: &str,
+        parts: &[UploadPartRecord],
+    ) -> CoreResult<()> {
+        self.upload
+            .finalize_upload_from_parts(handle, target_key, parts)
+            .await
+    }
+
+    async fn presign_put(
+        &self,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> CoreResult<Option<PresignedUploadTarget>> {
+        if self.backend != StorageBackendKind::S3 {
+            return Ok(None);
+        }
+        if expires_in_secs == 0 {
+            return Err(CoreError::Validation(
+                "presigned upload expiration must be greater than 0 seconds".to_string(),
+            ));
+        }
+        let key = normalize_key(key)?;
+        let req = self
+            .op
+            .presign_write(key, Duration::from_secs(expires_in_secs))
+            .await
+            .map_err(map_opendal_err)?;
+        let headers = req
+            .header()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|val| (name.as_str().to_string(), val.to_string()))
+            })
+            .collect();
+        Ok(Some(PresignedUploadTarget {
+            method: req.method().as_str().to_string(),
+            url: req.uri().to_string(),
+            headers,
+        }))
     }
 
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {

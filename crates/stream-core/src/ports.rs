@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AbrProfile, AccelMode, AudioCodec, Codec, CoreResult, ManifestMode, MediaProbe, PackagerMode,
-    PackagingLayout, Rendition, TranscodeJob, UploadSession, VideoAsset, VideoStatus,
+    PackagingLayout, Rendition, TranscodeJob, UploadPartRecord, UploadSession, VideoAsset,
+    VideoStatus,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -42,6 +43,14 @@ pub struct UploadHandle {
     pub upload_id: String,
     pub target_key: String,
     pub backend_upload_id: Option<String>,
+}
+
+/// Presigned direct-to-object-store upload target returned by [`StorageBackend::presign_put`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresignedUploadTarget {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
 }
 
 /// Reserved DRM/encryption configuration seam for future HLS/DASH encryption support.
@@ -206,6 +215,21 @@ pub trait StorageBackend: Send + Sync {
         reader: BoxAsyncRead,
     ) -> CoreResult<u64>;
     async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()>;
+    async fn finalize_upload_from_parts(
+        &self,
+        handle: &UploadHandle,
+        target_key: &str,
+        _parts: &[UploadPartRecord],
+    ) -> CoreResult<()> {
+        self.finalize_upload(handle, target_key).await
+    }
+    async fn presign_put(
+        &self,
+        _key: &str,
+        _expires_in_secs: u64,
+    ) -> CoreResult<Option<PresignedUploadTarget>> {
+        Ok(None)
+    }
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()>;
     fn public_url(&self, key: &str) -> Option<String>;
 }
@@ -248,6 +272,39 @@ pub trait MetadataStore: Send + Sync {
         bytes_received: u64,
         completed_at: Option<DateTime<Utc>>,
     ) -> CoreResult<()>;
+    async fn acquire_upload_writer(
+        &self,
+        _upload_id: &str,
+        _expected_offset: u64,
+        _writer_token: &str,
+        _lease_secs: i64,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn commit_upload_chunk_and_release(
+        &self,
+        _upload_id: &str,
+        _writer_token: &str,
+        _expected_offset: u64,
+        _new_offset: u64,
+        _completed_at: Option<DateTime<Utc>>,
+        _part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn release_upload_writer(&self, _upload_id: &str, _writer_token: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn list_upload_parts(&self, _upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
+        Ok(Vec::new())
+    }
+    async fn find_expired_uploads(
+        &self,
+        _older_than: DateTime<Utc>,
+        _limit: u32,
+    ) -> CoreResult<Vec<UploadSession>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Port for durable transcode job queueing and lease-based worker execution.

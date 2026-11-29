@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderName, HeaderValue, Method, Response, StatusCode};
-use axum::routing::{get, options};
+use axum::routing::{get, options, post};
 use axum::Router;
 use tower_http::compression::{CompressionLayer, Predicate};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
@@ -29,6 +29,10 @@ pub fn base_api_router(state: AppState) -> Router {
                 .head(uploads::head_upload)
                 .patch(uploads::patch_upload)
                 .put(uploads::put_upload),
+        )
+        .route(
+            "/v1/uploads/{upload_id}/complete",
+            post(uploads::complete_upload),
         )
         .layer(DefaultBodyLimit::disable());
 

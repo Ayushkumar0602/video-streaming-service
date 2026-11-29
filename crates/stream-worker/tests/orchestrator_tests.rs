@@ -2704,3 +2704,155 @@ async fn orchestrator_reports_substage_progress_and_respects_resolver_delete_raw
         "resolver delete_raw_after_ready override must purge raw/ prefix"
     );
 }
+
+#[tokio::test]
+async fn worker_loop_skips_claim_under_low_staging_disk_and_sets_pressure_metric() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct ToggleDiskProbe {
+        free_bytes: AtomicU64,
+    }
+    impl stream_core::StagingDiskProbe for ToggleDiskProbe {
+        fn free_bytes(&self, _path: &Path) -> CoreResult<u64> {
+            Ok(self.free_bytes.load(Ordering::Relaxed))
+        }
+    }
+
+    struct PressureMetrics {
+        under_pressure: AtomicBool,
+    }
+    impl stream_core::MetricsRecorder for PressureMetrics {
+        fn record_worker_staging_pressure(&self, under_pressure: bool) {
+            self.under_pressure.store(under_pressure, Ordering::Relaxed);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("disk_guard.db");
+    let metadata_store = stream_metadata::SqliteMetadataStore::connect_and_migrate(&format!(
+        "sqlite://{}?mode=rwc",
+        db_path.display()
+    ))
+    .await
+    .unwrap();
+    let queue_store = stream_queue::SqliteJobQueue::new(metadata_store.pool().clone());
+
+    let storage = Arc::new(InMemoryStorage::default());
+    storage
+        .put_bytes("videos/vid_disk/raw/source.mp4", Bytes::from_static(b"src"))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    metadata_store
+        .create_video(
+            &VideoAsset {
+                id: "vid_disk".into(),
+                tenant_id: None,
+                title: Some("Disk Guard".into()),
+                original_filename: Some("src.mp4".into()),
+                source_type: stream_core::SourceType::VodUpload,
+                manifest_mode: stream_core::ManifestMode::Vod,
+                status: VideoStatus::Queued,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_disk/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_disk".into(),
+                video_id: "vid_disk".into(),
+                target_key: "videos/vid_disk/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 3,
+                received_bytes: 3,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    queue_store.enqueue("vid_disk", 3).await.unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+    cfg.transcoder.min_free_staging_bytes = 1_000_000_000;
+
+    let probe = Arc::new(ToggleDiskProbe {
+        free_bytes: AtomicU64::new(100_000_000), // below 1 GB watermark
+    });
+    let metrics = Arc::new(PressureMetrics {
+        under_pressure: AtomicBool::new(false),
+    });
+
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        metadata: Arc::new(metadata_store.clone()),
+        queue: Arc::new(queue_store),
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![100],
+                delay: Duration::from_millis(0),
+            },
+        }),
+        packager: Arc::new(MockPackager { has_dash: false }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: metrics.clone(),
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(
+        deps,
+        cfg,
+        WorkerConfig {
+            poll_interval: Duration::from_millis(15),
+            ..Default::default()
+        },
+    )
+    .with_disk_probe(probe.clone());
+
+    let shutdown = CancellationToken::new();
+    let orch_task = orchestrator.clone();
+    let tok = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        orch_task.run_worker_loop("w-disk".into(), tok).await;
+    });
+
+    // Give worker several poll cycles under low disk: must NOT claim job!
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert!(metrics.under_pressure.load(Ordering::Relaxed));
+    assert_eq!(
+        metadata_store.get_video("vid_disk").await.unwrap().status,
+        VideoStatus::Queued
+    );
+
+    // Reclaim disk above watermark -> worker clears pressure and processes job!
+    probe.free_bytes.store(2_000_000_000, Ordering::Relaxed);
+    for _ in 0..40 {
+        if metadata_store.get_video("vid_disk").await.unwrap().status == VideoStatus::Ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        metadata_store.get_video("vid_disk").await.unwrap().status,
+        VideoStatus::Ready
+    );
+    assert!(!metrics.under_pressure.load(Ordering::Relaxed));
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

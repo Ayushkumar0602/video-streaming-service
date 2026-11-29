@@ -16,8 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AbrProfile, AccelMode, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, IdempotencyRecord,
-    ManifestMode, MediaProbe, PackagerMode, PackagingLayout, Rendition, TranscodeJob,
-    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
+    ManifestMode, MediaProbe, PackagerMode, PackagingLayout, Rendition, StorageProfileInput,
+    StorageProfileRecord, StorageProfileSummary, TranscodeJob, UploadPartRecord, UploadSession,
+    VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -320,6 +321,10 @@ pub trait StorageBackend: Send + Sync {
         None
     }
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()>;
+    /// Reaps orphaned upload staging prefixes/objects older than `older_than_secs` on the backend.
+    async fn cleanup_stale_staging(&self, _older_than_secs: u64) -> CoreResult<u64> {
+        Ok(0)
+    }
     fn public_url(&self, key: &str) -> Option<String>;
 }
 
@@ -527,6 +532,43 @@ pub trait MetadataStore: Send + Sync {
         _limit: u32,
     ) -> CoreResult<Vec<AuditEvent>> {
         Ok(Vec::new())
+    }
+
+    /// Lists persisted multi-tenant/global storage profiles ordered by creation time.
+    async fn list_storage_profiles(&self) -> CoreResult<Vec<StorageProfileRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Loads a persisted storage profile by ID.
+    async fn get_storage_profile(&self, _id: &str) -> CoreResult<Option<StorageProfileRecord>> {
+        Ok(None)
+    }
+
+    /// Creates or atomically updates a storage profile with optional optimistic CAS `expected_version`.
+    async fn upsert_storage_profile(
+        &self,
+        _profile: &StorageProfileRecord,
+        _expected_version: Option<i64>,
+    ) -> CoreResult<StorageProfileRecord> {
+        Err(CoreError::Validation(
+            "storage_profiles registry is not supported on this metadata store".into(),
+        ))
+    }
+
+    /// Atomically sets `id` as the default upload profile (scoped to `tenant_id` or global `None`).
+    async fn set_default_storage_profile(
+        &self,
+        _id: &str,
+        _tenant_id: Option<&str>,
+    ) -> CoreResult<StorageProfileRecord> {
+        Err(CoreError::Validation(
+            "storage_profiles registry is not supported on this metadata store".into(),
+        ))
+    }
+
+    /// Deletes a persisted storage profile by ID, returning `true` if a row existed.
+    async fn delete_storage_profile(&self, _id: &str) -> CoreResult<bool> {
+        Ok(false)
     }
 }
 
@@ -835,6 +877,7 @@ pub trait MetricsRecorder: Send + Sync {
     fn record_queue_claim_wait(&self, _wait_secs: f64) {}
     fn record_webhook_outbox(&self, _outcome: &str) {}
     fn record_storage_error(&self, _op: &str) {}
+    fn record_worker_staging_pressure(&self, _under_pressure: bool) {}
     fn render_prometheus(&self) -> String {
         String::new()
     }
@@ -921,10 +964,32 @@ pub fn mask_secret(raw: &str) -> String {
 
 /// Port resolving storage backends per video `storage_location` (`"local"`, `"s3"`, `"r2"`)
 /// and managing optional runtime Cloudflare R2 connectivity.
+/// Port resolving storage backends per video `storage_location` (`"local"`, `"s3"`, `"r2"`,
+/// or named multi-tenant BYOS profile IDs) and managing optional runtime connectivity.
 #[async_trait]
 pub trait StorageResolver: Send + Sync {
     fn default_upload_location(&self) -> String;
+    /// Resolves the default upload profile ID for an authenticated tenant (or global fallback).
+    fn default_upload_location_for_tenant(&self, _tenant_id: Option<&str>) -> String {
+        self.default_upload_location()
+    }
     fn resolve(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>>;
+    /// Resolves `location` while enforcing tenant ownership for BYOS profiles (`tenant_id`).
+    fn resolve_for_tenant(
+        &self,
+        location: &str,
+        _tenant_id: Option<&str>,
+    ) -> CoreResult<Arc<dyn StorageBackend>> {
+        self.resolve(location)
+    }
+    /// Reloads profile state from backing cluster store when present.
+    async fn sync_from_store(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    /// Returns optional control-plane profile registry capability via ISP.
+    fn as_profile_registry(&self) -> Option<&dyn StorageProfileRegistry> {
+        None
+    }
     fn status(&self) -> StorageRuntimeStatus;
     fn delete_raw_after_ready(&self, _location: &str) -> Option<bool> {
         None
@@ -965,6 +1030,85 @@ pub trait StorageResolver: Send + Sync {
             "runtime R2 storage configuration is not enabled".to_string(),
         ))
     }
+}
+
+/// Interface-segregated control-plane port for managing named global and tenant BYOS storage profiles.
+#[async_trait]
+pub trait StorageProfileRegistry: Send + Sync {
+    async fn list_profiles(
+        &self,
+        scope: &TenantScope,
+        auth_enforced: bool,
+    ) -> CoreResult<Vec<StorageProfileSummary>>;
+    async fn upsert_profile(
+        &self,
+        input: StorageProfileInput,
+        expected_version: Option<i64>,
+    ) -> CoreResult<StorageProfileSummary>;
+    async fn delete_profile(
+        &self,
+        id: &str,
+        scope: &TenantScope,
+        auth_enforced: bool,
+    ) -> CoreResult<()>;
+    async fn test_profile_connection(&self, input: &StorageProfileInput) -> CoreResult<u64>;
+    async fn set_default_profile(
+        &self,
+        id: &str,
+        tenant_id: Option<&str>,
+    ) -> CoreResult<StorageProfileSummary>;
+}
+
+/// Cross-pod control-plane cluster synchronization event published over [`ClusterControlBus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClusterEvent {
+    StorageProfileChanged { profile_id: String, version: i64 },
+    VideoInvalidated { video_id: String },
+    VideoCancelled { video_id: String },
+}
+
+/// Port for cross-pod cache invalidation, storage profile hot-reload, and job cancellation sync.
+#[async_trait]
+pub trait ClusterControlBus: Send + Sync {
+    async fn publish(&self, event: ClusterEvent) -> CoreResult<()>;
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ClusterEvent>;
+}
+
+/// Single-process / multi-runtime-in-process [`ClusterControlBus`] backed by `tokio::sync::broadcast`.
+#[derive(Clone)]
+pub struct InProcessControlBus {
+    tx: tokio::sync::broadcast::Sender<ClusterEvent>,
+}
+
+impl Default for InProcessControlBus {
+    fn default() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(512);
+        Self { tx }
+    }
+}
+
+impl std::fmt::Debug for InProcessControlBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InProcessControlBus").finish()
+    }
+}
+
+#[async_trait]
+impl ClusterControlBus for InProcessControlBus {
+    async fn publish(&self, event: ClusterEvent) -> CoreResult<()> {
+        let _ = self.tx.send(event);
+        Ok(())
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ClusterEvent> {
+        self.tx.subscribe()
+    }
+}
+
+/// Port for querying available staging disk capacity before claiming worker transcode jobs.
+pub trait StagingDiskProbe: Send + Sync {
+    fn free_bytes(&self, path: &Path) -> CoreResult<u64>;
 }
 
 /// Static single-backend [`StorageResolver`] used when only a primary [`StorageBackend`] is present.

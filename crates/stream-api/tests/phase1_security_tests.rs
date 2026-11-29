@@ -152,6 +152,7 @@ async fn setup_test_env(
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

@@ -92,6 +92,7 @@ async fn test_harness_with_logs(
         queue,
         auth: auth.unwrap_or_else(|| Arc::new(AllowAllAuthPolicy)),
         cancellations,
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities,
         diagnostics_logs,
         manifest_cache: Arc::new(BoundedManifestCache::default()),

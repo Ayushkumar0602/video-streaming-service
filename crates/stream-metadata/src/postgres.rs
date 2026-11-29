@@ -10,8 +10,8 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use stream_core::{
     new_id, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, DatabaseConfig,
     IdempotencyRecord, ManifestMode, MetadataStore, Rendition, SourceType, StorageKeys,
-    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent,
-    WebhookOutboxEntry, WebhookOutboxStatus,
+    StorageProfileRecord, UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus,
+    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -1418,6 +1418,247 @@ impl MetadataStore for PostgresMetadataStore {
         }
         Ok(events)
     }
+
+    async fn list_storage_profiles(&self) -> CoreResult<Vec<StorageProfileRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, provider, config_json, encrypted_secrets_json,
+                    is_default_upload, enabled, version, last_verified_at, created_at, updated_at
+             FROM storage_profiles
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(pg_row_to_storage_profile).collect()
+    }
+
+    async fn get_storage_profile(&self, id: &str) -> CoreResult<Option<StorageProfileRecord>> {
+        let row = sqlx::query(
+            "SELECT id, tenant_id, provider, config_json, encrypted_secrets_json,
+                    is_default_upload, enabled, version, last_verified_at, created_at, updated_at
+             FROM storage_profiles
+             WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(pg_row_to_storage_profile).transpose()
+    }
+
+    async fn upsert_storage_profile(
+        &self,
+        profile: &StorageProfileRecord,
+        expected_version: Option<i64>,
+    ) -> CoreResult<StorageProfileRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let existing = sqlx::query(
+            "SELECT version, created_at FROM storage_profiles WHERE id = $1 FOR UPDATE",
+        )
+        .bind(&profile.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let (next_version, created_at, is_insert) = match (existing, expected_version) {
+            (Some(row), Some(exp)) => {
+                let current_ver: i64 = row.try_get("version").map_err(map_sqlx_err)?;
+                if current_ver != exp {
+                    return Err(CoreError::Conflict(format!(
+                        "storage profile '{}' version mismatch (expected {}, found {})",
+                        profile.id, exp, current_ver
+                    )));
+                }
+                let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_sqlx_err)?;
+                (current_ver.saturating_add(1), created_at, false)
+            }
+            (Some(row), None) => {
+                let current_ver: i64 = row.try_get("version").map_err(map_sqlx_err)?;
+                let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_sqlx_err)?;
+                (current_ver.saturating_add(1), created_at, false)
+            }
+            (None, Some(exp)) if exp > 0 => {
+                return Err(CoreError::NotFound(format!(
+                    "storage profile '{}' (expected version {exp})",
+                    profile.id
+                )));
+            }
+            (None, _) => (profile.version.max(1), profile.created_at, true),
+        };
+
+        if profile.is_default_upload {
+            clear_pg_default_for_tenant(&mut tx, profile.tenant_id.as_deref()).await?;
+        }
+
+        if is_insert {
+            sqlx::query(
+                "INSERT INTO storage_profiles (
+                    id, tenant_id, provider, config_json, encrypted_secrets_json,
+                    is_default_upload, enabled, version, last_verified_at, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            )
+            .bind(&profile.id)
+            .bind(&profile.tenant_id)
+            .bind(&profile.provider)
+            .bind(&profile.config_json)
+            .bind(&profile.encrypted_secrets_json)
+            .bind(profile.is_default_upload)
+            .bind(profile.enabled)
+            .bind(next_version)
+            .bind(profile.last_verified_at)
+            .bind(created_at)
+            .bind(profile.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        } else {
+            sqlx::query(
+                "UPDATE storage_profiles
+                 SET tenant_id = $2,
+                     provider = $3,
+                     config_json = $4,
+                     encrypted_secrets_json = $5,
+                     is_default_upload = $6,
+                     enabled = $7,
+                     version = $8,
+                     last_verified_at = $9,
+                     updated_at = $10
+                 WHERE id = $1",
+            )
+            .bind(&profile.id)
+            .bind(&profile.tenant_id)
+            .bind(&profile.provider)
+            .bind(&profile.config_json)
+            .bind(&profile.encrypted_secrets_json)
+            .bind(profile.is_default_upload)
+            .bind(profile.enabled)
+            .bind(next_version)
+            .bind(profile.last_verified_at)
+            .bind(profile.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        let updated_row = sqlx::query(
+            "SELECT id, tenant_id, provider, config_json, encrypted_secrets_json,
+                    is_default_upload, enabled, version, last_verified_at, created_at, updated_at
+             FROM storage_profiles
+             WHERE id = $1",
+        )
+        .bind(&profile.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        pg_row_to_storage_profile(&updated_row)
+    }
+
+    async fn set_default_storage_profile(
+        &self,
+        id: &str,
+        tenant_id: Option<&str>,
+    ) -> CoreResult<StorageProfileRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let existing = sqlx::query(
+            "SELECT id, tenant_id, provider, config_json, encrypted_secrets_json,
+                    is_default_upload, enabled, version, last_verified_at, created_at, updated_at
+             FROM storage_profiles
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("storage profile '{id}'")))?;
+
+        let record = pg_row_to_storage_profile(&existing)?;
+        if record.tenant_id.as_deref() != tenant_id {
+            return Err(CoreError::Forbidden(format!(
+                "storage profile '{id}' does not belong to requested tenant scope"
+            )));
+        }
+
+        clear_pg_default_for_tenant(&mut tx, tenant_id).await?;
+        let updated_row = sqlx::query(
+            "UPDATE storage_profiles
+             SET is_default_upload = TRUE,
+                 version = version + 1,
+                 updated_at = $2
+             WHERE id = $1
+             RETURNING id, tenant_id, provider, config_json, encrypted_secrets_json,
+                       is_default_upload, enabled, version, last_verified_at, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(Utc::now())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        pg_row_to_storage_profile(&updated_row)
+    }
+
+    async fn delete_storage_profile(&self, id: &str) -> CoreResult<bool> {
+        let res = sqlx::query("DELETE FROM storage_profiles WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+async fn clear_pg_default_for_tenant(
+    conn: &mut PgConnection,
+    tenant_id: Option<&str>,
+) -> CoreResult<()> {
+    match tenant_id {
+        Some(tid) => {
+            sqlx::query(
+                "UPDATE storage_profiles
+                 SET is_default_upload = FALSE, version = version + 1
+                 WHERE tenant_id = $1 AND is_default_upload = TRUE",
+            )
+            .bind(tid)
+            .execute(conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE storage_profiles
+                 SET is_default_upload = FALSE, version = version + 1
+                 WHERE tenant_id IS NULL AND is_default_upload = TRUE",
+            )
+            .execute(conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn pg_row_to_storage_profile(row: &PgRow) -> CoreResult<StorageProfileRecord> {
+    Ok(StorageProfileRecord {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        provider: row.try_get("provider").map_err(map_sqlx_err)?,
+        config_json: row.try_get("config_json").map_err(map_sqlx_err)?,
+        encrypted_secrets_json: row
+            .try_get("encrypted_secrets_json")
+            .map_err(map_sqlx_err)?,
+        is_default_upload: row.try_get("is_default_upload").map_err(map_sqlx_err)?,
+        enabled: row.try_get("enabled").map_err(map_sqlx_err)?,
+        version: row.try_get("version").map_err(map_sqlx_err)?,
+        last_verified_at: row.try_get("last_verified_at").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
 }
 
 async fn insert_video_and_upload_tx(

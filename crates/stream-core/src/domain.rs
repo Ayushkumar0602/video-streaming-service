@@ -601,6 +601,97 @@ pub struct AuditEvent {
     pub metadata_json: Option<String>,
 }
 
+/// Persistent DB-backed storage profile record (`storage_profiles`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageProfileRecord {
+    pub id: String,
+    pub tenant_id: Option<String>,
+    pub provider: String,
+    pub config_json: String,
+    pub encrypted_secrets_json: Option<String>,
+    pub is_default_upload: bool,
+    pub enabled: bool,
+    pub version: i64,
+    pub last_verified_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for StorageProfileRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageProfileRecord")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("provider", &self.provider)
+            .field("is_default_upload", &self.is_default_upload)
+            .field("enabled", &self.enabled)
+            .field("version", &self.version)
+            .field(
+                "has_encrypted_secrets",
+                &self.encrypted_secrets_json.is_some(),
+            )
+            .finish()
+    }
+}
+
+/// Non-secret storage profile summary returned by `/v1/storage/profiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageProfileSummary {
+    pub id: String,
+    pub tenant_id: Option<String>,
+    pub provider: String,
+    pub bucket: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub public_base_url: Option<String>,
+    pub delete_raw_after_ready: bool,
+    pub access_key_id_masked: Option<String>,
+    pub is_default_upload: bool,
+    pub enabled: bool,
+    pub version: i64,
+    pub last_verified_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Control-plane input payload for creating or updating a named storage profile.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageProfileInput {
+    pub id: String,
+    pub tenant_id: Option<String>,
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub public_base_url: Option<String>,
+    #[serde(default)]
+    pub delete_raw_after_ready: bool,
+    #[serde(default)]
+    pub is_default_upload: bool,
+    #[serde(default = "default_true_profile")]
+    pub enabled: bool,
+}
+
+fn default_true_profile() -> bool {
+    true
+}
+
+impl fmt::Debug for StorageProfileInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageProfileInput")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("provider", &self.provider)
+            .field("bucket", &self.bucket)
+            .field("endpoint", &self.endpoint)
+            .field("secret_access_key", &"[redacted]")
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

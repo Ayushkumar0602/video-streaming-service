@@ -13,24 +13,26 @@ use std::time::Duration;
 use axum::Router;
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{
-    build_auth_policy, build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache,
-    IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
+    build_auth_policy, build_router, spawn_api_control_bus_listener, AppState,
+    BoundedManifestCache, BoundedReadyStatusCache, IdempotencyLockPool, PrometheusMetricsRecorder,
+    TokenBucketRateLimiter,
 };
 use stream_core::{
-    is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, CoreError, CoreResult,
-    DiagnosticsLogStore, EdgeUrlSigner, JobQueue, ManifestCache, MediaInspector, MetadataStore,
-    MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache, SecretCipher, ServerMode,
-    StorageBackend, StorageBackendKind, StorageResolver, TranscodeEngine, WebhookNotifier,
+    is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, ClusterControlBus, CoreError,
+    CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue, ManifestCache, MediaInspector,
+    MetadataStore, MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache, SecretCipher,
+    ServerMode, StorageBackend, StorageBackendKind, StorageResolver, TranscodeEngine,
+    WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
 };
-use stream_metadata::connect_metadata_backend;
+use stream_metadata::{connect_control_bus, connect_metadata_backend};
 use stream_queue::connect_job_queue;
 use stream_storage::cipher::generate_random_token;
 use stream_storage::{
-    build_edge_url_signer, validate_cipher_for_config, LocalAesGcmCipher, NoopDevCipher,
-    OpenDalStorage, RuntimeStorageResolver,
+    build_edge_url_signer, validate_cipher_for_config, ClusterStorageResolver, LocalAesGcmCipher,
+    NoopDevCipher, OpenDalStorage,
 };
 use stream_worker::{
     CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps, PipelineOrchestrator,
@@ -48,6 +50,7 @@ pub struct ServerRuntime {
     pub orchestrator: Option<PipelineOrchestrator>,
     pub capabilities: MediaCapabilities,
     pub shutting_down: Arc<AtomicBool>,
+    pub control_bus_shutdown: CancellationToken,
 }
 
 struct CoreRuntimeDeps {
@@ -57,6 +60,8 @@ struct CoreRuntimeDeps {
     queue: Arc<dyn JobQueue>,
     auth: Arc<dyn AuthPolicy>,
     cancellations: Arc<CancellationRegistry>,
+    control_bus: Arc<dyn ClusterControlBus>,
+    control_bus_shutdown: CancellationToken,
     metrics: Arc<dyn MetricsRecorder>,
     shutting_down: Arc<AtomicBool>,
 }
@@ -149,6 +154,7 @@ pub async fn build_runtime_with_logs(
         orchestrator,
         capabilities,
         shutting_down: core.shutting_down,
+        control_bus_shutdown: core.control_bus_shutdown,
     })
 }
 
@@ -195,21 +201,26 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     let r2_config_path = resolve_r2_runtime_path(cfg);
     let cipher = build_secret_cipher(cfg, &r2_config_path)?;
     validate_cipher_for_config(cfg, cipher.as_ref())?;
-    let storage_resolver: Arc<dyn StorageResolver> = Arc::new(
-        RuntimeStorageResolver::with_cipher(
-            cfg.storage.backend,
-            Arc::clone(&storage),
-            Some(r2_config_path),
-            cfg.webhooks.allow_private_urls,
-            cfg.security.allow_plaintext_dev_secrets,
-            cipher,
-        )
-        .await,
-    );
 
     let db_backend = connect_metadata_backend(&cfg.database).await?;
     let queue = connect_job_queue(&db_backend);
     let metadata = db_backend.store();
+    let control_bus_shutdown = CancellationToken::new();
+    let control_bus = connect_control_bus(&db_backend, control_bus_shutdown.clone());
+
+    let storage_resolver: Arc<dyn StorageResolver> = Arc::new(
+        ClusterStorageResolver::new(
+            cfg.storage.backend,
+            Arc::clone(&storage),
+            Arc::clone(&metadata),
+            cipher,
+            Some(Arc::clone(&control_bus)),
+            Some(r2_config_path),
+            cfg.webhooks.allow_private_urls,
+            cfg.security.allow_plaintext_dev_secrets,
+        )
+        .await?,
+    );
 
     let auth = build_auth_policy(&cfg.auth)?;
     let cancellations = Arc::new(CancellationRegistry::new());
@@ -227,6 +238,8 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
         queue,
         auth,
         cancellations,
+        control_bus,
+        control_bus_shutdown,
         metrics,
         shutting_down,
     })
@@ -261,6 +274,7 @@ fn build_worker_orchestrator(
         },
         cfg.clone(),
     )
+    .with_control_bus(Arc::clone(&core.control_bus))
 }
 
 fn build_api_state(
@@ -283,6 +297,7 @@ fn build_api_state(
         queue: Arc::clone(&core.queue),
         auth: Arc::clone(&core.auth),
         cancellations: Arc::clone(&core.cancellations),
+        control_bus: Arc::clone(&core.control_bus),
         capabilities: capabilities.clone(),
         diagnostics_logs,
         manifest_cache,
@@ -323,13 +338,21 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
         );
     }
 
-    match mode {
+    let res = match mode {
         ServerMode::Api => {
             let router = runtime
                 .router
                 .ok_or_else(|| CoreError::External("router missing in ServerMode::Api".into()))?;
+            let bus_listener = runtime
+                .state
+                .as_ref()
+                .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
             let listener = bind_http_listener(&runtime.config).await?;
-            serve_http(listener, router, shutdown, shutting_down, grace_secs).await
+            let serve_res = serve_http(listener, router, shutdown, shutting_down, grace_secs).await;
+            if let Some(h) = bus_listener {
+                let _ = h.await;
+            }
+            serve_res
         }
         ServerMode::Worker => {
             let orchestrator = runtime.orchestrator.ok_or_else(|| {
@@ -346,6 +369,10 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
             let router = runtime
                 .router
                 .ok_or_else(|| CoreError::External("router missing in ServerMode::All".into()))?;
+            let bus_listener = runtime
+                .state
+                .as_ref()
+                .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
             let listener = bind_http_listener(&runtime.config).await?;
             let worker_id = format!("worker-{}", new_id());
             let worker_shutdown = shutdown.clone();
@@ -365,9 +392,14 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
             .await;
             shutdown.cancel();
             let _ = worker_handle.await;
+            if let Some(h) = bus_listener {
+                let _ = h.await;
+            }
             api_res
         }
-    }
+    };
+    runtime.control_bus_shutdown.cancel();
+    res
 }
 
 async fn bind_http_listener(cfg: &AppConfig) -> CoreResult<TcpListener> {

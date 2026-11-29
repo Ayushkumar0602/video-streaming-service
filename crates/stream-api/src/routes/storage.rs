@@ -1,11 +1,14 @@
 //! Control-plane endpoints for runtime storage inspection and Cloudflare R2 configuration.
 
-use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
-use stream_core::{AuditEvent, CoreError, RuntimeR2Config, StorageRuntimeStatus, TenantScope};
+use stream_core::{
+    AuditEvent, CoreError, RuntimeR2Config, StorageProfileInput, StorageProfileRegistry,
+    StorageProfileSummary, StorageRuntimeStatus, TenantScope,
+};
 
 use crate::error::ApiError;
 use crate::state::{
@@ -107,10 +110,124 @@ pub struct ListAuditEventsQuery {
     pub limit: Option<u32>,
 }
 
+/// Optional optimistic-locking query parameter for `PUT /v1/storage/profiles/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct UpsertProfileQuery {
+    pub expected_version: Option<i64>,
+}
+
+/// Payload accepted by `PUT /v1/storage/profiles/{id}` and `POST /v1/storage/profiles/test`.
+#[derive(Debug, Deserialize)]
+pub struct StorageProfileRequest {
+    pub id: Option<String>,
+    pub tenant_id: Option<String>,
+    #[serde(default = "default_r2_provider")]
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub endpoint: Option<String>,
+    pub bucket: String,
+    pub region: Option<String>,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub public_base_url: Option<String>,
+    #[serde(default)]
+    pub delete_raw_after_ready: bool,
+    #[serde(default)]
+    pub is_default_upload: bool,
+    #[serde(default = "default_make_active")]
+    pub enabled: bool,
+    pub expected_version: Option<i64>,
+}
+
+fn default_r2_provider() -> String {
+    "r2".to_string()
+}
+
+fn profile_registry(state: &AppState) -> Result<&dyn StorageProfileRegistry, ApiError> {
+    state.storage_resolver.as_profile_registry().ok_or_else(|| {
+        ApiError(CoreError::Validation(
+            "cluster storage profile registry is not enabled on this server".into(),
+        ))
+    })
+}
+
+fn build_profile_input(
+    id: String,
+    req: StorageProfileRequest,
+    effective_tenant_id: Option<String>,
+) -> StorageProfileInput {
+    StorageProfileInput {
+        id,
+        tenant_id: effective_tenant_id,
+        provider: req.provider,
+        account_id: req.account_id,
+        endpoint: req.endpoint.unwrap_or_default(),
+        bucket: req.bucket,
+        region: req.region.unwrap_or_default(),
+        access_key_id: req.access_key_id,
+        secret_access_key: req.secret_access_key,
+        public_base_url: req.public_base_url,
+        delete_raw_after_ready: req.delete_raw_after_ready,
+        is_default_upload: req.is_default_upload,
+        enabled: req.enabled,
+    }
+}
+
+fn resolve_profile_tenant_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &TenantScope,
+    requested_tenant_id: Option<&str>,
+    action_desc: &str,
+) -> Result<Option<String>, ApiError> {
+    let req_tid = requested_tenant_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if require_admin_access(state, headers, scope, action_desc).is_ok() {
+        return Ok(req_tid);
+    }
+
+    if state.auth.is_enforced() {
+        let Some(caller_tid) = scope
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ApiError(CoreError::Forbidden(format!(
+                "admin or tenant identity required to {action_desc}"
+            ))));
+        };
+        if let Some(ref requested) = req_tid {
+            if requested != caller_tid {
+                return Err(ApiError(CoreError::Forbidden(
+                    "cannot manage storage profiles belonging to another tenant".into(),
+                )));
+            }
+        }
+        return Ok(Some(caller_tid.to_string()));
+    }
+
+    require_admin_access(state, headers, scope, action_desc)?;
+    Ok(req_tid)
+}
+
 /// Registers storage and audit management routes on the control-plane router.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/storage/status", get(get_storage_status))
+        .route("/v1/storage/profiles", get(list_storage_profiles))
+        .route("/v1/storage/profiles/test", post(test_storage_profile))
+        .route(
+            "/v1/storage/profiles/{id}",
+            axum::routing::put(upsert_storage_profile).delete(delete_storage_profile),
+        )
+        .route(
+            "/v1/storage/profiles/{id}/default",
+            post(set_default_storage_profile),
+        )
         .route("/v1/storage/r2/test", post(test_r2_connection))
         .route(
             "/v1/storage/r2",
@@ -118,6 +235,225 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/storage/target", post(set_upload_target))
         .route("/v1/audit/events", get(list_audit_events))
+}
+
+/// `GET /v1/storage/profiles` lists global and caller-owned BYOS storage profiles (masked secrets).
+pub async fn list_storage_profiles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<Vec<StorageProfileSummary>>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    if !state.auth.is_enforced() {
+        require_admin_access(&state, &headers, &scope, "list storage profiles")?;
+    }
+    let registry = profile_registry(&state)?;
+    let profiles = registry
+        .list_profiles(&scope, state.auth.is_enforced())
+        .await?;
+    Ok(Json(profiles))
+}
+
+/// `POST /v1/storage/profiles/test` tests connectivity of a storage profile without persisting it.
+pub async fn test_storage_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Json(req): Json<StorageProfileRequest>,
+) -> Result<Json<TestR2Response>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    let tenant_id = resolve_profile_tenant_scope(
+        &state,
+        &headers,
+        &scope,
+        req.tenant_id.as_deref(),
+        "test storage profile",
+    )?;
+    let registry = profile_registry(&state)?;
+    let id = req.id.clone().unwrap_or_else(|| "probe".to_string());
+    let input = build_profile_input(id.clone(), req, tenant_id);
+    let bucket = input.bucket.clone();
+    let endpoint = input.endpoint.clone();
+    let latency_ms = registry.test_profile_connection(&input).await?;
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "storage.profile.test",
+            target_type: "storage_profile",
+            target_id: Some(&id),
+            outcome: "ok",
+            metadata: serde_json::json!({ "bucket": bucket, "latency_ms": latency_ms }),
+        },
+    )
+    .await;
+    Ok(Json(TestR2Response {
+        ok: true,
+        latency_ms,
+        bucket,
+        endpoint,
+        message: format!("Storage profile verified (Put/Get/Delete passed in {latency_ms} ms)"),
+    }))
+}
+
+/// `PUT /v1/storage/profiles/{id}` verifies, encrypts, and stores a global or tenant BYOS profile.
+pub async fn upsert_storage_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<UpsertProfileQuery>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Json(req): Json<StorageProfileRequest>,
+) -> Result<Json<StorageProfileSummary>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    let tenant_id = resolve_profile_tenant_scope(
+        &state,
+        &headers,
+        &scope,
+        req.tenant_id.as_deref(),
+        "configure storage profile",
+    )?;
+    if state.auth.is_enforced() && !scope.is_admin() {
+        if let Some(existing) = state
+            .metadata
+            .get_storage_profile(&id.trim().to_ascii_lowercase())
+            .await?
+        {
+            if existing.tenant_id.as_deref() != tenant_id.as_deref() {
+                return Err(ApiError(CoreError::Forbidden(
+                    "cannot overwrite global or another tenant's storage profile".into(),
+                )));
+            }
+        }
+    }
+
+    let expected_version = query.expected_version.or(req.expected_version);
+    let registry = profile_registry(&state)?;
+    let input = build_profile_input(id.clone(), req, tenant_id);
+    let summary = registry.upsert_profile(input, expected_version).await?;
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "storage.profile.upsert",
+            target_type: "storage_profile",
+            target_id: Some(&summary.id),
+            outcome: "ok",
+            metadata: serde_json::json!({
+                "provider": summary.provider,
+                "tenant_id": summary.tenant_id,
+                "version": summary.version,
+                "is_default_upload": summary.is_default_upload,
+            }),
+        },
+    )
+    .await;
+    Ok(Json(summary))
+}
+
+/// `DELETE /v1/storage/profiles/{id}` deletes a named global or tenant-owned storage profile.
+pub async fn delete_storage_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<StatusCode, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    let _ = resolve_profile_tenant_scope(&state, &headers, &scope, None, "delete storage profile")?;
+    let registry = profile_registry(&state)?;
+    registry
+        .delete_profile(&id, &scope, state.auth.is_enforced())
+        .await?;
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "storage.profile.delete",
+            target_type: "storage_profile",
+            target_id: Some(&id),
+            outcome: "ok",
+            metadata: serde_json::json!({}),
+        },
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/storage/profiles/{id}/default` sets the active upload profile for admin global or tenant scope.
+pub async fn set_default_storage_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<StorageProfileSummary>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    let existing = state
+        .metadata
+        .get_storage_profile(&id.trim().to_ascii_lowercase())
+        .await?
+        .ok_or_else(|| ApiError(CoreError::NotFound(format!("storage profile '{id}'"))))?;
+    let target_tenant = if state.auth.is_enforced() && !scope.is_admin() {
+        resolve_profile_tenant_scope(
+            &state,
+            &headers,
+            &scope,
+            existing.tenant_id.as_deref(),
+            "set default tenant storage profile",
+        )?
+    } else {
+        require_admin_access(&state, &headers, &scope, "set default storage profile")?;
+        existing.tenant_id.clone()
+    };
+
+    let registry = profile_registry(&state)?;
+    let summary = registry
+        .set_default_profile(&id, target_tenant.as_deref())
+        .await?;
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "storage.profile.set_default",
+            target_type: "storage_profile",
+            target_id: Some(&summary.id),
+            outcome: "ok",
+            metadata: serde_json::json!({
+                "tenant_id": summary.tenant_id,
+                "version": summary.version,
+            }),
+        },
+    )
+    .await;
+    Ok(Json(summary))
 }
 
 /// `GET /v1/audit/events` returns recent immutable control-plane security audit events.

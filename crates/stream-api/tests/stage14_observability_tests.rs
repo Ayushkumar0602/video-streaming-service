@@ -244,6 +244,7 @@ async fn setup(
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -707,6 +708,7 @@ async fn tus_uploads_and_unexpected_artifact_storage_errors_increment_metrics() 
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

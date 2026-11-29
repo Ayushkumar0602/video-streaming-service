@@ -1,6 +1,7 @@
 //! OpenDAL-backed [`StorageBackend`] implementation for LocalFS and S3-compatible object stores.
 
 pub mod cipher;
+pub mod cluster;
 pub mod edge;
 pub mod runtime;
 pub mod ssrf;
@@ -17,13 +18,16 @@ pub use cipher::{
     validate_cipher_for_config, EnvelopeSecretCipher, KmsKeyWrapper, LocalAesGcmCipher,
     NoopDevCipher,
 };
+pub use cluster::ClusterStorageResolver;
 pub use edge::{build_edge_url_signer, CloudFrontSignedUrlSigner, CloudflareHmacSigner};
 use futures_util::StreamExt;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
 use opendal::{ErrorKind, OperationContext, Operator};
 pub use runtime::RuntimeStorageResolver;
-pub use ssrf::{build_ssrf_safe_http_client, build_ssrf_safe_http_transporter, ValidatedPublicDnsResolver};
+pub use ssrf::{
+    build_ssrf_safe_http_client, build_ssrf_safe_http_transporter, ValidatedPublicDnsResolver,
+};
 use stream_core::{
     validate_webhook_target_url, BoxAsyncRead, ByteStream, CoreError, CoreResult, ObjectMeta,
     PresignedUploadTarget, StorageBackend, StorageBackendKind, StorageConfig, UploadHandle,
@@ -588,6 +592,34 @@ impl StorageBackend for OpenDalStorage {
 
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
         self.upload.abort_upload(handle).await
+    }
+
+    async fn cleanup_stale_staging(&self, older_than_secs: u64) -> CoreResult<u64> {
+        let cutoff = Utc::now() - chrono::Duration::seconds(older_than_secs.max(1) as i64);
+        let mut lister = match self.op.lister_with("uploads/").recursive(true).await {
+            Ok(l) => l,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(map_opendal_err(err)),
+        };
+        let mut cleaned: u64 = 0;
+        while let Some(entry_res) = lister.next().await {
+            let entry = entry_res.map_err(map_opendal_err)?;
+            let meta = entry.metadata();
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = match meta.last_modified() {
+                Some(ts) => {
+                    let sys = SystemTime::from(ts);
+                    DateTime::<Utc>::from(sys)
+                }
+                None => continue,
+            };
+            if modified < cutoff && self.op.delete(entry.path()).await.is_ok() {
+                cleaned = cleaned.saturating_add(1);
+            }
+        }
+        Ok(cleaned)
     }
 
     fn public_url(&self, key: &str) -> Option<String> {

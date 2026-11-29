@@ -50,15 +50,13 @@ Long Upload (duration > threshold, e.g. 20 min 4K)
     - Ensure `VideoToolbox` / `NVENC` / `QSV` / `VAAPI` use constrained quality/VBR (`-q:v` or `-cq` + `-maxrate` + `-bufsize`) rather than wasteful CBR padding so static scenes shrink naturally to `~30–50%` smaller `.mp4`/`.m4s` files!
     - Add configurable `audio_aac_kbps` / stereo downmix optimization for low rungs (`96 kbps` AAC on `360p`/`480p` if desired, `128 kbps` on HD).
 
-### Task 3: Distributed GOP-Split Chunk Transcode Architecture (`stream-core`, `stream-queue`, `stream-worker`, `stream-media`)
-- **Files:** Migration `0004_transcode_chunks.sql`, `crates/stream-core/src/domain.rs`, `crates/stream-media/src/splitter.rs`, `crates/stream-worker/src/orchestrator.rs`
-- **Design for Long Videos (`duration_secs > config.transcoder.chunk_split_min_duration_secs`, e.g. `120s`, disabled `0` by default unless enabled):**
-  1. **Parent Split Stage:** `ffmpeg -i input.mp4 -c copy -map 0 -f segment -segment_time 20 -reset_timestamps 1 chunk_%04d.mp4` splits source at nearest GOP boundaries in seconds using zero re-encoding CPU!
-  2. **Per-Chunk Audio Edge Case (CRITICAL!):** AAC frames don't always split sample-accurately on video keyframes! Strategy: either extract/encode full `audio.m4a` once in the coordinator (takes <2s CPU for a 1h audio track!), and split/encode **video-only chunks** (`-an`) in parallel across workers! Zero audio clicks/desync at 20s chunk joins!!
-  3. **Merge & Package:** Coordinator downloads completed `chunk_XXXX_{profile}.mp4` files, stitches seamlessly via `ffmpeg -f concat -safe 0 -c copy video_{profile}.mp4` (same exact SPS/PPS/CFR/closed-GOP params guarantee glitch-free concat!), muxes with `audio.m4a`, and runs `Packager::package` into `SingleFileByteRange` CMAF!
-  4. **Edge Cases Solved:**
-     - Chunk < 1s tail merged or encoded cleanly without empty moov errors.
-     - Single Spot preemption fails ONLY 1 `20s` chunk (retried cleanly in seconds) instead of losing 25 minutes of encoding.
+### Task 3: Single-Host Parallel GOP-Split Chunk Transcode Architecture (`stream-core`, `stream-media`, `stream-worker`)
+- **Files:** `crates/stream-core/src/{config.rs,ports.rs}`, `crates/stream-media/src/{splitter.rs,transcoder.rs}`, `crates/stream-worker/src/orchestrator.rs`, `stream.example.toml`
+- **Implemented Design for Long Videos (`duration_secs > config.transcoder.chunk_split_min_duration_secs`, e.g. `120s`, disabled `0` by default unless enabled):**
+  1. **Parent Split Stage:** `ffmpeg -i input.mp4 -map 0:v:0 -an -c:v copy -f segment -segment_time 20 -reset_timestamps 1 chunk_%04d.mkv` splits video at nearest GOP boundaries in seconds using Matroska (`chunk_%04d.mkv`) so H.264, VP8/VP9, ProRes, MOV, and MKV streams copy cleanly. If GOP-split fails on an exotic container or yields `<= 1` valid (`nb_read_packets > 0`) chunk, `FfmpegTranscoder` logs a warning/debug message and falls back seamlessly to single-pass transcoding.
+  2. **Per-Chunk Audio Edge Case (CRITICAL!):** AAC frames don't always split sample-accurately on video keyframes! Strategy: extract/encode full `audio.m4a` once with `-af aresample=async=1:first_pts=0 -avoid_negative_ts make_zero`, and encode **video-only chunks** (`-an`, with `setpts=PTS-STARTPTS` before `format=yuv420p`) in parallel inside a bounded `JoinSet` (`chunk_max_parallel`). Zero audio clicks/desync at chunk joins.
+  3. **Merge & Cleanup:** Write `concat_{profile}.txt` inside `_chunks_*` with paths relative to the list file (`out_XXXX/video_{profile}.mp4`), stitch via `ffmpeg -f concat -safe 0 -c copy -movflags +faststart video_{profile}.mp4`, and guard `_chunks_*` with an RAII `ChunksDirGuard` (`Drop`) so cancelled or failed runs never leak temp directories.
+  4. **Future Phase 3 Extension:** Cross-host distributed Postgres/SQS chunk worker queue fan-out (`0004_transcode_chunks.sql` / stateless multi-node chunk dispatch) remains a future Phase 3 extension.
 
 ---
 

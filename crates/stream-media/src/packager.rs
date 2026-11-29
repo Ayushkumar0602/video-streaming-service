@@ -1,6 +1,6 @@
 //! CMAF HLS/DASH packagers (`ShakaPackager`, `FfmpegHlsFallbackPackager`, and `AutoPackager`).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -527,25 +527,29 @@ pub fn build_ffmpeg_packager_args_for_layout(
 
 /// Computes the RFC 6381 H.264 High Profile `CODECS` attribute for a track resolution and frame rate.
 ///
-/// Uses `width.max(height)` and macroblock count so both landscape (`1920x1080`) and portrait
-/// (`1080x1920`) streams resolve to identical H.264 levels.
+/// Uses `width.max(height)`, macroblock frame size (`w.div_ceil(16) * h.div_ceil(16)`), and
+/// macroblocks-per-second (`mb * effective_fps`) so landscape, portrait, and high-frame-rate
+/// streams resolve to accurate H.264 levels.
 pub fn h264_codec_tag(width: u32, height: u32, fps: Option<f64>) -> &'static str {
     let max_dim = width.max(height);
     let mb_w = u64::from(width).div_ceil(16);
     let mb_h = u64::from(height).div_ceil(16);
     let macroblocks = mb_w.saturating_mul(mb_h);
     let effective_fps = fps.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(30.0);
+    let mbps = (macroblocks as f64) * effective_fps;
 
-    if macroblocks <= 1620 && max_dim <= 854 && effective_fps <= 30.5 {
+    if macroblocks <= 1620 && mbps <= 40_500.0 && max_dim <= 854 {
         "avc1.64001e"
-    } else if macroblocks <= 3600 && max_dim <= 1280 && effective_fps <= 30.5 {
+    } else if macroblocks <= 3600 && mbps <= 108_000.0 && max_dim <= 1280 {
         "avc1.64001f"
-    } else if macroblocks <= 8160 && max_dim <= 1920 && effective_fps <= 30.5 {
+    } else if macroblocks <= 8192 && mbps <= 245_760.0 && max_dim <= 2048 {
         "avc1.640028"
-    } else if macroblocks <= 8704 && effective_fps <= 60.5 {
+    } else if macroblocks <= 8704 && mbps <= 522_240.0 {
         "avc1.64002a"
-    } else {
+    } else if macroblocks <= 36_864 && mbps <= 983_040.0 {
         "avc1.640033"
+    } else {
+        "avc1.640034"
     }
 }
 
@@ -587,7 +591,14 @@ fn validate_package_request(req: &PackageRequest) -> CoreResult<()> {
             "segment_duration_secs must be greater than 0".to_string(),
         ));
     }
+    let mut seen_profiles = HashSet::with_capacity(req.tracks.len());
     for track in &req.tracks {
+        if !seen_profiles.insert(track.profile_name.as_str()) {
+            return Err(CoreError::Validation(format!(
+                "duplicate track profile_name '{}' in package request",
+                track.profile_name
+            )));
+        }
         StorageKeys::cmaf_file(
             &req.video_id,
             &format!("v_{}/playlist.m3u8", track.profile_name),

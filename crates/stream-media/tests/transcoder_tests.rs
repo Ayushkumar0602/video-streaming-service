@@ -61,7 +61,7 @@ fn ffmpeg_args_enforce_single_decode_cfr_gop_and_omit_audio_when_absent() {
     );
     let joined = args.join(" ");
     assert!(joined.contains("-filter_complex"));
-    assert!(joined.contains("[0:v]format=yuv420p,split=2[v0_in][v1_in]"));
+    assert!(joined.contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,split=2[v0_in][v1_in]"));
     assert!(joined.contains("[v0_in]scale=1280:720:flags=lanczos[v0]"));
     assert!(joined.contains("[v1_in]scale=640:360:flags=lanczos[v1]"));
     assert!(joined.contains("-sc_threshold 0"));
@@ -94,7 +94,9 @@ fn ffmpeg_args_handle_single_rung_without_split_and_emit_audio_when_present() {
     );
     let joined = args.join(" ");
     assert!(!joined.contains("split="));
-    assert!(joined.contains("[0:v]format=yuv420p,scale=640:360:flags=lanczos[v0]"));
+    assert!(
+        joined.contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,scale=640:360:flags=lanczos[v0]")
+    );
     assert!(joined.contains("-map [v0]"));
     assert!(joined.contains("-map 0:a:0 -c:a aac -b:a 128k -ac 2 -ar 48000"));
     assert!(joined.contains("/tmp/work/audio.m4a"));
@@ -143,7 +145,7 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
     .join(" ");
     assert!(vaapi_single.contains("-vaapi_device /dev/dri/renderD128 -i /tmp/in.mp4"));
     assert!(vaapi_single
-        .contains("[0:v]format=yuv420p,scale=640:360:flags=lanczos,format=nv12,hwupload[v0]"));
+        .contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,scale=640:360:flags=lanczos,format=nv12,hwupload[v0]"));
     assert!(vaapi_single.contains("-c:v h264_vaapi -qp 24 -maxrate 800k -bufsize 1600k"));
     assert!(!vaapi_single.contains("-pix_fmt yuv420p"));
 
@@ -617,4 +619,312 @@ async fn live_ffmpeg_chunked_transcode_splits_encodes_and_concats_within_toleran
     let pcts = recorded_progress.lock().unwrap();
     assert_eq!(pcts.last().copied(), Some(100));
     assert!(pcts.windows(2).all(|w| w[0] <= w[1]));
+}
+
+fn has_leaked_chunks_dir(output_dir: &Path) -> bool {
+    std::fs::read_dir(output_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with("_chunks_"))
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg/ffprobe installed locally"]
+async fn live_ffmpeg_chunked_transcode_handles_relative_output_dir_with_spaces() {
+    // Use a relative staging path (`./.tmp_rel_chunk_...`) so Critical #1 (`ffmpeg -f concat`
+    // resolving relative entries against `chunks_work_dir`) is exercised end-to-end.
+    let rel_base = tempfile::Builder::new()
+        .prefix(".tmp_rel_chunk_")
+        .tempdir_in(".")
+        .unwrap();
+    let rel_dir_name = rel_base
+        .path()
+        .file_name()
+        .expect("tempdir_in('.') should have a file_name");
+    let rel_base_path = Path::new(".").join(rel_dir_name);
+    let source_path = rel_base_path.join("source 6s.mp4");
+    let rel_work_dir = rel_base_path.join("rel work dir");
+    assert!(
+        rel_work_dir.is_relative(),
+        "expected relative output_dir, got {}",
+        rel_work_dir.display()
+    );
+
+    let gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=6:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "60",
+            "-keyint_min",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&source_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        gen.status.success(),
+        "failed to generate relative fixture: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&source_path).await.unwrap();
+
+    let req = TranscodeRequest {
+        video_id: "vid_rel_chunked".to_string(),
+        input_path: source_path,
+        output_dir: rel_work_dir.clone(),
+        probe: probe.clone(),
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 3,
+        chunk_segment_secs: 2,
+        chunk_max_parallel: 2,
+        encryption: None,
+    };
+
+    let artifacts = FfmpegTranscoder::new()
+        .transcode(req, Arc::new(|_| {}), CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(artifacts.tracks.len(), 1);
+    let track = &artifacts.tracks[0];
+    assert_eq!(track.profile_name, "360p");
+    assert!(track.file_path.is_file());
+    let probed_track = inspector.probe(&track.file_path).await.unwrap();
+    assert!((probed_track.duration_secs - probe.duration_secs).abs() <= 0.25);
+    assert!(rel_work_dir.join("audio.m4a").is_file());
+    assert!(!has_leaked_chunks_dir(&rel_work_dir));
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg/ffprobe installed locally"]
+async fn live_ffmpeg_chunked_falls_back_to_single_pass_when_single_gop_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("single_gop_4s.mp4");
+    let work_dir = dir.path().join("work_single_gop");
+
+    // Force a single keyframe at t=0 (`-g 300`) so `-f segment -segment_time 2` yields 1 chunk.
+    let gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=4:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "300",
+            "-keyint_min",
+            "300",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&source_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&source_path).await.unwrap();
+
+    let req = TranscodeRequest {
+        video_id: "vid_single_gop_fallback".to_string(),
+        input_path: source_path,
+        output_dir: work_dir.clone(),
+        probe: probe.clone(),
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 2,
+        chunk_segment_secs: 2,
+        chunk_max_parallel: 2,
+        encryption: None,
+    };
+
+    let artifacts = FfmpegTranscoder::new()
+        .transcode(req, Arc::new(|_| {}), CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(artifacts.tracks.len(), 1);
+    let probed_track = inspector
+        .probe(&artifacts.tracks[0].file_path)
+        .await
+        .unwrap();
+    assert!((probed_track.duration_secs - probe.duration_secs).abs() <= 0.25);
+    assert!(work_dir.join("audio.m4a").is_file());
+    assert!(artifacts.poster_path.is_some_and(|p| p.is_file()));
+    assert!(!has_leaked_chunks_dir(&work_dir));
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg/ffprobe installed locally"]
+async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_without_leaking_chunks(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source_8s_noaudio.mp4");
+
+    let gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=8:size=1280x720:rate=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "60",
+            "-keyint_min",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&source_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&source_path).await.unwrap();
+
+    // 1) Mid-run cancellation inside chunk JoinSet -> CoreError::Cancelled + no leaked _chunks_*
+    let cancel_dir = dir.path().join("work_chunk_cancel");
+    let cancel = CancellationToken::new();
+    let cancel_on_progress = cancel.clone();
+    let sink_cancel: ProgressSink = Arc::new(move |pct| {
+        if pct > 0 {
+            cancel_on_progress.cancel();
+        }
+    });
+    let cancel_req = TranscodeRequest {
+        video_id: "vid_chunk_cancel".to_string(),
+        input_path: source_path.clone(),
+        output_dir: cancel_dir.clone(),
+        probe: probe.clone(),
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 3,
+        chunk_segment_secs: 2,
+        chunk_max_parallel: 1,
+        encryption: None,
+    };
+    let cancel_res = FfmpegTranscoder::new()
+        .transcode(cancel_req, sink_cancel, cancel)
+        .await;
+    assert_eq!(cancel_res, Err(CoreError::Cancelled));
+    assert!(!has_leaked_chunks_dir(&cancel_dir));
+
+    // 2) Dropped future mid-run -> RAII ChunksDirGuard removes _chunks_* synchronously
+    let drop_dir = dir.path().join("work_chunk_drop");
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let sink_drop: ProgressSink = Arc::new(move |pct| {
+        if pct > 0 {
+            if let Some(sender) = tx_cell.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+        }
+    });
+    let drop_req = TranscodeRequest {
+        video_id: "vid_chunk_drop".to_string(),
+        input_path: source_path.clone(),
+        output_dir: drop_dir.clone(),
+        probe: probe.clone(),
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 3,
+        chunk_segment_secs: 2,
+        chunk_max_parallel: 1,
+        encryption: None,
+    };
+    let drop_transcoder = FfmpegTranscoder::new();
+    tokio::select! {
+        _ = rx => {}
+        _ = drop_transcoder.transcode(drop_req, sink_drop, CancellationToken::new()) => {
+            panic!("expected drop signal before chunked transcode completed");
+        }
+    }
+    assert!(!has_leaked_chunks_dir(&drop_dir));
+
+    // 3) Mid-run failure (probe claims audio exists when input has none) -> CoreError::Media + no leaked _chunks_*
+    let fail_dir = dir.path().join("work_chunk_fail");
+    let mut bad_probe = probe;
+    bad_probe.has_audio = true;
+    let fail_req = TranscodeRequest {
+        video_id: "vid_chunk_fail".to_string(),
+        input_path: source_path,
+        output_dir: fail_dir.clone(),
+        probe: bad_probe,
+        profiles: built_in_profiles(),
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 3,
+        chunk_segment_secs: 2,
+        chunk_max_parallel: 2,
+        encryption: None,
+    };
+    let fail_res = FfmpegTranscoder::new()
+        .transcode(fail_req, Arc::new(|_| {}), CancellationToken::new())
+        .await;
+    assert!(matches!(fail_res, Err(CoreError::Media(msg)) if !msg.is_empty()));
+    assert!(!has_leaked_chunks_dir(&fail_dir));
 }

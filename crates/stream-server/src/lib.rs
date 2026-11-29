@@ -174,6 +174,7 @@ fn build_api_state(
     let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
     let url_signer: Arc<dyn EdgeUrlSigner> = Arc::new(NoopEdgeUrlSigner);
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&cfg.server));
+    let playback_signer = AppState::build_playback_signer(&cfg.auth);
 
     AppState {
         config: cfg.clone(),
@@ -189,6 +190,7 @@ fn build_api_state(
         url_signer,
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer,
     }
 }
 
@@ -276,10 +278,13 @@ async fn serve_http(
     router: Router,
     shutdown: CancellationToken,
 ) -> CoreResult<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown.cancelled_owned())
-        .await
-        .map_err(|err| CoreError::External(format!("HTTP server exited with error: {err}")))
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.cancelled_owned())
+    .await
+    .map_err(|err| CoreError::External(format!("HTTP server exited with error: {err}")))
 }
 
 #[cfg(test)]

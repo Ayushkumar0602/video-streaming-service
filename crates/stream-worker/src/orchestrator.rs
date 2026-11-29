@@ -330,6 +330,10 @@ impl PipelineOrchestrator {
             }
         }
 
+        if cleaned > 0 {
+            self.dispatch_or_wake_outbox().await;
+        }
+
         Ok(cleaned)
     }
 
@@ -372,6 +376,14 @@ impl PipelineOrchestrator {
                 next_reap_at = tokio::time::Instant::now() + sweep_interval;
                 if let Err(err) = self.cleanup_expired_uploads().await {
                     warn!(worker_id = %worker_id, error = %err, "expired upload reaper sweep failed");
+                }
+                if let Err(err) = self
+                    .deps
+                    .metadata
+                    .prune_expired_idempotency_keys(Utc::now(), 500)
+                    .await
+                {
+                    warn!(worker_id = %worker_id, error = %err, "idempotency key pruning failed");
                 }
             }
 
@@ -1459,6 +1471,7 @@ fn build_webhook_outbox_entry(cfg: &AppConfig, event: WebhookEvent) -> Option<We
         attempts: 0,
         max_attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
         next_attempt_at: now,
+        lease_token: None,
         last_error: None,
         created_at: now,
         updated_at: now,

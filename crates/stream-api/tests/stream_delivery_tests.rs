@@ -80,6 +80,7 @@ async fn test_harness(
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: None,
     };
     let router = build_router(state.clone(), web_dir);
 
@@ -1474,6 +1475,7 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: None,
     };
     let router = build_router(state.clone(), None);
 
@@ -2072,6 +2074,7 @@ async fn custom_harness(
         url_signer: url_signer.unwrap_or_else(|| Arc::new(NoopEdgeUrlSigner)),
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: None,
     };
     let router = build_router(state.clone(), None);
     (dir, state, router, counting_storage, counting_metadata)

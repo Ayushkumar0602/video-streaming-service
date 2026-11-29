@@ -1,13 +1,13 @@
 //! Health, media-capability, and runtime log diagnostics endpoints.
 
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use stream_core::{AuthMode, CoreError, DiagnosticLogEntry, ServerMode};
+use stream_core::{CoreError, DiagnosticLogEntry, ServerMode, TenantScope};
 
 use crate::error::ApiError;
-use crate::state::auth_context_from_headers;
+use crate::state::authorize_request;
 use crate::AppState;
 
 const DEFAULT_DIAGNOSTICS_LOGS_LIMIT: usize = 100;
@@ -60,13 +60,16 @@ pub async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
 pub async fn diagnostics_logs(
     State(state): State<AppState>,
     headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<DiagnosticsLogsQuery>,
 ) -> Result<Json<DiagnosticsLogsResponse>, ApiError> {
-    let scope = state
-        .auth
-        .authorize(auth_context_from_headers(&headers))
-        .await?;
-    if state.config.auth.mode != AuthMode::Disabled && !scope.is_admin() {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    if state.auth.is_enforced() && !scope.is_admin() {
         return Err(ApiError(CoreError::Forbidden(
             "admin role required to inspect diagnostic logs".into(),
         )));

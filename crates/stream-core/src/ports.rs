@@ -14,7 +14,7 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbrProfile, AccelMode, AudioCodec, AuthMode, Codec, CoreError, CoreResult, IdempotencyRecord,
+    AbrProfile, AccelMode, AudioCodec, Codec, CoreError, CoreResult, IdempotencyRecord,
     ManifestMode, MediaProbe, PackagerMode, PackagingLayout, Rendition, TranscodeJob,
     UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
 };
@@ -223,14 +223,14 @@ pub fn authorize_tenant_access(
     Err(CoreError::NotFound(resource_label.to_string()))
 }
 
-/// Enforces tenant ownership when authentication is enabled or when a caller carries a tenant ID.
+/// Enforces tenant ownership when authentication is enforced or when a caller carries a tenant ID.
 pub fn enforce_tenant_isolation(
-    auth_mode: AuthMode,
+    auth_enforced: bool,
     scope: &TenantScope,
     resource_tenant: Option<&str>,
     resource_label: &str,
 ) -> CoreResult<()> {
-    if auth_mode == AuthMode::Disabled && scope.tenant_id.is_none() {
+    if !auth_enforced && scope.tenant_id.is_none() {
         return Ok(());
     }
     authorize_tenant_access(scope, resource_tenant, resource_label)
@@ -463,6 +463,13 @@ pub trait MetadataStore: Send + Sync {
         self.put_idempotency_record(idempotency).await?;
         Ok(None)
     }
+    async fn prune_expired_idempotency_keys(
+        &self,
+        _now: DateTime<Utc>,
+        _limit: u32,
+    ) -> CoreResult<u64> {
+        Ok(0)
+    }
     async fn enqueue_webhook_outbox(&self, _entry: &WebhookOutboxEntry) -> CoreResult<()> {
         Ok(())
     }
@@ -473,18 +480,19 @@ pub trait MetadataStore: Send + Sync {
     ) -> CoreResult<Vec<WebhookOutboxEntry>> {
         Ok(Vec::new())
     }
-    async fn mark_webhook_delivered(&self, _id: &str) -> CoreResult<()> {
-        Ok(())
+    async fn mark_webhook_delivered(&self, _id: &str, _lease_token: &str) -> CoreResult<bool> {
+        Ok(true)
     }
     async fn reschedule_webhook_outbox(
         &self,
         _id: &str,
+        _lease_token: &str,
         _attempts: u32,
         _next_attempt_at: DateTime<Utc>,
         _last_error: &str,
         _dead_letter: bool,
-    ) -> CoreResult<()> {
-        Ok(())
+    ) -> CoreResult<bool> {
+        Ok(true)
     }
 }
 
@@ -559,6 +567,14 @@ pub trait Packager: Send + Sync {
 #[async_trait]
 pub trait AuthPolicy: Send + Sync {
     async fn authorize(&self, ctx: AuthContext) -> CoreResult<TenantScope>;
+
+    /// Returns `true` if this policy enforces authentication/tenant/role checks.
+    ///
+    /// Returns `false` only for [`AllowAllAuthPolicy`] so custom injected policies cannot be
+    /// bypassed when `config.auth.mode == AuthMode::Disabled`.
+    fn is_enforced(&self) -> bool {
+        true
+    }
 }
 
 /// Default permissive [`AuthPolicy`] allowing unauthenticated single-tenant MVP access.
@@ -570,12 +586,21 @@ impl AuthPolicy for AllowAllAuthPolicy {
     async fn authorize(&self, _ctx: AuthContext) -> CoreResult<TenantScope> {
         Ok(TenantScope::default())
     }
+
+    fn is_enforced(&self) -> bool {
+        false
+    }
 }
 
 /// Port for delivering asynchronous video lifecycle webhook events.
 #[async_trait]
 pub trait WebhookNotifier: Send + Sync {
     async fn notify(&self, event: WebhookEvent) -> CoreResult<()>;
+
+    /// Performs a single non-retrying delivery attempt; used by `OutboxDispatcher`.
+    async fn deliver_once(&self, event: WebhookEvent) -> CoreResult<()> {
+        self.notify(event).await
+    }
 }
 
 /// No-op [`WebhookNotifier`] used when webhook delivery is disabled.

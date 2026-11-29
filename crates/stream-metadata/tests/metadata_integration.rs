@@ -802,6 +802,89 @@ async fn metadata_find_expired_uploads_filters_by_age_status_and_active_lease() 
 }
 
 #[tokio::test]
+async fn metadata_mark_upload_expired_emits_video_failed_outbox_and_prunes_idempotency() {
+    use chrono::SecondsFormat;
+    use stream_core::{IdempotencyRecord, WebhookOutboxStatus};
+
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    let asset = VideoAsset::new_vod(
+        "vid_exp_hook",
+        Some("Exp Hook".into()),
+        None,
+        Some("https://example.com/failed-hook".into()),
+    );
+    let upload = test_upload("up_exp_hook", "vid_exp_hook", 10);
+    store.create_video(&asset, &upload).await.unwrap();
+    store
+        .acquire_upload_writer("up_exp_hook", 0, "reaper_tok", 60)
+        .await
+        .unwrap();
+    store
+        .mark_upload_expired("up_exp_hook", "reaper_tok")
+        .await
+        .unwrap();
+
+    let claimed = store
+        .claim_due_webhook_outbox(Utc::now() + chrono::Duration::seconds(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].video_id, "vid_exp_hook");
+    assert_eq!(claimed[0].event_type, "video.failed");
+    assert_eq!(claimed[0].status, WebhookOutboxStatus::Pending);
+    assert!(claimed[0].lease_token.is_some());
+
+    // Prune expired idempotency keys while retaining non-expired ones.
+    let now = Utc::now();
+    let expired_rec = IdempotencyRecord {
+        tenant_scope: "tenant:a".into(),
+        idempotency_key: "old-key".into(),
+        request_hash: "h1".into(),
+        response_status: 201,
+        response_body: "{}".into(),
+        created_at: now - chrono::Duration::hours(48),
+        expires_at: now - chrono::Duration::hours(1),
+    };
+    let live_rec = IdempotencyRecord {
+        tenant_scope: "tenant:a".into(),
+        idempotency_key: "live-key".into(),
+        request_hash: "h2".into(),
+        response_status: 201,
+        response_body: "{}".into(),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(24),
+    };
+    store.put_idempotency_record(&expired_rec).await.unwrap();
+    store.put_idempotency_record(&live_rec).await.unwrap();
+
+    let pruned = store
+        .prune_expired_idempotency_keys(now, 100)
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert!(store
+        .get_idempotency_record("tenant:a", "live-key")
+        .await
+        .unwrap()
+        .is_some());
+    let stored_exp: String = sqlx::query_scalar(
+        "SELECT expires_at FROM idempotency_keys WHERE idempotency_key = 'live-key'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_exp,
+        live_rec
+            .expires_at
+            .to_rfc3339_opts(SecondsFormat::Nanos, true)
+    );
+}
+
+#[tokio::test]
 async fn metadata_webhook_outbox_atomic_commit_claim_retry_and_dead_letter() {
     use stream_core::{WebhookOutboxEntry, WebhookOutboxStatus};
 
@@ -837,6 +920,7 @@ async fn metadata_webhook_outbox_atomic_commit_claim_retry_and_dead_letter() {
         attempts: 0,
         max_attempts: 2,
         next_attempt_at: now,
+        lease_token: None,
         last_error: None,
         created_at: now,
         updated_at: now,
@@ -858,25 +942,43 @@ async fn metadata_webhook_outbox_atomic_commit_claim_retry_and_dead_letter() {
         VideoStatus::Ready
     );
 
-    // Claiming returns the row and advances next_attempt_at (lease) so immediate re-claim returns empty.
+    // Claiming returns the row with a fresh lease_token and advances next_attempt_at (lease).
     let claimed = store
         .claim_due_webhook_outbox(now + chrono::Duration::seconds(1), 10)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].id, "wh_1");
+    let tok1 = claimed[0].lease_token.clone().expect("lease_token");
     assert!(store
         .claim_due_webhook_outbox(now + chrono::Duration::seconds(2), 10)
         .await
         .unwrap()
         .is_empty());
 
-    // First failure reschedules as pending.
-    let retry_at = now + chrono::Duration::seconds(120);
-    store
-        .reschedule_webhook_outbox("wh_1", 1, retry_at, "500 Internal Server Error", false)
+    // Wrong lease_token cannot mark delivered or reschedule (fencing).
+    assert!(!store
+        .mark_webhook_delivered("wh_1", "wrong-token")
         .await
-        .unwrap();
+        .unwrap());
+    let retry_at = now + chrono::Duration::seconds(120);
+    assert!(!store
+        .reschedule_webhook_outbox("wh_1", "wrong-token", 1, retry_at, "stale", false)
+        .await
+        .unwrap());
+
+    // First failure with valid lease_token reschedules as pending and clears lease_token.
+    assert!(store
+        .reschedule_webhook_outbox(
+            "wh_1",
+            &tok1,
+            1,
+            retry_at,
+            "500 Internal Server Error",
+            false
+        )
+        .await
+        .unwrap());
     assert!(store
         .claim_due_webhook_outbox(now + chrono::Duration::seconds(90), 10)
         .await
@@ -888,12 +990,17 @@ async fn metadata_webhook_outbox_atomic_commit_claim_retry_and_dead_letter() {
         .unwrap();
     assert_eq!(due_again.len(), 1);
     assert_eq!(due_again[0].attempts, 1);
+    let tok2 = due_again[0].lease_token.clone().expect("lease_token 2");
+    assert_ne!(tok1, tok2);
 
-    // Second failure moves to dead_letter and stops claiming.
-    store
-        .reschedule_webhook_outbox("wh_1", 2, retry_at, "still 500", true)
+    // Stale tok1 cannot clobber tok2's claim!
+    assert!(!store.mark_webhook_delivered("wh_1", &tok1).await.unwrap());
+
+    // Second failure with tok2 moves to dead_letter and stops claiming.
+    assert!(store
+        .reschedule_webhook_outbox("wh_1", &tok2, 2, retry_at, "still 500", true)
         .await
-        .unwrap();
+        .unwrap());
     assert!(store
         .claim_due_webhook_outbox(retry_at + chrono::Duration::hours(1), 10)
         .await

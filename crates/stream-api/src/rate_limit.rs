@@ -1,7 +1,8 @@
 //! Bounded in-memory token-bucket rate limiter and control-plane HTTP middleware.
 
-use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -10,7 +11,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use stream_core::ServerConfig;
+use stream_core::{normalize_ip, IpCidr, ServerConfig};
 
 use crate::error::json_error_response;
 use crate::state::auth_context_from_headers;
@@ -22,13 +23,13 @@ const DEFAULT_MAX_BUCKETS: usize = 10_000;
 struct BucketState {
     tokens: f64,
     last_refill: Instant,
-    seq: u64,
+    last_seq: u64,
 }
 
 #[derive(Debug)]
 struct LimiterInner {
     buckets: HashMap<String, BucketState>,
-    lru: VecDeque<(String, u64)>,
+    lru: BTreeMap<u64, String>,
     next_seq: u64,
 }
 
@@ -38,17 +39,24 @@ pub struct TokenBucketRateLimiter {
     rps: u32,
     burst: u32,
     max_buckets: usize,
+    trusted_proxies: Vec<IpCidr>,
     inner: Mutex<LimiterInner>,
 }
 
 impl TokenBucketRateLimiter {
     /// Creates a [`TokenBucketRateLimiter`] from [`ServerConfig`].
     pub fn from_config(cfg: &ServerConfig) -> Self {
+        let trusted_proxies = cfg
+            .trusted_proxies
+            .iter()
+            .filter_map(|raw| IpCidr::from_str(raw.trim()).ok())
+            .collect();
         Self::new(
             cfg.rate_limit_rps,
             cfg.rate_limit_burst,
             DEFAULT_MAX_BUCKETS,
         )
+        .with_trusted_proxies(trusted_proxies)
     }
 
     /// Creates a [`TokenBucketRateLimiter`] with explicit `rps`, `burst`, and `max_buckets`.
@@ -57,12 +65,19 @@ impl TokenBucketRateLimiter {
             rps,
             burst: burst.max(1),
             max_buckets: max_buckets.max(1),
+            trusted_proxies: Vec::new(),
             inner: Mutex::new(LimiterInner {
                 buckets: HashMap::new(),
-                lru: VecDeque::new(),
+                lru: BTreeMap::new(),
                 next_seq: 0,
             }),
         }
+    }
+
+    /// Configures trusted proxy CIDRs allowed to forward client IP headers.
+    pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<IpCidr>) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
     }
 
     /// Returns `true` when rate limiting is disabled (`rps == 0`).
@@ -89,28 +104,24 @@ impl TokenBucketRateLimiter {
                 .as_secs_f64();
             bucket.tokens = (bucket.tokens + elapsed * rps_f).min(burst_f);
             bucket.last_refill = now;
-            bucket.seq = seq;
+            let old_seq = bucket.last_seq;
+            bucket.last_seq = seq;
             let allowed = if bucket.tokens >= 1.0 {
                 bucket.tokens -= 1.0;
                 true
             } else {
                 false
             };
-            guard.lru.push_back((key.to_string(), seq));
+            guard.lru.remove(&old_seq);
+            guard.lru.insert(seq, key.to_string());
             return allowed;
         }
 
         while guard.buckets.len() >= self.max_buckets {
-            let Some((oldest_key, oldest_seq)) = guard.lru.pop_front() else {
+            let Some((_, oldest_key)) = guard.lru.pop_first() else {
                 break;
             };
-            let should_evict = guard
-                .buckets
-                .get(&oldest_key)
-                .is_some_and(|b| b.seq == oldest_seq);
-            if should_evict {
-                guard.buckets.remove(&oldest_key);
-            }
+            guard.buckets.remove(&oldest_key);
         }
 
         let initial_tokens = (burst_f - 1.0).max(0.0);
@@ -119,10 +130,10 @@ impl TokenBucketRateLimiter {
             BucketState {
                 tokens: initial_tokens,
                 last_refill: now,
-                seq,
+                last_seq: seq,
             },
         );
-        guard.lru.push_back((key.to_string(), seq));
+        guard.lru.insert(seq, key.to_string());
         true
     }
 
@@ -135,25 +146,27 @@ impl TokenBucketRateLimiter {
 /// Axum middleware enforcing `TokenBucketRateLimiter` on control-plane routes when `rate_limit_rps > 0`.
 pub async fn rate_limit_middleware(
     State(state): State<AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     if state.rate_limiter.is_disabled() {
         return next.run(req).await;
     }
 
-    let client_ip = extract_client_ip(&req);
+    let client_ip = extract_client_ip(&req, &state.rate_limiter.trusted_proxies);
     let auth_ctx = auth_context_from_headers(req.headers());
     let key = if auth_ctx.api_key.is_some() || auth_ctx.bearer_token.is_some() {
         match state.auth.authorize(auth_ctx).await {
             Ok(scope) => {
-                if let Some(tid) = scope.tenant_id {
+                let key = if let Some(tid) = scope.tenant_id.as_deref() {
                     format!("tenant:{tid}")
-                } else if let Some(sub) = scope.subject {
+                } else if let Some(sub) = scope.subject.as_deref() {
                     format!("subject:{sub}")
                 } else {
                     format!("ip:{client_ip}")
-                }
+                };
+                req.extensions_mut().insert(scope);
+                key
             }
             Err(_) => format!("ip:{client_ip}"),
         }
@@ -180,16 +193,41 @@ pub async fn rate_limit_middleware(
     resp
 }
 
-fn extract_client_ip(req: &Request<Body>) -> String {
-    if let Some(forwarded) = req
+fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpCidr]) -> bool {
+    trusted_proxies.iter().any(|cidr| cidr.contains(ip))
+}
+
+fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[IpCidr]) -> String {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| normalize_ip(addr.ip()));
+
+    let Some(peer) = peer_ip else {
+        return "unknown".to_string();
+    };
+
+    if !is_trusted_proxy(peer, trusted_proxies) {
+        return peer.to_string();
+    }
+
+    let xff_entries: Vec<&str> = req
         .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(','))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return forwarded.to_string();
+        .collect();
+
+    for raw_ip in xff_entries.into_iter().rev() {
+        if let Ok(parsed) = raw_ip.parse::<IpAddr>() {
+            let normalized = normalize_ip(parsed);
+            if !is_trusted_proxy(normalized, trusted_proxies) {
+                return normalized.to_string();
+            }
+        }
     }
 
     if let Some(real_ip) = req
@@ -198,15 +236,12 @@ fn extract_client_ip(req: &Request<Body>) -> String {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<IpAddr>().ok())
     {
-        return real_ip.to_string();
+        return normalize_ip(real_ip).to_string();
     }
 
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        return addr.ip().to_string();
-    }
-
-    "unknown".to_string()
+    peer.to_string()
 }
 
 #[cfg(test)]
@@ -235,18 +270,78 @@ mod tests {
     }
 
     #[test]
-    fn token_bucket_enforces_max_buckets_bound() {
+    fn token_bucket_enforces_max_buckets_bound_and_lru_invariant() {
         let limiter = TokenBucketRateLimiter::new(1, 1, 3);
         let t0 = Instant::now();
 
         assert!(limiter.check_at("k1", t0));
         assert!(limiter.check_at("k2", t0));
         assert!(limiter.check_at("k3", t0));
+        // Repeated hits on k1 must update LRU in place without growing lru.len()
+        for i in 0..1500 {
+            let _ = limiter.check_at("k1", t0 + Duration::from_millis(i));
+        }
+        {
+            let guard = limiter.inner.lock().unwrap();
+            assert_eq!(guard.buckets.len(), 3);
+            assert_eq!(guard.lru.len(), 3);
+        }
+
+        // Inserting k4 evicts k2 (since k1 was most recently touched)
         assert!(limiter.check_at("k4", t0));
 
         let guard = limiter.inner.lock().unwrap();
         assert_eq!(guard.buckets.len(), 3);
-        assert!(!guard.buckets.contains_key("k1"));
+        assert_eq!(guard.lru.len(), 3);
+        assert!(guard.buckets.contains_key("k1"));
+        assert!(!guard.buckets.contains_key("k2"));
+        assert!(guard.buckets.contains_key("k3"));
         assert!(guard.buckets.contains_key("k4"));
+    }
+
+    #[test]
+    fn extract_client_ip_ignores_spoofed_headers_from_untrusted_peers() {
+        let untrusted_req = |xff: &str, peer: SocketAddr| {
+            let mut req = Request::builder().body(Body::empty()).unwrap();
+            req.headers_mut()
+                .insert("x-forwarded-for", HeaderValue::from_str(xff).unwrap());
+            req.headers_mut()
+                .insert("x-real-ip", HeaderValue::from_static("198.51.100.77"));
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req
+        };
+
+        let trusted = vec!["10.0.0.0/8".parse().unwrap()];
+        let external_peer: SocketAddr = "203.0.113.9:4321".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&untrusted_req("1.2.3.4", external_peer), &trusted),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            extract_client_ip(&untrusted_req("1.2.3.4", external_peer), &[]),
+            "203.0.113.9"
+        );
+
+        // Trusted peer walks XFF right-to-left, ignoring invalid & trusted proxy hops
+        let proxy_peer: SocketAddr = "10.0.0.5:8080".parse().unwrap();
+        let req_chain = untrusted_req("spoofed, 198.51.100.10, 10.0.0.2", proxy_peer);
+        assert_eq!(extract_client_ip(&req_chain, &trusted), "198.51.100.10");
+
+        // Invalid XFF falls back to valid X-Real-IP, else peer
+        let req_invalid_xff = untrusted_req("not-an-ip", proxy_peer);
+        assert_eq!(
+            extract_client_ip(&req_invalid_xff, &trusted),
+            "198.51.100.77"
+        );
+
+        let mut req_all_bad = Request::builder().body(Body::empty()).unwrap();
+        req_all_bad
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("garbage"));
+        req_all_bad
+            .headers_mut()
+            .insert("x-real-ip", HeaderValue::from_static("also-garbage"));
+        req_all_bad.extensions_mut().insert(ConnectInfo(proxy_peer));
+        assert_eq!(extract_client_ip(&req_all_bad, &trusted), "10.0.0.5");
     }
 }

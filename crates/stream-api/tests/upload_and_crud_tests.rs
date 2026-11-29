@@ -95,6 +95,7 @@ async fn test_harness_with_logs(
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: None,
     };
     let router = base_api_router(state.clone());
 

@@ -26,6 +26,10 @@ use crate::upload::UploadCoordinator;
 /// Bounded buffer size (64 KiB) used for streaming reads and writes.
 pub(crate) const IO_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Uniform multipart upload part size (8 MiB) required by S3-compatible stores such as Cloudflare R2,
+/// which enforce identical byte lengths across all non-trailing multipart parts.
+pub(crate) const S3_MULTIPART_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Object/filesystem storage adapter implementing [`StorageBackend`] via Apache OpenDAL.
 #[derive(Clone, Debug)]
 pub struct OpenDalStorage {
@@ -236,7 +240,16 @@ impl Drop for PutStreamAbortGuard {
 impl StorageBackend for OpenDalStorage {
     async fn put_stream(&self, key: &str, mut reader: BoxAsyncRead) -> CoreResult<u64> {
         let key = normalize_key(key)?;
-        let writer = self.op.writer(key).await.map_err(map_opendal_err)?;
+        let writer = if self.backend == StorageBackendKind::S3 {
+            self.op
+                .writer_with(key)
+                .chunk(S3_MULTIPART_CHUNK_SIZE)
+                .concurrent(4)
+                .await
+        } else {
+            self.op.writer(key).await
+        }
+        .map_err(map_opendal_err)?;
         let mut abort_guard = PutStreamAbortGuard {
             op: self.op.clone(),
             key: key.to_owned(),

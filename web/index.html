@@ -4,10 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Stream Studio — Watch, Pipeline &amp; ABR Diagnostics</title>
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=20261129r2">
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.min.js" defer></script>
-  <script src="app.js" defer></script>
+  <script src="app.js?v=20261129r2" defer></script>
 </head>
 <body>
   <header class="studio-header">
@@ -34,6 +34,7 @@
       </nav>
 
       <div class="header-actions">
+        <button id="header-storage-pill" class="status-pill status-neutral storage-nav-pill" type="button" title="Click to open Cloudflare R2 &amp; storage settings">Storage: EC2 Local</button>
         <div id="connection-pill" class="status-pill status-neutral">Connecting…</div>
         <button id="refresh-now-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
         <button id="toggle-settings-btn" class="btn btn-ghost btn-sm" type="button" aria-expanded="false" aria-controls="connection-drawer">

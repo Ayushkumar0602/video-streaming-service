@@ -99,9 +99,27 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     }
 
     router
+        .layer(middleware::from_fn(web_no_cache_middleware))
         .layer(CompressionLayer::new().compress_when(CompressTextAndManifests))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
+}
+
+async fn web_no_cache_middleware(req: Request<Body>, next: Next) -> AxumResponse {
+    let path = req.uri().path().to_string();
+    let is_api_or_stream = path.starts_with("/v1/")
+        || path.starts_with("/streams/")
+        || path.starts_with("/healthz")
+        || path == "/metrics"
+        || path.starts_with("/watch/");
+    let mut response = next.run(req).await;
+    if !is_api_or_stream && !response.headers().contains_key(header::CACHE_CONTROL) {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, must-revalidate"),
+        );
+    }
+    response
 }
 
 /// Selective compression predicate that compresses only text and streaming manifest responses

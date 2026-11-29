@@ -4,10 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Stream Studio — Watch, Pipeline &amp; ABR Diagnostics</title>
-  <link rel="stylesheet" href="styles.css?v=20261129r2">
+  <link rel="stylesheet" href="styles.css?v=20261130p0">
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.min.js" defer></script>
-  <script src="app.js?v=20261129r2" defer></script>
+  <script src="app.js?v=20261130p0" defer></script>
 </head>
 <body>
   <header class="studio-header">
@@ -342,10 +342,16 @@
         </div>
 
         <div class="r2-actions-bar">
-          <label class="toggle-pill">
-            <input id="r2-make-active-checkbox" type="checkbox" checked>
-            <span>Make R2 default for new uploads</span>
-          </label>
+          <div class="btn-row">
+            <label class="toggle-pill">
+              <input id="r2-make-active-checkbox" type="checkbox" checked>
+              <span>Make R2 default for new uploads</span>
+            </label>
+            <label class="toggle-pill" title="Delete raw uploaded source from R2 once HLS/DASH packaging succeeds (~50% less storage cost)">
+              <input id="r2-delete-raw-checkbox" type="checkbox" checked>
+              <span>Delete raw source after ready</span>
+            </label>
+          </div>
           <div class="btn-row">
             <button id="test-r2-btn" class="btn btn-secondary btn-sm" type="button">Test Connection (Put/Get/Delete)</button>
             <button id="save-r2-btn" class="btn btn-primary btn-sm" type="button">Save &amp; Connect R2</button>
@@ -404,6 +410,7 @@
               <select id="upload-mode-select">
                 <option value="tus" selected>tus v1.0.0 Resumable Chunks</option>
                 <option value="put">Single PUT Shortcut</option>
+                <option value="presigned" disabled>Direct Presigned PUT (S3/R2 only)</option>
               </select>
             </label>
             <label id="chunk-size-field" class="field">

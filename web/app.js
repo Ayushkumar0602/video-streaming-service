@@ -673,7 +673,7 @@
       'count-ready', 'count-failed', 'probe-tus-options-btn',
       'r2-status-pill', 'r2-summary-line', 'r2-account-id-input', 'r2-endpoint-input',
       'r2-bucket-input', 'r2-access-key-input', 'r2-secret-key-input', 'r2-public-url-input',
-      'r2-make-active-checkbox', 'test-r2-btn', 'save-r2-btn', 'use-local-default-btn',
+      'r2-make-active-checkbox', 'r2-delete-raw-checkbox', 'test-r2-btn', 'save-r2-btn', 'use-local-default-btn',
       'use-r2-default-btn', 'disconnect-r2-btn', 'r2-feedback',
       'dropzone', 'file-input',
       'selected-file-label', 'upload-title-input', 'upload-webhook-input',
@@ -818,10 +818,31 @@
     if (dom.r2SecretKeyInput && configured && !dom.r2SecretKeyInput.value) {
       dom.r2SecretKeyInput.placeholder = '•••••••• (saved on server — re-enter to update)';
     }
+    if (dom.r2DeleteRawCheckbox && configured) {
+      dom.r2DeleteRawCheckbox.checked = Boolean(r2.delete_raw_after_ready);
+    }
 
     if (dom.disconnectR2Btn) dom.disconnectR2Btn.disabled = !configured;
     if (dom.useLocalDefaultBtn) dom.useLocalDefaultBtn.disabled = activeTarget === 'local';
     if (dom.useR2DefaultBtn) dom.useR2DefaultBtn.disabled = !configured || activeTarget === 'r2';
+
+    const presignedTargets = Array.isArray(status.presigned_targets) ? status.presigned_targets : [];
+    const effectiveTarget = dom.uploadStorageSelect?.value && dom.uploadStorageSelect.value !== 'auto'
+      ? dom.uploadStorageSelect.value
+      : activeTarget;
+    if (dom.uploadModeSelect) {
+      const presignOpt = dom.uploadModeSelect.querySelector('option[value="presigned"]');
+      if (presignOpt) {
+        const supportsPresign = presignedTargets.includes(effectiveTarget);
+        presignOpt.disabled = !supportsPresign;
+        presignOpt.textContent = supportsPresign
+          ? `Direct Presigned PUT (0 API bandwidth — ${effectiveTarget})`
+          : 'Direct Presigned PUT (S3/R2 only)';
+        if (!supportsPresign && dom.uploadModeSelect.value === 'presigned') {
+          dom.uploadModeSelect.value = 'tus';
+        }
+      }
+    }
 
     if (dom.uploadStorageSelect) {
       const r2Opt = dom.uploadStorageSelect.querySelector('option[value="r2"]');
@@ -851,6 +872,7 @@
     const secretAccessKey = (dom.r2SecretKeyInput?.value || '').trim();
     const publicBaseUrl = (dom.r2PublicUrlInput?.value || '').trim();
     const makeActive = Boolean(dom.r2MakeActiveCheckbox?.checked);
+    const deleteRawAfterReady = Boolean(dom.r2DeleteRawCheckbox?.checked);
 
     if (!accountId && !rawEndpoint) {
       throw new Error('Enter your Cloudflare Account ID or R2 S3 Endpoint URL.');
@@ -867,6 +889,7 @@
       access_key_id: accessKeyId,
       secret_access_key: secretAccessKey,
       public_base_url: publicBaseUrl || null,
+      delete_raw_after_ready: deleteRawAfterReady,
       make_active: makeActive,
     };
   }
@@ -1120,7 +1143,7 @@
 
       const sub = el('div', 'queue-sub');
       const statusText = video.status === 'processing'
-        ? `${video.status} ${video.progress_pct}%`
+        ? (video.stage_detail ? `${video.progress_pct}% ${video.stage_detail}` : `${video.status} ${video.progress_pct}%`)
         : video.status;
       sub.appendChild(el('span', `status-pill status-${video.status}`, statusText));
       const stBadge = storageBadgeInfo(video.storage_location);
@@ -1186,7 +1209,7 @@
       titleRow.appendChild(el('span', `storage-badge ${stBadge.className}`, stBadge.label));
 
       const statusText = video.status === 'processing'
-        ? `${video.status} ${video.progress_pct}%`
+        ? (video.stage_detail ? `${video.progress_pct}% · ${video.stage_detail}` : `${video.status} ${video.progress_pct}%`)
         : video.status;
       titleRow.appendChild(el('span', `status-pill status-${video.status}`, statusText));
       info.appendChild(titleRow);
@@ -2536,19 +2559,25 @@
     }
 
     const mode = dom.uploadModeSelect.value;
+    if (mode === 'presigned') {
+      payload.upload_strategy = 'presigned';
+    }
     state.upload.paused = false;
     state.upload.inFlight = true;
     updateUploadButtons();
 
     try {
       updateUploadProgress(0, file.size, 'Creating video session (POST /v1/videos)…');
+      const createHeaders = {
+        'Content-Type': 'application/json',
+        'Upload-Length': String(file.size),
+      };
+      if (mode !== 'presigned') {
+        createHeaders['Tus-Resumable'] = TUS_VERSION;
+      }
       const createRes = await apiFetch('/v1/videos', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Tus-Resumable': TUS_VERSION,
-          'Upload-Length': String(file.size),
-        },
+        headers: createHeaders,
         body: JSON.stringify(payload),
       });
 
@@ -2564,9 +2593,11 @@
       state.upload.offset = 0;
       state.upload.totalBytes = file.size;
 
-      logEvent('ok', `Created video ${created.video_id} (upload ${created.upload_id}, method=${mode})`, 'network');
+      logEvent('ok', `Created video ${created.video_id} (upload ${created.upload_id}, method=${mode}, storage=${created.storage_location})`, 'network');
 
-      if (mode === 'put') {
+      if (mode === 'presigned' && created.presigned_put) {
+        await uploadViaPresignedPut(created, file);
+      } else if (mode === 'put') {
         await uploadViaSinglePut(state.upload.uploadUrl, file, created.video_id);
       } else {
         await runTusChunkLoop();
@@ -2582,6 +2613,68 @@
       state.upload.inFlight = false;
       updateUploadButtons();
     }
+  }
+
+  function uploadViaPresignedPut(created, file) {
+    return new Promise((resolve, reject) => {
+      const target = created.presigned_put;
+      const xhr = new XMLHttpRequest();
+      state.upload.xhr = xhr;
+      xhr.open(target.method || 'PUT', target.url, true);
+      if (target.headers && typeof target.headers === 'object') {
+        for (const [k, v] of Object.entries(target.headers)) {
+          const lower = k.toLowerCase();
+          if (lower === 'host' || lower === 'content-length') continue;
+          xhr.setRequestHeader(k, v);
+        }
+      }
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable) {
+          updateUploadProgress(evt.loaded, evt.total, 'Direct presigned PUT to bucket…');
+        }
+      };
+
+      xhr.onload = async () => {
+        state.upload.xhr = null;
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            updateUploadProgress(file.size, file.size, 'Finalizing presigned upload…');
+            const completePath = created.complete_url || `/v1/uploads/${created.upload_id}/complete`;
+            const compRes = await apiFetch(completePath, { method: 'POST' });
+            if (!compRes.ok) {
+              const msg = await safeReadErrorMessage(compRes);
+              throw new Error(`POST ${completePath} -> ${compRes.status}: ${msg}`);
+            }
+            state.upload.inFlight = false;
+            updateUploadProgress(file.size, file.size, 'Direct upload complete (queued)');
+            logEvent('ok', `Direct presigned PUT + complete_upload succeeded for ${created.video_id}`, 'network');
+            updateUploadButtons();
+            beginTranscodeTracking(created.video_id);
+            resolve();
+          } catch (err) {
+            state.upload.inFlight = false;
+            reject(err);
+          }
+        } else {
+          state.upload.inFlight = false;
+          reject(new Error(`Direct presigned PUT -> ${xhr.status}: ${xhr.responseText || 'upload rejected'}`));
+        }
+      };
+
+      xhr.onerror = () => {
+        state.upload.xhr = null;
+        state.upload.inFlight = false;
+        reject(new Error('Direct presigned PUT blocked (check bucket CORS allows PUT from this origin, or use Single PUT / tus fallback)'));
+      };
+      xhr.onabort = () => {
+        state.upload.xhr = null;
+        state.upload.inFlight = false;
+        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      };
+
+      xhr.send(file);
+    });
   }
 
   function uploadViaSinglePut(uploadUrl, file, videoId) {
@@ -2791,8 +2884,9 @@
           const accepted = await streamRes.json().catch(() => ({}));
           const retryAfter = streamRes.headers.get('retry-after') || '2';
           const pct = accepted.progress_pct ?? 0;
-          updateTranscodeProgress(`${accepted.status || 'processing'} (202 Retry-After: ${retryAfter}s)`, pct);
-          logEvent('info', `GET /streams/${videoId}/master.m3u8 -> 202 (${accepted.status}, ${pct}%)`, 'network');
+          const stageLabel = accepted.stage_detail ? `${accepted.status || 'processing'}: ${accepted.stage_detail}` : (accepted.status || 'processing');
+          updateTranscodeProgress(`${stageLabel} (202 Retry-After: ${retryAfter}s)`, pct);
+          logEvent('info', `GET /streams/${videoId}/master.m3u8 -> 202 (${stageLabel}, ${pct}%)`, 'network');
         }
 
         if (metaRes.ok) {
@@ -2811,7 +2905,8 @@
             await pollSystemState(false);
             return;
           }
-          updateTranscodeProgress(video.status, video.progress_pct);
+          const stageText = video.stage_detail ? `${video.status}: ${video.stage_detail}` : video.status;
+          updateTranscodeProgress(stageText, video.progress_pct);
         } else if (metaRes.status === 404) {
           updateTranscodeProgress('deleted / cancelled', 0);
           return;
@@ -3273,6 +3368,11 @@
     }
     if (dom.useR2DefaultBtn) {
       dom.useR2DefaultBtn.addEventListener('click', () => setDefaultStorageTarget('r2'));
+    }
+    if (dom.uploadStorageSelect) {
+      dom.uploadStorageSelect.addEventListener('change', () => {
+        if (state.storageStatus) renderStorageStatus(state.storageStatus);
+      });
     }
 
     // Diagnostics log controls

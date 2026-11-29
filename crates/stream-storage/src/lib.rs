@@ -325,12 +325,15 @@ impl StorageBackend for OpenDalStorage {
             return Ok(Box::pin(futures_util::stream::empty()));
         };
 
-        let reader = self
-            .op
-            .reader_with(key)
-            .chunk(IO_CHUNK_SIZE)
-            .await
-            .map_err(map_opendal_err)?;
+        let reader = if self.backend == StorageBackendKind::S3 {
+            self.op.reader(key).await.map_err(map_opendal_err)?
+        } else {
+            self.op
+                .reader_with(key)
+                .chunk(IO_CHUNK_SIZE)
+                .await
+                .map_err(map_opendal_err)?
+        };
 
         let byte_stream = reader
             .into_bytes_stream(read_range)
@@ -412,13 +415,45 @@ impl StorageBackend for OpenDalStorage {
     }
 
     async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()> {
+        const MAX_SINGLE_COPY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+        const MULTIPART_COPY_PART_BYTES: u64 = 64 * 1024 * 1024;
+
         let src = normalize_key(src_key)?;
         let dst = normalize_key(dst_key)?;
-        self.op
-            .copy(src, dst)
+        let meta = self.op.stat(src).await.map_err(map_opendal_err)?;
+        let size = meta.content_length();
+        if size <= MAX_SINGLE_COPY_BYTES || self.backend != StorageBackendKind::S3 {
+            return self
+                .op
+                .copy(src, dst)
+                .await
+                .map(|_| ())
+                .map_err(map_opendal_err);
+        }
+
+        let mut writer = self
+            .op
+            .writer_with(dst)
+            .chunk(MULTIPART_COPY_PART_BYTES as usize)
+            .concurrent(4)
             .await
-            .map(|_| ())
-            .map_err(map_opendal_err)
+            .map_err(map_opendal_err)?;
+        let mut offset = 0u64;
+        while offset < size {
+            let end = (offset + MULTIPART_COPY_PART_BYTES).min(size);
+            if let Err(err) = writer.copy_from(src, offset..end).await {
+                let _ = writer.abort().await;
+                let _ = self.op.delete(dst).await;
+                return Err(map_opendal_err(err));
+            }
+            offset = end;
+        }
+        if let Err(err) = writer.close().await {
+            let _ = writer.abort().await;
+            let _ = self.op.delete(dst).await;
+            return Err(map_opendal_err(err));
+        }
+        Ok(())
     }
 
     async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {

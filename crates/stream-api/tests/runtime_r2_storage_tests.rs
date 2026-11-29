@@ -72,6 +72,7 @@ impl StorageResolver for DualBackendTestResolver {
             default_backend: "local".to_string(),
             active_upload_target: active,
             available_targets: vec!["local".to_string(), "r2".to_string()],
+            presigned_targets: vec!["r2".to_string()],
             r2: R2StatusSummary {
                 configured: true,
                 bucket: Some("r2-test-bucket".to_string()),
@@ -79,6 +80,7 @@ impl StorageResolver for DualBackendTestResolver {
                 region: Some("auto".to_string()),
                 public_base_url: None,
                 access_key_id_masked: Some("AKIA...WXYZ".to_string()),
+                delete_raw_after_ready: false,
                 last_verified_at: None,
             },
         }
@@ -511,4 +513,143 @@ async fn hybrid_storage_routes_existing_local_videos_and_new_r2_videos_independe
         .stat(&StorageKeys::cmaf_master_hls("vid-legacy-ec2").unwrap())
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn processing_202_and_video_detail_expose_stage_detail_and_presigned_targets() {
+    let dir = TempDir::new().unwrap();
+    let local_root = dir.path().join("local");
+    let r2_root = dir.path().join("r2");
+
+    let mut local_cfg = AppConfig::default();
+    local_cfg.storage.backend = StorageBackendKind::Local;
+    local_cfg.storage.local_root = local_root.to_string_lossy().into_owned();
+    let mut r2_cfg = AppConfig::default();
+    r2_cfg.storage.backend = StorageBackendKind::Local;
+    r2_cfg.storage.local_root = r2_root.to_string_lossy().into_owned();
+
+    let local_backend: Arc<dyn StorageBackend> = Arc::new(
+        OpenDalStorage::from_config(&local_cfg.storage)
+            .await
+            .unwrap(),
+    );
+    let r2_backend: Arc<dyn StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&r2_cfg.storage).await.unwrap());
+    let resolver = Arc::new(DualBackendTestResolver::new(
+        Arc::clone(&local_backend),
+        r2_backend,
+        "r2",
+    ));
+
+    let db = SqliteMetadataStore::connect_and_migrate(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("meta.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let queue = Arc::new(SqliteJobQueue::new(db.pool().clone()));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(db);
+
+    let mut cfg = AppConfig::default();
+    cfg.storage.backend = StorageBackendKind::Local;
+    cfg.storage.local_root = local_root.to_string_lossy().into_owned();
+    cfg.auth.allow_public_streams = true;
+
+    let state = AppState {
+        config: cfg.clone(),
+        storage: local_backend,
+        storage_resolver: resolver,
+        metadata: Arc::clone(&metadata),
+        queue,
+        auth: Arc::new(AllowAllAuthPolicy),
+        cancellations: Arc::new(CancellationRegistry::new()),
+        capabilities: MediaCapabilities {
+            ffmpeg_available: true,
+            ffprobe_available: true,
+            shaka_available: false,
+            encoder: DetectedEncoder::Libx264,
+        },
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: None,
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let router = build_router(state, None);
+
+    let storage_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/storage/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st_code, st_json) = read_json(storage_resp).await;
+    assert_eq!(st_code, StatusCode::OK);
+    assert_eq!(st_json["presigned_targets"], json!(["r2"]));
+
+    let asset = VideoAsset::new_vod("vid-stage", Some("Stage Test".into()), None, None);
+    let upload = stream_core::UploadSession {
+        id: "up-stage".to_string(),
+        video_id: "vid-stage".to_string(),
+        target_key: StorageKeys::raw_source("vid-stage", "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 10,
+        received_bytes: 10,
+        completed: true,
+        created_at: asset.created_at,
+        updated_at: asset.updated_at,
+    };
+    metadata.create_video(&asset, &upload).await.unwrap();
+    metadata
+        .transition_video_status("vid-stage", VideoStatus::Queued, Some(0), None)
+        .await
+        .unwrap();
+    metadata
+        .transition_video_status("vid-stage", VideoStatus::Processing, Some(0), None)
+        .await
+        .unwrap();
+    metadata
+        .set_video_stage_progress("vid-stage", 7, Some("downloading_source"))
+        .await
+        .unwrap();
+
+    let resp_202 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-stage/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (code_202, json_202) = read_json(resp_202).await;
+    assert_eq!(code_202, StatusCode::ACCEPTED);
+    assert_eq!(json_202["progress_pct"], 7);
+    assert_eq!(json_202["stage_detail"], "downloading_source");
+
+    let resp_meta = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos/vid-stage")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (code_meta, json_meta) = read_json(resp_meta).await;
+    assert_eq!(code_meta, StatusCode::OK);
+    assert_eq!(json_meta["progress_pct"], 7);
+    assert_eq!(json_meta["stage_detail"], "downloading_source");
 }

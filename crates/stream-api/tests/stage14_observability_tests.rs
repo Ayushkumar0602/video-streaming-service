@@ -489,7 +489,7 @@ async fn prometheus_metrics_records_http_cache_rate_limit_and_uploads_and_enforc
     }
     assert!(saw_429, "expected control-plane rate limit 429");
 
-    // Unauthenticated / wrong-token /metrics -> 401
+    // Unauthenticated, wrong token, and non-Bearer scheme on /metrics -> 401
     let unauth_metrics = router
         .clone()
         .oneshot(
@@ -502,6 +502,48 @@ async fn prometheus_metrics_records_http_cache_rate_limit_and_uploads_and_enforc
         .await
         .unwrap();
     assert_eq!(unauth_metrics.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_tok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_tok.status(), StatusCode::UNAUTHORIZED);
+
+    let basic_auth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(basic_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // Missing stream artifact (404) should NOT inflate storage_errors_total.
+    let missing_artifact = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-metrics/v_360p/missing.m4s")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_artifact.status(), StatusCode::NOT_FOUND);
 
     // Valid bearer token -> 200 OK with Prometheus 0.0.4 exposition.
     let metrics_res = router
@@ -540,11 +582,13 @@ async fn prometheus_metrics_records_http_cache_rate_limit_and_uploads_and_enforc
         body.contains("http_requests_total{route=\"/streams/{id}/master.m3u8\",status=\"200\"} 2")
     );
     assert!(body.contains("stream_cache_hits_total{cache=\"ready_status\",result=\"miss\"} 1"));
-    assert!(body.contains("stream_cache_hits_total{cache=\"ready_status\",result=\"hit\"} 1"));
+    // 2nd master.m3u8 request + missing.m4s request both hit ReadyStatusCache
+    assert!(body.contains("stream_cache_hits_total{cache=\"ready_status\",result=\"hit\"} 2"));
     assert!(body.contains("stream_cache_hits_total{cache=\"manifest\",result=\"miss\"} 1"));
     assert!(body.contains("stream_cache_hits_total{cache=\"manifest\",result=\"hit\"} 1"));
     assert!(body.contains("uploads_bytes_total{method=\"put\"} 4"));
     assert!(body.contains("rate_limit_rejected_total{scope=\"ip\"} 1"));
+    assert!(!body.contains("storage_errors_total{op=\"stat\"}"));
 }
 
 #[tokio::test]
@@ -564,4 +608,204 @@ async fn metrics_disabled_returns_not_found() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn tus_uploads_and_unexpected_artifact_storage_errors_increment_metrics() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("tus_metrics.db");
+    let storage_root = dir.path().join("storage");
+    let mut cfg = AppConfig::default();
+    cfg.storage.local_root = storage_root.to_string_lossy().into_owned();
+    cfg.database.url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let sqlite = SqliteMetadataStore::connect_and_migrate(&cfg.database.url)
+        .await
+        .unwrap();
+    let queue = Arc::new(SqliteJobQueue::new(sqlite.pool().clone()));
+    let meta: Arc<dyn MetadataStore> = Arc::new(sqlite);
+
+    struct FailingArtifactStorage;
+    #[async_trait]
+    impl StorageBackend for FailingArtifactStorage {
+        async fn put_stream(
+            &self,
+            _key: &str,
+            _reader: stream_core::BoxAsyncRead,
+        ) -> CoreResult<u64> {
+            Ok(0)
+        }
+        async fn put_bytes(&self, _key: &str, _bytes: axum::body::Bytes) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn open_read(
+            &self,
+            _key: &str,
+            _range: Option<std::ops::RangeInclusive<u64>>,
+        ) -> CoreResult<stream_core::ByteStream> {
+            Err(CoreError::Storage("backend IO timeout".into()))
+        }
+        async fn stat(&self, _key: &str) -> CoreResult<stream_core::ObjectMeta> {
+            Err(CoreError::Storage("S3 503 SlowDown".into()))
+        }
+        async fn delete_prefix(&self, _prefix: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn init_upload(
+            &self,
+            upload_id: &str,
+            target_key: &str,
+        ) -> CoreResult<stream_core::UploadHandle> {
+            Ok(stream_core::UploadHandle {
+                upload_id: upload_id.to_string(),
+                target_key: target_key.to_string(),
+                backend_upload_id: None,
+            })
+        }
+        async fn append_upload_chunk(
+            &self,
+            _handle: &stream_core::UploadHandle,
+            offset: u64,
+            mut reader: stream_core::BoxAsyncRead,
+        ) -> CoreResult<u64> {
+            let n = tokio::io::copy(&mut reader, &mut tokio::io::sink())
+                .await
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            Ok(offset.saturating_add(n))
+        }
+        async fn copy_object(&self, _src_key: &str, _dst_key: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn finalize_upload(
+            &self,
+            _handle: &stream_core::UploadHandle,
+            _target_key: &str,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn abort_upload(&self, _handle: &stream_core::UploadHandle) -> CoreResult<()> {
+            Ok(())
+        }
+        fn public_url(&self, _key: &str) -> Option<String> {
+            None
+        }
+    }
+
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::new(FailingArtifactStorage),
+        metadata: meta.clone(),
+        queue,
+        auth: Arc::new(AllowAllAuthPolicy),
+        cancellations: Arc::new(CancellationRegistry::new()),
+        capabilities: MediaCapabilities {
+            ffmpeg_available: true,
+            ffprobe_available: true,
+            shaka_available: false,
+            encoder: DetectedEncoder::VideoToolbox,
+        },
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: None,
+        metrics: Arc::new(PrometheusMetricsRecorder::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+    };
+    let mut asset = VideoAsset::new_vod("vid-err", None, Some("e.mp4".into()), None);
+    asset.manifest_mode = ManifestMode::Vod;
+    asset.status = VideoStatus::Ready;
+    asset.progress_pct = 100;
+    let now = chrono::Utc::now();
+    let upload = UploadSession {
+        id: "up-err".into(),
+        video_id: "vid-err".into(),
+        target_key: "videos/vid-err/raw.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 5,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    state.metadata.create_video(&asset, &upload).await.unwrap();
+    let router = build_router(state, None);
+
+    // Perform tus POST + partial PATCH (3 bytes of 5) -> increments uploads_bytes_total{method="tus"} 3
+    let tus_create = json!({
+        "title": "tus metrics",
+        "filename": "t.mp4"
+    });
+    let tus_created = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "5")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(tus_create.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tus_created.status(), StatusCode::CREATED);
+    let created_json: Value =
+        serde_json::from_slice(&tus_created.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let tus_uid = created_json["upload_id"].as_str().unwrap();
+    let patch_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/v1/uploads/{tus_uid}"))
+                .header("tus-resumable", "1.0.0")
+                .header("upload-offset", "0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .body(Body::from("hel"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::NO_CONTENT);
+
+    let err_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-err/v_360p/init.mp4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let metrics_res = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = String::from_utf8(
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("storage_errors_total{op=\"stat\"} 1"));
+    assert!(body.contains("uploads_bytes_total{method=\"tus\"} 3"));
 }

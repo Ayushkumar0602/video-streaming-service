@@ -2,6 +2,7 @@
 //! and `LISTEN`/`NOTIFY` sub-millisecond worker wakeups.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ const JOB_ENQUEUED_CHANNEL: &str = "job_enqueued";
 
 struct PgJobSignal {
     wake: Notify,
+    pending: AtomicBool,
     cancel: CancellationToken,
 }
 
@@ -53,6 +55,7 @@ impl PostgresJobQueue {
         let cancel = CancellationToken::new();
         let signal = Arc::new(PgJobSignal {
             wake: Notify::new(),
+            pending: AtomicBool::new(false),
             cancel: cancel.clone(),
         });
         spawn_listener_task(pool.clone(), Arc::clone(&signal), cancel);
@@ -61,9 +64,19 @@ impl PostgresJobQueue {
 
     /// Connects a dedicated PostgreSQL pool from [`DatabaseConfig`] (useful in standalone tests).
     pub async fn connect(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        let statement_timeout_ms = cfg
+            .statement_timeout_secs
+            .saturating_mul(1000)
+            .min(i32::MAX as u64);
         let pool = PgPoolOptions::new()
             .max_connections(cfg.max_connections.max(1))
             .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
+            .after_connect(move |conn, _meta| {
+                Box::pin(async move {
+                    let sql = format!("SET statement_timeout = {statement_timeout_ms}");
+                    sqlx::query(&sql).execute(conn).await.map(|_| ())
+                })
+            })
             .connect(cfg.url.trim())
             .await
             .map_err(map_sqlx_err)?;
@@ -72,6 +85,7 @@ impl PostgresJobQueue {
 
     /// Wakes any local waiter immediately (primarily used in tests).
     pub fn notify_local_waiters(&self) {
+        self.signal.pending.store(true, Ordering::Release);
         self.signal.wake.notify_waiters();
     }
 }
@@ -103,12 +117,22 @@ fn spawn_listener_task(pool: PgPool, signal: Arc<PgJobSignal>, cancel: Cancellat
                     }
                 }
 
+                // Trigger a catch-up poll after subscribing/reconnecting so enqueues emitted
+                // while disconnected or during setup are never missed.
+                if let Some(sig) = weak_signal.upgrade() {
+                    sig.pending.store(true, Ordering::Release);
+                    sig.wake.notify_waiters();
+                } else {
+                    return;
+                }
+
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => return,
                         recv = listener.recv() => match recv {
                             Ok(_) => {
                                 if let Some(sig) = weak_signal.upgrade() {
+                                    sig.pending.store(true, Ordering::Release);
                                     sig.wake.notify_waiters();
                                 } else {
                                     return;
@@ -215,6 +239,9 @@ impl JobQueue for PostgresJobQueue {
         lease_secs: i64,
     ) -> CoreResult<Option<TranscodeJob>> {
         validate_non_empty(worker_id, "worker_id")?;
+        // Clear pending signal before scanning Postgres so notifications arriving during or
+        // after an empty query set `pending = true` and are never missed by `wait_until_ready`.
+        self.signal.pending.store(false, Ordering::Release);
 
         let now = Utc::now();
         let lease_expires_at = compute_future_ts(now, lease_secs);
@@ -426,7 +453,11 @@ impl JobQueue for PostgresJobQueue {
     async fn wait_until_ready(&self, max_wait: Duration) {
         let notified = self.signal.wake.notified();
         tokio::pin!(notified);
+        if self.signal.pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let _ = tokio::time::timeout(max_wait, notified).await;
+        self.signal.pending.store(false, Ordering::Release);
     }
 }
 

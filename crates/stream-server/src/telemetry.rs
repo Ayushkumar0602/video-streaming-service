@@ -49,19 +49,30 @@ pub fn init_tracing(
         tracing_opentelemetry::layer().with_tracer(tracer)
     });
 
-    let _ = tracing_subscriber::registry()
+    let installed = tracing_subscriber::registry()
         .with(env_filter)
         .with(tracing_subscriber::fmt::layer())
         .with(RingLogLayer::new(diagnostics_logs))
         .with(otel_layer)
-        .try_init();
+        .try_init()
+        .is_ok();
+
+    if !installed {
+        if let Some(provider) = otel_provider {
+            let _ = provider.shutdown();
+        }
+        return OtelGuard::default();
+    }
 
     OtelGuard {
         provider: otel_provider,
     }
 }
 
-fn build_otlp_tracer_provider(observability: &ObservabilityConfig) -> Option<SdkTracerProvider> {
+/// Builds an OTLP/HTTP [`SdkTracerProvider`] when [`ObservabilityConfig::otlp_endpoint`] is set.
+pub fn build_otlp_tracer_provider(
+    observability: &ObservabilityConfig,
+) -> Option<SdkTracerProvider> {
     let endpoint = observability
         .otlp_endpoint
         .as_deref()
@@ -93,4 +104,58 @@ fn build_otlp_tracer_provider(observability: &ObservabilityConfig) -> Option<Sdk
             .with_resource(resource)
             .build(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use opentelemetry::trace::{Span, Tracer};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn build_otlp_tracer_provider_exports_span_and_flushes_without_panic() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/traces",
+            post(move || {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::OK }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let obs = ObservabilityConfig {
+            otlp_endpoint: Some(format!("http://{addr}/v1/traces")),
+            service_name: "otel-unit-test".into(),
+            ..Default::default()
+        };
+        let provider = build_otlp_tracer_provider(&obs).expect("provider should build");
+        let tracer = provider.tracer("otel-unit-test");
+        let mut span = tracer.start("test.span");
+        span.end();
+
+        // BatchSpanProcessor with reqwest-blocking-client runs off-Tokio and must NOT panic.
+        tokio::task::spawn_blocking(move || {
+            let _ = provider.force_flush();
+            let _ = provider.shutdown();
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+        server.abort();
+    }
 }

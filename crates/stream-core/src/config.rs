@@ -361,7 +361,10 @@ impl DatabaseConfig {
         if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
             return Ok(DatabaseBackendKind::Postgres);
         }
-        if lower.starts_with("sqlite:") || lower == ":memory:" || !trimmed.contains("://") {
+        if lower.starts_with("sqlite:") || lower == ":memory:" {
+            return Ok(DatabaseBackendKind::Sqlite);
+        }
+        if !trimmed.contains("://") && !looks_like_non_sqlite_scheme(trimmed) {
             return Ok(DatabaseBackendKind::Sqlite);
         }
         Err(CoreError::Validation(format!(
@@ -549,6 +552,25 @@ impl Default for AuthConfig {
             playback_token_ttl_secs: default_playback_token_ttl_secs(),
         }
     }
+}
+
+fn looks_like_non_sqlite_scheme(raw: &str) -> bool {
+    let Some((prefix, rest)) = raw.split_once(':') else {
+        return false;
+    };
+    if prefix.is_empty() || prefix.contains('/') || prefix.contains('\\') {
+        return false;
+    }
+    // Allow Windows drive letters such as `C:\path\db.sqlite` or `C:/path/db.sqlite`.
+    if prefix.len() == 1
+        && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+        && (rest.starts_with('/') || rest.starts_with('\\'))
+    {
+        return false;
+    }
+    prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 fn default_metrics_enabled() -> bool {
@@ -1867,11 +1889,22 @@ audio_kbps = 128
         cfg.database.url = "mysql://user@db/stream".into();
         assert!(cfg.validate().is_err());
 
+        cfg.database.url = "mysql:host=localhost".into();
+        assert!(cfg.validate().is_err());
+
         cfg.database.url = "sqlite://./data/stream.db".into();
         cfg.database.max_connections = 0;
         assert!(cfg.validate().is_err());
 
         cfg.database.max_connections = 16;
+        cfg.database.acquire_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.database.acquire_timeout_secs = 5;
+        cfg.database.statement_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.database.statement_timeout_secs = 30;
         cfg.observability.otlp_endpoint = Some("ftp://collector:4318".into());
         assert!(cfg.validate().is_err());
 
@@ -1880,6 +1913,10 @@ audio_kbps = 128
         assert!(cfg.validate().is_err());
 
         cfg.observability.metrics_auth_token = Some("scrape-secret".into());
+        cfg.observability.service_name = "  ".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.observability.service_name = "video-streaming-service".into();
         cfg.server.shutdown_grace_secs = 0;
         assert!(cfg.validate().is_err());
 
@@ -1889,5 +1926,37 @@ audio_kbps = 128
 
         cfg.server.readiness_timeout_ms = 1000;
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn env_overrides_configure_database_and_observability() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set(&[
+            ("STREAM_DATABASE__URL", "postgres://user:pw@pg:5432/stream"),
+            ("STREAM_DATABASE__MAX_CONNECTIONS", "32"),
+            ("STREAM_DATABASE__ACQUIRE_TIMEOUT_SECS", "9"),
+            ("STREAM_DATABASE__STATEMENT_TIMEOUT_SECS", "45"),
+            (
+                "STREAM_OBSERVABILITY__OTLP_ENDPOINT",
+                "http://otel:4318/v1/traces",
+            ),
+            ("STREAM_OBSERVABILITY__METRICS_ENABLED", "false"),
+            ("STREAM_OBSERVABILITY__SERVICE_NAME", "vod-api"),
+        ]);
+
+        let cfg = AppConfig::load(None).unwrap();
+        assert_eq!(
+            cfg.database.backend_kind().unwrap(),
+            DatabaseBackendKind::Postgres
+        );
+        assert_eq!(cfg.database.max_connections, 32);
+        assert_eq!(cfg.database.acquire_timeout_secs, 9);
+        assert_eq!(cfg.database.statement_timeout_secs, 45);
+        assert_eq!(
+            cfg.observability.otlp_endpoint.as_deref(),
+            Some("http://otel:4318/v1/traces")
+        );
+        assert!(!cfg.observability.metrics_enabled);
+        assert_eq!(cfg.observability.service_name, "vod-api");
     }
 }

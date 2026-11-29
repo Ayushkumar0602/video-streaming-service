@@ -146,6 +146,7 @@ impl OutboxDispatcher {
             }
             Err(err) => {
                 let err_msg = format!("corrupt outbox payload JSON: {err}");
+                self.metrics.record_webhook_outbox("dead_letter");
                 let _ = self
                     .metadata
                     .reschedule_webhook_outbox(

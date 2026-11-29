@@ -1,6 +1,5 @@
 //! HTTP webhook delivery with HMAC-SHA256 payload signing, SSRF protection, and bounded exponential backoff.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +11,8 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::{redirect, Client, StatusCode};
 use sha2::Sha256;
 use stream_core::{
-    is_forbidden_ssrf_ip, validate_webhook_target_url, CoreError, CoreResult, WebhookConfig,
-    WebhookEvent, WebhookNotifier,
+    resolve_validated_socket_addrs, validate_webhook_target_url, CoreError, CoreResult,
+    WebhookConfig, WebhookEvent, WebhookNotifier,
 };
 use tracing::{debug, warn};
 
@@ -32,29 +31,9 @@ impl Resolve for SsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let addrs = resolve_validated_socket_addrs(&host, false)
                 .await
-                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
-                .collect();
-            if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("DNS resolution returned no addresses for '{host}'"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            for addr in &addrs {
-                if is_forbidden_ssrf_ip(addr.ip()) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "webhook target '{host}' resolved to disallowed IP {}",
-                            addr.ip()
-                        ),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
             let iter: Addrs = Box::new(addrs.into_iter());
             Ok(iter)
         })

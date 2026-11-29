@@ -9,11 +9,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stream_core::{CoreError, ServerMode, TenantScope};
+use stream_core::{ServerMode, TenantScope};
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
-use crate::state::{auth_context_from_headers, authorize_request};
+use crate::state::{auth_context_from_headers, authorize_request, require_admin_access};
 use crate::AppState;
 
 const DEFAULT_DIAGNOSTICS_LOGS_LIMIT: usize = 100;
@@ -177,11 +177,7 @@ pub async fn diagnostics_logs(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
-    if state.auth.is_enforced() && !scope.is_admin() {
-        return Err(ApiError(CoreError::Forbidden(
-            "admin role required to inspect diagnostic logs".into(),
-        )));
-    }
+    require_admin_access(&state, &headers, &scope, "inspect diagnostic logs")?;
 
     let limit = query
         .limit

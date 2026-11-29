@@ -585,6 +585,22 @@ pub struct WebhookOutboxEntry {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Immutable security/control-plane audit event persisted for sensitive mutations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub actor_subject: Option<String>,
+    pub actor_role: String,
+    pub tenant_id: Option<String>,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: Option<String>,
+    pub outcome: String,
+    pub source_ip: Option<String>,
+    pub metadata_json: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

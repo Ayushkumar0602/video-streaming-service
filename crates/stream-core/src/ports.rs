@@ -15,7 +15,7 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbrProfile, AccelMode, AudioCodec, Codec, CoreError, CoreResult, IdempotencyRecord,
+    AbrProfile, AccelMode, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, IdempotencyRecord,
     ManifestMode, MediaProbe, PackagerMode, PackagingLayout, Rendition, TranscodeJob,
     UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
 };
@@ -309,6 +309,11 @@ pub trait StorageBackend: Send + Sync {
     ) -> CoreResult<Option<PresignedUploadTarget>> {
         Ok(None)
     }
+    /// Generates a short-lived signed read URL directly against the backing object store
+    /// (for private S3 / Cloudflare R2 buckets without proxying binary range reads).
+    async fn presign_get(&self, _key: &str, _expires_in_secs: u64) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
     /// Returns the local filesystem path for `key` when backed by local disk storage,
     /// enabling zero-copy hardlink staging. Returns `None` for remote object stores.
     fn local_file_path(&self, _key: &str) -> Option<PathBuf> {
@@ -508,6 +513,20 @@ pub trait MetadataStore: Send + Sync {
     /// Verifies database connectivity for readiness probes.
     async fn health_check(&self) -> CoreResult<()> {
         Ok(())
+    }
+
+    /// Appends an immutable control-plane security/mutation audit record.
+    async fn record_audit_event(&self, _event: &AuditEvent) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Lists newest-first audit events, optionally filtered to `tenant_id`.
+    async fn list_audit_events(
+        &self,
+        _tenant_id: Option<&str>,
+        _limit: u32,
+    ) -> CoreResult<Vec<AuditEvent>> {
+        Ok(Vec::new())
     }
 }
 
@@ -768,6 +787,11 @@ impl ReadyStatusCache for NoopReadyStatusCache {
 #[async_trait]
 pub trait EdgeUrlSigner: Send + Sync {
     async fn sign_url(&self, raw_url: &str, expires_in_secs: u64) -> CoreResult<String>;
+    /// Returns `true` when returned URLs embed per-request expiring credentials and MUST NOT be
+    /// cached publicly (`Cache-Control: private, no-store`).
+    fn is_per_request_signed(&self) -> bool {
+        false
+    }
 }
 
 /// Default pass-through [`EdgeUrlSigner`] that returns the unsigned public URL unchanged.
@@ -779,6 +803,26 @@ impl EdgeUrlSigner for NoopEdgeUrlSigner {
     async fn sign_url(&self, raw_url: &str, _expires_in_secs: u64) -> CoreResult<String> {
         Ok(raw_url.to_string())
     }
+}
+
+/// Sealed AEAD/envelope ciphertext payload stored on disk or in database secret columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedSecret {
+    pub provider: String,
+    pub key_id: String,
+    pub algorithm: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_dek_b64: Option<String>,
+}
+
+/// Port for envelope encryption/decryption of stored storage credentials and signing keys.
+#[async_trait]
+pub trait SecretCipher: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+    async fn encrypt(&self, context: &str, plaintext: &[u8]) -> CoreResult<EncryptedSecret>;
+    async fn decrypt(&self, context: &str, blob: &EncryptedSecret) -> CoreResult<Vec<u8>>;
 }
 
 /// Port for recording runtime HTTP, cache, upload, transcode, queue, and outbox metrics.

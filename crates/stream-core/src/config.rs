@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -254,8 +254,33 @@ fn default_signed_url_ttl_secs() -> u64 {
     300
 }
 
+/// Edge URL signing strategy used when offloading binary segment delivery via HTTP redirects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSigningMode {
+    #[default]
+    Auto,
+    PresignedGet,
+    CloudflareHmac,
+    #[serde(rename = "cloudfront_signed_url")]
+    CloudFrontSignedUrl,
+    None,
+}
+
+impl EdgeSigningMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PresignedGet => "presigned_get",
+            Self::CloudflareHmac => "cloudflare_hmac",
+            Self::CloudFrontSignedUrl => "cloudfront_signed_url",
+            Self::None => "none",
+        }
+    }
+}
+
 /// Object/filesystem storage configuration (`[storage]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
     pub backend: StorageBackendKind,
@@ -269,6 +294,43 @@ pub struct StorageConfig {
     pub redirect_segments_to_public_url: bool,
     #[serde(default = "default_signed_url_ttl_secs")]
     pub signed_url_ttl_secs: u64,
+    #[serde(default)]
+    pub edge_signing_mode: EdgeSigningMode,
+    pub edge_hmac_secret: Option<String>,
+    pub cloudfront_key_pair_id: Option<String>,
+    pub cloudfront_private_key_pem: Option<String>,
+}
+
+impl fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("backend", &self.backend)
+            .field("local_root", &self.local_root)
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_region", &self.s3_region)
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("public_base_url", &self.public_base_url)
+            .field("delete_raw_after_ready", &self.delete_raw_after_ready)
+            .field(
+                "redirect_segments_to_public_url",
+                &self.redirect_segments_to_public_url,
+            )
+            .field("signed_url_ttl_secs", &self.signed_url_ttl_secs)
+            .field("edge_signing_mode", &self.edge_signing_mode)
+            .field(
+                "edge_hmac_secret",
+                &self.edge_hmac_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("cloudfront_key_pair_id", &self.cloudfront_key_pair_id)
+            .field(
+                "cloudfront_private_key_pem",
+                &self
+                    .cloudfront_private_key_pem
+                    .as_ref()
+                    .map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for StorageConfig {
@@ -283,6 +345,10 @@ impl Default for StorageConfig {
             delete_raw_after_ready: false,
             redirect_segments_to_public_url: false,
             signed_url_ttl_secs: default_signed_url_ttl_secs(),
+            edge_signing_mode: EdgeSigningMode::Auto,
+            edge_hmac_secret: None,
+            cloudfront_key_pair_id: None,
+            cloudfront_private_key_pem: None,
         }
     }
 }
@@ -604,6 +670,63 @@ impl Default for ObservabilityConfig {
     }
 }
 
+fn default_protect_admin_routes() -> bool {
+    true
+}
+
+/// Control-plane security, secret protection, and fail-closed hardening settings (`[security]`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Enforces admin authentication on `/v1/storage/*`, `/v1/diagnostics/logs`, and audit routes.
+    #[serde(default = "default_protect_admin_routes")]
+    pub protect_admin_routes: bool,
+    /// Optional static bootstrap admin token allowing control-plane access when `auth.mode = "disabled"`.
+    pub admin_bootstrap_token: Option<String>,
+    /// Explicit opt-in required to expose unauthenticated admin routes on non-loopback interfaces.
+    #[serde(default)]
+    pub allow_unauthenticated_admin: bool,
+    /// Explicit dev-only opt-in allowing unencrypted secrets when no `STREAM_MASTER_KEY` is configured.
+    #[serde(default)]
+    pub allow_plaintext_dev_secrets: bool,
+    /// Enforces strict production startup checks (forbids wildcard CORS with auth and open admin).
+    #[serde(default)]
+    pub hardened: bool,
+}
+
+impl fmt::Debug for SecurityConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecurityConfig")
+            .field("protect_admin_routes", &self.protect_admin_routes)
+            .field(
+                "admin_bootstrap_token",
+                &self.admin_bootstrap_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "allow_unauthenticated_admin",
+                &self.allow_unauthenticated_admin,
+            )
+            .field(
+                "allow_plaintext_dev_secrets",
+                &self.allow_plaintext_dev_secrets,
+            )
+            .field("hardened", &self.hardened)
+            .finish()
+    }
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            protect_admin_routes: default_protect_admin_routes(),
+            admin_bootstrap_token: None,
+            allow_unauthenticated_admin: false,
+            allow_plaintext_dev_secrets: false,
+            hardened: false,
+        }
+    }
+}
+
 /// Root layered configuration for the video streaming service.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -615,6 +738,7 @@ pub struct AppConfig {
     pub webhooks: WebhookConfig,
     pub auth: AuthConfig,
     pub observability: ObservabilityConfig,
+    pub security: SecurityConfig,
 }
 
 impl AppConfig {
@@ -958,6 +1082,96 @@ impl AppConfig {
             ));
         }
 
+        if let Some(secret) = &self.storage.edge_hmac_secret {
+            let trimmed = secret.trim();
+            if trimmed.len() < MIN_HMAC_SECRET_BYTES {
+                return Err(CoreError::Validation(format!(
+                    "storage.edge_hmac_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes"
+                )));
+            }
+        }
+        match self.storage.edge_signing_mode {
+            EdgeSigningMode::CloudflareHmac => {
+                if self
+                    .storage
+                    .edge_hmac_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    return Err(CoreError::Validation(
+                        "storage.edge_hmac_secret is required when storage.edge_signing_mode = 'cloudflare_hmac'"
+                            .to_string(),
+                    ));
+                }
+            }
+            EdgeSigningMode::CloudFrontSignedUrl => {
+                if self
+                    .storage
+                    .cloudfront_key_pair_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                    || self
+                        .storage
+                        .cloudfront_private_key_pem
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                {
+                    return Err(CoreError::Validation(
+                        "storage.cloudfront_key_pair_id and storage.cloudfront_private_key_pem are required when storage.edge_signing_mode = 'cloudfront_signed_url'"
+                            .to_string(),
+                    ));
+                }
+            }
+            EdgeSigningMode::Auto | EdgeSigningMode::PresignedGet | EdgeSigningMode::None => {}
+        }
+
+        if let Some(tok) = &self.security.admin_bootstrap_token {
+            let trimmed = tok.trim();
+            if trimmed.len() < 16 {
+                return Err(CoreError::Validation(
+                    "security.admin_bootstrap_token must be at least 16 characters".to_string(),
+                ));
+            }
+        }
+        if self.security.hardened {
+            if self.security.allow_plaintext_dev_secrets {
+                return Err(CoreError::Validation(
+                    "security.allow_plaintext_dev_secrets cannot be enabled when security.hardened = true"
+                        .to_string(),
+                ));
+            }
+            let has_admin_auth = self.auth.mode != AuthMode::Disabled
+                || self
+                    .security
+                    .admin_bootstrap_token
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !has_admin_auth && !self.security.allow_unauthenticated_admin {
+                return Err(CoreError::Validation(
+                    "security.hardened = true requires auth.mode != 'disabled', security.admin_bootstrap_token, or explicit allow_unauthenticated_admin = true"
+                        .to_string(),
+                ));
+            }
+            if has_admin_auth
+                && self
+                    .server
+                    .cors_allowed_origins
+                    .iter()
+                    .any(|o| o.trim() == "*")
+            {
+                return Err(CoreError::Validation(
+                    "server.cors_allowed_origins must not contain '*' when security.hardened = true and auth/admin protection is enabled"
+                        .to_string(),
+                ));
+            }
+        }
+
         Ok(())
     }
 
@@ -1260,6 +1474,44 @@ pub struct ParsedWebhookUrl {
     pub host: String,
     pub port: u16,
     pub is_https: bool,
+}
+
+/// Returns `true` if `host` refers exclusively to a local loopback interface.
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Resolves `host` via system DNS and enforces SSRF IP rules on **every** resolved socket address
+/// immediately prior to TCP connect (eliminating DNS rebinding TOCTOU).
+pub async fn resolve_validated_socket_addrs(
+    host: &str,
+    allow_private_urls: bool,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0)).await?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS resolution returned no addresses for '{host}'"),
+        ));
+    }
+    if !allow_private_urls {
+        for addr in &addrs {
+            if is_forbidden_ssrf_ip(addr.ip()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "target host '{host}' resolved to disallowed IP {}",
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(addrs)
 }
 
 /// Validates a webhook target URL for syntax, forbidden characters, and SSRF host/IP safety.
@@ -1958,5 +2210,39 @@ audio_kbps = 128
         );
         assert!(!cfg.observability.metrics_enabled);
         assert_eq!(cfg.observability.service_name, "vod-api");
+    }
+
+    #[test]
+    fn security_hardened_and_edge_signing_validation_enforced() {
+        let mut cfg = AppConfig::default();
+        cfg.security.hardened = true;
+        // No auth, no bootstrap token, and allow_unauthenticated_admin = false -> fail closed.
+        assert!(cfg.validate().is_err());
+
+        // Plaintext dev secrets disallowed under hardened mode.
+        cfg.security.admin_bootstrap_token = Some("bootstrap_secret_token_1234".into());
+        cfg.security.allow_plaintext_dev_secrets = true;
+        assert!(cfg.validate().is_err());
+
+        // Wildcard CORS disallowed under hardened mode when admin/auth is enabled.
+        cfg.security.allow_plaintext_dev_secrets = false;
+        assert!(cfg.validate().is_err());
+
+        cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
+        cfg.validate().expect("properly hardened config passes");
+
+        // Edge signing validation
+        cfg.storage.edge_signing_mode = EdgeSigningMode::CloudflareHmac;
+        assert!(cfg.validate().is_err());
+        cfg.storage.edge_hmac_secret = Some("short".into());
+        assert!(cfg.validate().is_err());
+        cfg.storage.edge_hmac_secret = Some("0123456789abcdef0123456789abcdef".into());
+        cfg.validate().unwrap();
+
+        cfg.storage.edge_signing_mode = EdgeSigningMode::CloudFrontSignedUrl;
+        assert!(cfg.validate().is_err());
+        cfg.storage.cloudfront_key_pair_id = Some("K2JCJMDEHXQW5F".into());
+        cfg.storage.cloudfront_private_key_pem = Some("-----BEGIN PRIVATE KEY-----\nabc".into());
+        cfg.validate().unwrap();
     }
 }

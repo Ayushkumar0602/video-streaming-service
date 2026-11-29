@@ -14,7 +14,7 @@ use stream_core::{
 };
 
 use crate::error::ApiError;
-use crate::state::authorize_request;
+use crate::state::{authorize_request, record_control_audit_event, AuditRecordInput};
 use crate::AppState;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -298,6 +298,21 @@ pub async fn delete_video(
     }
     state.ready_cache.invalidate(&id);
     state.manifest_cache.invalidate_video(&id);
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "video.delete",
+            target_type: "video",
+            target_id: Some(&id),
+            outcome: "ok",
+            metadata: serde_json::json!({
+                "storage_location": asset.storage_location,
+            }),
+        },
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }

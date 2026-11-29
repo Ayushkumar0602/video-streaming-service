@@ -12,7 +12,7 @@ figment = { workspace = true }
 futures-core = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "net"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
 

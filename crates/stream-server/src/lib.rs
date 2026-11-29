@@ -36,6 +36,7 @@ use stream_storage::{
 };
 use stream_worker::{
     CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps, PipelineOrchestrator,
+    StaticAes128KeyProvider,
 };
 pub use telemetry::{init_tracing, OtelGuard};
 use tokio::net::TcpListener;
@@ -130,7 +131,7 @@ pub async fn build_runtime_with_logs(
 
     let (capabilities, orchestrator) = match cfg.server.mode {
         ServerMode::Api => (MediaCapabilities::default(), None),
-        ServerMode::Worker | ServerMode::All => {
+        ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::All => {
             let capabilities =
                 detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
             let orchestrator = build_worker_orchestrator(&cfg, &core, &capabilities);
@@ -139,7 +140,7 @@ pub async fn build_runtime_with_logs(
     };
 
     let (state, router) = match cfg.server.mode {
-        ServerMode::Worker => (None, None),
+        ServerMode::Worker | ServerMode::WorkerOnce => (None, None),
         ServerMode::Api | ServerMode::All => {
             let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs)?;
             let router = build_router(state.clone(), web_dir);
@@ -259,7 +260,7 @@ fn build_worker_orchestrator(
     let webhook: Arc<dyn WebhookNotifier> =
         Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
 
-    PipelineOrchestrator::new(
+    let mut orchestrator = PipelineOrchestrator::new(
         OrchestratorDeps {
             storage: Arc::clone(&core.storage),
             storage_resolver: Arc::clone(&core.storage_resolver),
@@ -274,7 +275,44 @@ fn build_worker_orchestrator(
         },
         cfg.clone(),
     )
-    .with_control_bus(Arc::clone(&core.control_bus))
+    .with_control_bus(Arc::clone(&core.control_bus));
+
+    if cfg
+        .transcoder
+        .encryption_mode
+        .eq_ignore_ascii_case("aes-128")
+    {
+        if let Some(secret) = resolve_aes128_derivation_secret(cfg) {
+            if let Ok(provider) = StaticAes128KeyProvider::new(secret) {
+                orchestrator = orchestrator.with_encryption_provider(Arc::new(provider));
+            }
+        }
+    }
+    orchestrator
+}
+
+/// Resolves the deterministic AES-128 content key derivation secret shared by `stream-worker` and `stream-api`.
+pub fn resolve_aes128_derivation_secret(cfg: &AppConfig) -> Option<String> {
+    if let Ok(master) = std::env::var("STREAM_MASTER_KEY") {
+        let trimmed = master.trim();
+        if trimmed.len() >= stream_core::MIN_HMAC_SECRET_BYTES {
+            return Some(trimmed.to_string());
+        }
+    }
+    cfg.auth
+        .jwt_hs256_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            cfg.security
+                .admin_bootstrap_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+                .map(ToOwned::to_owned)
+        })
 }
 
 fn build_api_state(
@@ -313,6 +351,15 @@ fn build_api_state(
 
 /// Runs the configured server mode (`all`, `api`, or `worker`) until `shutdown` is cancelled.
 pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) -> CoreResult<()> {
+    run_runtime_with_job(runtime, None, shutdown).await
+}
+
+/// Runs the configured server mode (`all`, `api`, `worker`, or `worker-once`) cleanly.
+pub async fn run_runtime_with_job(
+    runtime: ServerRuntime,
+    job_id: Option<String>,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
     let mode = runtime.config.server.mode;
     let grace_secs = runtime.config.server.shutdown_grace_secs;
     let shutting_down = Arc::clone(&runtime.shutting_down);
@@ -360,6 +407,25 @@ pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) ->
             })?;
             let worker_id = format!("worker-{}", new_id());
             orchestrator.run_worker_loop(worker_id, shutdown).await;
+            Ok(())
+        }
+        ServerMode::WorkerOnce => {
+            let orchestrator = runtime.orchestrator.ok_or_else(|| {
+                CoreError::External("worker orchestrator missing in ServerMode::WorkerOnce".into())
+            })?;
+            let target_job = job_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "--mode worker-once requires --job-id <JOB_ID> (or STREAM_JOB_ID)".into(),
+                    )
+                })?;
+            let worker_id = format!("worker-once-{}", new_id());
+            let _ = orchestrator
+                .execute_single_job(&worker_id, target_job)
+                .await?;
             Ok(())
         }
         ServerMode::All => {
@@ -732,5 +798,35 @@ mod tests {
         let guard = init_tracing(logs, &obs);
         assert!(guard.is_otlp_enabled());
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn worker_once_requires_job_id_and_exits_idempotently_when_job_missing() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir, ServerMode::WorkerOnce, "stream_worker_once.db");
+        let runtime = build_runtime(cfg, None).await.unwrap();
+        assert!(runtime.router.is_none());
+        assert!(runtime.orchestrator.is_some());
+
+        // Calling without --job-id must fail validation
+        let runtime_missing_id = build_runtime(
+            test_config(&dir, ServerMode::WorkerOnce, "stream_worker_once.db"),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = run_runtime_with_job(runtime_missing_id, None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)));
+
+        // Calling with a nonexistent/already-claimed job_id exits cleanly (Ok) idempotently
+        run_runtime_with_job(
+            runtime,
+            Some("job_already_done".into()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     }
 }

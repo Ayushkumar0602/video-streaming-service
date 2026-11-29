@@ -610,13 +610,14 @@
   }
 
   function switchTab(tabName) {
-    if (!['watch', 'library', 'lab'].includes(tabName)) return;
+    if (!['watch', 'library', 'lab', 'manifest'].includes(tabName)) return;
     state.activeTab = tabName;
 
     const map = [
       { key: 'watch', btn: dom.navTabWatch, panel: dom.tabPanelWatch },
       { key: 'library', btn: dom.navTabLibrary, panel: dom.tabPanelLibrary },
       { key: 'lab', btn: dom.navTabLab, panel: dom.tabPanelLab },
+      { key: 'manifest', btn: dom.navTabManifest, panel: dom.tabPanelManifest },
     ];
     for (const item of map) {
       const active = item.key === tabName;
@@ -663,8 +664,12 @@
 
   function cacheDom() {
     const ids = [
-      'nav-tab-watch', 'nav-tab-library', 'nav-tab-lab', 'nav-library-badge',
-      'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab',
+      'nav-tab-watch', 'nav-tab-library', 'nav-tab-lab', 'nav-tab-manifest', 'nav-library-badge',
+      'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab', 'tab-panel-manifest',
+      'box-attach-compute', 'box-attach-auth', 'box-attach-storage', 'box-attach-media',
+      'manifest-yaml-input', 'manifest-export-btn', 'manifest-dryrun-btn', 'manifest-apply-btn',
+      'manifest-refresh-btn', 'manifest-feedback', 'manifest-diff-preview',
+      'storage-profiles-list', 'manifest-revisions-list',
       'toggle-settings-btn', 'connection-drawer',
       'api-base-input', 'auth-token-input', 'apply-config-btn', 'auto-refresh-toggle',
       'refresh-now-btn', 'header-storage-pill', 'connection-pill', 'health-updated-at', 'health-mode',
@@ -728,9 +733,7 @@
 
   function normalizeStorageLocation(raw) {
     const val = String(raw || '').trim().toLowerCase();
-    if (val === 'r2') return 'r2';
-    if (val === 's3') return 's3';
-    return 'local';
+    return val || 'local';
   }
 
   function storageBadgeInfo(raw) {
@@ -3115,6 +3118,16 @@
     dom.navTabWatch.addEventListener('click', () => switchTab('watch'));
     dom.navTabLibrary.addEventListener('click', () => switchTab('library'));
     dom.navTabLab.addEventListener('click', () => switchTab('lab'));
+    if (dom.navTabManifest) {
+      dom.navTabManifest.addEventListener('click', () => {
+        switchTab('manifest');
+        refreshBoxManifestTab();
+      });
+    }
+    if (dom.manifestExportBtn) dom.manifestExportBtn.addEventListener('click', loadActiveManifestYaml);
+    if (dom.manifestDryrunBtn) dom.manifestDryrunBtn.addEventListener('click', dryRunManifestYaml);
+    if (dom.manifestApplyBtn) dom.manifestApplyBtn.addEventListener('click', applyManifestYaml);
+    if (dom.manifestRefreshBtn) dom.manifestRefreshBtn.addEventListener('click', refreshBoxManifestTab);
     dom.jumpToUploadBtn.addEventListener('click', () => switchTab('library'));
     dom.jumpToLabBtn.addEventListener('click', () => switchTab('lab'));
 
@@ -3393,6 +3406,168 @@
       state.serverLogs = [];
       renderDiagnosticsLogs();
     });
+  }
+
+  async function refreshBoxManifestTab() {
+    await Promise.all([loadActiveManifestYaml(), loadStorageProfilesPanel(), loadManifestRevisions()]);
+  }
+
+  async function loadActiveManifestYaml() {
+    if (!dom.manifestYamlInput) return;
+    try {
+      const jsonResp = await apiFetch('/v1/admin/manifest?format=json');
+      if (jsonResp.ok) {
+        const m = await jsonResp.json();
+        const spec = m.spec || {};
+        if (dom.boxAttachCompute && spec.compute) {
+          dom.boxAttachCompute.textContent = `${spec.compute.topology}/${spec.compute.worker_executor} (jobs=${spec.compute.max_concurrent_jobs}, ${spec.compute.accel})`;
+        }
+        if (dom.boxAttachAuth && spec.auth_idp) {
+          dom.boxAttachAuth.textContent = `${spec.auth_idp.mode}`;
+        }
+        if (dom.boxAttachStorage) {
+          const profiles = Array.isArray(spec.storage_profiles) ? spec.storage_profiles : [];
+          const def = profiles.find((p) => p.is_default_upload);
+          dom.boxAttachStorage.textContent = def ? `${def.id} (${def.provider})` : 'local';
+        }
+        if (dom.boxAttachMedia && spec.media_defaults) {
+          dom.boxAttachMedia.textContent = `enc=${spec.media_defaults.encryption_mode} · remux=${Boolean(spec.media_defaults.remux_if_compatible)}`;
+        }
+      }
+      const yamlResp = await apiFetch('/v1/admin/manifest');
+      if (!yamlResp.ok) {
+        if (dom.manifestFeedback) dom.manifestFeedback.textContent = `GET /v1/admin/manifest -> ${yamlResp.status}`;
+        return;
+      }
+      dom.manifestYamlInput.value = await yamlResp.text();
+      if (dom.manifestFeedback) dom.manifestFeedback.textContent = 'Loaded active redacted PlatformManifest YAML.';
+    } catch (err) {
+      if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Manifest load error: ${err.message || err}`;
+    }
+  }
+
+  async function dryRunManifestYaml() {
+    if (!dom.manifestYamlInput || !dom.manifestDiffPreview) return;
+    try {
+      const resp = await apiFetch('/v1/admin/manifest/dry-run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: dom.manifestYamlInput.value,
+      });
+      const report = await resp.json();
+      dom.manifestDiffPreview.textContent = JSON.stringify(report, null, 2);
+      if (dom.manifestFeedback) {
+        dom.manifestFeedback.textContent = report.valid
+          ? `Dry-Run OK (sha256=${String(report.checksum_sha256 || '').slice(0, 12)})`
+          : `Dry-Run INVALID: ${(report.errors || []).join('; ')}`;
+      }
+    } catch (err) {
+      if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Dry-Run error: ${err.message || err}`;
+    }
+  }
+
+  async function applyManifestYaml() {
+    if (!dom.manifestYamlInput) return;
+    try {
+      const resp = await apiFetch('/v1/admin/manifest/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: dom.manifestYamlInput.value,
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Apply failed (${resp.status}): ${data.message || JSON.stringify(data)}`;
+        return;
+      }
+      if (dom.manifestFeedback) {
+        dom.manifestFeedback.textContent = `Applied manifest revision v${data.revision.version} cleanly.`;
+      }
+      if (dom.manifestDiffPreview) {
+        dom.manifestDiffPreview.textContent = JSON.stringify(data.diff_summary || [], null, 2);
+      }
+      await refreshBoxManifestTab();
+      await pollSystemState(false);
+    } catch (err) {
+      if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Apply error: ${err.message || err}`;
+    }
+  }
+
+  async function loadStorageProfilesPanel() {
+    if (!dom.storageProfilesList) return;
+    try {
+      const resp = await apiFetch('/v1/storage/profiles');
+      if (!resp.ok) return;
+      const profiles = await resp.json();
+      dom.storageProfilesList.textContent = '';
+      if (!Array.isArray(profiles) || profiles.length === 0) {
+        const p = document.createElement('p');
+        p.className = 'empty-state';
+        p.textContent = 'Only primary EC2 local storage is attached.';
+        dom.storageProfilesList.appendChild(p);
+        return;
+      }
+      for (const prof of profiles) {
+        const row = document.createElement('div');
+        row.className = 'video-card';
+        const info = document.createElement('div');
+        info.innerHTML = '';
+        const title = document.createElement('strong');
+        title.textContent = `${prof.id} (${String(prof.provider || '').toUpperCase()})`;
+        const meta = document.createElement('div');
+        meta.className = 'mono muted';
+        meta.textContent = `bucket=${prof.bucket || '—'} · region=${prof.region || '—'} · default=${Boolean(prof.is_default_upload)}`;
+        info.appendChild(title);
+        info.appendChild(meta);
+        row.appendChild(info);
+        dom.storageProfilesList.appendChild(row);
+      }
+    } catch (_) {
+      // ignore non-admin or offline errors
+    }
+  }
+
+  async function loadManifestRevisions() {
+    if (!dom.manifestRevisionsList) return;
+    try {
+      const resp = await apiFetch('/v1/admin/manifest/revisions');
+      if (!resp.ok) return;
+      const revs = await resp.json();
+      dom.manifestRevisionsList.textContent = '';
+      if (!Array.isArray(revs) || revs.length === 0) {
+        const p = document.createElement('p');
+        p.className = 'empty-state';
+        p.textContent = 'No manifest revisions applied yet.';
+        dom.manifestRevisionsList.appendChild(p);
+        return;
+      }
+      for (const rev of revs) {
+        const row = document.createElement('div');
+        row.className = 'video-card';
+        const left = document.createElement('div');
+        const label = document.createElement('strong');
+        label.textContent = `v${rev.version} [${rev.status}]`;
+        const meta = document.createElement('div');
+        meta.className = 'mono muted';
+        meta.textContent = `${String(rev.checksum_sha256 || '').slice(0, 12)} · ${rev.applied_by || 'admin'} · ${rev.applied_at}`;
+        left.appendChild(label);
+        left.appendChild(meta);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-ghost btn-sm';
+        btn.textContent = `Rollback to v${rev.version}`;
+        btn.addEventListener('click', async () => {
+          const r = await apiFetch(`/v1/admin/manifest/rollback/${rev.version}`, { method: 'POST' });
+          if (r.ok) {
+            await refreshBoxManifestTab();
+          }
+        });
+        row.appendChild(left);
+        row.appendChild(btn);
+        dom.manifestRevisionsList.appendChild(row);
+      }
+    } catch (_) {
+      // ignore non-admin errors
+    }
   }
 
   async function init() {

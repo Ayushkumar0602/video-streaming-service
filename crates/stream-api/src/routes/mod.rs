@@ -1,6 +1,7 @@
 //! HTTP route registration for `/healthz`, `/v1/videos`, `/v1/uploads`, and `/streams`.
 
 pub mod health;
+pub mod manifest;
 pub mod storage;
 pub mod streams;
 pub mod uploads;
@@ -55,6 +56,7 @@ pub fn base_api_router(state: AppState) -> Router {
         )
         .merge(upload_routes)
         .merge(storage::routes())
+        .merge(manifest::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -83,6 +85,10 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let stream_routes = Router::new()
         .route("/streams/{id}/master.m3u8", get(streams::get_master_m3u8))
         .route("/streams/{id}/manifest.mpd", get(streams::get_manifest_mpd))
+        .route(
+            "/streams/{id}/encryption.key",
+            get(streams::get_encryption_key),
+        )
         .route("/streams/{id}/{*path}", get(streams::get_stream_artifact))
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -17,9 +17,9 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
     new_id, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, DatabaseBackendKind,
-    DatabaseConfig, IdempotencyRecord, ManifestMode, MetadataStore, Rendition, SourceType,
-    StorageKeys, StorageProfileRecord, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
-    VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    DatabaseConfig, DeploymentManifestRecord, IdempotencyRecord, ManifestMode, MetadataStore,
+    Rendition, SourceType, StorageKeys, StorageProfileRecord, UploadPartRecord, UploadSession,
+    VideoAsset, VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -1780,6 +1780,145 @@ impl MetadataStore for SqliteMetadataStore {
             .map_err(map_sqlx_err)?;
         Ok(res.rows_affected() > 0)
     }
+
+    async fn list_deployment_manifests(
+        &self,
+        limit: u32,
+    ) -> CoreResult<Vec<DeploymentManifestRecord>> {
+        let rows = sqlx::query(
+            "SELECT version, checksum_sha256, manifest_yaml, applied_by, applied_at, status
+             FROM deployment_manifests
+             ORDER BY version DESC
+             LIMIT ?1",
+        )
+        .bind(i64::from(limit.clamp(1, 200)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_deployment_manifest).collect()
+    }
+
+    async fn get_deployment_manifest(
+        &self,
+        version: i64,
+    ) -> CoreResult<Option<DeploymentManifestRecord>> {
+        let row = sqlx::query(
+            "SELECT version, checksum_sha256, manifest_yaml, applied_by, applied_at, status
+             FROM deployment_manifests
+             WHERE version = ?1",
+        )
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(row_to_deployment_manifest).transpose()
+    }
+
+    async fn get_active_deployment_manifest(&self) -> CoreResult<Option<DeploymentManifestRecord>> {
+        let row = sqlx::query(
+            "SELECT version, checksum_sha256, manifest_yaml, applied_by, applied_at, status
+             FROM deployment_manifests
+             WHERE status = 'active'
+             ORDER BY version DESC
+             LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(row_to_deployment_manifest).transpose()
+    }
+
+    async fn save_deployment_manifest(
+        &self,
+        checksum_sha256: &str,
+        manifest_yaml: &str,
+        applied_by: Option<&str>,
+    ) -> CoreResult<DeploymentManifestRecord> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        sqlx::query(
+            "UPDATE deployment_manifests SET status = 'superseded' WHERE status = 'active'",
+        )
+        .execute(tx.conn())
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let now_ts = to_sqlite_ts(Utc::now());
+        let row = sqlx::query(
+            "INSERT INTO deployment_manifests (
+                checksum_sha256, manifest_yaml, applied_by, applied_at, status
+            ) VALUES (?1, ?2, ?3, ?4, 'active')
+            RETURNING version, checksum_sha256, manifest_yaml, applied_by, applied_at, status",
+        )
+        .bind(checksum_sha256)
+        .bind(manifest_yaml)
+        .bind(applied_by)
+        .bind(&now_ts)
+        .fetch_one(tx.conn())
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await?;
+        row_to_deployment_manifest(&row)
+    }
+
+    async fn rollback_deployment_manifest(
+        &self,
+        version: i64,
+        applied_by: Option<&str>,
+    ) -> CoreResult<DeploymentManifestRecord> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let target = sqlx::query(
+            "SELECT checksum_sha256, manifest_yaml FROM deployment_manifests WHERE version = ?1",
+        )
+        .bind(version)
+        .fetch_optional(tx.conn())
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("deployment manifest version {version}")))?;
+
+        let checksum: String = target.try_get("checksum_sha256").map_err(map_sqlx_err)?;
+        let manifest_yaml: String = target.try_get("manifest_yaml").map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "UPDATE deployment_manifests SET status = 'superseded' WHERE status = 'active'",
+        )
+        .execute(tx.conn())
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let now_ts = to_sqlite_ts(Utc::now());
+        let inserted = sqlx::query(
+            "INSERT INTO deployment_manifests (
+                checksum_sha256, manifest_yaml, applied_by, applied_at, status
+            ) VALUES (?1, ?2, ?3, ?4, 'active')
+            RETURNING version, checksum_sha256, manifest_yaml, applied_by, applied_at, status",
+        )
+        .bind(checksum)
+        .bind(manifest_yaml)
+        .bind(applied_by)
+        .bind(&now_ts)
+        .fetch_one(tx.conn())
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await?;
+        row_to_deployment_manifest(&inserted)
+    }
+}
+
+fn row_to_deployment_manifest(row: &SqliteRow) -> CoreResult<DeploymentManifestRecord> {
+    let applied_raw: String = row.try_get("applied_at").map_err(map_sqlx_err)?;
+    Ok(DeploymentManifestRecord {
+        version: row.try_get("version").map_err(map_sqlx_err)?,
+        checksum_sha256: row.try_get("checksum_sha256").map_err(map_sqlx_err)?,
+        manifest_yaml: row.try_get("manifest_yaml").map_err(map_sqlx_err)?,
+        applied_by: row.try_get("applied_by").map_err(map_sqlx_err)?,
+        applied_at: from_sqlite_ts(&applied_raw, "applied_at")?,
+        status: row.try_get("status").map_err(map_sqlx_err)?,
+    })
 }
 
 async fn clear_sqlite_default_for_tenant(

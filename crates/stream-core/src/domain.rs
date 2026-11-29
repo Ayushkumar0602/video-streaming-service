@@ -692,6 +692,65 @@ impl fmt::Debug for StorageProfileInput {
     }
 }
 
+/// Persisted declarative platform deployment manifest revision (`deployment_manifests`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentManifestRecord {
+    pub version: i64,
+    pub checksum_sha256: String,
+    pub manifest_yaml: String,
+    pub applied_by: Option<String>,
+    pub applied_at: DateTime<Utc>,
+    pub status: String,
+}
+
+/// Dry-run preflight report returned by `POST /v1/admin/manifest/dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestDryRunReport {
+    pub valid: bool,
+    pub checksum_sha256: String,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub redacted_yaml: String,
+    pub diff_summary: Vec<String>,
+}
+
+/// Request dispatched to a pluggable [`crate::ComputeExecutor`] (K8s Job, ECS RunTask, webhook, or local).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeDispatchRequest {
+    pub job_id: String,
+    pub video_id: String,
+    pub storage_location: String,
+    pub tenant_id: Option<String>,
+}
+
+/// Execution handle / receipt returned by a [`crate::ComputeExecutor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeDispatchReceipt {
+    pub executor: String,
+    pub execution_ref: String,
+}
+
+/// Issued media encryption key returned by [`crate::EncryptionKeyProvider`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaEncryptionKey {
+    pub scheme: String,
+    pub key_id: String,
+    pub key_hex: String,
+    pub iv_hex: Option<String>,
+    pub key_uri: String,
+}
+
+impl fmt::Debug for MediaEncryptionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaEncryptionKey")
+            .field("scheme", &self.scheme)
+            .field("key_id", &self.key_id)
+            .field("key_hex", &"[redacted]")
+            .field("key_uri", &self.key_uri)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

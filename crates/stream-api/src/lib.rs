@@ -12,7 +12,7 @@ pub mod state;
 
 pub use auth::{
     build_auth_policy, sign_playback_token_at, verify_playback_token, ApiKeyAuthPolicy,
-    JwtAuthPolicy, PlaybackTokenSigner,
+    JwtAuthPolicy, OidcJwksAuthPolicy, PlaybackTokenSigner,
 };
 pub use cache::{BoundedManifestCache, BoundedReadyStatusCache};
 pub use error::ApiError;

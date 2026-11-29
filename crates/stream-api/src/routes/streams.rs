@@ -184,6 +184,78 @@ pub async fn get_manifest_mpd(
     Ok(resp)
 }
 
+/// `GET /streams/{id}/encryption.key` serves the 16-byte raw AES-128 content key to authorized
+/// playback callers (`Cache-Control: private, no-store`).
+pub async fn get_encryption_key(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<StreamAuthQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let stream_auth =
+        authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
+
+    let _video = match ensure_video_ready(&state, &id, stream_auth.scope.as_ref()).await? {
+        Ok(video) => video,
+        Err(early_resp) => return Ok(early_resp),
+    };
+
+    if !state
+        .config
+        .transcoder
+        .encryption_mode
+        .eq_ignore_ascii_case("aes-128")
+    {
+        return Err(ApiError(CoreError::NotFound(
+            "encryption key is not enabled for this stream".into(),
+        )));
+    }
+
+    let secret = std::env::var("STREAM_MASTER_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+        .or_else(|| {
+            state
+                .config
+                .auth
+                .jwt_hs256_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            state
+                .config
+                .security
+                .admin_bootstrap_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| {
+            ApiError(CoreError::External(
+                "AES-128 encryption key derivation secret not configured".into(),
+            ))
+        })?;
+
+    let provider = stream_worker::StaticAes128KeyProvider::new(secret)?;
+    let raw_key = provider.derive_raw_key(&id);
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "private, no-store, max-age=0"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        Bytes::copy_from_slice(&raw_key),
+    )
+        .into_response())
+}
+
 /// `GET /streams/{id}/{*path}` streams CMAF playlists, init/media segments, and thumbnails
 /// with `ETag` / `If-None-Match` (`304`) and RFC 9110 `Range` support.
 pub async fn get_stream_artifact(

@@ -1498,3 +1498,15 @@ pre,
     height: 140px;
   }
 }
+
+.manifest-textarea {
+  width: 100%;
+  min-height: 280px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text);
+  resize: vertical;
+  line-height: 1.5;
+}

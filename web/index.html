@@ -4,10 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Stream Studio — Watch, Pipeline &amp; ABR Diagnostics</title>
-  <link rel="stylesheet" href="styles.css?v=20261130p0">
+  <link rel="stylesheet" href="styles.css?v=20261130p3">
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.min.js" defer></script>
-  <script src="app.js?v=20261130p0" defer></script>
+  <script src="app.js?v=20261130p3" defer></script>
 </head>
 <body>
   <header class="studio-header">
@@ -30,6 +30,9 @@
         </button>
         <button id="nav-tab-lab" class="nav-tab" type="button" role="tab" aria-selected="false" data-tab="lab">
           <span>ABR &amp; HTTP Lab</span>
+        </button>
+        <button id="nav-tab-manifest" class="nav-tab" type="button" role="tab" aria-selected="false" data-tab="manifest">
+          <span>Box &amp; Manifest</span>
         </button>
       </nav>
 
@@ -554,6 +557,64 @@
             <button class="filter-pill" type="button" data-log-filter="error">Errors</button>
           </div>
           <div id="event-log" class="event-log" aria-live="polite"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 4: PLUGGABLE BOX & DECLARATIVE MANIFEST -->
+    <section id="tab-panel-manifest" class="tab-panel hidden" role="tabpanel" aria-labelledby="nav-tab-manifest">
+      <div class="lab-grid">
+        <section class="card" aria-labelledby="manifest-editor-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="manifest-editor-heading">Declarative Platform Manifest (<code>streamstudio.io/v1alpha1</code>)</h2>
+              <p class="card-sub">Inspect active compute/storage/auth attachments, validate changes via dry-run, apply updates cleanly, or roll back.</p>
+            </div>
+            <div class="btn-row">
+              <button id="manifest-export-btn" class="btn btn-secondary btn-sm" type="button">Load Active YAML</button>
+              <button id="manifest-dryrun-btn" class="btn btn-secondary btn-sm" type="button">Dry-Run Validate</button>
+              <button id="manifest-apply-btn" class="btn btn-primary btn-sm" type="button">Apply Manifest</button>
+            </div>
+          </div>
+
+          <div class="diag-grid" style="margin-bottom: 14px;">
+            <div class="diag-item">
+              <span class="diag-label">Compute Attachment</span>
+              <strong id="box-attach-compute" class="mono">—</strong>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Auth / OIDC Policy</span>
+              <strong id="box-attach-auth" class="mono">—</strong>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Default Upload Storage</span>
+              <strong id="box-attach-storage" class="mono">—</strong>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Encryption / Packager</span>
+              <strong id="box-attach-media" class="mono">—</strong>
+            </div>
+          </div>
+
+          <textarea id="manifest-yaml-input" class="manifest-textarea mono" spellcheck="false" placeholder="Click 'Load Active YAML' to inspect or paste a DeploymentManifest..."></textarea>
+          <div id="manifest-feedback" class="mono muted wrap-anywhere" style="margin-top: 8px;">—</div>
+          <pre id="manifest-diff-preview" class="code-preview" style="margin-top: 10px;">Dry-run validation and manifest diff report will appear here.</pre>
+        </section>
+
+        <section class="card" aria-labelledby="revisions-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="revisions-heading">Storage Profiles &amp; Manifest Revisions</h2>
+              <p class="card-sub">Multi-cloud profiles (R2 / S3 / Azure Blob / GCS) and immutable rollback revisions</p>
+            </div>
+            <button id="manifest-refresh-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="storage-profiles-list" class="video-list" style="margin-bottom: 16px;">
+            <p class="empty-state">Loading active storage profiles…</p>
+          </div>
+          <div id="manifest-revisions-list" class="video-list">
+            <p class="empty-state">No manifest revisions applied yet.</p>
+          </div>
         </section>
       </div>
     </section>

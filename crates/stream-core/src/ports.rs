@@ -15,10 +15,11 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbrProfile, AccelMode, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, IdempotencyRecord,
-    ManifestMode, MediaProbe, PackagerMode, PackagingLayout, Rendition, StorageProfileInput,
-    StorageProfileRecord, StorageProfileSummary, TranscodeJob, UploadPartRecord, UploadSession,
-    VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
+    AbrProfile, AccelMode, AudioCodec, AuditEvent, Codec, ComputeDispatchReceipt,
+    ComputeDispatchRequest, CoreError, CoreResult, DeploymentManifestRecord, IdempotencyRecord,
+    ManifestMode, MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
+    StorageProfileInput, StorageProfileRecord, StorageProfileSummary, TranscodeJob,
+    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -55,12 +56,16 @@ pub struct PresignedUploadTarget {
     pub headers: Vec<(String, String)>,
 }
 
-/// Reserved DRM/encryption configuration seam for future HLS/DASH encryption support.
+/// Encryption configuration passed into transcoding/packaging stages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptionSpec {
     pub scheme: String,
     pub key_id: Option<String>,
     pub license_url: Option<String>,
+    #[serde(default)]
+    pub key_hex: Option<String>,
+    #[serde(default)]
+    pub iv_hex: Option<String>,
 }
 
 fn default_chunk_segment_secs() -> u32 {
@@ -104,6 +109,8 @@ pub struct TranscodeRequest {
     pub chunk_segment_secs: u32,
     #[serde(default = "default_chunk_max_parallel")]
     pub chunk_max_parallel: usize,
+    #[serde(default)]
+    pub remux_if_compatible: bool,
     /// Reserved seam for future DRM encryption during transcoding.
     pub encryption: Option<EncryptionSpec>,
 }
@@ -570,6 +577,50 @@ pub trait MetadataStore: Send + Sync {
     async fn delete_storage_profile(&self, _id: &str) -> CoreResult<bool> {
         Ok(false)
     }
+
+    /// Lists declarative platform deployment manifest revisions ordered newest-first.
+    async fn list_deployment_manifests(
+        &self,
+        _limit: u32,
+    ) -> CoreResult<Vec<DeploymentManifestRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Loads a specific deployment manifest revision by version.
+    async fn get_deployment_manifest(
+        &self,
+        _version: i64,
+    ) -> CoreResult<Option<DeploymentManifestRecord>> {
+        Ok(None)
+    }
+
+    /// Loads the currently active deployment manifest revision.
+    async fn get_active_deployment_manifest(&self) -> CoreResult<Option<DeploymentManifestRecord>> {
+        Ok(None)
+    }
+
+    /// Persists a new active deployment manifest revision (marking prior active revisions superseded).
+    async fn save_deployment_manifest(
+        &self,
+        _checksum_sha256: &str,
+        _manifest_yaml: &str,
+        _applied_by: Option<&str>,
+    ) -> CoreResult<DeploymentManifestRecord> {
+        Err(CoreError::Validation(
+            "deployment_manifests registry is not supported on this metadata store".into(),
+        ))
+    }
+
+    /// Marks `version` as the active revision again cleanly cleanly by cloning/activating it as a new revision.
+    async fn rollback_deployment_manifest(
+        &self,
+        _version: i64,
+        _applied_by: Option<&str>,
+    ) -> CoreResult<DeploymentManifestRecord> {
+        Err(CoreError::Validation(
+            "deployment_manifests rollback is not supported on this metadata store".into(),
+        ))
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -589,6 +640,15 @@ pub trait JobQueue: Send + Sync {
         worker_id: &str,
         lease_secs: i64,
     ) -> CoreResult<Option<TranscodeJob>>;
+    /// Claims a specific `job_id` atomically for single-shot compute execution (`--mode worker-once`).
+    async fn claim_job_by_id(
+        &self,
+        _job_id: &str,
+        _worker_id: &str,
+        _lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        Ok(None)
+    }
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()>;
     /// Renews the worker lease for `job_id` and checks whether the parent video was deleted or
     /// cancelled remotely, returning [`HeartbeatOutcome::CancelRequested`] if so.
@@ -1109,6 +1169,21 @@ impl ClusterControlBus for InProcessControlBus {
 /// Port for querying available staging disk capacity before claiming worker transcode jobs.
 pub trait StagingDiskProbe: Send + Sync {
     fn free_bytes(&self, path: &Path) -> CoreResult<u64>;
+}
+
+/// Strategy port for dispatching transcode execution onto Embedded workers, EKS K8s Jobs, ECS Tasks, or webhooks.
+#[async_trait]
+pub trait ComputeExecutor: Send + Sync {
+    fn executor_name(&self) -> &'static str;
+    async fn dispatch_job(&self, req: ComputeDispatchRequest)
+        -> CoreResult<ComputeDispatchReceipt>;
+}
+
+/// Pluggable key management / encryption key issuer wiring [`EncryptionSpec`] cleanly.
+#[async_trait]
+pub trait EncryptionKeyProvider: Send + Sync {
+    async fn issue_key(&self, video_id: &str, mode: &str)
+        -> CoreResult<Option<MediaEncryptionKey>>;
 }
 
 /// Static single-backend [`StorageResolver`] used when only a primary [`StorageBackend`] is present.

@@ -12,11 +12,12 @@ pub use hw::{
     DetectedEncoder, MediaCapabilities, DEFAULT_VAAPI_DEVICE,
 };
 pub use packager::{
-    build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout, build_hls_master_playlist,
-    build_shaka_args, build_shaka_args_for_layout, h264_codec_tag, normalize_shaka_mpd_base_urls,
-    select_packager, AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
+    build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout,
+    build_ffmpeg_packager_args_with_encryption, build_hls_master_playlist, build_shaka_args,
+    build_shaka_args_for_layout, h264_codec_tag, normalize_shaka_mpd_base_urls, select_packager,
+    AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
 };
-pub use planner::{AbrLadderPlanner, AbrPlan, PlannedRung};
+pub use planner::{can_remux_compatible_rung, AbrLadderPlanner, AbrPlan, PlannedRung};
 pub use probe::FfprobeInspector;
 pub use splitter::{
     build_audio_extract_args, build_chunk_video_args, build_concat_args, build_concat_list_content,

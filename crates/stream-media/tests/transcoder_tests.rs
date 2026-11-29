@@ -293,6 +293,7 @@ async fn transcoder_returns_cancelled_when_token_pre_cancelled() {
         chunk_split_min_duration_secs: 0,
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
 
@@ -333,6 +334,7 @@ async fn transcoder_reports_media_error_with_stderr_for_missing_input() {
         chunk_split_min_duration_secs: 0,
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
 
@@ -401,6 +403,7 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         chunk_split_min_duration_secs: 0,
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
 
@@ -499,6 +502,7 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         chunk_split_min_duration_secs: 0,
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
 
@@ -576,6 +580,7 @@ async fn live_ffmpeg_chunked_transcode_splits_encodes_and_concats_within_toleran
         chunk_split_min_duration_secs: 3,
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
 
@@ -704,6 +709,7 @@ async fn live_ffmpeg_chunked_transcode_handles_relative_output_dir_with_spaces()
         chunk_split_min_duration_secs: 3,
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
 
@@ -782,6 +788,7 @@ async fn live_ffmpeg_chunked_falls_back_to_single_pass_when_single_gop_chunk() {
         chunk_split_min_duration_secs: 2,
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
 
@@ -862,6 +869,7 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         chunk_split_min_duration_secs: 3,
         chunk_segment_secs: 2,
         chunk_max_parallel: 1,
+        remux_if_compatible: false,
         encryption: None,
     };
     let cancel_res = FfmpegTranscoder::new()
@@ -893,6 +901,7 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         chunk_split_min_duration_secs: 3,
         chunk_segment_secs: 2,
         chunk_max_parallel: 1,
+        remux_if_compatible: false,
         encryption: None,
     };
     let drop_transcoder = FfmpegTranscoder::new();
@@ -920,6 +929,7 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         chunk_split_min_duration_secs: 3,
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
+        remux_if_compatible: false,
         encryption: None,
     };
     let fail_res = FfmpegTranscoder::new()

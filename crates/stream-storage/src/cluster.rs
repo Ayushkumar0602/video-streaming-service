@@ -20,7 +20,7 @@ use stream_core::{
 };
 use tracing::{info, warn};
 
-use crate::OpenDalStorage;
+use crate::{OpenDalStorage, StorageProviderFactory};
 
 const PROFILE_ID_MAX_LEN: usize = 64;
 const LEGACY_R2_CIPHER_CONTEXT: &str = "r2_runtime:secret_access_key";
@@ -369,7 +369,8 @@ impl StorageResolver for ClusterStorageResolver {
                 ))
             })?;
 
-            let storage = match OpenDalStorage::from_s3_credentials_with_options(
+            let storage = match StorageProviderFactory::build_profile_backend(
+                &record.provider,
                 &cfg.bucket,
                 &cfg.region,
                 &cfg.endpoint,
@@ -752,9 +753,9 @@ fn normalize_profile_id(raw: &str) -> CoreResult<String> {
 fn normalize_provider(raw: &str) -> CoreResult<String> {
     let p = raw.trim().to_ascii_lowercase();
     match p.as_str() {
-        "r2" | "s3" => Ok(p),
+        "r2" | "s3" | "azblob" | "gcs" => Ok(p),
         other => Err(CoreError::Validation(format!(
-            "unsupported storage profile provider '{other}' (expected 'r2' or 's3')"
+            "unsupported storage profile provider '{other}' (expected 'r2', 's3', 'azblob', or 'gcs')"
         ))),
     }
 }
@@ -780,50 +781,16 @@ fn normalize_profile_credentials(
         }
     }
 
-    let endpoint = {
-        let ep = input.endpoint.trim();
-        if !ep.is_empty() {
-            ep.trim_end_matches('/').to_string()
-        } else if input.provider.eq_ignore_ascii_case("r2") {
-            if let Some(ref acct) = account_id {
-                format!("https://{acct}.r2.cloudflarestorage.com")
-            } else {
-                return Err(CoreError::Validation(
-                    "provide either endpoint URL or account_id for R2".into(),
-                ));
-            }
-        } else {
-            let region = input.region.trim();
-            if region.is_empty() {
-                "https://s3.us-east-1.amazonaws.com".to_string()
-            } else {
-                format!("https://s3.{region}.amazonaws.com")
-            }
-        }
-    };
-    validate_webhook_target_url("profile.endpoint", &endpoint, allow_private_endpoints)?;
-    if !allow_private_endpoints && !endpoint.starts_with("https://") {
-        return Err(CoreError::Validation(
-            "storage profile endpoint must start with 'https://'".into(),
-        ));
-    }
+    let (endpoint, region) = crate::factory::default_endpoint_and_region(
+        input,
+        account_id.as_deref(),
+        allow_private_endpoints,
+    )?;
 
     let bucket = input.bucket.trim().to_string();
     if bucket.is_empty() {
         return Err(CoreError::Validation("bucket must not be empty".into()));
     }
-    let region = {
-        let r = input.region.trim();
-        if r.is_empty() {
-            if input.provider.eq_ignore_ascii_case("r2") {
-                "auto".to_string()
-            } else {
-                "us-east-1".to_string()
-            }
-        } else {
-            r.to_string()
-        }
-    };
     let access_key_id = input.access_key_id.trim().to_string();
     let secret_access_key = input.secret_access_key.trim().to_string();
     if access_key_id.is_empty() || secret_access_key.is_empty() {

@@ -1,0 +1,635 @@
+use std::sync::{Arc, RwLock};
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use chrono::Utc;
+use http_body_util::BodyExt;
+use rsa::pkcs1v15::SigningKey as RsaSigningKey;
+use rsa::sha2::Sha256 as RsaSha256;
+use rsa::signature::{SignatureEncoding, Signer};
+use rsa::traits::PublicKeyParts;
+use rsa::RsaPrivateKey;
+use serde_json::{json, Value};
+use stream_api::{
+    build_auth_policy, build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache,
+    IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
+};
+use stream_core::{
+    ApiKeyEntry, AppConfig, AuthConfig, AuthContext, AuthMode, InProcessControlBus, ManifestMode,
+    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, SourceType, StorageBackendKind,
+    StorageResolver, UploadSession, VideoAsset, VideoStatus,
+};
+use stream_media::MediaCapabilities;
+use stream_metadata::SqliteMetadataStore;
+use stream_queue::SqliteJobQueue;
+use stream_storage::{ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage};
+use stream_worker::{CancellationRegistry, StaticAes128KeyProvider};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+async fn setup_test_state(
+    dir: &TempDir,
+    mut cfg: AppConfig,
+) -> (AppState, Arc<SqliteMetadataStore>) {
+    cfg.storage.backend = StorageBackendKind::Local;
+    cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.webhooks.allow_private_urls = true;
+    cfg.security.allow_unauthenticated_admin = false;
+    cfg.security.admin_bootstrap_token = Some("admin-bootstrap-test-secret-012345".into());
+
+    let db_path = dir.path().join("phase3.db");
+    let metadata = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            db_path.display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let queue = Arc::new(SqliteJobQueue::new(metadata.pool().clone()));
+    let primary: Arc<dyn stream_core::StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+    let cipher = Arc::new(LocalAesGcmCipher::from_key_bytes("phase3-key", [7u8; 32]));
+    let control_bus = Arc::new(InProcessControlBus::default());
+    let storage_resolver: Arc<dyn StorageResolver> = Arc::new(
+        ClusterStorageResolver::new(
+            StorageBackendKind::Local,
+            Arc::clone(&primary),
+            Arc::clone(&metadata) as Arc<dyn MetadataStore>,
+            cipher,
+            Some(control_bus.clone()),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+    let auth = build_auth_policy(&cfg.auth).unwrap();
+    let state = AppState {
+        config: cfg.clone(),
+        storage: primary,
+        storage_resolver,
+        metadata: Arc::clone(&metadata) as Arc<dyn MetadataStore>,
+        queue,
+        auth,
+        cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus,
+        capabilities: MediaCapabilities::default(),
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: AppState::build_playback_signer(&cfg.auth),
+        metrics: Arc::new(PrometheusMetricsRecorder::new()),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    (state, metadata)
+}
+
+fn sign_rs256_jwt(priv_key: &RsaPrivateKey, kid: &str, claims: &Value) -> String {
+    let header_json =
+        serde_json::to_vec(&json!({ "alg": "RS256", "typ": "JWT", "kid": kid })).unwrap();
+    let payload_json = serde_json::to_vec(claims).unwrap();
+    let h_b64 = URL_SAFE_NO_PAD.encode(header_json);
+    let p_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+    let input = format!("{h_b64}.{p_b64}");
+    let signing_key = RsaSigningKey::<RsaSha256>::new(priv_key.clone());
+    let sig = signing_key.sign(input.as_bytes()).to_bytes();
+    let s_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+    format!("{input}.{s_b64}")
+}
+
+fn rsa_to_jwk(priv_key: &RsaPrivateKey, kid: &str) -> Value {
+    let pub_key = priv_key.to_public_key();
+    let n_b64 = URL_SAFE_NO_PAD.encode(pub_key.n().to_bytes_be());
+    let e_b64 = URL_SAFE_NO_PAD.encode(pub_key.e().to_bytes_be());
+    json!({
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": kid,
+        "n": n_b64,
+        "e": e_b64,
+    })
+}
+
+async fn spawn_jwks_server(initial_jwks: Value) -> (String, Arc<RwLock<Value>>) {
+    let jwks = Arc::new(RwLock::new(initial_jwks));
+    let jwks_srv = Arc::clone(&jwks);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let jwks = Arc::clone(&jwks_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = jwks.read().unwrap().to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}/.well-known/jwks.json"), jwks)
+}
+
+#[tokio::test]
+async fn oidc_jwks_verifies_rs256_extracts_tenant_and_refreshes_on_key_rotation() {
+    let mut rng = rand::thread_rng();
+    let key1 = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let key2 = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+
+    let (jwks_uri, jwks_state) =
+        spawn_jwks_server(json!({ "keys": [rsa_to_jwk(&key1, "kid-1")] })).await;
+
+    let auth_cfg = AuthConfig {
+        mode: AuthMode::Oidc,
+        oidc_jwks_uri: Some(jwks_uri),
+        jwt_issuer: Some("https://idp.example.com".into()),
+        jwt_audience: Some("stream-api".into()),
+        oidc_tenant_claim: Some("org_id".into()),
+        ..Default::default()
+    };
+    let policy = build_auth_policy(&auth_cfg).unwrap();
+    let exp = Utc::now().timestamp() + 300;
+
+    let tok1 = sign_rs256_jwt(
+        &key1,
+        "kid-1",
+        &json!({
+            "sub": "alice",
+            "org_id": "tenant-acme",
+            "roles": ["writer"],
+            "iss": "https://idp.example.com",
+            "aud": "stream-api",
+            "exp": exp,
+        }),
+    );
+    let scope1 = policy
+        .authorize(AuthContext {
+            bearer_token: Some(tok1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(scope1.subject.as_deref(), Some("alice"));
+    assert_eq!(scope1.tenant_id.as_deref(), Some("tenant-acme"));
+    assert_eq!(scope1.roles, vec!["writer"]);
+
+    // Rotate JWKS to kid-2 and ensure cache misses trigger automatic JWKS refresh without restart!
+    *jwks_state.write().unwrap() = json!({ "keys": [rsa_to_jwk(&key2, "kid-2")] });
+
+    let tok2 = sign_rs256_jwt(
+        &key2,
+        "kid-2",
+        &json!({
+            "sub": "bob",
+            "org_id": "tenant-beta",
+            "roles": ["admin"],
+            "iss": "https://idp.example.com",
+            "aud": ["stream-api"],
+            "exp": exp,
+        }),
+    );
+    let scope2 = policy
+        .authorize(AuthContext {
+            bearer_token: Some(tok2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(scope2.tenant_id.as_deref(), Some("tenant-beta"));
+    assert!(scope2.is_admin());
+
+    // Wrong issuer or unknown kid must still be rejected cleanly.
+    let bad_tok = sign_rs256_jwt(
+        &key2,
+        "kid-unknown",
+        &json!({
+            "sub": "mallory",
+            "iss": "https://idp.example.com",
+            "aud": "stream-api",
+            "exp": exp,
+        }),
+    );
+    let err = policy
+        .authorize(AuthContext {
+            bearer_token: Some(bad_tok),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "unauthorized");
+}
+
+async fn spawn_mock_s3_endpoint() -> String {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut lines = hdr_str.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let raw_path = parts.next().unwrap_or("/");
+                let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+                let content_len: usize = hdr_str
+                    .split("\r\n")
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = buf[header_end..buf.len().min(header_end + content_len)].to_vec();
+                let key = path.trim_start_matches('/').to_string();
+                if method == "GET" && query.contains("list-type=2") {
+                    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>test</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}", xml.len());
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                match method {
+                    "PUT" => {
+                        store.lock().unwrap().insert(key, body);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"mock\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                    "HEAD" => {
+                        let len = store.lock().unwrap().get(&key).map(|d| d.len());
+                        if let Some(len) = len {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nETag: \"mock\"\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        }
+                    }
+                    "GET" => {
+                        let data = store.lock().unwrap().get(&key).cloned();
+                        if let Some(d) = data {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nETag: \"mock\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", d.len());
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(&d).await;
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        }
+                    }
+                    "DELETE" => {
+                        store.lock().unwrap().remove(&key);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    _ => {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn manifest_dry_run_apply_redacted_export_and_rollback_lifecycle() {
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let app = build_router(state, None);
+
+    // 1. Dry-run invalid manifest must be valid=false and perform ZERO mutations.
+    let bad_yaml = "api_version: wrong/v1\nkind: Unknown\n";
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/dry-run")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(bad_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dry_report: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dry_report["valid"], false);
+    assert!(metadata
+        .list_deployment_manifests(10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 2. Apply v1 manifest (embedded compute, empty storage_profiles)
+    let v1_yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: prod-cluster
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+    accel: auto
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    encryption_mode: none
+"#;
+    let apply1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v1_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply1.status(), StatusCode::OK);
+    let apply1_json: Value =
+        serde_json::from_slice(&apply1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(apply1_json["revision"]["version"], 1);
+
+    // 3. Apply v2 manifest containing raw S3 credentials -> DB stores redacted secret:// only!
+    let v2_yaml = format!(
+        r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: prod-cluster
+spec:
+  compute:
+    topology: eks
+    worker_executor: kubernetes_job
+    worker_image: ghcr.io/example/stream-server:v1
+    max_concurrent_jobs: 4
+    accel: auto
+  storage_profiles:
+    - id: s3_prod
+      provider: s3
+      endpoint: {s3_ep}
+      bucket: media-prod-bucket
+      region: us-east-1
+      is_default_upload: true
+      enabled: true
+      access_key_id: AKIAIOSFODNN7EXAMPLE
+      secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    remux_if_compatible: true
+    encryption_mode: aes128
+"#
+    );
+    let apply2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status2 = apply2.status();
+    let bytes2 = apply2.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status2,
+        StatusCode::OK,
+        "apply2 failed: {}",
+        String::from_utf8_lossy(&bytes2)
+    );
+    let apply2_json: Value = serde_json::from_slice(&bytes2).unwrap();
+    assert_eq!(apply2_json["revision"]["version"], 2);
+    assert!(!apply2_json["redacted_yaml"]
+        .as_str()
+        .unwrap()
+        .contains("wJalrXUtnFEMI"));
+
+    // 4. GET /v1/admin/manifest export must never expose raw secrets
+    let exported = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/admin/manifest")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exported.status(), StatusCode::OK);
+    let exported_yaml = String::from_utf8(
+        exported
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(exported_yaml.contains("secret://profile/s3_prod"));
+    assert!(!exported_yaml.contains("wJalrXUtnFEMI"));
+    assert!(!exported_yaml.contains("AKIAIOSFODNN7EXAMPLE"));
+
+    // 5. Rollback to v1 creates v3 active revision matching v1
+    let rb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/rollback/1")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb.status(), StatusCode::OK);
+    let rb_json: Value =
+        serde_json::from_slice(&rb.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rb_json["revision"]["version"], 3);
+    assert_eq!(
+        rb_json["manifest"]["spec"]["compute"]["topology"],
+        "embedded"
+    );
+    assert_eq!(
+        rb_json["manifest"]["spec"]["storage_profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn aes128_encryption_key_endpoint_enforces_auth_and_matches_worker_key() {
+    let dir = TempDir::new().unwrap();
+    let master = "aes128-shared-cluster-master-secret-32b";
+    let mut cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            allow_public_streams: false,
+            api_keys: vec![
+                ApiKeyEntry {
+                    key: "tenant-a-key".into(),
+                    tenant_id: Some("tenant-a".into()),
+                    roles: vec!["reader".into()],
+                },
+                ApiKeyEntry {
+                    key: "tenant-b-key".into(),
+                    tenant_id: Some("tenant-b".into()),
+                    roles: vec!["reader".into()],
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.auth.jwt_hs256_secret = Some(master.into());
+    cfg.transcoder.encryption_mode = "aes-128".into();
+
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let mut video = VideoAsset::new_vod(
+        "vid_aes_1",
+        Some("Encrypted".into()),
+        Some("src.mp4".into()),
+        None,
+    );
+    video.tenant_id = Some("tenant-a".into());
+    video.status = VideoStatus::Ready;
+    video.manifest_mode = ManifestMode::Vod;
+    video.source_type = SourceType::VodUpload;
+    video.hls_master_key = Some("videos/vid_aes_1/cmaf/master.m3u8".into());
+    let now = Utc::now();
+    let upload = UploadSession {
+        id: "upl_aes_1".into(),
+        video_id: video.id.clone(),
+        target_key: "videos/vid_aes_1/raw/src.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 1024,
+        received_bytes: 1024,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    metadata.create_video(&video, &upload).await.unwrap();
+
+    let app = build_router(state, None);
+
+    // 1. Unauthenticated caller must get 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_aes_1/encryption.key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Wrong tenant must be rejected without revealing cross-tenant media
+    let cross_tenant = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_aes_1/encryption.key")
+                .header(header::AUTHORIZATION, "Bearer tenant-b-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cross_tenant.status(),
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+    ));
+
+    // 3. Owning tenant receives exact 16-byte raw key with Cache-Control: private, no-store
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_aes_1/encryption.key")
+                .header(header::AUTHORIZATION, "Bearer tenant-a-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let cache_hdr = ok_resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cache_hdr.contains("no-store"));
+    let body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+    let expected_key = StaticAes128KeyProvider::new(master)
+        .unwrap()
+        .derive_raw_key("vid_aes_1");
+    assert_eq!(&body[..], &expected_key[..]);
+}

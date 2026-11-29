@@ -20,6 +20,8 @@ pub enum ServerMode {
     All,
     Api,
     Worker,
+    #[serde(rename = "worker-once")]
+    WorkerOnce,
 }
 
 impl ServerMode {
@@ -29,6 +31,7 @@ impl ServerMode {
             Self::All => "all",
             Self::Api => "api",
             Self::Worker => "worker",
+            Self::WorkerOnce => "worker-once",
         }
     }
 }
@@ -47,6 +50,7 @@ impl FromStr for ServerMode {
             "all" => Ok(Self::All),
             "api" => Ok(Self::Api),
             "worker" => Ok(Self::Worker),
+            "worker-once" | "worker_once" => Ok(Self::WorkerOnce),
             other => Err(CoreError::Validation(format!(
                 "unknown server mode '{other}'"
             ))),
@@ -61,6 +65,8 @@ pub enum StorageBackendKind {
     #[default]
     Local,
     S3,
+    Azblob,
+    Gcs,
 }
 
 impl StorageBackendKind {
@@ -69,6 +75,8 @@ impl StorageBackendKind {
         match self {
             Self::Local => "local",
             Self::S3 => "s3",
+            Self::Azblob => "azblob",
+            Self::Gcs => "gcs",
         }
     }
 }
@@ -86,6 +94,8 @@ impl FromStr for StorageBackendKind {
         match s {
             "local" => Ok(Self::Local),
             "s3" => Ok(Self::S3),
+            "azblob" | "azure" | "azure_blob" => Ok(Self::Azblob),
+            "gcs" => Ok(Self::Gcs),
             other => Err(CoreError::Validation(format!(
                 "unknown storage backend '{other}'"
             ))),
@@ -461,6 +471,10 @@ fn default_min_free_staging_bytes() -> u64 {
     512 * 1024 * 1024
 }
 
+fn default_encryption_mode() -> String {
+    "none".to_string()
+}
+
 /// Transcoder and packager pipeline configuration (`[transcoder]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -483,6 +497,12 @@ pub struct TranscoderConfig {
     /// Minimum free filesystem bytes required on `raw_staging_dir` before claiming new jobs (`0` disables check).
     #[serde(default = "default_min_free_staging_bytes")]
     pub min_free_staging_bytes: u64,
+    /// When true and input is already compliant H.264/AAC MP4, remuxes compatible source without re-encoding.
+    #[serde(default)]
+    pub remux_if_compatible: bool,
+    /// Media encryption mode: `"none"`, `"aes128"`, or `"cenc_clear_key"`.
+    #[serde(default = "default_encryption_mode")]
+    pub encryption_mode: String,
     pub custom_profiles: BTreeMap<String, CustomProfileConfig>,
 }
 
@@ -506,6 +526,8 @@ impl Default for TranscoderConfig {
             ],
             raw_staging_dir: "./data/tmp".to_string(),
             min_free_staging_bytes: default_min_free_staging_bytes(),
+            remux_if_compatible: false,
+            encryption_mode: default_encryption_mode(),
             custom_profiles: BTreeMap::new(),
         }
     }
@@ -543,6 +565,7 @@ pub enum AuthMode {
     Disabled,
     ApiKey,
     Jwt,
+    Oidc,
 }
 
 impl AuthMode {
@@ -552,6 +575,7 @@ impl AuthMode {
             Self::Disabled => "disabled",
             Self::ApiKey => "api_key",
             Self::Jwt => "jwt",
+            Self::Oidc => "oidc",
         }
     }
 }
@@ -570,6 +594,7 @@ impl FromStr for AuthMode {
             "disabled" => Ok(Self::Disabled),
             "api_key" => Ok(Self::ApiKey),
             "jwt" => Ok(Self::Jwt),
+            "oidc" => Ok(Self::Oidc),
             other => Err(CoreError::Validation(format!(
                 "unknown auth mode '{other}'"
             ))),
@@ -606,6 +631,8 @@ pub struct AuthConfig {
     pub jwt_hs256_secret: Option<String>,
     pub jwt_issuer: Option<String>,
     pub jwt_audience: Option<String>,
+    pub oidc_jwks_uri: Option<String>,
+    pub oidc_tenant_claim: Option<String>,
     #[serde(default = "default_allow_public_streams")]
     pub allow_public_streams: bool,
     pub playback_signing_secret: Option<String>,
@@ -621,6 +648,8 @@ impl Default for AuthConfig {
             jwt_hs256_secret: None,
             jwt_issuer: None,
             jwt_audience: None,
+            oidc_jwks_uri: None,
+            oidc_tenant_claim: None,
             allow_public_streams: default_allow_public_streams(),
             playback_signing_secret: None,
             playback_token_ttl_secs: default_playback_token_ttl_secs(),
@@ -845,17 +874,17 @@ impl AppConfig {
                     ));
                 }
             }
-            StorageBackendKind::S3 => {
+            StorageBackendKind::S3 | StorageBackendKind::Azblob | StorageBackendKind::Gcs => {
                 let valid_bucket = self
                     .storage
                     .s3_bucket
                     .as_deref()
                     .is_some_and(|b| !b.trim().is_empty());
                 if !valid_bucket {
-                    return Err(CoreError::Validation(
-                        "storage.s3_bucket must be non-empty when storage.backend is 's3'"
-                            .to_string(),
-                    ));
+                    return Err(CoreError::Validation(format!(
+                        "storage.s3_bucket (bucket/container) must be non-empty when storage.backend is '{}'",
+                        self.storage.backend.as_str()
+                    )));
                 }
             }
         }
@@ -1024,6 +1053,21 @@ impl AppConfig {
                         "auth.jwt_hs256_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes for HS256 security"
                     )));
                 }
+            }
+            AuthMode::Oidc => {
+                let jwks_uri = self
+                    .auth
+                    .oidc_jwks_uri
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "auth.oidc_jwks_uri must not be empty when auth.mode is 'oidc'"
+                                .to_string(),
+                        )
+                    })?;
+                validate_http_url("auth.oidc_jwks_uri", jwks_uri)?;
             }
         }
 

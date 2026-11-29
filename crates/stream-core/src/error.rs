@@ -35,6 +35,9 @@ pub enum CoreError {
     /// Downstream external integration failure (e.g., webhook delivery).
     #[error("external service error: {0}")]
     External(String),
+    /// Request or stream read timed out due to inactivity.
+    #[error("request timeout: {0}")]
+    Timeout(String),
     /// Operation was cancelled via cooperative cancellation token.
     #[error("operation cancelled")]
     Cancelled,
@@ -54,6 +57,7 @@ impl CoreError {
             Self::Database(_) => "database",
             Self::Media(_) => "media",
             Self::External(_) => "external",
+            Self::Timeout(_) => "request_timeout",
             Self::Cancelled => "cancelled",
         }
     }
@@ -99,6 +103,7 @@ mod tests {
             (CoreError::Database("sql".into()), "database"),
             (CoreError::Media("ffmpeg".into()), "media"),
             (CoreError::External("hook".into()), "external"),
+            (CoreError::Timeout("idle".into()), "request_timeout"),
             (CoreError::Cancelled, "cancelled"),
         ];
 

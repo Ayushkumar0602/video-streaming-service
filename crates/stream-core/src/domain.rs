@@ -474,6 +474,16 @@ pub struct UploadSession {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Recorded staged part belonging to a resumable chunked upload session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPartRecord {
+    pub upload_id: String,
+    pub part_number: u32,
+    pub storage_key: String,
+    pub offset_start: u64,
+    pub size_bytes: u64,
+}
+
 /// Durable background transcode job claimed with a timed worker lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscodeJob {

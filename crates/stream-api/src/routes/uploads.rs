@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
@@ -17,8 +18,8 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    new_id, BoxAsyncRead, CoreError, StorageKeys, TenantScope, UploadHandle, UploadSession,
-    VideoAsset, VideoStatus,
+    new_id, BoxAsyncRead, CoreError, MetadataStore, PresignedUploadTarget, StorageKeys,
+    TenantScope, UploadHandle, UploadPartRecord, UploadSession, VideoAsset, VideoStatus,
 };
 use tokio_util::io::StreamReader;
 
@@ -36,6 +37,13 @@ struct CreateVideoRequest {
     title: Option<String>,
     filename: Option<String>,
     webhook_url: Option<String>,
+    upload_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadStrategyKind {
+    Tus,
+    Presigned,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +52,10 @@ struct CreateVideoResponse {
     upload_id: String,
     upload_url: String,
     upload_method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presigned_put: Option<PresignedUploadTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +153,13 @@ async fn create_video_inner(
         validate_webhook_url(url)?;
     }
 
+    let strategy = parse_upload_strategy(json_req.upload_strategy.as_deref())?;
+    if is_tus && strategy == UploadStrategyKind::Presigned {
+        return Err(ApiError(CoreError::Validation(
+            "upload_strategy 'presigned' cannot be combined with Tus-Resumable".into(),
+        )));
+    }
+
     let total_bytes = if is_tus {
         parse_required_upload_length(headers, state.config.server.max_upload_bytes)?
     } else {
@@ -152,7 +171,22 @@ async fn create_video_inner(
     let ext = sanitize_extension(filename.as_deref());
     let target_key = StorageKeys::raw_source(&video_id, &ext)?;
 
-    let handle = state.storage.init_upload(&upload_id, &target_key).await?;
+    let (handle, presigned_put) = match strategy {
+        UploadStrategyKind::Tus => {
+            let handle = state.storage.init_upload(&upload_id, &target_key).await?;
+            (Some(handle), None)
+        }
+        UploadStrategyKind::Presigned => {
+            let ttl = state.config.storage.signed_url_ttl_secs.max(1);
+            let Some(target) = state.storage.presign_put(&target_key, ttl).await? else {
+                return Err(ApiError(CoreError::Validation(
+                    "presigned upload strategy is not supported by the configured storage backend"
+                        .into(),
+                )));
+            };
+            (None, Some(target))
+        }
+    };
 
     let now = Utc::now();
     let mut asset = VideoAsset::new_vod(video_id.clone(), title, filename, webhook_url);
@@ -165,7 +199,7 @@ async fn create_video_inner(
         id: upload_id.clone(),
         video_id: video_id.clone(),
         target_key,
-        storage_upload_id: handle.backend_upload_id.clone(),
+        storage_upload_id: handle.as_ref().and_then(|h| h.backend_upload_id.clone()),
         total_bytes,
         received_bytes: 0,
         completed: false,
@@ -174,22 +208,43 @@ async fn create_video_inner(
     };
 
     if let Err(err) = state.metadata.create_video(&asset, &upload_session).await {
-        let _ = state.storage.abort_upload(&handle).await;
+        if let Some(h) = &handle {
+            let _ = state.storage.abort_upload(h).await;
+        }
         return Err(ApiError(err));
     }
 
-    let upload_url = format!("/v1/uploads/{upload_id}");
     let mut resp_headers = HeaderMap::new();
-    if let Ok(loc) = HeaderValue::from_str(&upload_url) {
-        resp_headers.insert(header::LOCATION, loc);
-    }
-    resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
-
-    let payload = CreateVideoResponse {
-        video_id,
-        upload_id,
-        upload_url,
-        upload_method: "tus",
+    let payload = match presigned_put {
+        Some(target) => {
+            let complete_url = format!("/v1/uploads/{upload_id}/complete");
+            if let Ok(loc) = HeaderValue::from_str(&complete_url) {
+                resp_headers.insert(header::LOCATION, loc);
+            }
+            CreateVideoResponse {
+                video_id,
+                upload_id,
+                upload_url: target.url.clone(),
+                upload_method: "presigned",
+                presigned_put: Some(target),
+                complete_url: Some(complete_url),
+            }
+        }
+        None => {
+            let upload_url = format!("/v1/uploads/{upload_id}");
+            if let Ok(loc) = HeaderValue::from_str(&upload_url) {
+                resp_headers.insert(header::LOCATION, loc);
+            }
+            resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
+            CreateVideoResponse {
+                video_id,
+                upload_id,
+                upload_url,
+                upload_method: "tus",
+                presigned_put: None,
+                complete_url: None,
+            }
+        }
     };
 
     Ok((StatusCode::CREATED, resp_headers, Json(payload)).into_response())
@@ -302,26 +357,17 @@ async fn patch_upload_inner(
         }
     }
 
-    let handle = UploadHandle {
-        upload_id: session.id.clone(),
-        target_key: session.target_key.clone(),
-        backend_upload_id: session.storage_upload_id.clone(),
-    };
-
-    let (reader, exceeded) = bounded_body_reader(body, remaining);
-    let new_offset = match state
-        .storage
-        .append_upload_chunk(&handle, offset, reader)
-        .await
+    let lease_secs = writer_lease_secs(state);
+    let mut writer_lease = match UploadWriterLease::acquire(
+        Arc::clone(&state.metadata),
+        upload_id,
+        offset,
+        lease_secs,
+    )
+    .await
     {
-        Ok(n) => n,
-        Err(err) if exceeded.load(Ordering::Acquire) => {
-            return Err(ApiError(CoreError::PayloadTooLarge(format!(
-                "uploaded bytes exceed declared Upload-Length ({}): {err}",
-                session.total_bytes
-            ))));
-        }
-        Err(CoreError::Conflict(msg)) => {
+        Ok(lease) => lease,
+        Err(ApiError(CoreError::Conflict(msg))) => {
             let latest = state
                 .metadata
                 .get_upload_session(upload_id)
@@ -330,11 +376,118 @@ async fn patch_upload_inner(
                 .unwrap_or(session.received_bytes);
             return Ok(tus_offset_conflict_response(latest, msg));
         }
-        Err(err) => return Err(ApiError(err)),
+        Err(err) => return Err(err),
+    };
+
+    if let Err(err) = ensure_video_not_deleted(state, &session).await {
+        writer_lease.release().await;
+        return Err(err);
+    }
+
+    let existing_parts = match state.metadata.list_upload_parts(upload_id).await {
+        Ok(parts) => parts,
+        Err(err) => {
+            writer_lease.release().await;
+            return Err(ApiError(err));
+        }
+    };
+    let next_part_number = u32::try_from(existing_parts.len() + 1)
+        .map_err(|_| ApiError(CoreError::Validation("upload part count exceeded".into())))?;
+
+    let handle = UploadHandle {
+        upload_id: session.id.clone(),
+        target_key: session.target_key.clone(),
+        backend_upload_id: session.storage_upload_id.clone(),
+    };
+
+    let idle_timeout = Duration::from_secs(state.config.server.chunk_idle_timeout_secs.max(1));
+    let (reader, exceeded, timed_out) = bounded_body_reader(body, remaining, idle_timeout);
+    let new_offset = match state
+        .storage
+        .append_upload_chunk(&handle, offset, reader)
+        .await
+    {
+        Ok(n) => n,
+        Err(err) => {
+            writer_lease.release().await;
+            if exceeded.load(Ordering::Acquire) {
+                return Err(ApiError(CoreError::PayloadTooLarge(format!(
+                    "uploaded bytes exceed declared Upload-Length ({}): {err}",
+                    session.total_bytes
+                ))));
+            }
+            if timed_out.load(Ordering::Acquire) {
+                return Err(ApiError(CoreError::Timeout(format!(
+                    "upload chunk read timed out after {}s of inactivity",
+                    state.config.server.chunk_idle_timeout_secs
+                ))));
+            }
+            if let CoreError::Conflict(msg) = err {
+                let latest = state
+                    .metadata
+                    .get_upload_session(upload_id)
+                    .await
+                    .map(|s| s.received_bytes)
+                    .unwrap_or(session.received_bytes);
+                return Ok(tus_offset_conflict_response(latest, msg));
+            }
+            return Err(ApiError(err));
+        }
+    };
+
+    if let Err(err) = ensure_video_not_deleted(state, &session).await {
+        writer_lease.release().await;
+        return Err(err);
+    }
+
+    let chunk_bytes = new_offset.saturating_sub(offset);
+    let part_record = if chunk_bytes > 0 {
+        let storage_key = match StorageKeys::upload_part(&session.id, offset) {
+            Ok(key) => key,
+            Err(err) => {
+                writer_lease.release().await;
+                return Err(ApiError(err));
+            }
+        };
+        Some(UploadPartRecord {
+            upload_id: session.id.clone(),
+            part_number: next_part_number,
+            storage_key,
+            offset_start: offset,
+            size_bytes: chunk_bytes,
+        })
+    } else {
+        None
     };
 
     let is_complete = new_offset == session.total_bytes;
-    finalize_or_advance(state, &session, &handle, new_offset, is_complete).await?;
+    let completed_at = is_complete.then(Utc::now);
+    if let Err(err) = state
+        .metadata
+        .commit_upload_chunk_and_release(
+            &session.id,
+            writer_lease.token(),
+            offset,
+            new_offset,
+            completed_at,
+            part_record.as_ref(),
+        )
+        .await
+    {
+        writer_lease.release().await;
+        return Err(ApiError(err));
+    }
+    writer_lease.mark_released();
+
+    if is_complete {
+        ensure_video_not_deleted(state, &session).await?;
+        let parts = state.metadata.list_upload_parts(&session.id).await?;
+        state
+            .storage
+            .finalize_upload_from_parts(&handle, &session.target_key, &parts)
+            .await?;
+        queue_completed_upload(state, &session).await?;
+    }
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
@@ -343,7 +496,7 @@ async fn patch_upload_inner(
     Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
 }
 
-/// `PUT /v1/uploads/{upload_id}` provides a single-request streaming upload shortcut.
+/// `PUT /v1/uploads/{upload_id}` provides a single-request direct-streaming upload fast path.
 pub async fn put_upload(
     State(state): State<AppState>,
     AxumPath(upload_id): AxumPath<String>,
@@ -380,24 +533,67 @@ pub async fn put_upload(
         }
     }
 
-    let handle = UploadHandle {
-        upload_id: session.id.clone(),
-        target_key: session.target_key.clone(),
-        backend_upload_id: session.storage_upload_id.clone(),
-    };
+    let lease_secs = writer_lease_secs(&state);
+    let mut writer_lease =
+        UploadWriterLease::acquire(Arc::clone(&state.metadata), &upload_id, 0, lease_secs).await?;
 
-    let (reader, exceeded) = bounded_body_reader(body, max_bytes);
-    let total_written = match state.storage.append_upload_chunk(&handle, 0, reader).await {
+    if let Err(err) = ensure_video_not_deleted(&state, &session).await {
+        let _ = state.storage.delete_prefix(&session.target_key).await;
+        writer_lease.release().await;
+        return Err(err);
+    }
+
+    let idle_timeout = Duration::from_secs(state.config.server.chunk_idle_timeout_secs.max(1));
+    let (reader, exceeded, timed_out) = bounded_body_reader(body, max_bytes, idle_timeout);
+    let total_written = match state.storage.put_stream(&session.target_key, reader).await {
         Ok(n) => n,
-        Err(err) if exceeded.load(Ordering::Acquire) => {
-            return Err(ApiError(CoreError::PayloadTooLarge(format!(
-                "upload body exceeds max_upload_bytes ({max_bytes}): {err}"
-            ))));
+        Err(err) => {
+            let _ = state.storage.delete_prefix(&session.target_key).await;
+            writer_lease.release().await;
+            if exceeded.load(Ordering::Acquire) {
+                return Err(ApiError(CoreError::PayloadTooLarge(format!(
+                    "upload body exceeds max_upload_bytes ({max_bytes}): {err}"
+                ))));
+            }
+            if timed_out.load(Ordering::Acquire) {
+                return Err(ApiError(CoreError::Timeout(format!(
+                    "upload body read timed out after {}s of inactivity",
+                    state.config.server.chunk_idle_timeout_secs
+                ))));
+            }
+            return Err(ApiError(err));
         }
-        Err(err) => return Err(ApiError(err)),
     };
 
-    finalize_or_advance(&state, &session, &handle, total_written, true).await?;
+    if let Err(err) = ensure_video_not_deleted(&state, &session).await {
+        let _ = state.storage.delete_prefix(&session.target_key).await;
+        writer_lease.release().await;
+        return Err(err);
+    }
+
+    if let Err(err) = state
+        .metadata
+        .commit_upload_chunk_and_release(
+            &session.id,
+            writer_lease.token(),
+            0,
+            total_written,
+            Some(Utc::now()),
+            None,
+        )
+        .await
+    {
+        let _ = state.storage.delete_prefix(&session.target_key).await;
+        writer_lease.release().await;
+        return Err(ApiError(err));
+    }
+    writer_lease.mark_released();
+
+    if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
+        let _ = state.storage.delete_prefix(&upload_prefix).await;
+    }
+
+    queue_completed_upload(&state, &session).await?;
 
     Ok((
         StatusCode::OK,
@@ -409,12 +605,184 @@ pub async fn put_upload(
         .into_response())
 }
 
-async fn finalize_or_advance(
+/// `POST /v1/uploads/{upload_id}/complete` verifies a presigned direct-to-S3 upload and queues transcoding.
+pub async fn complete_upload(
+    State(state): State<AppState>,
+    AxumPath(upload_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state
+        .auth
+        .authorize(auth_context_from_headers(&headers))
+        .await?;
+
+    StorageKeys::upload_staging(&upload_id)?;
+    let session = state.metadata.get_upload_session(&upload_id).await?;
+    let video = state.metadata.get_video(&session.video_id).await?;
+    if video.status == VideoStatus::Deleted {
+        return Err(ApiError(CoreError::NotFound(format!(
+            "upload session '{upload_id}'"
+        ))));
+    }
+
+    if session.completed || video.status != VideoStatus::Uploading {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "upload '{upload_id}' cannot be completed in its current state"
+        ))));
+    }
+
+    let lease_secs = writer_lease_secs(&state);
+    let mut writer_lease = UploadWriterLease::acquire(
+        Arc::clone(&state.metadata),
+        &upload_id,
+        session.received_bytes,
+        lease_secs,
+    )
+    .await?;
+
+    if let Err(err) = ensure_video_not_deleted(&state, &session).await {
+        writer_lease.release().await;
+        return Err(err);
+    }
+
+    let meta = match state.storage.stat(&session.target_key).await {
+        Ok(meta) => meta,
+        Err(CoreError::NotFound(_)) => {
+            writer_lease.release().await;
+            return Err(ApiError(CoreError::Conflict(format!(
+                "uploaded object '{}' not found in storage",
+                session.target_key
+            ))));
+        }
+        Err(err) => {
+            writer_lease.release().await;
+            return Err(ApiError(err));
+        }
+    };
+
+    if meta.size != session.total_bytes {
+        writer_lease.release().await;
+        return Err(ApiError(CoreError::Conflict(format!(
+            "uploaded object size {} does not match declared total_bytes {}",
+            meta.size, session.total_bytes
+        ))));
+    }
+
+    if meta.size > state.config.server.max_upload_bytes {
+        writer_lease.release().await;
+        return Err(ApiError(CoreError::PayloadTooLarge(format!(
+            "uploaded object size {} exceeds max_upload_bytes {}",
+            meta.size, state.config.server.max_upload_bytes
+        ))));
+    }
+
+    if let Err(err) = state
+        .metadata
+        .commit_upload_chunk_and_release(
+            &session.id,
+            writer_lease.token(),
+            session.received_bytes,
+            meta.size,
+            Some(Utc::now()),
+            None,
+        )
+        .await
+    {
+        writer_lease.release().await;
+        return Err(ApiError(err));
+    }
+    writer_lease.mark_released();
+
+    queue_completed_upload(&state, &session).await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(PutUploadResponse {
+            video_id: session.video_id,
+            status: "queued",
+        }),
+    )
+        .into_response())
+}
+
+struct UploadWriterLease {
+    metadata: Arc<dyn MetadataStore>,
+    upload_id: String,
+    writer_token: String,
+    released: bool,
+}
+
+impl UploadWriterLease {
+    async fn acquire(
+        metadata: Arc<dyn MetadataStore>,
+        upload_id: &str,
+        expected_offset: u64,
+        lease_secs: i64,
+    ) -> Result<Self, ApiError> {
+        let writer_token = new_id();
+        metadata
+            .acquire_upload_writer(upload_id, expected_offset, &writer_token, lease_secs)
+            .await?;
+        Ok(Self {
+            metadata,
+            upload_id: upload_id.to_owned(),
+            writer_token,
+            released: false,
+        })
+    }
+
+    fn token(&self) -> &str {
+        &self.writer_token
+    }
+
+    fn mark_released(&mut self) {
+        self.released = true;
+    }
+
+    async fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self
+                .metadata
+                .release_upload_writer(&self.upload_id, &self.writer_token)
+                .await;
+        }
+    }
+}
+
+impl Drop for UploadWriterLease {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let metadata = Arc::clone(&self.metadata);
+                let upload_id = self.upload_id.clone();
+                let writer_token = self.writer_token.clone();
+                handle.spawn(async move {
+                    let _ = metadata
+                        .release_upload_writer(&upload_id, &writer_token)
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+fn writer_lease_secs(state: &AppState) -> i64 {
+    i64::try_from(
+        state
+            .config
+            .server
+            .chunk_idle_timeout_secs
+            .saturating_mul(4)
+            .max(300),
+    )
+    .unwrap_or(3600)
+}
+
+async fn ensure_video_not_deleted(
     state: &AppState,
     session: &UploadSession,
-    handle: &UploadHandle,
-    new_offset: u64,
-    is_complete: bool,
 ) -> Result<(), ApiError> {
     let video = state.metadata.get_video(&session.video_id).await?;
     if video.status == VideoStatus::Deleted {
@@ -424,52 +792,33 @@ async fn finalize_or_advance(
             session.id
         ))));
     }
+    Ok(())
+}
 
-    let completed_at = is_complete.then(Utc::now);
-    state
+async fn queue_completed_upload(state: &AppState, session: &UploadSession) -> Result<(), ApiError> {
+    if let Err(err) = state
         .metadata
-        .update_upload_offset(&session.id, new_offset, completed_at)
-        .await?;
-
-    if is_complete {
-        let latest_video = state.metadata.get_video(&session.video_id).await?;
-        if latest_video.status == VideoStatus::Deleted {
+        .transition_video_status(&session.video_id, VideoStatus::Queued, Some(0), None)
+        .await
+    {
+        if matches!(err, CoreError::InvalidState { .. }) {
             cleanup_deleted_upload(state, session).await;
-            return Err(ApiError(CoreError::NotFound(format!(
-                "video '{}'",
-                session.video_id
-            ))));
-        }
-
-        state
-            .storage
-            .finalize_upload(handle, &session.target_key)
-            .await?;
-
-        if let Err(err) = state
-            .metadata
-            .transition_video_status(&session.video_id, VideoStatus::Queued, Some(0), None)
-            .await
-        {
-            if matches!(err, CoreError::InvalidState { .. }) {
-                cleanup_deleted_upload(state, session).await;
-                if let Ok(latest) = state.metadata.get_video(&session.video_id).await {
-                    if latest.status == VideoStatus::Deleted {
-                        return Err(ApiError(CoreError::NotFound(format!(
-                            "video '{}'",
-                            session.video_id
-                        ))));
-                    }
+            if let Ok(latest) = state.metadata.get_video(&session.video_id).await {
+                if latest.status == VideoStatus::Deleted {
+                    return Err(ApiError(CoreError::NotFound(format!(
+                        "video '{}'",
+                        session.video_id
+                    ))));
                 }
             }
-            return Err(ApiError(err));
         }
-
-        state
-            .queue
-            .enqueue(&session.video_id, DEFAULT_JOB_MAX_ATTEMPTS)
-            .await?;
+        return Err(ApiError(err));
     }
+
+    state
+        .queue
+        .enqueue(&session.video_id, DEFAULT_JOB_MAX_ATTEMPTS)
+        .await?;
 
     Ok(())
 }
@@ -483,29 +832,112 @@ async fn cleanup_deleted_upload(state: &AppState, session: &UploadSession) {
     }
 }
 
-fn bounded_body_reader(body: Body, max_bytes: u64) -> (BoxAsyncRead, Arc<AtomicBool>) {
+fn bounded_body_reader(
+    body: Body,
+    max_bytes: u64,
+    idle_timeout: Duration,
+) -> (BoxAsyncRead, Arc<AtomicBool>, Arc<AtomicBool>) {
     let seen = Arc::new(AtomicU64::new(0));
     let exceeded = Arc::new(AtomicBool::new(false));
     let exceeded_flag = Arc::clone(&exceeded);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_flag = Arc::clone(&timed_out);
 
-    let stream = Box::pin(body.into_data_stream().map(move |item| match item {
-        Ok(chunk) => {
-            let len = chunk.len() as u64;
-            let prev = seen.fetch_add(len, Ordering::Relaxed);
-            if prev.saturating_add(len) > max_bytes {
-                exceeded.store(true, Ordering::Release);
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "upload body exceeds maximum allowed size",
-                ))
-            } else {
-                Ok(chunk)
+    let stream = Box::pin(futures_util::stream::unfold(
+        (
+            body.into_data_stream(),
+            seen,
+            exceeded,
+            timed_out,
+            max_bytes,
+            idle_timeout,
+        ),
+        |(mut data_stream, seen, exceeded, timed_out, max_bytes, idle_timeout)| async move {
+            match tokio::time::timeout(idle_timeout, data_stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    let len = chunk.len() as u64;
+                    let prev = seen.fetch_add(len, Ordering::Relaxed);
+                    if prev.saturating_add(len) > max_bytes {
+                        exceeded.store(true, Ordering::Release);
+                        Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "upload body exceeds maximum allowed size",
+                            )),
+                            (
+                                data_stream,
+                                seen,
+                                exceeded,
+                                timed_out,
+                                max_bytes,
+                                idle_timeout,
+                            ),
+                        ))
+                    } else {
+                        Some((
+                            Ok(chunk),
+                            (
+                                data_stream,
+                                seen,
+                                exceeded,
+                                timed_out,
+                                max_bytes,
+                                idle_timeout,
+                            ),
+                        ))
+                    }
+                }
+                Ok(Some(Err(err))) => Some((
+                    Err(std::io::Error::other(err.to_string())),
+                    (
+                        data_stream,
+                        seen,
+                        exceeded,
+                        timed_out,
+                        max_bytes,
+                        idle_timeout,
+                    ),
+                )),
+                Ok(None) => None,
+                Err(_) => {
+                    timed_out.store(true, Ordering::Release);
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upload chunk read timed out waiting for client data",
+                        )),
+                        (
+                            data_stream,
+                            seen,
+                            exceeded,
+                            timed_out,
+                            max_bytes,
+                            idle_timeout,
+                        ),
+                    ))
+                }
             }
-        }
-        Err(err) => Err(std::io::Error::other(err.to_string())),
-    }));
+        },
+    ));
 
-    (Box::new(StreamReader::new(stream)), exceeded_flag)
+    (
+        Box::new(StreamReader::new(stream)),
+        exceeded_flag,
+        timed_out_flag,
+    )
+}
+
+fn parse_upload_strategy(raw: Option<&str>) -> Result<UploadStrategyKind, ApiError> {
+    let Some(strategy) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(UploadStrategyKind::Tus);
+    };
+    match strategy {
+        "tus" => Ok(UploadStrategyKind::Tus),
+        "presigned" => Ok(UploadStrategyKind::Presigned),
+        other => Err(ApiError(CoreError::Validation(format!(
+            "unsupported upload_strategy '{other}'; expected 'tus' or 'presigned'"
+        )))),
+    }
 }
 
 fn validate_tus_resumable_required(headers: &HeaderMap) -> Option<Response> {

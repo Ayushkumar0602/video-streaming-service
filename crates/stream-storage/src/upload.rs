@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use opendal::{ErrorKind as OpendalErrorKind, Operator};
-use stream_core::{BoxAsyncRead, CoreError, CoreResult, StorageBackendKind, UploadHandle};
+use stream_core::{
+    BoxAsyncRead, CoreError, CoreResult, StorageBackendKind, StorageKeys, UploadHandle,
+    UploadPartRecord,
+};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
@@ -178,17 +181,7 @@ impl UploadCoordinator {
         handle: &UploadHandle,
         target_key: &str,
     ) -> CoreResult<()> {
-        let upload_id = validate_upload_id(&handle.upload_id)?;
-        let normalized_target = normalize_key(target_key)?;
-        if !handle.target_key.is_empty() {
-            let handle_target = normalize_key(&handle.target_key)?;
-            if handle_target != normalized_target {
-                return Err(CoreError::Validation(format!(
-                    "finalize target_key '{normalized_target}' does not match upload handle target_key '{handle_target}'"
-                )));
-            }
-        }
-
+        let (upload_id, normalized_target) = validate_finalize_target(handle, target_key)?;
         let guard = self.locks.lock(upload_id).await;
 
         let res = match &self.strategy {
@@ -196,6 +189,30 @@ impl UploadCoordinator {
                 finalize_local_upload(root, upload_id, normalized_target).await
             }
             UploadStrategy::S3 { op } => finalize_s3_upload(op, upload_id, normalized_target).await,
+        };
+
+        if res.is_ok() {
+            guard.release_on_completion();
+        }
+        res
+    }
+
+    pub(crate) async fn finalize_upload_from_parts(
+        &self,
+        handle: &UploadHandle,
+        target_key: &str,
+        parts: &[UploadPartRecord],
+    ) -> CoreResult<()> {
+        let (upload_id, normalized_target) = validate_finalize_target(handle, target_key)?;
+        let guard = self.locks.lock(upload_id).await;
+
+        let res = match &self.strategy {
+            UploadStrategy::Local { root } => {
+                finalize_local_upload(root, upload_id, normalized_target).await
+            }
+            UploadStrategy::S3 { op } => {
+                finalize_s3_upload_from_parts(op, upload_id, normalized_target, parts).await
+            }
         };
 
         if res.is_ok() {
@@ -462,24 +479,12 @@ async fn append_s3_chunk(
     offset: u64,
     mut reader: BoxAsyncRead,
 ) -> CoreResult<u64> {
-    let meta_key = s3_meta_key(upload_id);
-    op.stat(&meta_key).await.map_err(map_opendal_err)?;
-
-    let parts = list_s3_parts(op, upload_id).await?;
-    let mut current_len: u64 = 0;
-    for part_path in &parts {
-        let meta = op.stat(part_path).await.map_err(map_opendal_err)?;
-        current_len += meta.content_length();
-    }
-
-    if current_len != offset {
-        return Err(CoreError::Conflict(format!(
-            "upload '{upload_id}' offset mismatch: expected {current_len}, got {offset}"
-        )));
-    }
-
     let part_key = s3_part_key(upload_id, offset);
-    let mut writer = op.writer(&part_key).await.map_err(map_opendal_err)?;
+    let mut writer = op
+        .writer_with(&part_key)
+        .concurrent(4)
+        .await
+        .map_err(map_opendal_err)?;
     let mut buf = vec![0u8; IO_CHUNK_SIZE];
     let mut total_written: u64 = 0;
 
@@ -488,6 +493,7 @@ async fn append_s3_chunk(
             Ok(n) => n,
             Err(err) => {
                 let _ = writer.abort().await;
+                let _ = op.delete(&part_key).await;
                 return Err(CoreError::Storage(format!(
                     "failed reading chunk for upload '{upload_id}': {err}"
                 )));
@@ -500,23 +506,121 @@ async fn append_s3_chunk(
 
         if let Err(err) = writer.write(Bytes::copy_from_slice(&buf[..n])).await {
             let _ = writer.abort().await;
+            let _ = op.delete(&part_key).await;
             return Err(map_opendal_err(err));
         }
 
         total_written += n as u64;
     }
 
-    writer.close().await.map_err(map_opendal_err)?;
+    if let Err(err) = writer.close().await {
+        let _ = writer.abort().await;
+        let _ = op.delete(&part_key).await;
+        return Err(map_opendal_err(err));
+    }
 
-    let new_offset = current_len + total_written;
+    let new_offset = offset + total_written;
     tracing::debug!(
         upload_id,
         offset,
         new_offset,
         bytes = total_written,
+        part_key,
         "appended S3 staged upload chunk"
     );
     Ok(new_offset)
+}
+
+async fn finalize_s3_upload_from_parts(
+    op: &Operator,
+    upload_id: &str,
+    target_key: &str,
+    parts: &[UploadPartRecord],
+) -> CoreResult<()> {
+    let meta_key = s3_meta_key(upload_id);
+    op.stat(&meta_key).await.map_err(map_opendal_err)?;
+
+    let mut ordered_parts: Vec<&UploadPartRecord> = parts.iter().collect();
+    ordered_parts.sort_by_key(|part| part.part_number);
+
+    match ordered_parts.as_slice() {
+        [] => {
+            op.write(target_key, Bytes::new())
+                .await
+                .map_err(map_opendal_err)?;
+        }
+        [single] => {
+            let part_key = normalize_key(&single.storage_key)?;
+            op.copy(part_key, target_key)
+                .await
+                .map_err(map_opendal_err)?;
+        }
+        many => {
+            let mut writer = op
+                .writer_with(target_key)
+                .concurrent(4)
+                .await
+                .map_err(map_opendal_err)?;
+
+            for part in many {
+                if part.size_bytes == 0 {
+                    continue;
+                }
+                let part_key = normalize_key(&part.storage_key)?;
+                let reader = match op.reader_with(part_key).chunk(IO_CHUNK_SIZE).await {
+                    Ok(reader) => reader,
+                    Err(err) => {
+                        let _ = writer.abort().await;
+                        let _ = op.delete(target_key).await;
+                        return Err(map_opendal_err(err));
+                    }
+                };
+
+                let mut stream = match reader.into_bytes_stream(0..part.size_bytes).await {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        let _ = writer.abort().await;
+                        let _ = op.delete(target_key).await;
+                        return Err(map_opendal_err(err));
+                    }
+                };
+
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = match chunk_res {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            let _ = writer.abort().await;
+                            let _ = op.delete(target_key).await;
+                            return Err(CoreError::Storage(format!(
+                                "failed reading staged part '{part_key}': {err}"
+                            )));
+                        }
+                    };
+                    if let Err(err) = writer.write(chunk).await {
+                        let _ = writer.abort().await;
+                        let _ = op.delete(target_key).await;
+                        return Err(map_opendal_err(err));
+                    }
+                }
+            }
+
+            if let Err(err) = writer.close().await {
+                let _ = writer.abort().await;
+                let _ = op.delete(target_key).await;
+                return Err(map_opendal_err(err));
+            }
+        }
+    }
+
+    cleanup_s3_staging(op, upload_id).await?;
+
+    tracing::info!(
+        upload_id,
+        target_key,
+        parts = ordered_parts.len(),
+        "finalized S3 staged upload from parts"
+    );
+    Ok(())
 }
 
 async fn finalize_s3_upload(op: &Operator, upload_id: &str, target_key: &str) -> CoreResult<()> {
@@ -610,6 +714,23 @@ async fn cleanup_s3_staging(op: &Operator, upload_id: &str) -> CoreResult<()> {
     }
 }
 
+fn validate_finalize_target<'a>(
+    handle: &'a UploadHandle,
+    target_key: &'a str,
+) -> CoreResult<(&'a str, &'a str)> {
+    let upload_id = validate_upload_id(&handle.upload_id)?;
+    let normalized_target = normalize_key(target_key)?;
+    if !handle.target_key.is_empty() {
+        let handle_target = normalize_key(&handle.target_key)?;
+        if handle_target != normalized_target {
+            return Err(CoreError::Validation(format!(
+                "finalize target_key '{normalized_target}' does not match upload handle target_key '{handle_target}'"
+            )));
+        }
+    }
+    Ok((upload_id, normalized_target))
+}
+
 pub(crate) fn validate_upload_id(upload_id: &str) -> CoreResult<&str> {
     if upload_id.is_empty()
         || upload_id == "."
@@ -657,7 +778,8 @@ fn s3_parts_prefix(upload_id: &str) -> String {
 }
 
 fn s3_part_key(upload_id: &str, offset: u64) -> String {
-    format!("uploads/{upload_id}/parts/{offset:020}")
+    StorageKeys::upload_part(upload_id, offset)
+        .unwrap_or_else(|_| format!("uploads/{upload_id}/parts/{offset:020}"))
 }
 
 #[cfg(test)]
@@ -672,7 +794,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s3_strategy_stages_parts_validates_offsets_and_assembles_target() {
+    async fn s3_strategy_stages_parts_directly_and_assembles_from_parts() {
         let dir = tempfile::tempdir().unwrap();
         let op = fs_operator(dir.path());
         let coord = UploadCoordinator {
@@ -696,20 +818,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(off1, 80_000);
-
-        let conflict = coord
-            .append_upload_chunk(&handle, 10, Box::new(std::io::Cursor::new(b"bad")))
-            .await;
-        assert!(matches!(conflict, Err(CoreError::Conflict(_))));
+        assert!(op.stat(&s3_part_key("up_s3_1", 0)).await.is_ok());
 
         let off2 = coord
             .append_upload_chunk(&handle, 80_000, Box::new(std::io::Cursor::new(b"tail")))
             .await
             .unwrap();
         assert_eq!(off2, 80_004);
+        assert!(op.stat(&s3_part_key("up_s3_1", 80_000)).await.is_ok());
+
+        let parts = vec![
+            UploadPartRecord {
+                upload_id: "up_s3_1".into(),
+                part_number: 1,
+                storage_key: s3_part_key("up_s3_1", 0),
+                offset_start: 0,
+                size_bytes: 80_000,
+            },
+            UploadPartRecord {
+                upload_id: "up_s3_1".into(),
+                part_number: 2,
+                storage_key: s3_part_key("up_s3_1", 80_000),
+                offset_start: 80_000,
+                size_bytes: 4,
+            },
+        ];
 
         coord
-            .finalize_upload(&handle, "videos/v1/raw/source.mp4")
+            .finalize_upload_from_parts(&handle, "videos/v1/raw/source.mp4", &parts)
             .await
             .unwrap();
 
@@ -718,6 +854,73 @@ mod tests {
         expected.extend_from_slice(b"tail");
         assert_eq!(assembled.to_bytes().as_ref(), &expected[..]);
         assert!(!dir.path().join("uploads/up_s3_1").exists());
+    }
+
+    #[tokio::test]
+    async fn s3_strategy_finalize_from_parts_handles_zero_and_single_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = fs_operator(dir.path());
+        let coord = UploadCoordinator {
+            strategy: UploadStrategy::S3 { op: op.clone() },
+            locks: UploadLockRegistry::default(),
+        };
+
+        // 0-byte upload (no parts)
+        let empty_handle = coord
+            .init_upload("up_s3_empty", "videos/v0/raw/source.mp4")
+            .await
+            .unwrap();
+        coord
+            .finalize_upload_from_parts(&empty_handle, "videos/v0/raw/source.mp4", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            op.read("videos/v0/raw/source.mp4")
+                .await
+                .unwrap()
+                .to_bytes()
+                .len(),
+            0
+        );
+        assert!(!dir.path().join("uploads/up_s3_empty").exists());
+
+        // 1-part upload (server-side copy path)
+        let single_handle = coord
+            .init_upload("up_s3_single", "videos/v1s/raw/source.mp4")
+            .await
+            .unwrap();
+        let off = coord
+            .append_upload_chunk(
+                &single_handle,
+                0,
+                Box::new(std::io::Cursor::new(b"single-part-bytes")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(off, 17);
+        coord
+            .finalize_upload_from_parts(
+                &single_handle,
+                "videos/v1s/raw/source.mp4",
+                &[UploadPartRecord {
+                    upload_id: "up_s3_single".into(),
+                    part_number: 1,
+                    storage_key: s3_part_key("up_s3_single", 0),
+                    offset_start: 0,
+                    size_bytes: 17,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            op.read("videos/v1s/raw/source.mp4")
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"single-part-bytes"
+        );
+        assert!(!dir.path().join("uploads/up_s3_single").exists());
     }
 
     #[tokio::test]

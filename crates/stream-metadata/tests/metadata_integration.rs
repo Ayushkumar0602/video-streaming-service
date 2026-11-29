@@ -3,8 +3,8 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use sqlx::Row;
 use stream_core::{
-    AudioCodec, Codec, CoreError, MetadataStore, Rendition, StorageKeys, UploadSession, VideoAsset,
-    VideoStatus,
+    AudioCodec, Codec, CoreError, MetadataStore, Rendition, StorageKeys, UploadPartRecord,
+    UploadSession, VideoAsset, VideoStatus,
 };
 use stream_metadata::SqliteMetadataStore;
 use tempfile::tempdir;
@@ -565,4 +565,186 @@ async fn metadata_persists_and_migrates_storyboard_key_cleanly() {
         store.set_storyboard_key("missing", Some(&sb_key)).await,
         Err(CoreError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn metadata_enforces_upload_writer_cas_and_tracks_parts() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    let asset = VideoAsset::new_vod("vid_cas", None, Some("clip.mp4".into()), None);
+    let upload = test_upload("up_cas", "vid_cas", 250);
+    store.create_video(&asset, &upload).await.unwrap();
+
+    // Missing upload returns NotFound.
+    assert!(matches!(
+        store.acquire_upload_writer("missing", 0, "tok_a", 60).await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // Wrong offset returns Conflict.
+    assert!(matches!(
+        store.acquire_upload_writer("up_cas", 10, "tok_a", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    // Pod A acquires writer at offset 0.
+    store
+        .acquire_upload_writer("up_cas", 0, "tok_a", 60)
+        .await
+        .unwrap();
+
+    // Pod B racing at offset 0 receives Conflict.
+    assert!(matches!(
+        store.acquire_upload_writer("up_cas", 0, "tok_b", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    // Wrong token cannot release Pod A's lease.
+    store
+        .release_upload_writer("up_cas", "tok_b")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.acquire_upload_writer("up_cas", 0, "tok_b", 60).await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    // Correct token releases lease, allowing Pod B to acquire and commit part 1.
+    store
+        .release_upload_writer("up_cas", "tok_a")
+        .await
+        .unwrap();
+    store
+        .acquire_upload_writer("up_cas", 0, "tok_b", 60)
+        .await
+        .unwrap();
+
+    let part1 = UploadPartRecord {
+        upload_id: "up_cas".into(),
+        part_number: 1,
+        storage_key: StorageKeys::upload_part("up_cas", 0).unwrap(),
+        offset_start: 0,
+        size_bytes: 100,
+    };
+    store
+        .commit_upload_chunk_and_release("up_cas", "tok_b", 0, 100, None, Some(&part1))
+        .await
+        .unwrap();
+
+    // Expired lease can be stolen by a new writer, and stale token commit is rejected.
+    store
+        .acquire_upload_writer("up_cas", 100, "tok_stale", -1)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    store
+        .acquire_upload_writer("up_cas", 100, "tok_new", 60)
+        .await
+        .unwrap();
+
+    let part2 = UploadPartRecord {
+        upload_id: "up_cas".into(),
+        part_number: 2,
+        storage_key: StorageKeys::upload_part("up_cas", 100).unwrap(),
+        offset_start: 100,
+        size_bytes: 150,
+    };
+    assert!(matches!(
+        store
+            .commit_upload_chunk_and_release(
+                "up_cas",
+                "tok_stale",
+                100,
+                250,
+                Some(Utc::now()),
+                Some(&part2)
+            )
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    store
+        .commit_upload_chunk_and_release(
+            "up_cas",
+            "tok_new",
+            100,
+            250,
+            Some(Utc::now()),
+            Some(&part2),
+        )
+        .await
+        .unwrap();
+
+    let parts = store.list_upload_parts("up_cas").await.unwrap();
+    assert_eq!(parts, vec![part1, part2]);
+
+    let session = store.get_upload_session("up_cas").await.unwrap();
+    assert_eq!(session.received_bytes, 250);
+    assert!(session.completed);
+
+    // Completed upload cannot be acquired again.
+    assert!(matches!(
+        store
+            .acquire_upload_writer("up_cas", 250, "tok_after", 60)
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn metadata_find_expired_uploads_filters_by_age_status_and_active_lease() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let old_ts = now - chrono::Duration::hours(25);
+    let fresh_ts = now - chrono::Duration::minutes(5);
+
+    let make_pair = |vid: &str, up: &str, ts: chrono::DateTime<Utc>, completed: bool| {
+        let mut asset = VideoAsset::new_vod(vid, None, None, None);
+        asset.created_at = ts;
+        asset.updated_at = ts;
+        let mut upload = test_upload(up, vid, 100);
+        upload.completed = completed;
+        upload.created_at = ts;
+        upload.updated_at = ts;
+        (asset, upload)
+    };
+
+    // 1. Old incomplete Uploading -> MUST be returned.
+    let (a1, u1) = make_pair("vid_old", "up_old", old_ts, false);
+    store.create_video(&a1, &u1).await.unwrap();
+
+    // 2. Fresh incomplete Uploading -> NOT expired.
+    let (a2, u2) = make_pair("vid_fresh", "up_fresh", fresh_ts, false);
+    store.create_video(&a2, &u2).await.unwrap();
+
+    // 3. Old completed -> NOT incomplete.
+    let (a3, u3) = make_pair("vid_done", "up_done", old_ts, true);
+    store.create_video(&a3, &u3).await.unwrap();
+
+    // 4. Old incomplete but video Deleted -> excluded.
+    let (a4, u4) = make_pair("vid_del", "up_del", old_ts, false);
+    store.create_video(&a4, &u4).await.unwrap();
+    store
+        .transition_video_status("vid_del", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+
+    // 5. Old incomplete with active writer lease -> excluded.
+    let (a5, u5) = make_pair("vid_busy", "up_busy", old_ts, false);
+    store.create_video(&a5, &u5).await.unwrap();
+    store
+        .acquire_upload_writer("up_busy", 0, "tok_busy", 300)
+        .await
+        .unwrap();
+
+    let cutoff = now - chrono::Duration::hours(24);
+    let expired = store.find_expired_uploads(cutoff, 50).await.unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].id, "up_old");
+    assert_eq!(expired[0].video_id, "vid_old");
 }

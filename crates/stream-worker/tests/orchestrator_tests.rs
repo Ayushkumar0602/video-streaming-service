@@ -29,6 +29,7 @@ type TransitionRecord = (VideoStatus, Option<u8>, Option<String>);
 struct InMemoryStorage {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     delete_prefix_calls: Mutex<Vec<String>>,
+    abort_upload_calls: Mutex<Vec<String>>,
     fail_put_stream_after: Mutex<Option<usize>>,
     put_stream_calls: AtomicUsize,
     on_put_stream_key_prefix: Mutex<Option<PutHook>>,
@@ -171,7 +172,11 @@ impl StorageBackend for InMemoryStorage {
         Ok(())
     }
 
-    async fn abort_upload(&self, _handle: &UploadHandle) -> CoreResult<()> {
+    async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+        self.abort_upload_calls
+            .lock()
+            .unwrap()
+            .push(handle.upload_id.clone());
         Ok(())
     }
 
@@ -183,6 +188,7 @@ impl StorageBackend for InMemoryStorage {
 #[derive(Default)]
 struct InMemoryMetadata {
     videos: Mutex<HashMap<String, VideoAsset>>,
+    uploads: Mutex<HashMap<String, UploadSession>>,
     renditions: Mutex<HashMap<String, Vec<Rendition>>>,
     status_transitions: Mutex<Vec<TransitionRecord>>,
 }
@@ -194,6 +200,13 @@ impl InMemoryMetadata {
 
     fn insert_video(&self, asset: VideoAsset) {
         self.videos.lock().unwrap().insert(asset.id.clone(), asset);
+    }
+
+    fn insert_upload(&self, upload: UploadSession) {
+        self.uploads
+            .lock()
+            .unwrap()
+            .insert(upload.id.clone(), upload);
     }
 
     fn mark_deleted_sync(&self, video_id: &str) {
@@ -330,6 +343,35 @@ impl MetadataStore for InMemoryMetadata {
         _completed_at: Option<chrono::DateTime<Utc>>,
     ) -> CoreResult<()> {
         Ok(())
+    }
+
+    async fn find_expired_uploads(
+        &self,
+        older_than: chrono::DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<UploadSession>> {
+        let videos = self.videos.lock().unwrap();
+        let mut expired: Vec<UploadSession> = self
+            .uploads
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|u| {
+                !u.completed
+                    && u.updated_at < older_than
+                    && videos
+                        .get(&u.video_id)
+                        .is_some_and(|v| v.status == VideoStatus::Uploading)
+            })
+            .cloned()
+            .collect();
+        expired.sort_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        expired.truncate(limit as usize);
+        Ok(expired)
     }
 }
 
@@ -1558,4 +1600,78 @@ async fn orchestrator_cleans_up_storyboard_artifacts_when_deleted_before_commit(
         ctx.meta.get_video("vid_1").await.unwrap().storyboard_key,
         None
     );
+}
+
+#[tokio::test]
+async fn cleanup_expired_uploads_aborts_staging_and_fails_expired_videos() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("uploads/up_expired/part.bin", b"stale-chunk");
+    storage.seed("videos/vid_expired/raw/source.mp4", b"stale-raw");
+    storage.seed("uploads/up_fresh/part.bin", b"active-chunk");
+
+    let meta = Arc::new(InMemoryMetadata::new());
+    let now = Utc::now();
+    let expired_ts = now - chrono::Duration::seconds(90_000);
+    let fresh_ts = now - chrono::Duration::seconds(60);
+
+    let mut expired_video = VideoAsset::new_vod("vid_expired", None, None, None);
+    expired_video.created_at = expired_ts;
+    expired_video.updated_at = expired_ts;
+    meta.insert_video(expired_video);
+    meta.insert_upload(UploadSession {
+        id: "up_expired".into(),
+        video_id: "vid_expired".into(),
+        target_key: "videos/vid_expired/raw/source.mp4".into(),
+        storage_upload_id: Some("up_expired".into()),
+        total_bytes: 1000,
+        received_bytes: 11,
+        completed: false,
+        created_at: expired_ts,
+        updated_at: expired_ts,
+    });
+
+    let mut fresh_video = VideoAsset::new_vod("vid_fresh", None, None, None);
+    fresh_video.created_at = fresh_ts;
+    fresh_video.updated_at = fresh_ts;
+    meta.insert_video(fresh_video);
+    meta.insert_upload(UploadSession {
+        id: "up_fresh".into(),
+        video_id: "vid_fresh".into(),
+        target_key: "videos/vid_fresh/raw/source.mp4".into(),
+        storage_upload_id: Some("up_fresh".into()),
+        total_bytes: 1000,
+        received_bytes: 12,
+        completed: false,
+        created_at: fresh_ts,
+        updated_at: fresh_ts,
+    });
+
+    let ctx = TestHarness::builder()
+        .with_storage(Arc::clone(&storage))
+        .with_meta(Arc::clone(&meta))
+        .build()
+        .await;
+
+    let cleaned = ctx.orchestrator.cleanup_expired_uploads().await.unwrap();
+    assert_eq!(cleaned, 1);
+
+    let expired_after = ctx.meta.get_video("vid_expired").await.unwrap();
+    assert_eq!(expired_after.status, VideoStatus::Failed);
+    assert_eq!(
+        expired_after.error_message.as_deref(),
+        Some("upload expired")
+    );
+    assert!(storage.get("uploads/up_expired/part.bin").is_none());
+    assert!(storage.get("videos/vid_expired/raw/source.mp4").is_none());
+    assert_eq!(
+        *storage.abort_upload_calls.lock().unwrap(),
+        vec!["up_expired".to_string()]
+    );
+
+    let fresh_after = ctx.meta.get_video("vid_fresh").await.unwrap();
+    assert_eq!(fresh_after.status, VideoStatus::Uploading);
+    assert!(storage.get("uploads/up_fresh/part.bin").is_some());
+
+    // Subsequent sweep is a no-op because expired video is now Failed.
+    assert_eq!(ctx.orchestrator.cleanup_expired_uploads().await.unwrap(), 0);
 }

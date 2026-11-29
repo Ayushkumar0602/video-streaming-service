@@ -185,6 +185,14 @@ impl FromStr for PackagerMode {
     }
 }
 
+fn default_chunk_idle_timeout_secs() -> u64 {
+    30
+}
+
+fn default_upload_expiry_secs() -> u64 {
+    86_400
+}
+
 /// HTTP API and runtime server configuration (`[server]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -194,6 +202,10 @@ pub struct ServerConfig {
     pub mode: ServerMode,
     pub cors_allowed_origins: Vec<String>,
     pub max_upload_bytes: u64,
+    #[serde(default = "default_chunk_idle_timeout_secs")]
+    pub chunk_idle_timeout_secs: u64,
+    #[serde(default = "default_upload_expiry_secs")]
+    pub upload_expiry_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -204,6 +216,8 @@ impl Default for ServerConfig {
             mode: ServerMode::All,
             cors_allowed_origins: vec!["*".to_string()],
             max_upload_bytes: 5_368_709_120,
+            chunk_idle_timeout_secs: default_chunk_idle_timeout_secs(),
+            upload_expiry_secs: default_upload_expiry_secs(),
         }
     }
 }
@@ -387,6 +401,16 @@ impl AppConfig {
         if self.server.max_upload_bytes == 0 {
             return Err(CoreError::Validation(
                 "server.max_upload_bytes must be greater than 0".to_string(),
+            ));
+        }
+        if self.server.chunk_idle_timeout_secs == 0 {
+            return Err(CoreError::Validation(
+                "server.chunk_idle_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.server.upload_expiry_secs == 0 {
+            return Err(CoreError::Validation(
+                "server.upload_expiry_secs must be greater than 0".to_string(),
             ));
         }
 
@@ -709,6 +733,8 @@ mod tests {
         assert_eq!(cfg.server.mode, ServerMode::All);
         assert_eq!(cfg.server.cors_allowed_origins, vec!["*"]);
         assert_eq!(cfg.server.max_upload_bytes, 5_368_709_120);
+        assert_eq!(cfg.server.chunk_idle_timeout_secs, 30);
+        assert_eq!(cfg.server.upload_expiry_secs, 86_400);
 
         assert_eq!(cfg.storage.backend, StorageBackendKind::Local);
         assert_eq!(cfg.storage.local_root, "./data/storage");
@@ -753,6 +779,14 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.server.max_upload_bytes = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.server.chunk_idle_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.server.upload_expiry_secs = 0;
         assert!(cfg.validate().is_err());
 
         let mut cfg = AppConfig::default();

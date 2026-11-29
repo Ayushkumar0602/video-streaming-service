@@ -12,9 +12,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use stream_api::{base_api_router, AppState, BoundedManifestCache, BoundedReadyStatusCache};
 use stream_core::{
-    AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, Codec, CoreError,
-    CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, MetadataStore, NoopDiagnosticsLogStore,
-    NoopEdgeUrlSigner, Rendition, StorageBackend, StorageBackendKind, StorageKeys, TenantScope,
+    AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, BoxAsyncRead, ByteStream,
+    Codec, CoreError, CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, MetadataStore,
+    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, ObjectMeta, PresignedUploadTarget, Rendition,
+    StorageBackend, StorageBackendKind, StorageKeys, TenantScope, UploadHandle, UploadPartRecord,
     VideoStatus,
 };
 use stream_media::{DetectedEncoder, MediaCapabilities};
@@ -1377,4 +1378,562 @@ async fn watch_redirect_and_diagnostics_logs_endpoint() {
     let min_json = read_json(clamped_min).await;
     assert_eq!(min_json["logs"].as_array().unwrap().len(), 1);
     assert_eq!(min_json["logs"][0]["message"], "event-5");
+}
+
+#[tokio::test]
+async fn tus_multi_chunk_records_upload_parts_and_enforces_cross_pod_writer_cas() {
+    let h = test_harness(1024, None, None).await;
+
+    // Build a second independent AppState/router sharing the same SQLite DB & storage (Pod B).
+    let pod_b_router = base_api_router(h.state.clone());
+
+    let create_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "11")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "filename": "parts.mp4" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = read_json(create_res).await;
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+    let upload_url = created["upload_url"].as_str().unwrap().to_string();
+
+    // Simulate Pod A holding an active writer lease -> Pod B PATCH gets 409 Conflict immediately.
+    h.state
+        .metadata
+        .acquire_upload_writer(&upload_id, 0, "pod-a-token", 60)
+        .await
+        .unwrap();
+    let race_patch = pod_b_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&upload_url)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(race_patch.status(), StatusCode::CONFLICT);
+    assert_eq!(race_patch.headers().get("upload-offset").unwrap(), "0");
+
+    // Also verify PUT on Pod B gets 409 Conflict while Pod A holds writer lease.
+    let race_put = pod_b_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&upload_url)
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(race_put.status(), StatusCode::CONFLICT);
+
+    h.state
+        .metadata
+        .release_upload_writer(&upload_id, "pod-a-token")
+        .await
+        .unwrap();
+
+    // Upload 3 chunks across alternating pods -> 3 upload_parts rows recorded.
+    for (router, offset, chunk) in [
+        (&h.router, "0", "hel"),
+        (&pod_b_router, "3", "lo "),
+        (&h.router, "6", "world"),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(&upload_url)
+                    .header("tus-resumable", "1.0.0")
+                    .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                    .header("upload-offset", offset)
+                    .body(Body::from(chunk))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+
+    let parts = h
+        .state
+        .metadata
+        .list_upload_parts(&upload_id)
+        .await
+        .unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].part_number, 1);
+    assert_eq!(parts[0].offset_start, 0);
+    assert_eq!(parts[0].size_bytes, 3);
+    assert_eq!(
+        parts[0].storage_key,
+        StorageKeys::upload_part(&upload_id, 0).unwrap()
+    );
+    assert_eq!(parts[1].part_number, 2);
+    assert_eq!(parts[1].offset_start, 3);
+    assert_eq!(parts[1].size_bytes, 3);
+    assert_eq!(parts[2].part_number, 3);
+    assert_eq!(parts[2].offset_start, 6);
+    assert_eq!(parts[2].size_bytes, 5);
+
+    let stored = collect_storage_bytes(
+        &*h.state.storage,
+        &StorageKeys::raw_source(&video_id, "mp4").unwrap(),
+    )
+    .await;
+    assert_eq!(stored, b"hello world");
+}
+
+#[tokio::test]
+async fn put_direct_stream_cleans_staging_and_aborts_target_on_stream_error() {
+    let h = test_harness(1024, None, None).await;
+
+    let create_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "filename": "direct.mp4" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = read_json(create_res).await;
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+    let upload_url = created["upload_url"].as_str().unwrap().to_string();
+
+    // Stream fails after first chunk -> target_key must be deleted and writer lock released.
+    let failing_stream = futures_util::stream::iter(vec![
+        Ok::<Bytes, std::io::Error>(Bytes::from_static(b"partial-")),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client disconnected",
+        )),
+    ]);
+    let fail_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&upload_url)
+                .body(Body::from_stream(failing_stream))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let target_key = StorageKeys::raw_source(&video_id, "mp4").unwrap();
+    assert!(matches!(
+        h.state.storage.stat(&target_key).await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // Subsequent PUT succeeds cleanly and removes any leftover staging dir + zero upload_parts.
+    let ok_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&upload_url)
+                .body(Body::from("clean-direct-payload"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    assert_eq!(
+        collect_storage_bytes(&*h.state.storage, &target_key).await,
+        b"clean-direct-payload"
+    );
+    assert!(!h
+        ._dir
+        .path()
+        .join("storage/uploads")
+        .join(&upload_id)
+        .exists());
+    assert!(h
+        .state
+        .metadata
+        .list_upload_parts(&upload_id)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn slow_upload_idle_timeout_returns_408_and_rolls_back_local_offset() {
+    let mut h = test_harness(1024, None, None).await;
+    h.state.config.server.chunk_idle_timeout_secs = 1;
+    h.router = base_api_router(h.state.clone());
+
+    let create_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "10")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "filename": "slow.mp4" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = read_json(create_res).await;
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+    let upload_url = created["upload_url"].as_str().unwrap().to_string();
+
+    // Send 3 bytes then stall longer than chunk_idle_timeout_secs (1s) -> 408 Request Timeout.
+    let slow_stream = futures_util::stream::unfold(0u8, |step| async move {
+        match step {
+            0 => Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(b"abc")), 1)),
+            1 => {
+                tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+                Some((Ok(Bytes::from_static(b"def")), 2))
+            }
+            _ => None,
+        }
+    });
+
+    let slow_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&upload_url)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::from_stream(slow_stream))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slow_res.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(slow_res.headers().get("tus-resumable").unwrap(), "1.0.0");
+
+    // Verify local staging file was rolled back to 0 bytes and writer lease was released.
+    let staging_meta = h
+        .state
+        .storage
+        .stat(&format!("uploads/{upload_id}/part.bin"))
+        .await
+        .unwrap();
+    assert_eq!(staging_meta.size, 0);
+
+    let head_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&upload_url)
+                .header("tus-resumable", "1.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_res.headers().get("upload-offset").unwrap(), "0");
+
+    // Resuming from offset 0 after timeout succeeds cleanly.
+    let retry_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&upload_url)
+                .header("tus-resumable", "1.0.0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .header("upload-offset", "0")
+                .body(Body::from("0123456789"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        collect_storage_bytes(
+            &*h.state.storage,
+            &StorageKeys::raw_source(&video_id, "mp4").unwrap(),
+        )
+        .await,
+        b"0123456789"
+    );
+}
+
+struct MockPresigningStorage {
+    inner: Arc<OpenDalStorage>,
+}
+
+#[async_trait]
+impl StorageBackend for MockPresigningStorage {
+    async fn put_stream(&self, key: &str, reader: BoxAsyncRead) -> CoreResult<u64> {
+        self.inner.put_stream(key, reader).await
+    }
+    async fn put_bytes(&self, key: &str, bytes: Bytes) -> CoreResult<()> {
+        self.inner.put_bytes(key, bytes).await
+    }
+    async fn open_read(
+        &self,
+        key: &str,
+        range: Option<std::ops::RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        self.inner.open_read(key, range).await
+    }
+    async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
+        self.inner.stat(key).await
+    }
+    async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
+        self.inner.delete_prefix(prefix).await
+    }
+    async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle> {
+        self.inner.init_upload(upload_id, target_key).await
+    }
+    async fn append_upload_chunk(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        self.inner.append_upload_chunk(handle, offset, reader).await
+    }
+    async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
+        self.inner.finalize_upload(handle, target_key).await
+    }
+    async fn finalize_upload_from_parts(
+        &self,
+        handle: &UploadHandle,
+        target_key: &str,
+        parts: &[UploadPartRecord],
+    ) -> CoreResult<()> {
+        self.inner
+            .finalize_upload_from_parts(handle, target_key, parts)
+            .await
+    }
+    async fn presign_put(
+        &self,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> CoreResult<Option<PresignedUploadTarget>> {
+        Ok(Some(PresignedUploadTarget {
+            method: "PUT".to_string(),
+            url: format!("https://s3.example.test/{key}?X-Amz-Expires={expires_in_secs}"),
+            headers: vec![("x-amz-acl".to_string(), "private".to_string())],
+        }))
+    }
+    async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+        self.inner.abort_upload(handle).await
+    }
+    fn public_url(&self, key: &str) -> Option<String> {
+        self.inner.public_url(key)
+    }
+}
+
+#[tokio::test]
+async fn presigned_upload_rejects_local_backend_and_completes_when_size_matches() {
+    // 1. Local backend rejects upload_strategy == "presigned" with 400 Validation and no DB orphans.
+    let local_h = test_harness(1024, None, None).await;
+    let bad_strategy = local_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "filename": "clip.mp4",
+                        "upload_strategy": "ftp"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_strategy.status(), StatusCode::BAD_REQUEST);
+
+    let local_presigned = local_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "filename": "clip.mp4",
+                        "upload_strategy": "presigned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_presigned.status(), StatusCode::BAD_REQUEST);
+    assert!(local_h
+        .state
+        .metadata
+        .list_videos(10, 0)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 2. Presign-capable storage returns presigned_put + complete_url and verifies size on complete.
+    let mut s3_h = test_harness(1024, None, None).await;
+    let underlying = Arc::new(
+        OpenDalStorage::from_config(&s3_h.state.config.storage)
+            .await
+            .unwrap(),
+    );
+    s3_h.state.storage = Arc::new(MockPresigningStorage { inner: underlying });
+    s3_h.router = base_api_router(s3_h.state.clone());
+
+    let create_res = s3_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("upload-length", "12")
+                .body(Body::from(
+                    json!({
+                        "title": "Direct S3",
+                        "filename": "direct.mov",
+                        "upload_strategy": "presigned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = read_json(create_res).await;
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+    let complete_url = created["complete_url"].as_str().unwrap().to_string();
+    assert_eq!(created["upload_method"], "presigned");
+    assert_eq!(complete_url, format!("/v1/uploads/{upload_id}/complete"));
+    assert_eq!(created["presigned_put"]["method"], "PUT");
+    assert!(created["presigned_put"]["url"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("videos/{video_id}/raw/source.mov")));
+
+    // Completing before object is uploaded -> 409 Conflict.
+    let missing_complete = s3_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(&complete_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_complete.status(), StatusCode::CONFLICT);
+
+    // Upload mismatched byte size -> 409 Conflict.
+    let target_key = StorageKeys::raw_source(&video_id, "mov").unwrap();
+    s3_h.state
+        .storage
+        .put_bytes(&target_key, Bytes::from_static(b"short"))
+        .await
+        .unwrap();
+    let mismatch_complete = s3_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(&complete_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch_complete.status(), StatusCode::CONFLICT);
+
+    // Upload exact 12 bytes -> 200 OK { video_id, status: "queued" } + job enqueued.
+    s3_h.state
+        .storage
+        .put_bytes(&target_key, Bytes::from_static(b"exactly12byt"))
+        .await
+        .unwrap();
+    let ok_complete = s3_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(&complete_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_complete.status(), StatusCode::OK);
+    let complete_json = read_json(ok_complete).await;
+    assert_eq!(complete_json["video_id"], video_id);
+    assert_eq!(complete_json["status"], "queued");
+
+    let session = s3_h
+        .state
+        .metadata
+        .get_upload_session(&upload_id)
+        .await
+        .unwrap();
+    assert!(session.completed);
+    assert_eq!(session.received_bytes, 12);
+
+    let job = s3_h
+        .state
+        .queue
+        .claim_next("worker-presigned", 30)
+        .await
+        .unwrap()
+        .expect("presigned upload completion should enqueue transcode job");
+    assert_eq!(job.video_id, video_id);
 }

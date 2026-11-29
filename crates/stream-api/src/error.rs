@@ -30,6 +30,7 @@ impl IntoResponse for ApiError {
             CoreError::Conflict(_) | CoreError::InvalidState { .. } => StatusCode::CONFLICT,
             CoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             CoreError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            CoreError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
             CoreError::Storage(_)
             | CoreError::Database(_)
             | CoreError::Media(_)

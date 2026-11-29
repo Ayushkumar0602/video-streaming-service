@@ -82,6 +82,12 @@ impl StorageKeys {
         validate_id(upload_id, "upload_id")?;
         Ok(format!("uploads/{upload_id}/"))
     }
+
+    /// Returns the deterministic staged part object key (`uploads/{upload_id}/parts/{offset:020}`).
+    pub fn upload_part(upload_id: &str, offset: u64) -> CoreResult<String> {
+        validate_id(upload_id, "upload_id")?;
+        Ok(format!("uploads/{upload_id}/parts/{offset:020}"))
+    }
 }
 
 fn has_forbidden_url_or_control_chars(value: &str) -> bool {
@@ -230,6 +236,10 @@ mod tests {
             "uploads/up_1/staging"
         );
         assert_eq!(StorageKeys::upload_prefix("up_1").unwrap(), "uploads/up_1/");
+        assert_eq!(
+            StorageKeys::upload_part("up_1", 1024).unwrap(),
+            "uploads/up_1/parts/00000000000000001024"
+        );
     }
 
     #[test]

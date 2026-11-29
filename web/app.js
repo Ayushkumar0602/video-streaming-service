@@ -667,7 +667,7 @@
       'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab',
       'toggle-settings-btn', 'connection-drawer',
       'api-base-input', 'auth-token-input', 'apply-config-btn', 'auto-refresh-toggle',
-      'refresh-now-btn', 'connection-pill', 'health-updated-at', 'health-mode',
+      'refresh-now-btn', 'header-storage-pill', 'connection-pill', 'health-updated-at', 'health-mode',
       'health-storage', 'health-encoder', 'health-concurrency', 'health-tools',
       'health-profiles', 'count-uploading', 'count-queued', 'count-processing',
       'count-ready', 'count-failed', 'probe-tus-options-btn',
@@ -790,6 +790,13 @@
       dom.r2StatusPill.textContent = configured
         ? `Connected: ${r2.bucket || 'R2'}`
         : 'Not Connected';
+    }
+
+    if (dom.headerStoragePill) {
+      dom.headerStoragePill.className = `status-pill storage-nav-pill ${configured ? 'status-ready' : 'status-uploading'}`;
+      dom.headerStoragePill.textContent = configured
+        ? `R2: ${r2.bucket || 'Connected'} (${activeTarget === 'r2' ? 'Default' : 'Standby'})`
+        : 'Storage: EC2 Local (Setup R2)';
     }
 
     if (dom.r2SummaryLine) {
@@ -3239,6 +3246,15 @@
     }
 
     // Cloudflare R2 runtime configuration controls
+    if (dom.headerStoragePill) {
+      dom.headerStoragePill.addEventListener('click', () => {
+        switchTab('library');
+        const r2Card = document.getElementById('r2-config-card');
+        if (r2Card && typeof r2Card.scrollIntoView === 'function') {
+          r2Card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    }
     if (dom.r2AccountIdInput) {
       dom.r2AccountIdInput.addEventListener('input', () => {
         const acct = dom.r2AccountIdInput.value.trim();

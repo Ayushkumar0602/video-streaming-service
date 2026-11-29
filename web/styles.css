@@ -1358,6 +1358,15 @@ pre,
 
 /* ---------- Storage Badges & Cloudflare R2 Panel ---------- */
 
+.storage-nav-pill {
+  cursor: pointer;
+  transition: filter 0.15s ease, transform 0.1s ease;
+}
+
+.storage-nav-pill:hover {
+  filter: brightness(1.15);
+}
+
 .storage-badge {
   display: inline-flex;
   align-items: center;

@@ -500,6 +500,14 @@ impl AppConfig {
             ));
         }
         if self.transcoder.chunk_split_min_duration_secs > 0
+            && self.transcoder.chunk_split_min_duration_secs < self.transcoder.chunk_segment_secs
+        {
+            return Err(CoreError::Validation(format!(
+                "transcoder.chunk_split_min_duration_secs ({}) must be >= transcoder.chunk_segment_secs ({}) when chunk splitting is enabled",
+                self.transcoder.chunk_split_min_duration_secs, self.transcoder.chunk_segment_secs
+            )));
+        }
+        if self.transcoder.chunk_split_min_duration_secs > 0
             && self.transcoder.chunk_segment_secs < self.transcoder.keyframe_interval_secs
         {
             return Err(CoreError::Validation(format!(
@@ -582,6 +590,15 @@ impl AppConfig {
 }
 
 fn validate_custom_profile(name: &str, custom: &CustomProfileConfig) -> CoreResult<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(CoreError::Validation(format!(
+            "custom profile name '{name}' must be non-empty and contain only ASCII alphanumeric, '_' or '-' characters"
+        )));
+    }
     if custom.max_width == 0
         || custom.max_height == 0
         || custom.maxrate_kbps == 0
@@ -856,6 +873,46 @@ mod tests {
         cfg.transcoder.chunk_split_min_duration_secs = 0;
         cfg.transcoder.chunk_segment_secs = 1;
         cfg.transcoder.keyframe_interval_secs = 2;
+        assert!(cfg.validate().is_ok());
+
+        // Enabled chunk splitting requires chunk_split_min_duration_secs >= chunk_segment_secs.
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.chunk_split_min_duration_secs = 10;
+        cfg.transcoder.chunk_segment_secs = 20;
+        cfg.transcoder.keyframe_interval_secs = 2;
+        assert!(cfg.validate().is_err());
+
+        // Custom profile names must be non-empty and restricted to [a-zA-Z0-9_-].
+        for bad_name in ["", "bad name", "bad/name", "bad.name", "bad'name"] {
+            let mut cfg = AppConfig::default();
+            cfg.transcoder.custom_profiles.insert(
+                bad_name.to_string(),
+                CustomProfileConfig {
+                    max_width: 960,
+                    max_height: 540,
+                    crf: 22,
+                    maxrate_kbps: 1800,
+                    audio_kbps: 128,
+                },
+            );
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid custom profile name '{bad_name}' to be rejected"
+            );
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.profiles.push("custom_540-p".to_string());
+        cfg.transcoder.custom_profiles.insert(
+            "custom_540-p".to_string(),
+            CustomProfileConfig {
+                max_width: 960,
+                max_height: 540,
+                crf: 22,
+                maxrate_kbps: 1800,
+                audio_kbps: 128,
+            },
+        );
         assert!(cfg.validate().is_ok());
 
         let mut cfg = AppConfig::default();

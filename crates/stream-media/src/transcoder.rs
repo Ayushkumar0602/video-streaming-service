@@ -140,11 +140,12 @@ impl FfmpegTranscoder {
         progress: &ProgressSink,
         cancel: &CancellationToken,
     ) -> CoreResult<bool> {
-        let chunks_work_dir = req.output_dir.join(format!("_chunks_{}", new_id()));
+        let chunks_guard =
+            ChunksDirGuard::new(req.output_dir.join(format!("_chunks_{}", new_id())));
         let res = self
-            .run_chunked_pipeline(req, plan, encoder, &chunks_work_dir, progress, cancel)
+            .run_chunked_pipeline(req, plan, encoder, chunks_guard.path(), progress, cancel)
             .await;
-        let _ = tokio::fs::remove_dir_all(&chunks_work_dir).await;
+        let _ = tokio::fs::remove_dir_all(chunks_guard.path()).await;
         res
     }
 
@@ -167,17 +168,28 @@ impl FfmpegTranscoder {
                 ))
             })?;
 
-        let chunk_pattern = src_chunks_dir.join("chunk_%04d.mp4");
+        let chunk_pattern = src_chunks_dir.join("chunk_%04d.mkv");
         let split_args =
             build_gop_split_args(&req.input_path, &chunk_pattern, req.chunk_segment_secs);
-        run_ffmpeg_subprocess(&split_args, None, cancel).await?;
+        match run_ffmpeg_subprocess(&split_args, None, cancel).await {
+            Ok(()) => {}
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(err) => {
+                tracing::warn!(
+                    video_id = %req.video_id,
+                    error = %err,
+                    "GOP split failed; falling back to single-pass transcode"
+                );
+                return Ok(false);
+            }
+        }
 
-        let chunk_files = collect_sorted_chunks(&src_chunks_dir).await?;
+        let chunk_files = collect_sorted_chunks(&src_chunks_dir, cancel).await?;
         if chunk_files.len() <= 1 {
             tracing::debug!(
                 video_id = %req.video_id,
                 chunk_count = chunk_files.len(),
-                "GOP split produced <= 1 chunk; falling back to single-pass transcode"
+                "GOP split produced <= 1 valid chunk; falling back to single-pass transcode"
             );
             return Ok(false);
         }
@@ -190,14 +202,12 @@ impl FfmpegTranscoder {
             progress(5);
         }
 
-        let max_parallel = req.chunk_max_parallel.max(1);
-        let semaphore = Arc::new(Semaphore::new(max_parallel));
-        let child_cancel = cancel.child_token();
-        let mut tasks = JoinSet::new();
-
-        for (idx, chunk_path) in chunk_files.iter().enumerate() {
-            let chunk_out_dir = chunks_work_dir.join(format!("out_{idx:04}"));
-            tokio::fs::create_dir_all(&chunk_out_dir)
+        let total_chunks = chunk_files.len();
+        let chunk_out_dirs: Vec<PathBuf> = (0..total_chunks)
+            .map(|idx| chunks_work_dir.join(format!("out_{idx:04}")))
+            .collect();
+        for chunk_out_dir in &chunk_out_dirs {
+            tokio::fs::create_dir_all(chunk_out_dir)
                 .await
                 .map_err(|err| {
                     CoreError::Media(format!(
@@ -205,8 +215,15 @@ impl FfmpegTranscoder {
                         chunk_out_dir.display()
                     ))
                 })?;
+        }
 
-            let args = build_chunk_video_args(chunk_path, &chunk_out_dir, plan, encoder);
+        let max_parallel = req.chunk_max_parallel.max(1);
+        let semaphore = Arc::new(Semaphore::new(max_parallel));
+        let child_cancel = cancel.child_token();
+        let mut tasks = JoinSet::new();
+
+        for (chunk_path, chunk_out_dir) in chunk_files.iter().zip(chunk_out_dirs.iter()) {
+            let args = build_chunk_video_args(chunk_path, chunk_out_dir, plan, encoder);
             let task_sem = Arc::clone(&semaphore);
             let task_cancel = child_cancel.clone();
             tasks.spawn(async move {
@@ -225,7 +242,6 @@ impl FfmpegTranscoder {
             });
         }
 
-        let total_chunks = chunk_files.len();
         let mut completed_chunks = 0usize;
         let base_pct = if plan.include_audio { 5.0 } else { 0.0 };
         let mut last_pct = if plan.include_audio { 5u8 } else { 0u8 };
@@ -273,10 +289,12 @@ impl FfmpegTranscoder {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
+            // Paths inside `concat_{profile}.txt` are resolved by `ffmpeg -f concat` relative to
+            // `chunks_work_dir` (the list file's parent directory), keeping relative `output_dir`
+            // and paths with spaces/symlinks portable.
             let rung_chunks: Vec<PathBuf> = (0..total_chunks)
                 .map(|chunk_idx| {
-                    chunks_work_dir
-                        .join(format!("out_{chunk_idx:04}"))
+                    PathBuf::from(format!("out_{chunk_idx:04}"))
                         .join(format!("video_{}.mp4", rung.profile.name))
                 })
                 .collect();
@@ -311,7 +329,30 @@ impl FfmpegTranscoder {
     }
 }
 
-async fn collect_sorted_chunks(src_chunks_dir: &Path) -> CoreResult<Vec<PathBuf>> {
+struct ChunksDirGuard {
+    path: PathBuf,
+}
+
+impl ChunksDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ChunksDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn collect_sorted_chunks(
+    src_chunks_dir: &Path,
+    cancel: &CancellationToken,
+) -> CoreResult<Vec<PathBuf>> {
     let mut entries = tokio::fs::read_dir(src_chunks_dir).await.map_err(|err| {
         CoreError::Media(format!(
             "failed to read chunk split directory '{}': {err}",
@@ -319,7 +360,7 @@ async fn collect_sorted_chunks(src_chunks_dir: &Path) -> CoreResult<Vec<PathBuf>
         ))
     })?;
 
-    let mut chunks = Vec::new();
+    let mut candidate_chunks = Vec::new();
     while let Some(entry) = entries.next_entry().await.map_err(|err| {
         CoreError::Media(format!(
             "failed to iterate chunk split directory '{}': {err}",
@@ -330,19 +371,104 @@ async fn collect_sorted_chunks(src_chunks_dir: &Path) -> CoreResult<Vec<PathBuf>
         let is_chunk = path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("chunk_") && name.ends_with(".mp4"));
+            .is_some_and(|name| name.starts_with("chunk_") && name.ends_with(".mkv"));
         if !is_chunk {
             continue;
         }
         if let Ok(meta) = entry.metadata().await {
             if meta.is_file() && meta.len() > 0 {
-                chunks.push(path);
+                candidate_chunks.push(path);
             }
         }
     }
 
-    chunks.sort_by_key(|p| (parse_chunk_index(p).unwrap_or(u64::MAX), p.clone()));
-    Ok(chunks)
+    candidate_chunks.sort_by_key(|p| (parse_chunk_index(p).unwrap_or(u64::MAX), p.clone()));
+
+    let mut valid_chunks = Vec::with_capacity(candidate_chunks.len());
+    for path in candidate_chunks {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if chunk_has_video_packets(&path, cancel).await? {
+            valid_chunks.push(path);
+        } else {
+            tracing::debug!(
+                chunk = %path.display(),
+                "skipping empty or zero-packet GOP chunk"
+            );
+        }
+    }
+
+    Ok(valid_chunks)
+}
+
+async fn chunk_has_video_packets(path: &Path, cancel: &CancellationToken) -> CoreResult<bool> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-count_packets",
+        "-show_entries",
+        "stream=nb_read_packets",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(
+                chunk = %path.display(),
+                error = %err,
+                "failed to spawn ffprobe to verify chunk packet count; skipping chunk"
+            );
+            return Ok(false);
+        }
+    };
+
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+        res = child.wait_with_output() => {
+            match res {
+                Ok(out) => out,
+                Err(err) => {
+                    tracing::warn!(
+                        chunk = %path.display(),
+                        error = %err,
+                        "failed awaiting ffprobe chunk packet check; skipping chunk"
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+    };
+
+    if !output.status.success() {
+        tracing::debug!(
+            chunk = %path.display(),
+            status = %output.status,
+            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            "ffprobe rejected chunk; filtering out"
+        );
+        return Ok(false);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let packets: u64 = stdout
+        .lines()
+        .next()
+        .map(str::trim)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Ok(packets > 0)
 }
 
 #[async_trait]
@@ -788,7 +914,7 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder) -> String {
     if plan.rungs.len() == 1 {
         let rung = &plan.rungs[0];
         return format!(
-            "[0:v]format=yuv420p,scale={}:{}:flags=lanczos{vaapi_upload}[v0]",
+            "[0:v]setpts=PTS-STARTPTS,format=yuv420p,scale={}:{}:flags=lanczos{vaapi_upload}[v0]",
             rung.target_width, rung.target_height
         );
     }
@@ -797,7 +923,7 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder) -> String {
         .map(|idx| format!("[v{idx}_in]"))
         .collect();
     let mut graph = format!(
-        "[0:v]format=yuv420p,split={}{split_labels}",
+        "[0:v]setpts=PTS-STARTPTS,format=yuv420p,split={}{split_labels}",
         plan.rungs.len()
     );
     for (idx, rung) in plan.rungs.iter().enumerate() {

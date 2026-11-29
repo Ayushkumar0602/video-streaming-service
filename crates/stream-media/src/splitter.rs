@@ -20,6 +20,9 @@ pub fn should_split_transcode(duration_secs: f64, min_duration_secs: u32, chunk_
 }
 
 /// Builds the single-pass `ffmpeg` argument list for extracting and encoding `audio.m4a` once.
+///
+/// Uses `aresample=async=1:first_pts=0` alongside `-avoid_negative_ts make_zero` so non-zero
+/// start PTS and VFR sources remain aligned with `-reset_timestamps 1` GOP video chunks.
 pub fn build_audio_extract_args(
     input_path: &Path,
     audio_out: &Path,
@@ -37,6 +40,8 @@ pub fn build_audio_extract_args(
         "-vn".to_string(),
         "-map".to_string(),
         "0:a:0".to_string(),
+        "-af".to_string(),
+        "aresample=async=1:first_pts=0".to_string(),
         "-c:a".to_string(),
         "aac".to_string(),
         "-b:a".to_string(),
@@ -52,6 +57,9 @@ pub fn build_audio_extract_args(
 }
 
 /// Builds the lossless `-c:v copy` GOP-aligned `ffmpeg -f segment` split command.
+///
+/// `chunk_pattern` should use the `.mkv` Matroska container (`chunk_%04d.mkv`) so H.264,
+/// VP8/VP9, ProRes, MOV, and MKV video streams copy losslessly across containers.
 pub fn build_gop_split_args(
     input_path: &Path,
     chunk_pattern: &Path,
@@ -89,6 +97,11 @@ pub fn build_chunk_video_args(
 }
 
 /// Formats an `ffconcat` file list (`file '<path>'`) with safe single-quote escaping.
+///
+/// Note: `ffmpeg -f concat` resolves relative `file '...'` entries relative to the directory
+/// containing the concat list file, NOT the process working directory. Callers should pass
+/// paths relative to the concat list file's directory (for example `out_0000/video_720p.mp4`)
+/// or canonical absolute paths so relative `output_dir` values work portably.
 pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> {
     if chunk_files.is_empty() {
         return Err(CoreError::Validation(
@@ -99,6 +112,11 @@ pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> 
     let mut out = String::new();
     for path in chunk_files {
         let raw = path.to_string_lossy();
+        if raw.is_empty() {
+            return Err(CoreError::Validation(
+                "concat chunk path must not be empty".to_string(),
+            ));
+        }
         if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
             return Err(CoreError::Validation(format!(
                 "concat chunk path contains unsupported control character: '{}'",
@@ -131,7 +149,7 @@ pub fn build_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
     ]
 }
 
-/// Parses the numeric index from a `chunk_XXXX.mp4` filename for deterministic sorting.
+/// Parses the numeric index from a `chunk_XXXX.mkv` filename for deterministic sorting.
 pub(crate) fn parse_chunk_index(path: &Path) -> Option<u64> {
     let stem = path.file_stem()?.to_str()?;
     let suffix = stem.strip_prefix("chunk_")?;
@@ -191,29 +209,39 @@ mod tests {
     }
 
     #[test]
-    fn concat_list_content_escapes_single_quotes_and_rejects_empty_or_newlines() {
+    fn concat_list_content_escapes_single_quotes_and_rejects_empty_or_control_chars() {
         let err = build_concat_list_content(&[]).unwrap_err();
         assert!(matches!(err, CoreError::Validation(_)));
 
-        let bad_newline = vec![PathBuf::from("/tmp/bad\nchunk.mp4")];
-        assert!(matches!(
-            build_concat_list_content(&bad_newline),
-            Err(CoreError::Validation(_))
-        ));
+        for bad in [
+            "",
+            "/tmp/bad\nchunk.mp4",
+            "/tmp/bad\rchunk.mp4",
+            "/tmp/bad\0chunk.mp4",
+        ] {
+            let bad_paths = vec![PathBuf::from(bad)];
+            assert!(
+                matches!(
+                    build_concat_list_content(&bad_paths),
+                    Err(CoreError::Validation(_))
+                ),
+                "expected rejection for path {bad:?}"
+            );
+        }
 
         let files = vec![
-            PathBuf::from("/tmp/user's video/out_0000/video_720p.mp4"),
-            PathBuf::from("/tmp/normal/out_0001/video_720p.mp4"),
+            PathBuf::from("out_0000/user's video_720p.mp4"),
+            PathBuf::from("out_0001/video_720p.mp4"),
         ];
         let content = build_concat_list_content(&files).unwrap();
         assert_eq!(
             content,
-            "file '/tmp/user'\\''s video/out_0000/video_720p.mp4'\nfile '/tmp/normal/out_0001/video_720p.mp4'\n"
+            "file 'out_0000/user'\\''s video_720p.mp4'\nfile 'out_0001/video_720p.mp4'\n"
         );
     }
 
     #[test]
-    fn splitter_arg_builders_emit_expected_ffmpeg_flags() {
+    fn splitter_arg_builders_emit_expected_ffmpeg_flags_and_clamps() {
         let audio = build_audio_extract_args(
             Path::new("/tmp/in.mp4"),
             Path::new("/tmp/out/audio.m4a"),
@@ -221,21 +249,41 @@ mod tests {
         )
         .join(" ");
         assert!(audio.contains("-vn"));
-        assert!(audio.contains("-map 0:a:0 -c:a aac -b:a 128k -ac 2 -ar 48000"));
+        assert!(audio.contains("-af aresample=async=1:first_pts=0"));
+        assert!(audio.contains(
+            "-map 0:a:0 -af aresample=async=1:first_pts=0 -c:a aac -b:a 128k -ac 2 -ar 48000"
+        ));
+        assert!(audio.contains("-avoid_negative_ts make_zero"));
         assert!(audio.contains("/tmp/out/audio.m4a"));
+
+        let audio_clamped = build_audio_extract_args(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out/audio.m4a"),
+            16,
+        )
+        .join(" ");
+        assert!(audio_clamped.contains("-b:a 32k"));
 
         let split = build_gop_split_args(
             Path::new("/tmp/in.mp4"),
-            Path::new("/tmp/chunks/chunk_%04d.mp4"),
+            Path::new("/tmp/chunks/chunk_%04d.mkv"),
             20,
         )
         .join(" ");
         assert!(split.contains("-an -c:v copy -f segment -segment_time 20 -reset_timestamps 1"));
-        assert!(split.contains("/tmp/chunks/chunk_%04d.mp4"));
+        assert!(split.contains("/tmp/chunks/chunk_%04d.mkv"));
+
+        let split_clamped = build_gop_split_args(
+            Path::new("./rel/in.mp4"),
+            Path::new("./rel/chunks/chunk_%04d.mkv"),
+            0,
+        )
+        .join(" ");
+        assert!(split_clamped.contains("-segment_time 1"));
 
         let plan = sample_plan();
         let chunk_vid = build_chunk_video_args(
-            Path::new("/tmp/chunks/chunk_0000.mp4"),
+            Path::new("/tmp/chunks/chunk_0000.mkv"),
             Path::new("/tmp/chunks/out_0000"),
             &plan,
             DetectedEncoder::Libx264,
@@ -243,6 +291,7 @@ mod tests {
         .join(" ");
         assert!(chunk_vid.contains("-an"));
         assert!(chunk_vid.contains("-filter_complex"));
+        assert!(chunk_vid.contains("setpts=PTS-STARTPTS"));
         assert!(chunk_vid.contains("-flags +cgop"));
         assert!(chunk_vid.contains("/tmp/chunks/out_0000/video_720p.mp4"));
         assert!(chunk_vid.contains("/tmp/chunks/out_0000/video_360p.mp4"));
@@ -259,19 +308,19 @@ mod tests {
     #[test]
     fn parse_chunk_index_sorts_numerically_past_four_digits() {
         let mut paths = vec![
-            PathBuf::from("/tmp/chunk_10000.mp4"),
-            PathBuf::from("/tmp/chunk_0002.mp4"),
-            PathBuf::from("/tmp/chunk_0000.mp4"),
-            PathBuf::from("/tmp/chunk_0001.mp4"),
+            PathBuf::from("/tmp/chunk_10000.mkv"),
+            PathBuf::from("/tmp/chunk_0002.mkv"),
+            PathBuf::from("/tmp/chunk_0000.mkv"),
+            PathBuf::from("/tmp/chunk_0001.mkv"),
         ];
         paths.sort_by_key(|p| (parse_chunk_index(p).unwrap_or(u64::MAX), p.clone()));
         assert_eq!(
             paths,
             vec![
-                PathBuf::from("/tmp/chunk_0000.mp4"),
-                PathBuf::from("/tmp/chunk_0001.mp4"),
-                PathBuf::from("/tmp/chunk_0002.mp4"),
-                PathBuf::from("/tmp/chunk_10000.mp4"),
+                PathBuf::from("/tmp/chunk_0000.mkv"),
+                PathBuf::from("/tmp/chunk_0001.mkv"),
+                PathBuf::from("/tmp/chunk_0002.mkv"),
+                PathBuf::from("/tmp/chunk_10000.mkv"),
             ]
         );
     }

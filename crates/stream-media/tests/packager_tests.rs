@@ -231,30 +231,41 @@ fn select_packager_respects_mode_and_shaka_availability() {
 
 #[test]
 fn h264_codec_tag_computes_accurate_rfc6381_levels_for_landscape_portrait_and_fps() {
-    // 360p / 480p landscape & portrait @ <= 30fps -> High@L3.0
+    // Degenerate 0x0 falls back cleanly to High@L3.0
+    assert_eq!(h264_codec_tag(0, 0, Some(30.0)), "avc1.64001e");
+
+    // 360p / 480p@25fps / 720x480@30fps landscape & portrait -> High@L3.0
     assert_eq!(h264_codec_tag(640, 360, Some(30.0)), "avc1.64001e");
     assert_eq!(h264_codec_tag(360, 640, Some(30.0)), "avc1.64001e");
-    assert_eq!(h264_codec_tag(854, 480, Some(29.97)), "avc1.64001e");
-    assert_eq!(h264_codec_tag(480, 854, None), "avc1.64001e");
+    assert_eq!(h264_codec_tag(720, 480, Some(30.0)), "avc1.64001e");
+    assert_eq!(h264_codec_tag(854, 480, Some(25.0)), "avc1.64001e");
 
-    // 720p landscape & portrait @ <= 30fps -> High@L3.1
+    // 480p@30/60fps & 720p@<=30fps -> High@L3.1
+    assert_eq!(h264_codec_tag(854, 480, Some(30.0)), "avc1.64001f");
+    assert_eq!(h264_codec_tag(854, 480, Some(60.0)), "avc1.64001f");
+    assert_eq!(h264_codec_tag(480, 854, Some(60.0)), "avc1.64001f");
     assert_eq!(h264_codec_tag(1280, 720, Some(30.0)), "avc1.64001f");
     assert_eq!(h264_codec_tag(720, 1280, Some(24.0)), "avc1.64001f");
 
-    // 1080p landscape & portrait @ <= 30fps -> High@L4.0
+    // 720p@50/60fps & 1080p@<=30fps -> High@L4.0
+    assert_eq!(h264_codec_tag(1280, 720, Some(50.0)), "avc1.640028");
+    assert_eq!(h264_codec_tag(1280, 720, Some(60.0)), "avc1.640028");
+    assert_eq!(h264_codec_tag(720, 1280, Some(60.0)), "avc1.640028");
     assert_eq!(h264_codec_tag(1920, 1080, Some(24.0)), "avc1.640028");
     assert_eq!(h264_codec_tag(1080, 1920, Some(30.0)), "avc1.640028");
 
-    // 60fps @ 720p / 1080p -> High@L4.2
-    assert_eq!(h264_codec_tag(1280, 720, Some(60.0)), "avc1.64002a");
+    // 1080p@60fps -> High@L4.2
     assert_eq!(h264_codec_tag(1920, 1080, Some(60.0)), "avc1.64002a");
 
-    // 4K -> High@L5.1
+    // 4K@30fps -> High@L5.1, 4K@60fps -> High@L5.2
     assert_eq!(h264_codec_tag(3840, 2160, Some(30.0)), "avc1.640033");
+    assert_eq!(h264_codec_tag(3840, 2160, Some(60.0)), "avc1.640034");
 
-    // Non-finite or zero fps falls back to 30fps default safely
+    // Non-finite, zero, or negative fps falls back to 30fps default safely
     assert_eq!(h264_codec_tag(640, 360, Some(f64::NAN)), "avc1.64001e");
+    assert_eq!(h264_codec_tag(640, 360, Some(-24.0)), "avc1.64001e");
     assert_eq!(h264_codec_tag(1280, 720, Some(0.0)), "avc1.64001f");
+    assert_eq!(h264_codec_tag(1280, 720, None), "avc1.64001f");
 }
 
 #[test]
@@ -266,7 +277,7 @@ fn build_hls_master_playlist_emits_per_rung_codecs_and_preserves_order() {
             audio_codec: Some(AudioCodec::Aac),
             width: 1920,
             height: 1080,
-            fps: Some(24.0),
+            fps: Some(60.0),
             bitrate_kbps: 5000,
             audio_kbps: Some(128),
             file_path: PathBuf::from("/tmp/video_1080p.mp4"),
@@ -300,10 +311,10 @@ fn build_hls_master_playlist_emits_per_rung_codecs_and_preserves_order() {
 
     let playlist = build_hls_master_playlist(&tracks, true);
     assert!(playlist.contains(
-        "#EXT-X-STREAM-INF:BANDWIDTH=5128000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\nv_1080p/playlist.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=5128000,RESOLUTION=1920x1080,CODECS=\"avc1.64002a,mp4a.40.2\"\nv_1080p/playlist.m3u8\n"
     ));
     assert!(playlist.contains(
-        "#EXT-X-STREAM-INF:BANDWIDTH=2928000,RESOLUTION=1280x720,CODECS=\"avc1.64002a,mp4a.40.2\"\nv_720p/playlist.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=2928000,RESOLUTION=1280x720,CODECS=\"avc1.640028,mp4a.40.2\"\nv_720p/playlist.m3u8\n"
     ));
     assert!(playlist.contains(
         "#EXT-X-STREAM-INF:BANDWIDTH=896000,RESOLUTION=640x360,CODECS=\"avc1.64001e,mp4a.40.2\"\nv_360p/playlist.m3u8\n"
@@ -378,6 +389,20 @@ async fn packager_rejects_empty_tracks_or_zero_segment_duration() {
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::Validation(_)));
+
+    let mut dup_req = test_package_request(false);
+    dup_req.tracks[1].profile_name = dup_req.tracks[0].profile_name.clone();
+    dup_req.output_dir = dir.path().join("out_dup");
+    let err = FfmpegHlsFallbackPackager::new()
+        .package(dup_req.clone(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Validation(msg) if msg.contains("duplicate")));
+    let err_shaka = ShakaPackager::new()
+        .package(dup_req, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err_shaka, CoreError::Validation(msg) if msg.contains("duplicate")));
 }
 
 #[tokio::test]
@@ -781,4 +806,125 @@ async fn live_ffmpeg_fallback_packager_creates_cmaf_hls_and_valid_fmp4_segments(
         assert!(media_json.contains(w), "missing width {w}: {media_json}");
         assert!(media_json.contains(h), "missing height {h}: {media_json}");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg/ffprobe installed locally"]
+async fn live_ffmpeg_fallback_packager_handles_mid_run_cancellation_and_partial_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let long_track = dir.path().join("long_360p.mp4");
+
+    // Generate a 240s solid-color H.264 stream with 1s GOPs (fast to generate, many segments to mux)
+    let gen = run_cmd(
+        "ffmpeg",
+        &[
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:r=30:d=240",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-keyint_min",
+            "30",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            long_track.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    // Mid-run cancellation across 5 concurrent/queued tracks -> CoreError::Cancelled
+    let cancel_tracks: Vec<EncodedTrack> = (0..5)
+        .map(|i| EncodedTrack {
+            profile_name: format!("p{i}"),
+            codec: Codec::H264,
+            audio_codec: None,
+            width: 640,
+            height: 360,
+            fps: Some(30.0),
+            bitrate_kbps: 800,
+            audio_kbps: None,
+            file_path: long_track.clone(),
+            size_bytes: None,
+        })
+        .collect();
+
+    let cancel_req = PackageRequest {
+        video_id: "vid_pkg_cancel".to_string(),
+        tracks: cancel_tracks,
+        output_dir: dir.path().join("pkg_cancel"),
+        manifest_mode: ManifestMode::Vod,
+        packager: PackagerMode::Ffmpeg,
+        packaging_layout: PackagingLayout::MultiSegment,
+        segment_duration_secs: 1,
+        encryption: None,
+    };
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        cancel_trigger.cancel();
+    });
+
+    let err = FfmpegHlsFallbackPackager::new()
+        .package(cancel_req, cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, CoreError::Cancelled);
+
+    // Mid-run failure when one track succeeds/runs and a sibling fails -> CoreError::Media
+    let fail_req = PackageRequest {
+        video_id: "vid_pkg_fail".to_string(),
+        tracks: vec![
+            EncodedTrack {
+                profile_name: "ok".to_string(),
+                codec: Codec::H264,
+                audio_codec: None,
+                width: 640,
+                height: 360,
+                fps: Some(30.0),
+                bitrate_kbps: 800,
+                audio_kbps: None,
+                file_path: long_track,
+                size_bytes: None,
+            },
+            EncodedTrack {
+                profile_name: "missing".to_string(),
+                codec: Codec::H264,
+                audio_codec: None,
+                width: 640,
+                height: 360,
+                fps: Some(30.0),
+                bitrate_kbps: 800,
+                audio_kbps: None,
+                file_path: dir.path().join("does_not_exist.mp4"),
+                size_bytes: None,
+            },
+        ],
+        output_dir: dir.path().join("pkg_fail"),
+        manifest_mode: ManifestMode::Vod,
+        packager: PackagerMode::Ffmpeg,
+        packaging_layout: PackagingLayout::MultiSegment,
+        segment_duration_secs: 1,
+        encryption: None,
+    };
+
+    let fail_err = FfmpegHlsFallbackPackager::new()
+        .package(fail_req, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(fail_err, CoreError::Media(msg) if !msg.is_empty()));
 }

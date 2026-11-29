@@ -25,7 +25,7 @@ use crate::manifest::{
     rewrite_storyboard_vtt,
 };
 use crate::range::{parse_http_range, RangeError};
-use crate::state::auth_context_from_headers;
+use crate::state::{auth_context_from_headers, resolve_storage_with_sync};
 use crate::AppState;
 
 const MAX_PROFILES_QUERY_BYTES: usize = 256;
@@ -81,7 +81,7 @@ pub async fn get_master_m3u8(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage = state.storage_resolver.resolve(&video.storage_location)?;
+    let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
 
     let (profiles_filter, variant_key) = parse_profiles_query(query.profiles.as_deref())?;
     let rewrite_base = manifest_rewrite_base_url(&state, &video.storage_location);
@@ -140,7 +140,7 @@ pub async fn get_manifest_mpd(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage = state.storage_resolver.resolve(&video.storage_location)?;
+    let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
 
     if !video.has_dash {
         return Ok(json_error_response(
@@ -200,7 +200,7 @@ pub async fn get_stream_artifact(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage = state.storage_resolver.resolve(&video.storage_location)?;
+    let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
 
     let is_storyboard_vtt = path == "storyboard.vtt" || path == "thumbnails/storyboard.vtt";
     let storage_key = if path == "poster.jpg" || path == "thumbnails/poster.jpg" {

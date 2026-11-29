@@ -9,12 +9,12 @@ use std::time::Duration;
 use chrono::Utc;
 use futures_util::StreamExt;
 use stream_core::{
-    new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead, CoreError,
-    CoreResult, HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore,
-    MetricsRecorder, PackageArtifacts, PackageRequest, Packager, ProgressSink, StorageBackend,
-    StorageKeys, StorageResolver, TranscodeArtifacts, TranscodeEngine, TranscodeJob,
-    TranscodeRequest, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier, WebhookOutboxEntry,
-    WebhookOutboxStatus,
+    new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead,
+    ClusterControlBus, ClusterEvent, CoreError, CoreResult, HeartbeatOutcome, JobQueue,
+    MediaInspector, MediaProbe, MetadataStore, MetricsRecorder, PackageArtifacts, PackageRequest,
+    Packager, ProgressSink, StagingDiskProbe, StorageBackend, StorageKeys, StorageResolver,
+    TranscodeArtifacts, TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, VideoStatus,
+    WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -24,6 +24,7 @@ use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::disk::{cleanup_stale_staging_dirs, OsStagingDiskProbe};
 use crate::{CancellationRegistry, OutboxDispatcher, DEFAULT_OUTBOX_MAX_ATTEMPTS};
 
 const DEFAULT_LEASE_SECS: i64 = 60;
@@ -102,6 +103,8 @@ pub struct PipelineOrchestrator {
     worker: WorkerConfig,
     outbox: OutboxDispatcher,
     worker_loop_active: Arc<AtomicBool>,
+    disk_probe: Arc<dyn StagingDiskProbe>,
+    control_bus: Option<Arc<dyn ClusterControlBus>>,
 }
 
 impl PipelineOrchestrator {
@@ -124,7 +127,22 @@ impl PipelineOrchestrator {
             worker,
             outbox,
             worker_loop_active: Arc::new(AtomicBool::new(false)),
+            disk_probe: Arc::new(OsStagingDiskProbe),
+            control_bus: None,
         }
+    }
+
+    /// Injects a custom [`StagingDiskProbe`] (useful for deterministic low-disk tests).
+    pub fn with_disk_probe(mut self, disk_probe: Arc<dyn StagingDiskProbe>) -> Self {
+        self.disk_probe = disk_probe;
+        self
+    }
+
+    /// Attaches a [`ClusterControlBus`] so peer worker pods receive instant cancellations and
+    /// storage profile updates.
+    pub fn with_control_bus(mut self, control_bus: Arc<dyn ClusterControlBus>) -> Self {
+        self.control_bus = Some(control_bus);
+        self
     }
 
     /// Returns the shared [`OutboxDispatcher`].
@@ -357,7 +375,50 @@ impl PipelineOrchestrator {
             self.dispatch_or_wake_outbox().await;
         }
 
+        // Sweep un-tracked orphan staged objects/prefixes older than upload expiry across active backends.
+        let stale_secs = self.config.server.upload_expiry_secs.max(60);
+        for target in self.deps.storage_resolver.status().available_targets {
+            if let Ok(storage) = self.deps.storage_resolver.resolve(&target) {
+                if let Ok(extra) = storage.cleanup_stale_staging(stale_secs).await {
+                    cleaned = cleaned.saturating_add(extra);
+                }
+            }
+        }
+
         Ok(cleaned)
+    }
+
+    fn staging_disk_has_headroom(&self) -> bool {
+        let min_free = self.config.transcoder.min_free_staging_bytes;
+        if min_free == 0 {
+            self.deps.metrics.record_worker_staging_pressure(false);
+            return true;
+        }
+        let path = Path::new(&self.config.transcoder.raw_staging_dir);
+        match self.disk_probe.free_bytes(path) {
+            Ok(free) if free >= min_free => {
+                self.deps.metrics.record_worker_staging_pressure(false);
+                true
+            }
+            Ok(free) => {
+                warn!(
+                    free_bytes = free,
+                    min_free_staging_bytes = min_free,
+                    staging_dir = %self.config.transcoder.raw_staging_dir,
+                    "worker staging disk below watermark; skipping job claim"
+                );
+                self.deps.metrics.record_worker_staging_pressure(true);
+                false
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    staging_dir = %self.config.transcoder.raw_staging_dir,
+                    "failed probing staging free disk space; continuing claim check"
+                );
+                false
+            }
+        }
     }
 
     /// Polls `JobQueue::claim_next` up to `max_concurrent_jobs` concurrently until `shutdown`
@@ -379,12 +440,55 @@ impl PipelineOrchestrator {
             async move { outbox.run_loop(token).await }
         });
 
+        let lease_secs = self.worker.effective_lease_secs();
+        let stale_dirs = cleanup_stale_staging_dirs(
+            Path::new(&self.config.transcoder.raw_staging_dir),
+            Duration::from_secs(lease_secs.max(60) as u64),
+        )
+        .await;
+        if stale_dirs > 0 {
+            info!(
+                worker_id = %worker_id,
+                removed = stale_dirs,
+                "swept orphan staging directories from prior worker crash"
+            );
+        }
+
+        let bus_task = self.control_bus.as_ref().map(|bus| {
+            let mut rx = bus.subscribe();
+            let cancel_reg = Arc::clone(&self.deps.cancellation);
+            let resolver = Arc::clone(&self.deps.storage_resolver);
+            let token = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => break,
+                        res = rx.recv() => match res {
+                            Ok(ClusterEvent::VideoCancelled { video_id }) => {
+                                cancel_reg.cancel(&video_id);
+                            }
+                            Ok(ClusterEvent::StorageProfileChanged { .. }) => {
+                                let _ = resolver.sync_from_store().await;
+                            }
+                            Ok(ClusterEvent::VideoInvalidated { .. }) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let _ = resolver.sync_from_store().await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            })
+        });
+
         let max_concurrent = self.config.transcoder.max_concurrent_jobs.max(1);
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
         let mut tasks = JoinSet::new();
-        let lease_secs = self.worker.effective_lease_secs();
         let sweep_interval = Duration::from_secs(DEFAULT_EXPIRED_UPLOAD_SWEEP_INTERVAL_SECS);
+        let sync_interval = Duration::from_secs(30);
         let mut next_reap_at = tokio::time::Instant::now() + sweep_interval;
+        let mut next_sync_at = tokio::time::Instant::now() + sync_interval;
         let base_backoff = self.worker.poll_interval;
         let max_backoff = Duration::from_millis(MAX_IDLE_BACKOFF_MS).max(base_backoff);
         let mut idle_backoff = base_backoff;
@@ -395,8 +499,13 @@ impl PipelineOrchestrator {
                 log_spawned_job_exit(res);
             }
 
-            if tokio::time::Instant::now() >= next_reap_at {
-                next_reap_at = tokio::time::Instant::now() + sweep_interval;
+            let now = tokio::time::Instant::now();
+            if now >= next_sync_at {
+                next_sync_at = now + sync_interval;
+                let _ = self.deps.storage_resolver.sync_from_store().await;
+            }
+            if now >= next_reap_at {
+                next_reap_at = now + sweep_interval;
                 if let Err(err) = self.cleanup_expired_uploads().await {
                     warn!(worker_id = %worker_id, error = %err, "expired upload reaper sweep failed");
                 }
@@ -422,6 +531,19 @@ impl PipelineOrchestrator {
             if shutdown.is_cancelled() {
                 drop(permit);
                 break;
+            }
+
+            if !self.staging_disk_has_headroom() {
+                drop(permit);
+                let sleep_dur = jittered_backoff(idle_backoff, &worker_id, idle_attempt);
+                idle_attempt = idle_attempt.wrapping_add(1);
+                idle_backoff = idle_backoff.saturating_mul(2).min(max_backoff);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+                continue;
             }
 
             match self.deps.queue.claim_next(&worker_id, lease_secs).await {
@@ -481,6 +603,9 @@ impl PipelineOrchestrator {
 
         outbox_shutdown.cancel();
         let _ = outbox_task.await;
+        if let Some(bt) = bus_task {
+            let _ = bt.await;
+        }
         if let Err(err) = self.outbox.dispatch_due_once().await {
             warn!(error = %err, "final webhook outbox drain on shutdown failed");
         }
@@ -594,11 +719,16 @@ impl PipelineOrchestrator {
             return Ok(false);
         }
 
-        let job_storage = self
-            .deps
-            .storage_resolver
-            .resolve(&video.storage_location)
-            .map_err(&wrap_err)?;
+        let job_storage = match self.deps.storage_resolver.resolve(&video.storage_location) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = self.deps.storage_resolver.sync_from_store().await;
+                self.deps
+                    .storage_resolver
+                    .resolve(&video.storage_location)
+                    .map_err(&wrap_err)?
+            }
+        };
 
         if let Err(err) = self
             .deps

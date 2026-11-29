@@ -9,12 +9,14 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    enforce_tenant_isolation, CoreError, ManifestMode, Rendition, SourceType, StorageKeys,
-    TenantScope, VideoAsset, VideoCursor, VideoStatus,
+    enforce_tenant_isolation, ClusterEvent, CoreError, ManifestMode, Rendition, SourceType,
+    StorageKeys, TenantScope, VideoAsset, VideoCursor, VideoStatus,
 };
 
 use crate::error::ApiError;
-use crate::state::{authorize_request, record_control_audit_event, AuditRecordInput};
+use crate::state::{
+    authorize_request, record_control_audit_event, resolve_storage_with_sync, AuditRecordInput,
+};
 use crate::AppState;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -283,7 +285,9 @@ pub async fn delete_video(
         &format!("video '{id}'"),
     )?;
 
-    let storage = state.storage_resolver.resolve(&asset.storage_location)?;
+    let storage =
+        resolve_storage_with_sync(&state, &asset.storage_location, asset.tenant_id.as_deref())
+            .await?;
     state.cancellations.cancel(&id);
     state
         .metadata
@@ -291,6 +295,12 @@ pub async fn delete_video(
         .await?;
     state.ready_cache.invalidate(&id);
     state.manifest_cache.invalidate_video(&id);
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::VideoCancelled {
+            video_id: id.clone(),
+        })
+        .await;
     storage.delete_prefix(&root_prefix).await?;
     if let Some(session) = state.metadata.get_upload_by_video(&id).await? {
         let upload_prefix = StorageKeys::upload_prefix(&session.id)?;
@@ -298,6 +308,12 @@ pub async fn delete_video(
     }
     state.ready_cache.invalidate(&id);
     state.manifest_cache.invalidate_video(&id);
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::VideoInvalidated {
+            video_id: id.clone(),
+        })
+        .await;
     record_control_audit_event(
         &state,
         &headers,

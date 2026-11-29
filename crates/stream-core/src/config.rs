@@ -457,6 +457,10 @@ fn default_chunk_max_parallel() -> usize {
     2
 }
 
+fn default_min_free_staging_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
 /// Transcoder and packager pipeline configuration (`[transcoder]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -476,6 +480,9 @@ pub struct TranscoderConfig {
     pub chunk_max_parallel: usize,
     pub profiles: Vec<String>,
     pub raw_staging_dir: String,
+    /// Minimum free filesystem bytes required on `raw_staging_dir` before claiming new jobs (`0` disables check).
+    #[serde(default = "default_min_free_staging_bytes")]
+    pub min_free_staging_bytes: u64,
     pub custom_profiles: BTreeMap<String, CustomProfileConfig>,
 }
 
@@ -498,6 +505,7 @@ impl Default for TranscoderConfig {
                 "1080p".to_string(),
             ],
             raw_staging_dir: "./data/tmp".to_string(),
+            min_free_staging_bytes: default_min_free_staging_bytes(),
             custom_profiles: BTreeMap::new(),
         }
     }

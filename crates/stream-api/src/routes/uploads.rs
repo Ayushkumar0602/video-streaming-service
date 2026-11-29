@@ -27,7 +27,7 @@ use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{json_error_response, ApiError};
-use crate::state::{auth_context_from_headers, authorize_request};
+use crate::state::{auth_context_from_headers, authorize_request, resolve_storage_with_sync};
 use crate::AppState;
 
 const TUS_VERSION: &str = "1.0.0";
@@ -183,6 +183,18 @@ async fn create_video_inner(
         validate_webhook_target_url("webhook_url", url, state.config.webhooks.allow_private_urls)?;
     }
 
+    let auth_ctx = auth_context_from_headers(headers);
+    let effective_tenant_id = if !state.auth.is_enforced() || scope.is_admin() {
+        auth_ctx.tenant_hint.or_else(|| scope.tenant_id.clone())
+    } else {
+        let Some(tid) = scope.tenant_id.clone() else {
+            return Err(ApiError(CoreError::Forbidden(
+                "authenticated caller without admin role must belong to a tenant".into(),
+            )));
+        };
+        Some(tid)
+    };
+
     let strategy = parse_upload_strategy(json_req.upload_strategy.as_deref())?;
     let requested_storage_target = normalize_opt_string(json_req.storage_target)
         .or_else(|| {
@@ -193,16 +205,24 @@ async fn create_video_inner(
         .map(|s| s.to_ascii_lowercase());
     let storage_location = match requested_storage_target.as_deref() {
         Some(target) => {
-            if target != "local" && target != "r2" && target != "s3" {
+            if target.is_empty()
+                || target.len() > 64
+                || !target.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                })
+            {
                 return Err(ApiError(CoreError::Validation(format!(
-                    "unsupported storage_target '{target}'; expected 'local', 's3', or 'r2'"
+                    "invalid storage_target '{target}'; must match [a-z0-9-_]+"
                 ))));
             }
             target.to_string()
         }
-        None => state.storage_resolver.default_upload_location(),
+        None => state
+            .storage_resolver
+            .default_upload_location_for_tenant(effective_tenant_id.as_deref()),
     };
-    let upload_storage = state.storage_resolver.resolve(&storage_location)?;
+    let upload_storage =
+        resolve_storage_with_sync(state, &storage_location, effective_tenant_id.as_deref()).await?;
     if is_tus && strategy == UploadStrategyKind::Presigned {
         return Err(ApiError(CoreError::Validation(
             "upload_strategy 'presigned' cannot be combined with Tus-Resumable".into(),
@@ -232,18 +252,6 @@ async fn create_video_inner(
         UploadStrategyKind::Tus => {
             parse_optional_upload_length(headers, state.config.server.max_upload_bytes)?
         }
-    };
-
-    let auth_ctx = auth_context_from_headers(headers);
-    let effective_tenant_id = if !state.auth.is_enforced() || scope.is_admin() {
-        auth_ctx.tenant_hint.or_else(|| scope.tenant_id.clone())
-    } else {
-        let Some(tid) = scope.tenant_id.clone() else {
-            return Err(ApiError(CoreError::Forbidden(
-                "authenticated caller without admin role must belong to a tenant".into(),
-            )));
-        };
-        Some(tid)
     };
 
     let idempotency_key = parse_idempotency_key(headers)?;
@@ -502,7 +510,9 @@ async fn patch_upload_inner(
 
     let offset = parse_required_u64_header(headers, "upload-offset")?;
     let (session, video) = load_active_upload_session(state, scope, upload_id, true).await?;
-    let storage = state.storage_resolver.resolve(&video.storage_location)?;
+    let storage =
+        resolve_storage_with_sync(state, &video.storage_location, video.tenant_id.as_deref())
+            .await?;
 
     if video.status == VideoStatus::Queued && offset != session.total_bytes {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -776,7 +786,9 @@ pub async fn put_upload(
     };
 
     let (session, video) = load_active_upload_session(&state, &scope, &upload_id, false).await?;
-    let storage = state.storage_resolver.resolve(&video.storage_location)?;
+    let storage =
+        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+            .await?;
 
     if session.completed || session.received_bytes != 0 {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -903,7 +915,9 @@ pub async fn complete_upload(
     };
 
     let (session, video) = load_active_upload_session(&state, &scope, &upload_id, true).await?;
-    let storage = state.storage_resolver.resolve(&video.storage_location)?;
+    let storage =
+        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+            .await?;
 
     if session.completed {
         return Err(ApiError(CoreError::Conflict(format!(

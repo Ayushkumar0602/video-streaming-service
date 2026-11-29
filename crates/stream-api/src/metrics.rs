@@ -92,6 +92,7 @@ struct MetricsState {
     queue_claim_wait: HistogramState,
     webhook_outbox: BTreeMap<String, u64>,
     storage_errors: BTreeMap<String, u64>,
+    worker_staging_pressure: u8,
 }
 
 /// Thread-safe Prometheus text (`0.0.4`) [`MetricsRecorder`] with bounded label cardinality.
@@ -186,6 +187,11 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let key = bounded_single_label(op, &guard.storage_errors);
         increment_counter(&mut guard.storage_errors, key);
+    }
+
+    fn record_worker_staging_pressure(&self, under_pressure: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.worker_staging_pressure = u8::from(under_pressure);
     }
 
     fn render_prometheus(&self) -> String {
@@ -314,6 +320,16 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
                 count
             );
         }
+
+        out.push_str(
+            "# HELP stream_worker_staging_pressure 1 when staging filesystem free bytes is below min_free_staging_bytes.\n\
+             # TYPE stream_worker_staging_pressure gauge\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_worker_staging_pressure {}",
+            guard.worker_staging_pressure
+        );
 
         out
     }

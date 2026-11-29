@@ -77,6 +77,7 @@ async fn test_harness(
         queue,
         auth: auth.unwrap_or_else(|| Arc::new(AllowAllAuthPolicy)),
         cancellations,
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities,
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -1473,6 +1474,7 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -2078,6 +2080,7 @@ async fn custom_harness(
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

@@ -155,6 +155,7 @@ async fn storage_control_routes_mask_secrets_reject_ssrf_and_enforce_admin_role(
         queue,
         auth,
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -302,6 +303,7 @@ async fn hybrid_storage_routes_existing_local_videos_and_new_r2_videos_independe
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -563,6 +565,7 @@ async fn processing_202_and_video_detail_expose_stage_detail_and_presigned_targe
         queue,
         auth: Arc::new(AllowAllAuthPolicy),
         cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

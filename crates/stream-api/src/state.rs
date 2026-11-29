@@ -7,13 +7,15 @@ use axum::http::{header, HeaderMap};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use stream_core::{
-    new_id, AppConfig, AuditEvent, AuthConfig, AuthContext, AuthPolicy, CoreError, CoreResult,
-    DiagnosticsLogStore, EdgeUrlSigner, JobQueue, ManifestCache, MetadataStore, MetricsRecorder,
-    ReadyStatusCache, StorageBackend, StorageResolver, TenantScope,
+    new_id, AppConfig, AuditEvent, AuthConfig, AuthContext, AuthPolicy, ClusterControlBus,
+    ClusterEvent, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue,
+    ManifestCache, MetadataStore, MetricsRecorder, ReadyStatusCache, StorageBackend,
+    StorageResolver, TenantScope,
 };
 use stream_media::MediaCapabilities;
 use stream_worker::CancellationRegistry;
 use subtle::ConstantTimeEq;
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::PlaybackTokenSigner;
 use crate::rate_limit::TokenBucketRateLimiter;
@@ -67,6 +69,7 @@ pub struct AppState {
     pub queue: Arc<dyn JobQueue>,
     pub auth: Arc<dyn AuthPolicy>,
     pub cancellations: Arc<CancellationRegistry>,
+    pub control_bus: Arc<dyn ClusterControlBus>,
     pub capabilities: MediaCapabilities,
     pub diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
     pub manifest_cache: Arc<dyn ManifestCache>,
@@ -259,4 +262,66 @@ pub async fn record_control_audit_event(
     if let Err(err) = state.metadata.record_audit_event(&event).await {
         tracing::warn!(error = %err, action = input.action, "failed to persist security audit event");
     }
+}
+
+/// Resolves a storage backend for `location`, triggering an immediate DB resync on cache miss
+/// while immediately failing closed on cross-tenant ownership violations (`403 Forbidden`).
+pub async fn resolve_storage_with_sync(
+    state: &AppState,
+    location: &str,
+    tenant_id: Option<&str>,
+) -> CoreResult<Arc<dyn StorageBackend>> {
+    match state
+        .storage_resolver
+        .resolve_for_tenant(location, tenant_id)
+    {
+        Ok(storage) => Ok(storage),
+        Err(err @ CoreError::Forbidden(_)) => Err(err),
+        Err(_) => {
+            let _ = state.storage_resolver.sync_from_store().await;
+            state
+                .storage_resolver
+                .resolve_for_tenant(location, tenant_id)
+        }
+    }
+}
+
+/// Spawns a background listener reacting to cross-pod [`ClusterEvent`] notifications for
+/// instant cache invalidation, storage profile reload, and job cancellation propagation.
+pub fn spawn_api_control_bus_listener(
+    state: &AppState,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = state.control_bus.subscribe();
+    let ready_cache = Arc::clone(&state.ready_cache);
+    let manifest_cache = Arc::clone(&state.manifest_cache);
+    let storage_resolver = Arc::clone(&state.storage_resolver);
+    let cancellations = Arc::clone(&state.cancellations);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                res = rx.recv() => match res {
+                    Ok(ClusterEvent::StorageProfileChanged { .. }) => {
+                        let _ = storage_resolver.sync_from_store().await;
+                    }
+                    Ok(ClusterEvent::VideoInvalidated { video_id }) => {
+                        ready_cache.invalidate(&video_id);
+                        manifest_cache.invalidate_video(&video_id);
+                    }
+                    Ok(ClusterEvent::VideoCancelled { video_id }) => {
+                        cancellations.cancel(&video_id);
+                        ready_cache.invalidate(&video_id);
+                        manifest_cache.invalidate_video(&video_id);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = storage_resolver.sync_from_store().await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    })
 }

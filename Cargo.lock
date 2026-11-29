@@ -3297,6 +3297,7 @@ dependencies = [
  "stream-core",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -3386,6 +3387,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
+ "libc",
  "reqwest",
  "serde_json",
  "sha2 0.10.9",
@@ -3393,6 +3395,7 @@ dependencies = [
  "stream-core",
  "stream-media",
  "stream-metadata",
+ "stream-queue",
  "tempfile",
  "tokio",
  "tokio-util",

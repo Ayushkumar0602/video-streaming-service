@@ -10,6 +10,7 @@ chrono = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
+libc = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -26,5 +27,6 @@ futures-util = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 stream-metadata = { path = "../stream-metadata" }
+stream-queue = { path = "../stream-queue" }
 tempfile = "3"
 tokio = { workspace = true }

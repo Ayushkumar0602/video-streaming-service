@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 sqlx = { workspace = true }
 stream-core = { path = "../stream-core" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

@@ -270,13 +270,23 @@ impl StorageBackend for OpenDalStorage {
 
     fn public_url(&self, key: &str) -> Option<String> {
         let base = self.public_base_url.as_ref()?;
-        let clean = key.trim_start_matches('/');
-        if clean.is_empty() {
-            Some(base.clone())
+        let clean = normalize_key(key).ok()?;
+        let encoded = encode_url_path_segments(clean);
+        Some(format!("{base}/{encoded}"))
+    }
+}
+
+fn encode_url_path_segments(clean_key: &str) -> String {
+    let mut out = String::with_capacity(clean_key.len());
+    for byte in clean_key.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(byte as char);
         } else {
-            Some(format!("{base}/{clean}"))
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
         }
     }
+    out
 }
 
 pub(crate) fn validate_read_range(
@@ -303,10 +313,8 @@ pub(crate) fn validate_read_range(
                     "byte range {start}..={end} out of bounds for '{key}' of size {size}"
                 )));
             }
-            let exclusive_end = end.checked_add(1).ok_or_else(|| {
-                CoreError::Validation(format!("byte range end {end} overflows u64"))
-            })?;
-            Ok(Some(start..exclusive_end))
+            // Safe from overflow because `end < size <= u64::MAX`.
+            Ok(Some(start..end + 1))
         }
         None => {
             if size == 0 {
@@ -322,9 +330,12 @@ pub(crate) fn normalize_key(key: &str) -> CoreResult<&str> {
     let trimmed = key.trim_start_matches('/');
     if trimmed.is_empty()
         || trimmed.ends_with('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
         || trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            matches!(b, b'\\' | b'?' | b'#' | b'&' | b'=')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        })
         || trimmed.split('/').any(|seg| seg.is_empty() || seg == ".")
     {
         return Err(CoreError::Validation(format!(

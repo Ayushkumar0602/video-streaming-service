@@ -174,6 +174,27 @@ async fn public_url_normalizes_base_and_handles_missing_base() {
         store.public_url("/videos/v1/cmaf/master.m3u8").as_deref(),
         Some("https://cdn.example.com/media/videos/v1/cmaf/master.m3u8")
     );
+    assert_eq!(
+        store.public_url("videos/v1/cmaf/clip+v1@2x.m4s").as_deref(),
+        Some("https://cdn.example.com/media/videos/v1/cmaf/clip%2Bv1%402x.m4s")
+    );
+
+    for bad_key in [
+        "",
+        "/",
+        "videos/v1/",
+        "videos/../secret.m4s",
+        "videos/v1/seg.m4s?exp=9999",
+        "videos/v1/seg.m4s#frag",
+        "videos/v1/seg 1.m4s",
+        "videos/v1/seg\n.m4s",
+    ] {
+        assert_eq!(
+            store.public_url(bad_key),
+            None,
+            "public_url must reject invalid key '{bad_key}'"
+        );
+    }
 
     let no_public_store = local_store(dir.path()).await;
     assert_eq!(

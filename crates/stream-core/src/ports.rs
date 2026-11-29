@@ -182,6 +182,12 @@ pub trait StorageBackend: Send + Sync {
         key: &str,
         range: Option<RangeInclusive<u64>>,
     ) -> CoreResult<ByteStream>;
+    /// Opens a byte stream for `key` when the caller has already fetched its size via [`Self::stat`],
+    /// avoiding a duplicate `HEAD` request on remote object stores.
+    ///
+    /// Contract: when `known_size == 0` and `range` is `None`, implementations MUST return an
+    /// empty stream; when `known_size == 0` and `range` is `Some(_)`, implementations MUST return
+    /// [`CoreError::Validation`].
     async fn open_read_known_size(
         &self,
         key: &str,
@@ -373,6 +379,24 @@ pub struct CachedManifest {
 pub trait ManifestCache: Send + Sync {
     fn get(&self, key: &ManifestCacheKey) -> Option<CachedManifest>;
     fn put(&self, key: ManifestCacheKey, value: CachedManifest);
+    /// Returns the current invalidation generation for `video_id`.
+    ///
+    /// Callers filling the cache after an async read should snapshot this generation beforehand
+    /// and write via [`Self::put_if_unchanged`] so concurrent invalidations are never overwritten.
+    fn generation(&self, _video_id: &str) -> u64 {
+        0
+    }
+    /// Stores `value` only if `video_id`'s invalidation generation still equals `expected_generation`.
+    fn put_if_unchanged(
+        &self,
+        key: ManifestCacheKey,
+        value: CachedManifest,
+        expected_generation: u64,
+    ) {
+        if self.generation(&key.video_id) == expected_generation {
+            self.put(key, value);
+        }
+    }
     fn invalidate_video(&self, video_id: &str);
 }
 
@@ -400,8 +424,26 @@ pub struct ReadyVideoSummary {
 
 /// Port for caching ready VOD video status summaries to eliminate per-segment DB lookups.
 pub trait ReadyStatusCache: Send + Sync {
-    fn get(&self, video_id: &str) -> Option<ReadyVideoSummary>;
-    fn put(&self, video_id: &str, summary: ReadyVideoSummary);
+    fn get(&self, video_id: &str) -> Option<Arc<ReadyVideoSummary>>;
+    fn put(&self, video_id: &str, summary: Arc<ReadyVideoSummary>);
+    /// Returns the current invalidation generation for `video_id`.
+    ///
+    /// Callers filling the cache after an async DB lookup should snapshot this generation beforehand
+    /// and write via [`Self::put_if_unchanged`] so concurrent invalidations cannot be resurrected.
+    fn generation(&self, _video_id: &str) -> u64 {
+        0
+    }
+    /// Stores `summary` only if `video_id`'s invalidation generation still equals `expected_generation`.
+    fn put_if_unchanged(
+        &self,
+        video_id: &str,
+        summary: Arc<ReadyVideoSummary>,
+        expected_generation: u64,
+    ) {
+        if self.generation(video_id) == expected_generation {
+            self.put(video_id, summary);
+        }
+    }
     fn invalidate(&self, video_id: &str);
 }
 
@@ -410,11 +452,11 @@ pub trait ReadyStatusCache: Send + Sync {
 pub struct NoopReadyStatusCache;
 
 impl ReadyStatusCache for NoopReadyStatusCache {
-    fn get(&self, _video_id: &str) -> Option<ReadyVideoSummary> {
+    fn get(&self, _video_id: &str) -> Option<Arc<ReadyVideoSummary>> {
         None
     }
 
-    fn put(&self, _video_id: &str, _summary: ReadyVideoSummary) {}
+    fn put(&self, _video_id: &str, _summary: Arc<ReadyVideoSummary>) {}
 
     fn invalidate(&self, _video_id: &str) {}
 }
@@ -476,11 +518,22 @@ mod tests {
         assert!(ready_cache.get("vid_1").is_none());
         ready_cache.put(
             "vid_1",
-            ReadyVideoSummary {
+            Arc::new(ReadyVideoSummary {
                 tenant_id: Some("tenant_a".to_string()),
                 manifest_mode: ManifestMode::Vod,
                 has_dash: true,
-            },
+            }),
+        );
+        assert!(ready_cache.get("vid_1").is_none());
+        assert_eq!(ready_cache.generation("vid_1"), 0);
+        ready_cache.put_if_unchanged(
+            "vid_1",
+            Arc::new(ReadyVideoSummary {
+                tenant_id: None,
+                manifest_mode: ManifestMode::Vod,
+                has_dash: false,
+            }),
+            0,
         );
         assert!(ready_cache.get("vid_1").is_none());
         ready_cache.invalidate("vid_1");

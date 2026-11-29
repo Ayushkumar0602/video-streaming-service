@@ -272,12 +272,29 @@ pub async fn get_stream_artifact(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-");
 
-    if state.config.storage.redirect_segments_to_public_url && !is_manifest_or_vtt_path(&path) {
-        if let Some(raw_url) = storage.public_url(&storage_key) {
-            let signed_url = state
-                .url_signer
-                .sign_url(&raw_url, state.config.storage.signed_url_ttl_secs)
-                .await?;
+    if state.config.storage.redirect_segments_to_public_url
+        && !is_manifest_or_vtt_path(&path)
+        && state.config.storage.edge_signing_mode != stream_core::EdgeSigningMode::None
+    {
+        let ttl = state.config.storage.signed_url_ttl_secs;
+        let redirect_target: Option<(String, bool)> = if state.config.storage.edge_signing_mode
+            == stream_core::EdgeSigningMode::PresignedGet
+        {
+            storage
+                .presign_get(&storage_key, ttl)
+                .await?
+                .map(|url| (url, true))
+        } else if let Some(raw_url) = storage.public_url(&storage_key) {
+            let signed_url = state.url_signer.sign_url(&raw_url, ttl).await?;
+            Some((signed_url, state.url_signer.is_per_request_signed()))
+        } else {
+            storage
+                .presign_get(&storage_key, ttl)
+                .await?
+                .map(|url| (url, true))
+        };
+
+        if let Some((signed_url, per_request_signed)) = redirect_target {
             let location = HeaderValue::from_str(&signed_url).map_err(|err| {
                 ApiError(CoreError::External(format!(
                     "invalid signed redirect URL header: {err}"
@@ -286,7 +303,12 @@ pub async fn get_stream_artifact(
             let policy = redirect_cache_policy(&state, &stream_auth);
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::LOCATION, location);
-            if let Some(cc) = policy.cache_control {
+            if per_request_signed {
+                resp_headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+            } else if let Some(cc) = policy.cache_control {
                 if let Ok(val) = HeaderValue::from_str(&cc) {
                     resp_headers.insert(header::CACHE_CONTROL, val);
                 }

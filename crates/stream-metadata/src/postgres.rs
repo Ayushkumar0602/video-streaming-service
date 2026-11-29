@@ -8,10 +8,10 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use stream_core::{
-    new_id, AudioCodec, Codec, CoreError, CoreResult, DatabaseConfig, IdempotencyRecord,
-    ManifestMode, MetadataStore, Rendition, SourceType, StorageKeys, UploadPartRecord,
-    UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry,
-    WebhookOutboxStatus,
+    new_id, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, DatabaseConfig,
+    IdempotencyRecord, ManifestMode, MetadataStore, Rendition, SourceType, StorageKeys,
+    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent,
+    WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -1342,6 +1342,81 @@ impl MetadataStore for PostgresMetadataStore {
             .await
             .map(|_| ())
             .map_err(map_sqlx_err)
+    }
+
+    async fn record_audit_event(&self, event: &AuditEvent) -> CoreResult<()> {
+        sqlx::query(
+            "INSERT INTO audit_events (
+                id, occurred_at, actor_subject, actor_role, tenant_id,
+                action, target_type, target_id, outcome, source_ip, metadata_json
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&event.id)
+        .bind(event.occurred_at)
+        .bind(&event.actor_subject)
+        .bind(&event.actor_role)
+        .bind(&event.tenant_id)
+        .bind(&event.action)
+        .bind(&event.target_type)
+        .bind(&event.target_id)
+        .bind(&event.outcome)
+        .bind(&event.source_ip)
+        .bind(&event.metadata_json)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_audit_events(
+        &self,
+        tenant_id: Option<&str>,
+        limit: u32,
+    ) -> CoreResult<Vec<AuditEvent>> {
+        let limit_i64 = i64::from(limit.clamp(1, 500));
+        let rows = match tenant_id {
+            Some(tid) => sqlx::query(
+                "SELECT id, occurred_at, actor_subject, actor_role, tenant_id,
+                            action, target_type, target_id, outcome, source_ip, metadata_json
+                     FROM audit_events
+                     WHERE tenant_id = $1
+                     ORDER BY occurred_at DESC, id DESC
+                     LIMIT $2",
+            )
+            .bind(tid)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?,
+            None => sqlx::query(
+                "SELECT id, occurred_at, actor_subject, actor_role, tenant_id,
+                            action, target_type, target_id, outcome, source_ip, metadata_json
+                     FROM audit_events
+                     ORDER BY occurred_at DESC, id DESC
+                     LIMIT $1",
+            )
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?,
+        };
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            events.push(AuditEvent {
+                id: row.try_get("id").map_err(map_sqlx_err)?,
+                occurred_at: row.try_get("occurred_at").map_err(map_sqlx_err)?,
+                actor_subject: row.try_get("actor_subject").map_err(map_sqlx_err)?,
+                actor_role: row.try_get("actor_role").map_err(map_sqlx_err)?,
+                tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+                action: row.try_get("action").map_err(map_sqlx_err)?,
+                target_type: row.try_get("target_type").map_err(map_sqlx_err)?,
+                target_id: row.try_get("target_id").map_err(map_sqlx_err)?,
+                outcome: row.try_get("outcome").map_err(map_sqlx_err)?,
+                source_ip: row.try_get("source_ip").map_err(map_sqlx_err)?,
+                metadata_json: row.try_get("metadata_json").map_err(map_sqlx_err)?,
+            });
+        }
+        Ok(events)
     }
 }
 

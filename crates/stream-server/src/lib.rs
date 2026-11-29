@@ -17,17 +17,21 @@ use stream_api::{
     IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
 };
 use stream_core::{
-    new_id, AppConfig, AuthPolicy, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
-    JobQueue, ManifestCache, MediaInspector, MetadataStore, MetricsRecorder, NoopEdgeUrlSigner,
-    NoopMetricsRecorder, Packager, ReadyStatusCache, ServerMode, StorageBackend,
-    StorageBackendKind, StorageResolver, TranscodeEngine, WebhookNotifier,
+    is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, CoreError, CoreResult,
+    DiagnosticsLogStore, EdgeUrlSigner, JobQueue, ManifestCache, MediaInspector, MetadataStore,
+    MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache, SecretCipher, ServerMode,
+    StorageBackend, StorageBackendKind, StorageResolver, TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
 };
 use stream_metadata::connect_metadata_backend;
 use stream_queue::connect_job_queue;
-use stream_storage::{OpenDalStorage, RuntimeStorageResolver};
+use stream_storage::cipher::generate_random_token;
+use stream_storage::{
+    build_edge_url_signer, validate_cipher_for_config, LocalAesGcmCipher, NoopDevCipher,
+    OpenDalStorage, RuntimeStorageResolver,
+};
 use stream_worker::{
     CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps, PipelineOrchestrator,
 };
@@ -66,7 +70,7 @@ pub async fn build_runtime(cfg: AppConfig, web_dir: Option<PathBuf>) -> CoreResu
 
 /// Initializes the server runtime using the supplied [`DiagnosticsLogStore`].
 pub async fn build_runtime_with_logs(
-    cfg: AppConfig,
+    mut cfg: AppConfig,
     web_dir: Option<PathBuf>,
     diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
 ) -> CoreResult<ServerRuntime> {
@@ -82,6 +86,7 @@ pub async fn build_runtime_with_logs(
     }
 
     if cfg.storage.redirect_segments_to_public_url
+        && cfg.storage.backend == StorageBackendKind::Local
         && cfg
             .storage
             .public_base_url
@@ -91,8 +96,29 @@ pub async fn build_runtime_with_logs(
             .is_none()
     {
         tracing::warn!(
-            "storage.redirect_segments_to_public_url is true but storage.public_base_url is unset; segment redirects are disabled and segments will be proxied directly"
+            "storage.redirect_segments_to_public_url is true with local backend and unset storage.public_base_url; local segments will proxy directly while external S3/R2 objects use signed redirects"
         );
+    }
+
+    if !is_loopback_host(&cfg.server.host)
+        && cfg.auth.mode == AuthMode::Disabled
+        && cfg.security.protect_admin_routes
+        && !cfg.security.allow_unauthenticated_admin
+        && cfg
+            .security
+            .admin_bootstrap_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        let token = generate_random_token("stream_adm_")?;
+        tracing::warn!(
+            admin_bootstrap_token = %token,
+            host = %cfg.server.host,
+            "non-loopback bind without [auth] detected: generated ephemeral admin bootstrap token for /v1/storage/*, /v1/diagnostics/logs, and /v1/audit/events (pass via X-Admin-Token or Bearer header)"
+        );
+        cfg.security.admin_bootstrap_token = Some(token);
     }
 
     let core = build_core_deps(&cfg).await?;
@@ -110,7 +136,7 @@ pub async fn build_runtime_with_logs(
     let (state, router) = match cfg.server.mode {
         ServerMode::Worker => (None, None),
         ServerMode::Api | ServerMode::All => {
-            let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs);
+            let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs)?;
             let router = build_router(state.clone(), web_dir);
             (Some(state), Some(router))
         }
@@ -136,16 +162,47 @@ fn resolve_r2_runtime_path(cfg: &AppConfig) -> PathBuf {
     PathBuf::from("./data/r2-runtime.json")
 }
 
+fn build_secret_cipher(
+    cfg: &AppConfig,
+    r2_config_path: &std::path::Path,
+) -> CoreResult<Arc<dyn SecretCipher>> {
+    if let Some(env_cipher) = LocalAesGcmCipher::from_env()? {
+        return Ok(Arc::new(env_cipher));
+    }
+    if cfg.security.allow_plaintext_dev_secrets {
+        let dev_cipher: Arc<dyn SecretCipher> = Arc::new(NoopDevCipher);
+        validate_cipher_for_config(cfg, dev_cipher.as_ref())?;
+        return Ok(dev_cipher);
+    }
+    if cfg.security.hardened {
+        return Err(CoreError::Validation(
+            "security.hardened = true requires STREAM_MASTER_KEY env var for encrypting stored credentials".into(),
+        ));
+    }
+    let keyfile_path = r2_config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(".master.key"))
+        .unwrap_or_else(|| PathBuf::from("./data/.master.key"));
+    let keyfile_cipher = LocalAesGcmCipher::from_key_file(&keyfile_path, true)?
+        .ok_or_else(|| CoreError::External("failed to initialize local master keyfile".into()))?;
+    Ok(Arc::new(keyfile_cipher))
+}
+
 async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
     let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
     let r2_config_path = resolve_r2_runtime_path(cfg);
+    let cipher = build_secret_cipher(cfg, &r2_config_path)?;
+    validate_cipher_for_config(cfg, cipher.as_ref())?;
     let storage_resolver: Arc<dyn StorageResolver> = Arc::new(
-        RuntimeStorageResolver::with_options(
+        RuntimeStorageResolver::with_cipher(
             cfg.storage.backend,
             Arc::clone(&storage),
             Some(r2_config_path),
             cfg.webhooks.allow_private_urls,
+            cfg.security.allow_plaintext_dev_secrets,
+            cipher,
         )
         .await,
     );
@@ -211,14 +268,14 @@ fn build_api_state(
     core: &CoreRuntimeDeps,
     capabilities: &MediaCapabilities,
     diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
-) -> AppState {
+) -> CoreResult<AppState> {
     let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
     let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
-    let url_signer: Arc<dyn EdgeUrlSigner> = Arc::new(NoopEdgeUrlSigner);
+    let url_signer: Arc<dyn EdgeUrlSigner> = build_edge_url_signer(&cfg.storage)?;
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&cfg.server));
     let playback_signer = AppState::build_playback_signer(&cfg.auth);
 
-    AppState {
+    Ok(AppState {
         config: cfg.clone(),
         storage: Arc::clone(&core.storage),
         storage_resolver: Arc::clone(&core.storage_resolver),
@@ -236,7 +293,7 @@ fn build_api_state(
         playback_signer,
         metrics: Arc::clone(&core.metrics),
         shutting_down: Arc::clone(&core.shutting_down),
-    }
+    })
 }
 
 /// Runs the configured server mode (`all`, `api`, or `worker`) until `shutdown` is cancelled.

@@ -1,6 +1,9 @@
 //! OpenDAL-backed [`StorageBackend`] implementation for LocalFS and S3-compatible object stores.
 
+pub mod cipher;
+pub mod edge;
 pub mod runtime;
+pub mod ssrf;
 mod upload;
 
 use std::ops::{Range, RangeInclusive};
@@ -10,14 +13,21 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+pub use cipher::{
+    validate_cipher_for_config, EnvelopeSecretCipher, KmsKeyWrapper, LocalAesGcmCipher,
+    NoopDevCipher,
+};
+pub use edge::{build_edge_url_signer, CloudFrontSignedUrlSigner, CloudflareHmacSigner};
 use futures_util::StreamExt;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
-use opendal::{ErrorKind, Operator};
+use opendal::{ErrorKind, OperationContext, Operator};
 pub use runtime::RuntimeStorageResolver;
+pub use ssrf::{build_ssrf_safe_http_client, build_ssrf_safe_http_transporter, ValidatedPublicDnsResolver};
 use stream_core::{
-    BoxAsyncRead, ByteStream, CoreError, CoreResult, ObjectMeta, PresignedUploadTarget,
-    StorageBackend, StorageBackendKind, StorageConfig, UploadHandle, UploadPartRecord,
+    validate_webhook_target_url, BoxAsyncRead, ByteStream, CoreError, CoreResult, ObjectMeta,
+    PresignedUploadTarget, StorageBackend, StorageBackendKind, StorageConfig, UploadHandle,
+    UploadPartRecord,
 };
 use tokio::io::AsyncReadExt;
 
@@ -79,6 +89,8 @@ impl OpenDalStorage {
 
     /// Builds an S3-compatible [`OpenDalStorage`] instance (such as Cloudflare R2) with explicit
     /// credentials, disabling EC2 IMDS and default AWS profile fallback so EC2 IAM roles cannot leak.
+    ///
+    /// Enforces socket-level anti-SSRF DNS validation on all HTTP calls by default.
     pub fn from_s3_credentials(
         bucket: &str,
         region: &str,
@@ -86,6 +98,27 @@ impl OpenDalStorage {
         access_key_id: &str,
         secret_access_key: &str,
         public_base_url: Option<&str>,
+    ) -> CoreResult<Self> {
+        Self::from_s3_credentials_with_options(
+            bucket,
+            region,
+            endpoint,
+            access_key_id,
+            secret_access_key,
+            public_base_url,
+            false,
+        )
+    }
+
+    /// Builds an S3-compatible [`OpenDalStorage`] instance with explicit SSRF private-endpoint policy.
+    pub fn from_s3_credentials_with_options(
+        bucket: &str,
+        region: &str,
+        endpoint: &str,
+        access_key_id: &str,
+        secret_access_key: &str,
+        public_base_url: Option<&str>,
+        allow_private_endpoints: bool,
     ) -> CoreResult<Self> {
         let bucket = bucket.trim();
         let endpoint = endpoint.trim();
@@ -104,6 +137,7 @@ impl OpenDalStorage {
                 "access_key_id and secret_access_key must not be empty".into(),
             ));
         }
+        validate_webhook_target_url("s3.endpoint", endpoint, allow_private_endpoints)?;
 
         let effective_region = if region.is_empty() { "auto" } else { region };
         let builder = S3::default()
@@ -115,7 +149,10 @@ impl OpenDalStorage {
             .disable_config_load()
             .disable_ec2_metadata();
 
-        let base_op = Operator::new(builder).map_err(map_opendal_err)?;
+        let transport = build_ssrf_safe_http_transporter(None, allow_private_endpoints)?;
+        let base_op = Operator::new(builder)
+            .map_err(map_opendal_err)?
+            .with_context(OperationContext::new().with_http_transport(transport));
         let op = base_op
             .layer(LoggingLayer::default())
             .layer(RetryLayer::default());
@@ -505,6 +542,24 @@ impl StorageBackend for OpenDalStorage {
             url: req.uri().to_string(),
             headers,
         }))
+    }
+
+    async fn presign_get(&self, key: &str, expires_in_secs: u64) -> CoreResult<Option<String>> {
+        if self.backend != StorageBackendKind::S3 {
+            return Ok(None);
+        }
+        if expires_in_secs == 0 {
+            return Err(CoreError::Validation(
+                "presigned download expiration must be greater than 0 seconds".to_string(),
+            ));
+        }
+        let key = normalize_key(key)?;
+        let req = self
+            .op
+            .presign_read(key, Duration::from_secs(expires_in_secs))
+            .await
+            .map_err(map_opendal_err)?;
+        Ok(Some(req.uri().to_string()))
     }
 
     fn local_file_path(&self, key: &str) -> Option<PathBuf> {

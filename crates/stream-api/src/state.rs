@@ -4,13 +4,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use axum::http::{header, HeaderMap};
+use chrono::Utc;
+use sha2::{Digest, Sha256};
 use stream_core::{
-    AppConfig, AuthConfig, AuthContext, AuthPolicy, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
-    JobQueue, ManifestCache, MetadataStore, MetricsRecorder, ReadyStatusCache, StorageBackend,
-    StorageResolver, TenantScope,
+    new_id, AppConfig, AuditEvent, AuthConfig, AuthContext, AuthPolicy, CoreError, CoreResult,
+    DiagnosticsLogStore, EdgeUrlSigner, JobQueue, ManifestCache, MetadataStore, MetricsRecorder,
+    ReadyStatusCache, StorageBackend, StorageResolver, TenantScope,
 };
 use stream_media::MediaCapabilities;
 use stream_worker::CancellationRegistry;
+use subtle::ConstantTimeEq;
 
 use crate::auth::PlaybackTokenSigner;
 use crate::rate_limit::TokenBucketRateLimiter;
@@ -136,5 +139,124 @@ pub fn auth_context_from_headers(headers: &HeaderMap) -> AuthContext {
         bearer_token,
         api_key,
         tenant_hint,
+    }
+}
+
+/// Validates admin privileges against either [`AuthPolicy`] or `[security].admin_bootstrap_token`.
+pub fn require_admin_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &TenantScope,
+    action_desc: &str,
+) -> CoreResult<()> {
+    if bootstrap_token_matches(state, headers)? {
+        return Ok(());
+    }
+    if state.auth.is_enforced() {
+        if scope.is_admin() {
+            return Ok(());
+        }
+        return Err(CoreError::Forbidden(format!(
+            "admin role is required to {action_desc}"
+        )));
+    }
+    if state.config.security.protect_admin_routes
+        && state
+            .config
+            .security
+            .admin_bootstrap_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(CoreError::Unauthorized(format!(
+            "admin token is required to {action_desc}"
+        )));
+    }
+    Ok(())
+}
+
+fn bootstrap_token_matches(state: &AppState, headers: &HeaderMap) -> CoreResult<bool> {
+    let Some(expected) = state
+        .config
+        .security
+        .admin_bootstrap_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+
+    let provided = headers
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| auth_context_from_headers(headers).bearer_token);
+
+    let Some(candidate) = provided else {
+        return Ok(false);
+    };
+    let expected_digest = Sha256::digest(expected.as_bytes());
+    let candidate_digest = Sha256::digest(candidate.as_bytes());
+    if bool::from(expected_digest.ct_eq(&candidate_digest)) {
+        return Ok(true);
+    }
+    if !state.auth.is_enforced() {
+        return Err(CoreError::Forbidden("invalid admin bootstrap token".into()));
+    }
+    Ok(false)
+}
+
+/// Structured metadata for recording an immutable control-plane audit event.
+pub struct AuditRecordInput<'a> {
+    pub action: &'a str,
+    pub target_type: &'a str,
+    pub target_id: Option<&'a str>,
+    pub outcome: &'a str,
+    pub metadata: serde_json::Value,
+}
+
+/// Best-effort immutable audit recording helper that strips credentials before persisting.
+pub async fn record_control_audit_event(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &TenantScope,
+    input: AuditRecordInput<'_>,
+) {
+    let source_ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let actor_role = if scope.is_admin() || bootstrap_token_matches(state, headers).unwrap_or(false)
+    {
+        "admin".to_string()
+    } else if !scope.roles.is_empty() {
+        scope.roles.join(",")
+    } else {
+        "operator".to_string()
+    };
+
+    let event = AuditEvent {
+        id: new_id(),
+        occurred_at: Utc::now(),
+        actor_subject: scope.tenant_id.clone(),
+        actor_role,
+        tenant_id: scope.tenant_id.clone(),
+        action: input.action.to_string(),
+        target_type: input.target_type.to_string(),
+        target_id: input.target_id.map(ToOwned::to_owned),
+        outcome: input.outcome.to_string(),
+        source_ip,
+        metadata_json: Some(input.metadata.to_string()),
+    };
+
+    if let Err(err) = state.metadata.record_audit_event(&event).await {
+        tracing::warn!(error = %err, action = input.action, "failed to persist security audit event");
     }
 }

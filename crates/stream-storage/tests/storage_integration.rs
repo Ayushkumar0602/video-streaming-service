@@ -638,3 +638,85 @@ async fn put_stream_aborts_and_deletes_partial_object_when_cancelled() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(matches!(store.stat(key).await, Err(CoreError::NotFound(_))));
 }
+
+#[tokio::test]
+async fn presign_get_and_ssrf_guard_block_private_endpoints_before_socket_connect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let mut s3_cfg = StorageConfig {
+        backend: StorageBackendKind::S3,
+        s3_bucket: Some("private-media-bucket".into()),
+        s3_region: Some("auto".into()),
+        s3_endpoint: Some(
+            "https://100f5fd4bd6ee508a3ccb4a06eb42461.r2.cloudflarestorage.com".into(),
+        ),
+        ..Default::default()
+    };
+    std::env::set_var("AWS_ACCESS_KEY_ID", "test-access-key");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "test-super-secret-value");
+    let s3_store = OpenDalStorage::from_config(&s3_cfg).await.unwrap();
+    let get_url = s3_store
+        .presign_get("videos/v1/720p/media.mp4", 120)
+        .await
+        .unwrap()
+        .expect("S3 backend should generate presigned GET URL");
+    assert!(get_url.contains("videos/v1/720p/media.mp4"));
+    assert!(get_url.contains("X-Amz-Signature="));
+    assert!(!get_url.contains("test-super-secret-value"));
+
+    // Localhost listener tracks whether ANY client bytes hit the wire.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    // `from_s3_credentials` rejects loopback/IMDS both at construction AND via SSRF transport guard!
+    for blocked_endpoint in [
+        format!("http://127.0.0.1:{port}"),
+        "http://169.254.169.254".to_string(),
+        format!("http://[::ffff:127.0.0.1]:{port}"),
+        format!("http://localhost:{port}"),
+    ] {
+        let res = OpenDalStorage::from_s3_credentials(
+            "test-bucket",
+            "us-east-1",
+            &blocked_endpoint,
+            "AKIA1234",
+            "secret",
+            None,
+        );
+        match res {
+            Err(err) => {
+                assert!(
+                    matches!(err, CoreError::Validation(_)),
+                    "expected Validation error for {blocked_endpoint}, got: {err:?}"
+                );
+            }
+            Ok(store) => {
+                let err = store.stat("videos/v1/raw/source.mp4").await.unwrap_err();
+                assert!(
+                    matches!(err, CoreError::Storage(_) | CoreError::External(_)),
+                    "expected SSRF error for {blocked_endpoint}, got: {err:?}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "SSRF DNS resolver must abort before opening a TCP connection to loopback"
+    );
+    let _ = &mut s3_cfg;
+}

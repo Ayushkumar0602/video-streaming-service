@@ -23,6 +23,7 @@ pub const DEFAULT_MAX_CONCURRENT_DISPATCHES: usize = 32;
 #[derive(Clone)]
 pub struct ComputeDispatchBridge {
     allow_private_endpoints: bool,
+    webhook_signing_secret: Option<String>,
     semaphore: Arc<Semaphore>,
     metrics: Arc<dyn MetricsRecorder>,
     diagnostics_logs: Option<Arc<dyn DiagnosticsLogStore>>,
@@ -32,6 +33,10 @@ impl fmt::Debug for ComputeDispatchBridge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ComputeDispatchBridge")
             .field("allow_private_endpoints", &self.allow_private_endpoints)
+            .field(
+                "webhook_signing_secret",
+                &self.webhook_signing_secret.as_ref().map(|_| "[redacted]"),
+            )
             .field("available_permits", &self.semaphore.available_permits())
             .finish()
     }
@@ -49,10 +54,18 @@ impl ComputeDispatchBridge {
     pub fn new(allow_private_endpoints: bool) -> Self {
         Self {
             allow_private_endpoints,
+            webhook_signing_secret: env_non_empty("STREAM_DISPATCH_WEBHOOK_SECRET"),
             semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DISPATCHES)),
             metrics: Arc::new(NoopMetricsRecorder),
             diagnostics_logs: None,
         }
+    }
+
+    /// Configures the optional HMAC-SHA256 signing secret used for `external_webhook`
+    /// push dispatches (`X-Stream-Signature` / `X-Stream-Timestamp`).
+    pub fn with_webhook_secret(mut self, secret: Option<String>) -> Self {
+        self.webhook_signing_secret = secret.and_then(|s| non_empty_opt(Some(&s)));
+        self
     }
 
     /// Attaches a [`MetricsRecorder`] for `compute_dispatch_total` observability.
@@ -158,12 +171,14 @@ impl ComputeDispatchBridge {
                     CoreError::Validation("external_webhook executor requires webhook_url".into())
                 })?;
                 let bearer_token = env_non_empty("STREAM_DISPATCH_WEBHOOK_TOKEN");
-
-                Ok(Arc::new(ExternalWebhookExecutor::new(
+                let executor = ExternalWebhookExecutor::new(
                     endpoint_url,
                     bearer_token,
                     self.allow_private_endpoints,
-                )?))
+                )?
+                .with_hmac_secret(self.webhook_signing_secret.clone());
+
+                Ok(Arc::new(executor))
             }
             other => Err(CoreError::Validation(format!(
                 "unsupported worker_executor '{other}'"
@@ -486,6 +501,59 @@ mod tests {
             .contains("x-amz-target: amazonecsv20141113.runtask"));
         assert!(ecs_raw.contains("vod-cluster"));
         assert!(ecs_raw.contains("job_ecs_1"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_bridge_signs_external_webhook_payload_with_hmac() {
+        let (hook_url, hook_reqs) =
+            spawn_one_shot_http_server("200 OK", r#"{"execution_ref":"ext-signed-1"}"#).await;
+        let metrics = Arc::new(TestMetrics::default());
+        let secret = "dispatch-hmac-signing-secret";
+        let bridge = ComputeDispatchBridge::new(true)
+            .with_webhook_secret(Some(secret.into()))
+            .with_metrics(metrics.clone());
+
+        bridge.notify_job_enqueued(
+            ComputeAttachmentSpec {
+                worker_executor: "external_webhook".into(),
+                webhook_url: Some(format!("{hook_url}/dispatch")),
+                ..Default::default()
+            },
+            ComputeDispatchRequest {
+                job_id: "job_signed_1".into(),
+                video_id: "vid_signed_1".into(),
+                storage_location: "r2".into(),
+                tenant_id: Some("tenant-s".into()),
+            },
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while metrics.events.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        let raw = hook_reqs.lock().unwrap()[0].clone();
+        let (headers_part, body_part) = raw.split_once("\r\n\r\n").unwrap();
+        let mut ts_header = None;
+        let mut sig_header = None;
+        for line in headers_part.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("x-stream-timestamp") {
+                    ts_header = Some(v.trim().to_string());
+                } else if k.eq_ignore_ascii_case("x-stream-signature") {
+                    sig_header = Some(v.trim().to_string());
+                }
+            }
+        }
+        let ts = ts_header.expect("X-Stream-Timestamp must be sent");
+        let sig = sig_header.expect("X-Stream-Signature must be sent");
+        let expected = crate::webhook::HttpWebhookNotifier::sign_payload_with_timestamp(
+            secret,
+            &ts,
+            body_part.as_bytes(),
+        );
+        assert_eq!(sig, expected);
     }
 
     #[tokio::test]

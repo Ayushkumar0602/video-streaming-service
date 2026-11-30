@@ -18,8 +18,8 @@ use tracing::{debug, warn};
 
 const DEFAULT_BASE_DELAY_MS: u64 = 1_000;
 const MAX_OUTBOX_ATTEMPT_TIMEOUT_SECS: u64 = 30;
-const SIGNATURE_HEADER: &str = "X-Stream-Signature";
-const TIMESTAMP_HEADER: &str = "X-Stream-Timestamp";
+pub(crate) const SIGNATURE_HEADER: &str = "X-Stream-Signature";
+pub(crate) const TIMESTAMP_HEADER: &str = "X-Stream-Timestamp";
 
 type HmacSha256 = Hmac<Sha256>;
 

@@ -326,8 +326,14 @@ async fn build_api_state(
     let initial_policy =
         persisted_policy.unwrap_or_else(|| RuntimePolicySnapshot::from_config(cfg));
     let runtime_policy = RuntimePolicyCache::new(initial_policy);
+    let dispatch_webhook_secret = std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg.webhooks.secret.clone());
     let dispatch_bridge = Arc::new(
         ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
+            .with_webhook_secret(dispatch_webhook_secret)
             .with_metrics(Arc::clone(&core.metrics)),
     );
 

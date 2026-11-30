@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use hmac::{Hmac, Mac};
+use reqwest::header::CONTENT_TYPE;
 use sha2::Sha256;
 use stream_core::{
     validate_webhook_target_url, AppConfig, ComputeDispatchReceipt, ComputeDispatchRequest,
@@ -15,7 +17,9 @@ use stream_core::{
 };
 use zeroize::Zeroize;
 
-use crate::webhook::SsrfSafeDnsResolver;
+use crate::webhook::{
+    HttpWebhookNotifier, SsrfSafeDnsResolver, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -298,6 +302,7 @@ impl ComputeExecutor for EcsTaskExecutor {
 pub struct ExternalWebhookExecutor {
     endpoint_url: String,
     bearer_token: Option<String>,
+    hmac_secret: Option<String>,
     http: reqwest::Client,
 }
 
@@ -305,6 +310,14 @@ impl fmt::Debug for ExternalWebhookExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExternalWebhookExecutor")
             .field("endpoint_url", &self.endpoint_url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "hmac_secret",
+                &self.hmac_secret.as_ref().map(|_| "[redacted]"),
+            )
             .finish()
     }
 }
@@ -324,8 +337,17 @@ impl ExternalWebhookExecutor {
         Ok(Self {
             endpoint_url,
             bearer_token,
+            hmac_secret: None,
             http: build_compute_http_client(allow_private_endpoints)?,
         })
+    }
+
+    /// Configures an optional HMAC-SHA256 signing secret (`X-Stream-Signature` / `X-Stream-Timestamp`).
+    pub fn with_hmac_secret(mut self, secret: Option<String>) -> Self {
+        self.hmac_secret = secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 }
 
@@ -339,7 +361,29 @@ impl ComputeExecutor for ExternalWebhookExecutor {
         &self,
         req: ComputeDispatchRequest,
     ) -> CoreResult<ComputeDispatchReceipt> {
-        let mut builder = self.http.post(&self.endpoint_url).json(&req);
+        let body = serde_json::to_vec(&req).map_err(|err| {
+            CoreError::External(format!(
+                "failed to serialize compute dispatch request: {err}"
+            ))
+        })?;
+        let timestamp = Utc::now().timestamp().to_string();
+        let signature = self
+            .hmac_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|secret| {
+                HttpWebhookNotifier::sign_payload_with_timestamp(secret, &timestamp, &body)
+            });
+
+        let mut builder = self
+            .http
+            .post(&self.endpoint_url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(TIMESTAMP_HEADER, &timestamp)
+            .body(body);
+        if let Some(ref sig) = signature {
+            builder = builder.header(SIGNATURE_HEADER, sig);
+        }
         if let Some(ref tok) = self.bearer_token {
             builder = builder.bearer_auth(tok);
         }

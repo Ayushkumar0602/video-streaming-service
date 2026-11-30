@@ -711,6 +711,10 @@ fn default_protect_admin_routes() -> bool {
     true
 }
 
+fn default_public_expose_admin() -> bool {
+    true
+}
+
 /// Control-plane security, secret protection, and fail-closed hardening settings (`[security]`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -729,6 +733,12 @@ pub struct SecurityConfig {
     /// Enforces strict production startup checks (forbids wildcard CORS with auth and open admin).
     #[serde(default)]
     pub hardened: bool,
+    /// Optional dedicated socket address (`ip:port`) for serving admin control-plane routes.
+    #[serde(default)]
+    pub admin_listen_addr: Option<String>,
+    /// Controls whether admin control-plane routes and `/admin` UI are exposed on the public listener.
+    #[serde(default = "default_public_expose_admin")]
+    pub public_expose_admin: bool,
 }
 
 impl fmt::Debug for SecurityConfig {
@@ -748,6 +758,8 @@ impl fmt::Debug for SecurityConfig {
                 &self.allow_plaintext_dev_secrets,
             )
             .field("hardened", &self.hardened)
+            .field("admin_listen_addr", &self.admin_listen_addr)
+            .field("public_expose_admin", &self.public_expose_admin)
             .finish()
     }
 }
@@ -760,6 +772,8 @@ impl Default for SecurityConfig {
             allow_unauthenticated_admin: false,
             allow_plaintext_dev_secrets: false,
             hardened: false,
+            admin_listen_addr: None,
+            public_expose_admin: default_public_expose_admin(),
         }
     }
 }
@@ -803,9 +817,13 @@ impl AppConfig {
 
         figment = figment.merge(Env::prefixed("STREAM_").split("__"));
 
-        let cfg: Self = figment.extract().map_err(|err| {
+        let mut cfg: Self = figment.extract().map_err(|err| {
             CoreError::Validation(format!("failed to parse configuration: {err}"))
         })?;
+
+        if let Some(addr) = cfg.security.admin_listen_addr.as_mut() {
+            *addr = addr.trim().to_string();
+        }
 
         cfg.validate()?;
         Ok(cfg)
@@ -1188,6 +1206,45 @@ impl AppConfig {
             if trimmed.len() < 16 {
                 return Err(CoreError::Validation(
                     "security.admin_bootstrap_token must be at least 16 characters".to_string(),
+                ));
+            }
+        }
+        if let Some(raw_addr) = &self.security.admin_listen_addr {
+            let trimmed = raw_addr.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(
+                    "security.admin_listen_addr must not be empty when set".to_string(),
+                ));
+            }
+            let admin_addr: SocketAddr = trimmed.parse().map_err(|err| {
+                CoreError::Validation(format!(
+                    "security.admin_listen_addr '{trimmed}' must be a valid socket address (ip:port): {err}"
+                ))
+            })?;
+            let public_host = self
+                .server
+                .host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let public_ip = public_host.parse::<IpAddr>().ok();
+            let public_addr = public_ip.map(|ip| SocketAddr::new(ip, self.server.port));
+            let public_is_unspecified = public_ip.is_some_and(|ip| ip.is_unspecified())
+                || self.server.host.trim() == "0.0.0.0"
+                || self.server.host.trim() == "::";
+            let localhost_loopback_collision =
+                self.server.host.trim().eq_ignore_ascii_case("localhost")
+                    && admin_addr.ip().is_loopback();
+            if admin_addr.port() != 0
+                && admin_addr.port() == self.server.port
+                && (public_addr == Some(admin_addr)
+                    || admin_addr.ip().is_unspecified()
+                    || public_is_unspecified
+                    || localhost_loopback_collision)
+            {
+                return Err(CoreError::Validation(
+                    "security.admin_listen_addr conflicts with public server listen address"
+                        .to_string(),
                 ));
             }
         }
@@ -2302,6 +2359,64 @@ audio_kbps = 128
         assert!(cfg.validate().is_err());
         cfg.storage.cloudfront_key_pair_id = Some("K2JCJMDEHXQW5F".into());
         cfg.storage.cloudfront_private_key_pem = Some("-----BEGIN PRIVATE KEY-----\nabc".into());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn admin_listen_addr_rejects_invalid_and_colliding_addresses() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.security.admin_listen_addr, None);
+        assert!(cfg.security.public_expose_admin);
+
+        // Invalid socket addresses rejected.
+        for bad_addr in [
+            "",
+            "   ",
+            "not-an-addr",
+            "127.0.0.1",
+            "localhost:9090",
+            "127.0.0.1:99999",
+        ] {
+            cfg.security.admin_listen_addr = Some(bad_addr.into());
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid admin_listen_addr '{bad_addr}' to fail validation"
+            );
+        }
+
+        // Colliding with public address rejected.
+        cfg.server.host = "0.0.0.0".into();
+        cfg.server.port = 8080;
+        cfg.security.admin_listen_addr = Some("127.0.0.1:8080".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.server.host = "127.0.0.1".into();
+        cfg.server.port = 8080;
+        cfg.security.admin_listen_addr = Some("127.0.0.1:8080".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.security.admin_listen_addr = Some("0.0.0.0:8080".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.server.host = "::".into();
+        cfg.server.port = 8080;
+        cfg.security.admin_listen_addr = Some("[::1]:8080".into());
+        assert!(cfg.validate().is_err());
+
+        // Non-colliding addresses accepted.
+        cfg.server.host = "0.0.0.0".into();
+        cfg.server.port = 8080;
+        cfg.security.admin_listen_addr = Some(" 127.0.0.1:9090 ".into());
+        cfg.validate().unwrap();
+
+        cfg.server.host = "127.0.0.1".into();
+        cfg.server.port = 8080;
+        cfg.security.admin_listen_addr = Some("127.0.0.1:0".into());
+        cfg.validate().unwrap();
+
+        cfg.server.host = "10.0.0.5".into();
+        cfg.server.port = 8080;
+        cfg.security.admin_listen_addr = Some("127.0.0.1:8080".into());
         cfg.validate().unwrap();
     }
 }

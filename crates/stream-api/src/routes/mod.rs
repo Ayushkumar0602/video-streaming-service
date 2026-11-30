@@ -16,7 +16,7 @@ use axum::extract::{DefaultBodyLimit, MatchedPath, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response as AxumResponse;
-use axum::routing::{get, options, post};
+use axum::routing::{any, get, options, post};
 use axum::Router;
 use tower_http::compression::{CompressionLayer, Predicate};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
@@ -26,10 +26,41 @@ use tower_http::trace::TraceLayer;
 use crate::rate_limit::rate_limit_middleware;
 use crate::AppState;
 
-/// Builds the base API router containing `/healthz`, `/v1/videos*`, and `/v1/uploads*`.
+fn health_routes() -> Router<AppState> {
+    Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/healthz/live", get(health::healthz_live))
+        .route("/healthz/ready", get(health::healthz_ready))
+        .route("/metrics", get(health::metrics))
+}
+
+fn admin_control_plane_routes() -> Router<AppState> {
+    Router::new()
+        .merge(storage::routes())
+        .merge(manifest::routes())
+        .merge(admin_ops::routes())
+}
+
+async fn not_found_handler() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+fn apply_router_layers(router: Router, state: &AppState) -> Router {
+    let cors = build_cors_layer(&state.config.server.cors_allowed_origins);
+    router
+        .layer(middleware::from_fn(web_no_cache_middleware))
+        .layer(CompressionLayer::new().compress_when(CompressTextAndManifests))
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+}
+
+/// Builds the base API router containing `/healthz`, `/v1/videos*`, `/v1/uploads*`,
+/// and (when `security.public_expose_admin = true`) admin control-plane routes.
 ///
 /// Stream delivery routes (`/streams/*`) and middleware layers are merged on top by `build_router`.
 pub fn base_api_router(state: AppState) -> Router {
+    let expose_admin = state.config.security.public_expose_admin;
+
     let upload_routes = Router::new()
         .route(
             "/v1/uploads/{upload_id}",
@@ -44,7 +75,7 @@ pub fn base_api_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::disable());
 
-    let control_plane_routes = Router::new()
+    let mut control_plane_routes = Router::new()
         .route(
             "/v1/videos",
             options(uploads::tus_options)
@@ -55,22 +86,23 @@ pub fn base_api_router(state: AppState) -> Router {
             "/v1/videos/{id}",
             get(videos::get_video).delete(videos::delete_video),
         )
-        .merge(upload_routes)
-        .merge(storage::routes())
-        .merge(manifest::routes())
-        .merge(admin_ops::routes())
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            rate_limit_middleware,
-        ));
+        .merge(upload_routes);
 
-    Router::new()
-        .route("/healthz", get(health::healthz))
-        .route("/healthz/live", get(health::healthz_live))
-        .route("/healthz/ready", get(health::healthz_ready))
-        .route("/metrics", get(health::metrics))
-        .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
-        .route("/watch/{id}", get(videos::watch_video))
+    if expose_admin {
+        control_plane_routes = control_plane_routes.merge(admin_control_plane_routes());
+    }
+
+    let control_plane_routes = control_plane_routes.layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit_middleware,
+    ));
+
+    let mut router = health_routes().route("/watch/{id}", get(videos::watch_video));
+    if expose_admin {
+        router = router.route("/v1/diagnostics/logs", get(health::diagnostics_logs));
+    }
+
+    router
         .merge(control_plane_routes)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -79,11 +111,9 @@ pub fn base_api_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Builds the full HTTP router combining API routes, `/streams/*` delivery routes,
+/// Builds the full public HTTP router combining API routes, `/streams/*` delivery routes,
 /// CORS and tracing middleware, and optional static web UI serving.
 pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
-    let cors = build_cors_layer(&state.config.server.cors_allowed_origins);
-
     let stream_routes = Router::new()
         .route("/streams/{id}/master.m3u8", get(streams::get_master_m3u8))
         .route("/streams/{id}/manifest.mpd", get(streams::get_manifest_mpd))
@@ -98,7 +128,14 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         ))
         .with_state(state.clone());
 
-    let mut router = base_api_router(state).merge(stream_routes);
+    let mut router = base_api_router(state.clone()).merge(stream_routes);
+
+    if !state.config.security.public_expose_admin {
+        router = router
+            .route("/admin", any(not_found_handler))
+            .route("/admin/", any(not_found_handler))
+            .route("/admin/{*path}", any(not_found_handler));
+    }
 
     if let Some(dir) = web_dir {
         if dir.exists() {
@@ -106,11 +143,34 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         }
     }
 
-    router
-        .layer(middleware::from_fn(web_no_cache_middleware))
-        .layer(CompressionLayer::new().compress_when(CompressTextAndManifests))
-        .layer(TraceLayer::new_for_http())
-        .layer(cors)
+    apply_router_layers(router, &state)
+}
+
+/// Builds the dedicated admin control-plane HTTP router serving health probes, metrics,
+/// diagnostics logs, storage/audit/manifest/admin-ops endpoints, and optional `/admin` static UI.
+pub fn build_admin_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
+    let rate_limited_admin = admin_control_plane_routes().layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit_middleware,
+    ));
+
+    let mut router = health_routes()
+        .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
+        .merge(rate_limited_admin)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            http_metrics_middleware,
+        ))
+        .with_state(state.clone());
+
+    if let Some(dir) = web_dir {
+        let admin_dir = dir.join("admin");
+        if admin_dir.is_dir() {
+            router = router.nest_service("/admin", ServeDir::new(admin_dir));
+        }
+    }
+
+    apply_router_layers(router, &state)
 }
 
 async fn web_no_cache_middleware(req: Request<Body>, next: Next) -> AxumResponse {

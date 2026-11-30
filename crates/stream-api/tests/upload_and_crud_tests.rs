@@ -94,6 +94,7 @@ async fn test_harness_with_logs(
         cancellations,
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
+        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
         capabilities,
         diagnostics_logs,
         manifest_cache: Arc::new(BoundedManifestCache::default()),

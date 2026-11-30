@@ -35,8 +35,8 @@ use stream_storage::{
     NoopDevCipher, OpenDalStorage,
 };
 use stream_worker::{
-    is_aes128_encryption_mode, CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps,
-    PipelineOrchestrator, StaticAes128KeyProvider,
+    is_aes128_encryption_mode, CancellationRegistry, ComputeDispatchBridge, HttpWebhookNotifier,
+    OrchestratorDeps, PipelineOrchestrator, StaticAes128KeyProvider,
 };
 pub use telemetry::{init_tracing, OtelGuard};
 use tokio::net::TcpListener;
@@ -326,6 +326,10 @@ async fn build_api_state(
     let initial_policy =
         persisted_policy.unwrap_or_else(|| RuntimePolicySnapshot::from_config(cfg));
     let runtime_policy = RuntimePolicyCache::new(initial_policy);
+    let dispatch_bridge = Arc::new(
+        ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
+            .with_metrics(Arc::clone(&core.metrics)),
+    );
 
     Ok(AppState {
         config: cfg.clone(),
@@ -337,6 +341,7 @@ async fn build_api_state(
         cancellations: Arc::clone(&core.cancellations),
         control_bus: Arc::clone(&core.control_bus),
         runtime_policy,
+        dispatch_bridge,
         capabilities: capabilities.clone(),
         diagnostics_logs,
         manifest_cache,

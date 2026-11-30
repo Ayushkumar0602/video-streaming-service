@@ -9,8 +9,8 @@ use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
 use stream_core::{
-    AdminJobRecord, AdminOverviewSnapshot, ClusterEvent, CostOptimizationHint, StagingDiskProbe,
-    StorageBackendKind, StorageProfileSummary, TenantScope,
+    AdminJobRecord, AdminOverviewSnapshot, ClusterEvent, ComputeDispatchRequest,
+    CostOptimizationHint, StagingDiskProbe, StorageBackendKind, StorageProfileSummary, TenantScope,
 };
 use stream_worker::OsStagingDiskProbe;
 
@@ -131,6 +131,21 @@ pub async fn retry_admin_job(
         Ok(updated) => {
             state.ready_cache.invalidate(&updated.video_id);
             state.manifest_cache.invalidate_video(&updated.video_id);
+            let (storage_location, tenant_id) =
+                match state.metadata.get_video(&updated.video_id).await {
+                    Ok(video) => (video.storage_location, video.tenant_id),
+                    Err(_) => (state.storage_resolver.default_upload_location(), None),
+                };
+            let dispatch_policy = state.runtime_policy.get().await.dispatch;
+            state.dispatch_bridge.notify_job_enqueued(
+                dispatch_policy,
+                ComputeDispatchRequest {
+                    job_id: updated.job_id.clone(),
+                    video_id: updated.video_id.clone(),
+                    storage_location,
+                    tenant_id,
+                },
+            );
             record_control_audit_event(
                 &state,
                 &headers,

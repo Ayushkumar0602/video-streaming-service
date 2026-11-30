@@ -13,7 +13,7 @@ use stream_core::{
     StorageBackend, StorageResolver, TenantScope,
 };
 use stream_media::MediaCapabilities;
-use stream_worker::CancellationRegistry;
+use stream_worker::{CancellationRegistry, ComputeDispatchBridge};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
@@ -115,6 +115,7 @@ pub struct AppState {
     pub cancellations: Arc<CancellationRegistry>,
     pub control_bus: Arc<dyn ClusterControlBus>,
     pub runtime_policy: RuntimePolicyCache,
+    pub dispatch_bridge: Arc<ComputeDispatchBridge>,
     pub capabilities: MediaCapabilities,
     pub diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
     pub manifest_cache: Arc<dyn ManifestCache>,

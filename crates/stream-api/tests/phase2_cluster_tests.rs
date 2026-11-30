@@ -183,6 +183,7 @@ async fn make_cluster_node(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: bus,
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
+        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

@@ -25,7 +25,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// DNS resolver that rejects private, loopback, link-local, and metadata IPs at connect time.
 #[derive(Debug)]
-struct SsrfSafeDnsResolver;
+pub(crate) struct SsrfSafeDnsResolver;
 
 impl Resolve for SsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {

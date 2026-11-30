@@ -2,6 +2,8 @@
 //! ([`EncryptionKeyProvider`]).
 
 use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
@@ -13,7 +15,21 @@ use stream_core::{
 };
 use zeroize::Zeroize;
 
+use crate::webhook::SsrfSafeDnsResolver;
+
 type HmacSha256 = Hmac<Sha256>;
+
+fn build_compute_http_client(allow_private_endpoints: bool) -> CoreResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    if !allow_private_endpoints {
+        builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
+    }
+    builder
+        .build()
+        .map_err(|err| CoreError::External(format!("failed building http client: {err}")))
+}
 
 /// In-process embedded worker dispatch executor (default single-node / DaemonSet mode).
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,12 +111,7 @@ impl KubernetesJobExecutor {
             image,
             bearer_token,
             service_account,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .map_err(|err| {
-                    CoreError::External(format!("failed building http client: {err}"))
-                })?,
+            http: build_compute_http_client(allow_private_endpoints)?,
         })
     }
 }
@@ -220,12 +231,7 @@ impl EcsTaskExecutor {
             cluster,
             task_definition,
             container_name,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .map_err(|err| {
-                    CoreError::External(format!("failed building http client: {err}"))
-                })?,
+            http: build_compute_http_client(allow_private_endpoints)?,
         })
     }
 }
@@ -240,6 +246,13 @@ impl ComputeExecutor for EcsTaskExecutor {
         &self,
         req: ComputeDispatchRequest,
     ) -> CoreResult<ComputeDispatchReceipt> {
+        let mut env_vars = vec![
+            serde_json::json!({ "name": "STREAM_VIDEO_ID", "value": req.video_id }),
+            serde_json::json!({ "name": "STREAM_STORAGE_LOCATION", "value": req.storage_location }),
+        ];
+        if let Some(ref tid) = req.tenant_id {
+            env_vars.push(serde_json::json!({ "name": "STREAM_TENANT_ID", "value": tid }));
+        }
         let body = serde_json::json!({
             "cluster": self.cluster,
             "taskDefinition": self.task_definition,
@@ -248,10 +261,7 @@ impl ComputeExecutor for EcsTaskExecutor {
                 "containerOverrides": [{
                     "name": self.container_name,
                     "command": ["--mode", "worker-once", "--job-id", req.job_id],
-                    "environment": [
-                        { "name": "STREAM_VIDEO_ID", "value": req.video_id },
-                        { "name": "STREAM_STORAGE_LOCATION", "value": req.storage_location }
-                    ]
+                    "environment": env_vars
                 }]
             }
         });
@@ -314,12 +324,7 @@ impl ExternalWebhookExecutor {
         Ok(Self {
             endpoint_url,
             bearer_token,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .map_err(|err| {
-                    CoreError::External(format!("failed building http client: {err}"))
-                })?,
+            http: build_compute_http_client(allow_private_endpoints)?,
         })
     }
 }

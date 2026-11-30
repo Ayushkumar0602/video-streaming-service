@@ -91,6 +91,7 @@ struct MetricsState {
     transcode_duration: BTreeMap<String, HistogramState>,
     queue_claim_wait: HistogramState,
     webhook_outbox: BTreeMap<String, u64>,
+    compute_dispatch: BTreeMap<(String, String), u64>,
     storage_errors: BTreeMap<String, u64>,
     worker_staging_pressure: u8,
 }
@@ -181,6 +182,20 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let key = bounded_single_label(outcome, &guard.webhook_outbox);
         increment_counter(&mut guard.webhook_outbox, key);
+    }
+
+    fn record_compute_dispatch(&self, executor: &str, outcome: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let exec_norm = normalize_label(executor);
+        let outcome_norm = normalize_label(outcome);
+        let exec_label = bounded_label(&exec_norm, &guard.compute_dispatch, |(e, _), target| {
+            e == target
+        });
+        let outcome_label =
+            bounded_label(&outcome_norm, &guard.compute_dispatch, |(_, o), target| {
+                o == target
+            });
+        increment_counter(&mut guard.compute_dispatch, (exec_label, outcome_label));
     }
 
     fn record_storage_error(&self, op: &str) {
@@ -309,6 +324,20 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
         }
 
         out.push_str(
+            "# HELP compute_dispatch_total Compute executor push dispatch attempt outcomes.\n\
+             # TYPE compute_dispatch_total counter\n",
+        );
+        for ((executor, outcome), count) in &guard.compute_dispatch {
+            let _ = writeln!(
+                out,
+                "compute_dispatch_total{{executor=\"{}\",outcome=\"{}\"}} {}",
+                escape_label_value(executor),
+                escape_label_value(outcome),
+                count
+            );
+        }
+
+        out.push_str(
             "# HELP storage_errors_total Storage backend errors partitioned by operation.\n\
              # TYPE storage_errors_total counter\n",
         );
@@ -409,6 +438,7 @@ mod tests {
         rec.record_transcode_job("ready", "cpu", Some(1.25));
         rec.record_queue_claim_wait(0.015);
         rec.record_webhook_outbox("delivered");
+        rec.record_compute_dispatch("external_webhook", "compute_dispatch_failed");
         rec.record_storage_error("put\"\\line\nx");
 
         let rendered = rec.render_prometheus();
@@ -426,6 +456,9 @@ mod tests {
         assert!(rendered.contains("transcode_duration_seconds_count{encoder=\"cpu\"} 1"));
         assert!(rendered.contains("queue_claim_wait_seconds_count 1"));
         assert!(rendered.contains("webhook_outbox_total{outcome=\"delivered\"} 1"));
+        assert!(rendered.contains(
+            "compute_dispatch_total{executor=\"external_webhook\",outcome=\"compute_dispatch_failed\"} 1"
+        ));
         assert!(rendered.contains(r#"storage_errors_total{op="put\"\\line\nx"} 1"#));
     }
 

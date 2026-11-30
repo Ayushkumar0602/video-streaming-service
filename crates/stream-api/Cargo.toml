@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 stream-core = { path = "../stream-core" }
 stream-media = { path = "../stream-media" }
+stream-storage = { path = "../stream-storage" }
 stream-worker = { path = "../stream-worker" }
 subtle = "2.6"
 thiserror = { workspace = true }
@@ -35,7 +36,6 @@ rand = "0.8"
 sqlx = { workspace = true }
 stream-metadata = { path = "../stream-metadata" }
 stream-queue = { path = "../stream-queue" }
-stream-storage = { path = "../stream-storage" }
 tempfile = "3"
 tokio = { workspace = true }
 tower = { workspace = true }

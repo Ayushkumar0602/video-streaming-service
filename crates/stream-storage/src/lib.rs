@@ -4,6 +4,7 @@ pub mod cipher;
 pub mod cluster;
 pub mod edge;
 pub mod factory;
+pub mod playback_probe;
 pub mod runtime;
 pub mod ssrf;
 mod upload;
@@ -29,6 +30,7 @@ use futures_util::StreamExt;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
 use opendal::{ErrorKind, OperationContext, Operator};
+pub use playback_probe::probe_storage_playback_cors;
 pub use runtime::RuntimeStorageResolver;
 pub use ssrf::{
     build_ssrf_safe_http_client, build_ssrf_safe_http_transporter, ValidatedPublicDnsResolver,

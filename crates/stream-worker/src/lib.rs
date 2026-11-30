@@ -3,6 +3,7 @@
 pub mod cancellation;
 pub mod compute;
 pub mod disk;
+pub mod dispatch;
 pub mod orchestrator;
 pub mod outbox;
 pub mod webhook;
@@ -14,6 +15,7 @@ pub use compute::{
     StaticAes128KeyProvider,
 };
 pub use disk::{cleanup_stale_staging_dirs, OsStagingDiskProbe};
+pub use dispatch::{ComputeDispatchBridge, DEFAULT_MAX_CONCURRENT_DISPATCHES};
 pub use orchestrator::{OrchestratorDeps, PipelineOrchestrator, WorkerConfig};
 pub use outbox::{OutboxDispatcher, DEFAULT_OUTBOX_MAX_ATTEMPTS};
 pub use webhook::HttpWebhookNotifier;

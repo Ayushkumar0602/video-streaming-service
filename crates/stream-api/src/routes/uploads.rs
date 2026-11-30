@@ -19,9 +19,10 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stream_core::{
-    enforce_tenant_isolation, new_id, validate_webhook_target_url, BoxAsyncRead, CoreError,
-    IdempotencyRecord, MetadataStore, PresignedUploadTarget, StorageKeys, TenantScope,
-    UploadHandle, UploadPartRecord, UploadSession, VideoAsset, VideoStatus,
+    enforce_tenant_isolation, new_id, validate_webhook_target_url, BoxAsyncRead,
+    ComputeDispatchRequest, CoreError, IdempotencyRecord, MetadataStore, PresignedUploadTarget,
+    StorageKeys, TenantScope, UploadHandle, UploadPartRecord, UploadSession, VideoAsset,
+    VideoStatus,
 };
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
@@ -1367,12 +1368,16 @@ async fn finalize_and_queue_upload_inner(
         ))));
     };
 
-    if needs_enqueue {
-        state
-            .queue
-            .enqueue(&session.video_id, DEFAULT_JOB_MAX_ATTEMPTS)
-            .await?;
-    }
+    let enqueued_job_id = if needs_enqueue {
+        Some(
+            state
+                .queue
+                .enqueue(&session.video_id, DEFAULT_JOB_MAX_ATTEMPTS)
+                .await?,
+        )
+    } else {
+        None
+    };
 
     state
         .metadata
@@ -1386,6 +1391,19 @@ async fn finalize_and_queue_upload_inner(
         )
         .await?;
     writer_lease.mark_released();
+
+    if let Some(job_id) = enqueued_job_id {
+        let dispatch_policy = state.runtime_policy.get().await.dispatch;
+        state.dispatch_bridge.notify_job_enqueued(
+            dispatch_policy,
+            ComputeDispatchRequest {
+                job_id,
+                video_id: video.id,
+                storage_location: video.storage_location,
+                tenant_id: video.tenant_id,
+            },
+        );
+    }
 
     Ok(())
 }

@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use axum::Router;
 use chrono::Utc;
 use http_body_util::BodyExt;
@@ -15,10 +15,11 @@ use stream_api::{
     IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
 };
 use stream_core::{
-    AdminOverviewSnapshot, ApiKeyEntry, AppConfig, AuthMode, ClusterEvent, InProcessControlBus,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, PlaybackProbeReport,
-    RuntimeR2Config, SecretCipher, StorageBackendKind, StorageProfileRecord, StorageResolver,
-    UploadSession, VideoAsset, VideoStatus,
+    AdminOverviewSnapshot, ApiKeyEntry, AppConfig, AuthMode, ClusterEvent, ComputeDispatchRequest,
+    DiagnosticLogEntry, DiagnosticsLogStore, InProcessControlBus, MetadataStore,
+    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, PlaybackProbeReport, RuntimeR2Config, SecretCipher,
+    StorageBackendKind, StorageProfileRecord, StorageResolver, UploadSession, VideoAsset,
+    VideoStatus,
 };
 use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
@@ -26,13 +27,43 @@ use stream_queue::SqliteJobQueue;
 use stream_storage::{
     ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage, RuntimeStorageResolver,
 };
-use stream_worker::CancellationRegistry;
+use stream_worker::{CancellationRegistry, ComputeDispatchBridge};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[derive(Default)]
+struct InMemoryDiagnosticsStore {
+    entries: Mutex<Vec<DiagnosticLogEntry>>,
+}
+
+impl DiagnosticsLogStore for InMemoryDiagnosticsStore {
+    fn push(&self, entry: DiagnosticLogEntry) {
+        self.entries.lock().unwrap().push(entry);
+    }
+
+    fn recent(&self, limit: usize) -> Vec<DiagnosticLogEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+}
+
 async fn setup_ops_state(
     dir: &TempDir,
+    cfg: AppConfig,
+) -> (AppState, Arc<SqliteMetadataStore>, axum::Router) {
+    setup_ops_state_with_logs(dir, cfg, Arc::new(NoopDiagnosticsLogStore)).await
+}
+
+async fn setup_ops_state_with_logs(
+    dir: &TempDir,
     mut cfg: AppConfig,
+    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
 ) -> (AppState, Arc<SqliteMetadataStore>, axum::Router) {
     cfg.storage.backend = StorageBackendKind::Local;
     cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
@@ -70,6 +101,12 @@ async fn setup_ops_state(
         .unwrap(),
     );
     let auth = build_auth_policy(&cfg.auth).unwrap();
+    let metrics: Arc<dyn stream_core::MetricsRecorder> = Arc::new(PrometheusMetricsRecorder::new());
+    let dispatch_bridge = Arc::new(
+        ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
+            .with_metrics(Arc::clone(&metrics))
+            .with_diagnostics_logs(Arc::clone(&diagnostics_logs)),
+    );
     let state = AppState {
         config: cfg.clone(),
         storage: primary,
@@ -80,15 +117,16 @@ async fn setup_ops_state(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus,
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
+        dispatch_bridge,
         capabilities: MediaCapabilities::default(),
-        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        diagnostics_logs,
         manifest_cache: Arc::new(BoundedManifestCache::default()),
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: AppState::build_playback_signer(&cfg.auth),
-        metrics: Arc::new(PrometheusMetricsRecorder::new()),
+        metrics,
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let router = build_router(state.clone(), None);
@@ -1000,6 +1038,7 @@ async fn verify_playback_rejects_non_admin_tenant_probing_runtime_global_r2_back
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
+        dispatch_bridge: Arc::new(ComputeDispatchBridge::default()),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -1049,4 +1088,423 @@ async fn verify_playback_rejects_non_admin_tenant_probing_runtime_global_r2_back
     assert!(report.ok);
     assert_eq!(report.profile_id, "r2");
     assert!(mock_state.objects.lock().unwrap().is_empty());
+}
+
+#[derive(Clone, Default)]
+struct MockDispatchWebhookState {
+    received: Arc<Mutex<Vec<ComputeDispatchRequest>>>,
+    fail_status: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn spawn_mock_dispatch_webhook() -> (String, MockDispatchWebhookState) {
+    let state = MockDispatchWebhookState::default();
+    let app = Router::new()
+        .route(
+            "/dispatch",
+            post(
+                |AxumState(st): AxumState<MockDispatchWebhookState>,
+                 axum::Json(payload): axum::Json<ComputeDispatchRequest>| async move {
+                    st.received.lock().unwrap().push(payload);
+                    if st.fail_status.load(std::sync::atomic::Ordering::Acquire) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({ "error": "downstream orchestrator unavailable" })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "execution_ref": "exec-ref-123" })),
+                    )
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}/dispatch"), state)
+}
+
+#[tokio::test]
+async fn compute_dispatch_external_webhook_fires_after_upload_and_admin_retry() {
+    let (webhook_url, webhook_state) = spawn_mock_dispatch_webhook().await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![
+        ApiKeyEntry {
+            key: "super_admin_key_123456".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        },
+        ApiKeyEntry {
+            key: "tenant_a_key_123456".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec!["writer".into()],
+        },
+    ];
+    cfg.observability.metrics_enabled = true;
+
+    let logs = Arc::new(InMemoryDiagnosticsStore::default());
+    let (_state, metadata, app) =
+        setup_ops_state_with_logs(&dir, cfg, logs as Arc<dyn DiagnosticsLogStore>).await;
+
+    let dispatch_yaml = format!(
+        r#"api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: webhook-dispatch
+spec:
+  topology: remote_worker
+  worker_executor: external_webhook
+  webhook_url: {webhook_url}
+  max_concurrent_jobs: 4
+"#
+    );
+    let apply_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::from(dispatch_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_resp.status(), StatusCode::OK);
+
+    // 1. Create video and upload via PUT -> dispatches ComputeDispatchRequest asynchronously.
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("x-api-key", "tenant_a_key_123456")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "title": "dispatch put", "filename": "clip.mp4" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/v1/uploads/{upload_id}"))
+                .header("x-api-key", "tenant_a_key_123456")
+                .body(Body::from("fake-video-bytes"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if !webhook_state.received.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for external_webhook compute dispatch after PUT upload"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let first = webhook_state.received.lock().unwrap()[0].clone();
+    assert!(!first.job_id.trim().is_empty());
+    assert_eq!(first.video_id, video_id);
+    assert_eq!(first.storage_location, "local");
+    assert_eq!(first.tenant_id.as_deref(), Some("tenant-a"));
+
+    // 2. Also verify tus final PATCH /v1/uploads/{id} dispatches cleanly.
+    let tus_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("x-api-key", "tenant_a_key_123456")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tus_create.status(), StatusCode::CREATED);
+    let tus_json: Value =
+        serde_json::from_slice(&tus_create.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let tus_video_id = tus_json["video_id"].as_str().unwrap().to_string();
+    let tus_upload_id = tus_json["upload_id"].as_str().unwrap().to_string();
+
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/v1/uploads/{tus_upload_id}"))
+                .header("x-api-key", "tenant_a_key_123456")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-offset", "0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .body(Body::from("12345"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if webhook_state.received.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for external_webhook compute dispatch after tus PATCH"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let second = webhook_state.received.lock().unwrap()[1].clone();
+    assert_eq!(second.video_id, tus_video_id);
+    assert_eq!(second.storage_location, "local");
+
+    // 3. Verify POST /v1/admin/jobs/{id}/retry also dispatches ComputeDispatchRequest.
+    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let retry_video = VideoAsset::new_vod("vid_retry_disp", None, Some("r.mp4".into()), None);
+    metadata
+        .create_video(
+            &retry_video,
+            &UploadSession {
+                id: "up_retry_disp".into(),
+                video_id: "vid_retry_disp".into(),
+                target_key: "videos/vid_retry_disp/raw.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 10,
+                received_bytes: 10,
+                completed: true,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    metadata
+        .transition_video_status("vid_retry_disp", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    metadata
+        .transition_video_status("vid_retry_disp", VideoStatus::Failed, None, None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (id, video_id, source_key, status, attempts, max_attempts, claimed_by, lease_expires_at, next_run_at, last_error, created_at, updated_at)
+         VALUES ('job_retry_disp', 'vid_retry_disp', 'videos/vid_retry_disp/raw.mp4', 'dead', 3, 3, NULL, NULL, ?1, 'boom', ?1, ?1)",
+    )
+    .bind(&now_ts)
+    .execute(metadata.pool())
+    .await
+    .unwrap();
+
+    let retry_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/jobs/job_retry_disp/retry")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if webhook_state.received.lock().unwrap().len() >= 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for external_webhook compute dispatch after admin retry"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let third = webhook_state.received.lock().unwrap()[2].clone();
+    assert_eq!(third.job_id, "job_retry_disp");
+    assert_eq!(third.video_id, "vid_retry_disp");
+    assert_eq!(third.storage_location, "local");
+}
+
+#[tokio::test]
+async fn compute_dispatch_webhook_500_does_not_fail_upload_and_records_metric_and_log() {
+    let (webhook_url, webhook_state) = spawn_mock_dispatch_webhook().await;
+    webhook_state
+        .fail_status
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![
+        ApiKeyEntry {
+            key: "super_admin_key_123456".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        },
+        ApiKeyEntry {
+            key: "tenant_a_key_123456".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec!["writer".into()],
+        },
+    ];
+    cfg.observability.metrics_enabled = true;
+
+    let logs = Arc::new(InMemoryDiagnosticsStore::default());
+    let (state, metadata, app) =
+        setup_ops_state_with_logs(&dir, cfg, logs as Arc<dyn DiagnosticsLogStore>).await;
+
+    let dispatch_yaml = format!(
+        r#"api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: failing-webhook
+spec:
+  topology: remote_worker
+  worker_executor: external_webhook
+  webhook_url: {webhook_url}
+  max_concurrent_jobs: 4
+"#
+    );
+    let apply_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::from(dispatch_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_resp.status(), StatusCode::OK);
+
+    // Seed a presigned upload session ready for POST /v1/uploads/{id}/complete.
+    let now = Utc::now();
+    let asset = VideoAsset::new_vod("vid_fail_hook", None, Some("clip.mp4".into()), None);
+    let session = UploadSession {
+        id: "up_fail_hook".into(),
+        video_id: "vid_fail_hook".into(),
+        target_key: "videos/vid_fail_hook/raw.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 5,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    metadata.create_video(&asset, &session).await.unwrap();
+    let presigned_key = stream_core::StorageKeys::upload_presigned("up_fail_hook").unwrap();
+    state
+        .storage
+        .put_stream(
+            &presigned_key,
+            Box::new(std::io::Cursor::new(b"12345".to_vec())),
+        )
+        .await
+        .unwrap();
+
+    let complete_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/uploads/up_fail_hook/complete")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(complete_resp.status(), StatusCode::OK);
+
+    // Wait for async dispatch attempt + metric + diagnostic log.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut metrics_text;
+    loop {
+        let metrics_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        metrics_text = String::from_utf8(
+            metrics_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        if metrics_text.contains("compute_dispatch_failed") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for compute_dispatch_failed metric in /metrics; got:\n{metrics_text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(metrics_text.contains("compute_dispatch_failed"));
+
+    let logs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/diagnostics/logs")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs_resp.status(), StatusCode::OK);
+    let logs_json: Value =
+        serde_json::from_slice(&logs_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let entries = logs_json["logs"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| {
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("vid_fail_hook") && m.contains("dispatch"))
+        }),
+        "expected dispatch failure diagnostic log, got: {entries:?}"
+    );
 }

@@ -79,6 +79,7 @@ async fn test_harness(
         cancellations,
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
+        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
         capabilities,
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -1477,6 +1478,7 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
+        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -2084,6 +2086,7 @@ async fn custom_harness(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
+        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

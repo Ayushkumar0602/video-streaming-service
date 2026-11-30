@@ -1001,6 +1001,7 @@ pub trait MetricsRecorder: Send + Sync {
     fn record_transcode_job(&self, _status: &str, _encoder: &str, _duration_secs: Option<f64>) {}
     fn record_queue_claim_wait(&self, _wait_secs: f64) {}
     fn record_webhook_outbox(&self, _outcome: &str) {}
+    fn record_compute_dispatch(&self, _executor: &str, _outcome: &str) {}
     fn record_storage_error(&self, _op: &str) {}
     fn record_worker_staging_pressure(&self, _under_pressure: bool) {}
     fn render_prometheus(&self) -> String {

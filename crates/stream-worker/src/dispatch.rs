@@ -1,0 +1,551 @@
+//! Non-blocking, SSRF-safe push dispatch bridge for external [`ComputeExecutor`] backends.
+
+use std::fmt;
+use std::sync::Arc;
+
+use chrono::Utc;
+use stream_core::{
+    ComputeAttachmentSpec, ComputeDispatchRequest, ComputeExecutor, CoreError, CoreResult,
+    DiagnosticLogEntry, DiagnosticsLogStore, MetricsRecorder, NoopMetricsRecorder,
+};
+use tokio::sync::Semaphore;
+
+use crate::compute::{
+    EcsTaskExecutor, EmbeddedWorkerExecutor, ExternalWebhookExecutor, KubernetesJobExecutor,
+};
+
+/// Default upper bound on concurrent in-flight push dispatch HTTP requests.
+pub const DEFAULT_MAX_CONCURRENT_DISPATCHES: usize = 32;
+
+/// Non-blocking bounded bridge dispatching newly queued transcode jobs to external
+/// compute backends (Kubernetes Jobs, ECS RunTask, or external HTTP webhooks) without
+/// ever blocking or failing upload completion or admin job retry HTTP handlers.
+#[derive(Clone)]
+pub struct ComputeDispatchBridge {
+    allow_private_endpoints: bool,
+    semaphore: Arc<Semaphore>,
+    metrics: Arc<dyn MetricsRecorder>,
+    diagnostics_logs: Option<Arc<dyn DiagnosticsLogStore>>,
+}
+
+impl fmt::Debug for ComputeDispatchBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComputeDispatchBridge")
+            .field("allow_private_endpoints", &self.allow_private_endpoints)
+            .field("available_permits", &self.semaphore.available_permits())
+            .finish()
+    }
+}
+
+impl Default for ComputeDispatchBridge {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl ComputeDispatchBridge {
+    /// Creates a [`ComputeDispatchBridge`] enforcing `allow_private_endpoints` on all
+    /// outbound executor endpoints and bounded to [`DEFAULT_MAX_CONCURRENT_DISPATCHES`].
+    pub fn new(allow_private_endpoints: bool) -> Self {
+        Self {
+            allow_private_endpoints,
+            semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DISPATCHES)),
+            metrics: Arc::new(NoopMetricsRecorder),
+            diagnostics_logs: None,
+        }
+    }
+
+    /// Attaches a [`MetricsRecorder`] for `compute_dispatch_total` observability.
+    pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Attaches a direct [`DiagnosticsLogStore`] sink for environments without a global
+    /// `tracing_subscriber` ring log layer.
+    pub fn with_diagnostics_logs(mut self, diagnostics_logs: Arc<dyn DiagnosticsLogStore>) -> Self {
+        self.diagnostics_logs = Some(diagnostics_logs);
+        self
+    }
+
+    /// Overrides the maximum number of concurrent in-flight push dispatches (minimum 1).
+    pub fn with_max_concurrent_dispatches(mut self, max_concurrent: usize) -> Self {
+        self.semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        self
+    }
+
+    /// Returns whether private/loopback compute dispatch endpoints are permitted.
+    pub fn allow_private_endpoints(&self) -> bool {
+        self.allow_private_endpoints
+    }
+
+    /// Builds the concrete SSRF-validated [`ComputeExecutor`] selected by `spec.worker_executor`.
+    pub fn build_executor(
+        &self,
+        spec: &ComputeAttachmentSpec,
+    ) -> CoreResult<Arc<dyn ComputeExecutor>> {
+        let kind = normalized_executor_kind(&spec.worker_executor);
+        match kind.as_str() {
+            "embedded" => Ok(Arc::new(EmbeddedWorkerExecutor)),
+            "kubernetes_job" | "eks" => {
+                let api_server_url = non_empty_opt(spec.k8s_api_endpoint.as_deref())
+                    .or_else(|| env_non_empty("STREAM_K8S_API_ENDPOINT"))
+                    .or_else(|| {
+                        let host = env_non_empty("KUBERNETES_SERVICE_HOST")?;
+                        let port = env_non_empty("KUBERNETES_SERVICE_PORT")
+                            .unwrap_or_else(|| "443".to_string());
+                        Some(format!("https://{host}:{port}"))
+                    })
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "kubernetes_job executor requires k8s_api_endpoint or STREAM_K8S_API_ENDPOINT".into(),
+                        )
+                    })?;
+                let namespace = non_empty_opt(spec.k8s_namespace.as_deref())
+                    .unwrap_or_else(|| "default".to_string());
+                let image = non_empty_opt(spec.worker_image.as_deref()).ok_or_else(|| {
+                    CoreError::Validation("kubernetes_job executor requires worker_image".into())
+                })?;
+                let bearer_token = env_non_empty("STREAM_K8S_BEARER_TOKEN");
+                let service_account = spec
+                    .autoscaling_hints
+                    .get("service_account")
+                    .and_then(|s| non_empty_opt(Some(s.as_str())));
+
+                Ok(Arc::new(KubernetesJobExecutor::new(
+                    api_server_url,
+                    namespace,
+                    image,
+                    bearer_token,
+                    service_account,
+                    self.allow_private_endpoints,
+                )?))
+            }
+            "ecs_task" | "ecs" => {
+                let cluster = non_empty_opt(spec.ecs_cluster.as_deref()).ok_or_else(|| {
+                    CoreError::Validation("ecs_task executor requires ecs_cluster".into())
+                })?;
+                let task_definition = non_empty_opt(spec.ecs_task_definition.as_deref())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "ecs_task executor requires ecs_task_definition".into(),
+                        )
+                    })?;
+                let endpoint_url = non_empty_opt(spec.webhook_url.as_deref())
+                    .or_else(|| env_non_empty("STREAM_ECS_ENDPOINT_URL"))
+                    .unwrap_or_else(|| {
+                        let region = spec
+                            .autoscaling_hints
+                            .get("region")
+                            .and_then(|s| non_empty_opt(Some(s.as_str())))
+                            .or_else(|| env_non_empty("STREAM_ECS_REGION"))
+                            .or_else(|| env_non_empty("AWS_REGION"))
+                            .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+                            .unwrap_or_else(|| "us-east-1".to_string());
+                        format!("https://ecs.{region}.amazonaws.com")
+                    });
+
+                Ok(Arc::new(EcsTaskExecutor::new(
+                    endpoint_url,
+                    cluster,
+                    task_definition,
+                    "worker",
+                    self.allow_private_endpoints,
+                )?))
+            }
+            "external_webhook" | "webhook" => {
+                let endpoint_url = non_empty_opt(spec.webhook_url.as_deref()).ok_or_else(|| {
+                    CoreError::Validation("external_webhook executor requires webhook_url".into())
+                })?;
+                let bearer_token = env_non_empty("STREAM_DISPATCH_WEBHOOK_TOKEN");
+
+                Ok(Arc::new(ExternalWebhookExecutor::new(
+                    endpoint_url,
+                    bearer_token,
+                    self.allow_private_endpoints,
+                )?))
+            }
+            other => Err(CoreError::Validation(format!(
+                "unsupported worker_executor '{other}'"
+            ))),
+        }
+    }
+
+    /// Asynchronously dispatches `req` to the executor configured by `spec` after a job
+    /// has been durably committed to the queue. Never blocks or fails the caller.
+    pub fn notify_job_enqueued(&self, spec: ComputeAttachmentSpec, req: ComputeDispatchRequest) {
+        let executor_label = normalized_executor_kind(&spec.worker_executor);
+        if executor_label == "embedded" {
+            tracing::debug!(
+                target: "stream_worker::dispatch",
+                job_id = %req.job_id,
+                video_id = %req.video_id,
+                "embedded worker executor active; skipping external push dispatch"
+            );
+            return;
+        }
+
+        let permit = match Arc::clone(&self.semaphore).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.record_failure(
+                    &executor_label,
+                    &req,
+                    "push dispatch bridge concurrency limit reached; dropping eager push (job remains queued in DB)",
+                );
+                return;
+            }
+        };
+
+        let executor = match self.build_executor(&spec) {
+            Ok(exec) => exec,
+            Err(err) => {
+                self.record_failure(
+                    &executor_label,
+                    &req,
+                    &format!("invalid compute dispatch configuration: {err}"),
+                );
+                return;
+            }
+        };
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.record_failure(
+                executor.executor_name(),
+                &req,
+                "no active Tokio runtime available for async compute dispatch",
+            );
+            return;
+        };
+
+        let bridge = self.clone();
+        handle.spawn(async move {
+            let _permit = permit;
+            let exec_name = executor.executor_name();
+            let job_id = req.job_id.clone();
+            let video_id = req.video_id.clone();
+            match executor.dispatch_job(req.clone()).await {
+                Ok(receipt) => {
+                    bridge
+                        .metrics
+                        .record_compute_dispatch(exec_name, "compute_dispatch_ok");
+                    tracing::info!(
+                        target: "stream_worker::dispatch",
+                        executor = %receipt.executor,
+                        execution_ref = %receipt.execution_ref,
+                        job_id = %job_id,
+                        video_id = %video_id,
+                        "dispatched transcode job to external compute executor"
+                    );
+                }
+                Err(err) => {
+                    bridge.record_failure(exec_name, &req, &err.to_string());
+                }
+            }
+        });
+    }
+
+    fn record_failure(&self, executor: &str, req: &ComputeDispatchRequest, reason: &str) {
+        self.metrics
+            .record_compute_dispatch(executor, "compute_dispatch_failed");
+        let msg = format!(
+            "compute push dispatch failed for job '{}' video '{}' via '{}': {}",
+            req.job_id, req.video_id, executor, reason
+        );
+        tracing::warn!(
+            target: "stream_worker::dispatch",
+            executor = %executor,
+            job_id = %req.job_id,
+            video_id = %req.video_id,
+            reason = %reason,
+            "{msg}"
+        );
+        if let Some(logs) = &self.diagnostics_logs {
+            logs.push(DiagnosticLogEntry {
+                timestamp: Utc::now(),
+                level: "WARN".to_string(),
+                target: "stream_worker::dispatch".to_string(),
+                message: msg,
+            });
+        }
+    }
+}
+
+fn normalized_executor_kind(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "embedded".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn non_empty_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn env_non_empty(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .and_then(|val| non_empty_opt(Some(&val)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct TestMetrics {
+        events: Mutex<Vec<(String, String)>>,
+    }
+
+    impl MetricsRecorder for TestMetrics {
+        fn record_compute_dispatch(&self, executor: &str, outcome: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((executor.to_string(), outcome.to_string()));
+        }
+    }
+
+    #[derive(Default)]
+    struct TestLogs {
+        entries: Mutex<Vec<DiagnosticLogEntry>>,
+    }
+
+    impl DiagnosticsLogStore for TestLogs {
+        fn push(&self, entry: DiagnosticLogEntry) {
+            self.entries.lock().unwrap().push(entry);
+        }
+
+        fn recent(&self, limit: usize) -> Vec<DiagnosticLogEntry> {
+            self.entries
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .take(limit)
+                .cloned()
+                .collect()
+        }
+    }
+
+    async fn spawn_one_shot_http_server(
+        status_line: &'static str,
+        response_body: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs_clone = Arc::clone(&requests);
+
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                reqs_clone.lock().unwrap().push(text);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    #[test]
+    fn build_executor_selects_variants_and_enforces_ssrf() {
+        let strict_bridge = ComputeDispatchBridge::new(false);
+        let embedded = ComputeAttachmentSpec::default();
+        assert_eq!(
+            strict_bridge
+                .build_executor(&embedded)
+                .unwrap()
+                .executor_name(),
+            "embedded"
+        );
+
+        let local_webhook = ComputeAttachmentSpec {
+            worker_executor: "external_webhook".into(),
+            webhook_url: Some("http://127.0.0.1:9000/hook".into()),
+            ..Default::default()
+        };
+        assert!(strict_bridge.build_executor(&local_webhook).is_err());
+
+        let private_bridge = ComputeDispatchBridge::new(true);
+        assert_eq!(
+            private_bridge
+                .build_executor(&local_webhook)
+                .unwrap()
+                .executor_name(),
+            "external_webhook"
+        );
+
+        let k8s_spec = ComputeAttachmentSpec {
+            worker_executor: "eks".into(),
+            k8s_api_endpoint: Some("http://127.0.0.1:6443".into()),
+            worker_image: Some("ghcr.io/stream/worker:v1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            private_bridge
+                .build_executor(&k8s_spec)
+                .unwrap()
+                .executor_name(),
+            "eks"
+        );
+
+        let mut hints = BTreeMap::new();
+        hints.insert("region".into(), "eu-west-1".into());
+        let ecs_spec = ComputeAttachmentSpec {
+            worker_executor: "ecs".into(),
+            ecs_cluster: Some("prod-cluster".into()),
+            ecs_task_definition: Some("stream-worker:3".into()),
+            autoscaling_hints: hints,
+            ..Default::default()
+        };
+        assert_eq!(
+            strict_bridge
+                .build_executor(&ecs_spec)
+                .unwrap()
+                .executor_name(),
+            "ecs"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_bridge_posts_k8s_and_ecs_payloads() {
+        let (k8s_url, k8s_reqs) =
+            spawn_one_shot_http_server("201 Created", r#"{"metadata":{"name":"job-1"}}"#).await;
+        let (ecs_url, ecs_reqs) = spawn_one_shot_http_server(
+            "200 OK",
+            r#"{"tasks":[{"taskArn":"arn:aws:ecs:us-east-1:123:task/abc"}]}"#,
+        )
+        .await;
+
+        let metrics = Arc::new(TestMetrics::default());
+        let bridge = ComputeDispatchBridge::new(true).with_metrics(metrics.clone());
+
+        bridge.notify_job_enqueued(
+            ComputeAttachmentSpec {
+                worker_executor: "kubernetes_job".into(),
+                k8s_api_endpoint: Some(k8s_url),
+                k8s_namespace: Some("media".into()),
+                worker_image: Some("ghcr.io/stream/worker:latest".into()),
+                ..Default::default()
+            },
+            ComputeDispatchRequest {
+                job_id: "job_k8s_1".into(),
+                video_id: "vid_k8s_1".into(),
+                storage_location: "r2".into(),
+                tenant_id: Some("tenant-1".into()),
+            },
+        );
+
+        bridge.notify_job_enqueued(
+            ComputeAttachmentSpec {
+                worker_executor: "ecs_task".into(),
+                ecs_cluster: Some("vod-cluster".into()),
+                ecs_task_definition: Some("vod-worker:7".into()),
+                webhook_url: Some(ecs_url),
+                ..Default::default()
+            },
+            ComputeDispatchRequest {
+                job_id: "job_ecs_1".into(),
+                video_id: "vid_ecs_1".into(),
+                storage_location: "s3".into(),
+                tenant_id: None,
+            },
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while metrics.events.lock().unwrap().len() < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        let k8s_raw = k8s_reqs.lock().unwrap()[0].clone();
+        assert!(k8s_raw.contains("POST /apis/batch/v1/namespaces/media/jobs"));
+        assert!(k8s_raw.contains("job_k8s_1"));
+
+        let ecs_raw = ecs_reqs.lock().unwrap()[0].clone();
+        assert!(ecs_raw
+            .to_ascii_lowercase()
+            .contains("x-amz-target: amazonecsv20141113.runtask"));
+        assert!(ecs_raw.contains("vod-cluster"));
+        assert!(ecs_raw.contains("job_ecs_1"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_bridge_drops_without_blocking_when_semaphore_saturated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+
+        let metrics = Arc::new(TestMetrics::default());
+        let logs = Arc::new(TestLogs::default());
+        let bridge = ComputeDispatchBridge::new(true)
+            .with_max_concurrent_dispatches(1)
+            .with_metrics(metrics.clone())
+            .with_diagnostics_logs(logs.clone());
+
+        let spec = ComputeAttachmentSpec {
+            worker_executor: "external_webhook".into(),
+            webhook_url: Some(format!("http://{addr}/hook")),
+            ..Default::default()
+        };
+
+        for idx in 0..3 {
+            bridge.notify_job_enqueued(
+                spec.clone(),
+                ComputeDispatchRequest {
+                    job_id: format!("job_{idx}"),
+                    video_id: format!("vid_{idx}"),
+                    storage_location: "local".into(),
+                    tenant_id: None,
+                },
+            );
+        }
+
+        let recorded = metrics.events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded
+            .iter()
+            .all(|(_, outcome)| outcome == "compute_dispatch_failed"));
+        assert_eq!(logs.recent(10).len(), 2);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while metrics.events.lock().unwrap().len() < 3 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+}

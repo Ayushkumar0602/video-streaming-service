@@ -99,6 +99,7 @@ async fn build_harness(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
+        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

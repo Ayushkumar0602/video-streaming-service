@@ -21,7 +21,7 @@ pub use cipher::{
     validate_cipher_for_config, EnvelopeSecretCipher, KmsKeyWrapper, LocalAesGcmCipher,
     NoopDevCipher,
 };
-pub use cluster::ClusterStorageResolver;
+pub use cluster::{probe_storage_roundtrip, ClusterStorageResolver};
 pub use edge::{build_edge_url_signer, CloudFrontSignedUrlSigner, CloudflareHmacSigner};
 pub use factory::{
     AzureBlobSasSigner, CustomObjectPresigner, GcsV4SignedUrlSigner, StorageProviderFactory,

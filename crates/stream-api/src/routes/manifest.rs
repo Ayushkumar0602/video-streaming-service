@@ -354,11 +354,16 @@ pub async fn batch_manifests(
         .map(|p| p.id.trim().to_ascii_lowercase())
         .collect();
 
+    let existing_profiles = state.metadata.list_storage_profiles().await?;
+    let existing_by_id: HashMap<String, StorageProfileRecord> = existing_profiles
+        .iter()
+        .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec.clone()))
+        .collect();
+
     // 2. Preflight-check prune candidates BEFORE any mutation.
     let mut prune_targets = Vec::new();
     if query.prune {
-        let existing_profiles = state.metadata.list_storage_profiles().await?;
-        for existing in existing_profiles {
+        for existing in &existing_profiles {
             if existing.tenant_id.is_some() {
                 continue;
             }
@@ -418,17 +423,29 @@ pub async fn batch_manifests(
         .iter()
         .map(|p| p.id.trim().to_ascii_lowercase())
         .collect();
-    let mut diff_summary = compute_batch_diff(
+    let current_default_loc = state.storage_resolver.default_upload_location();
+    let changed_profile_ids: Vec<String> = all_profiles
+        .iter()
+        .filter(|p| storage_profile_differs(p, &existing_by_id, &current_default_loc))
+        .map(|p| p.id.trim().to_ascii_lowercase())
+        .collect();
+    let mut diff_summary = compute_batch_diff_items(
         &current_policy,
         &next_policy,
         policy_changed,
-        &reconciled_ids,
+        &changed_profile_ids,
         &prune_targets,
     );
     if let Some(deployment) = last_deployment {
         let current_manifest = build_effective_redacted_manifest(&state).await?;
-        let mut manifest_diffs = compute_manifest_diff(&current_manifest, &deployment.redacted());
-        diff_summary.append(&mut manifest_diffs);
+        for item in compute_manifest_diff(&current_manifest, &deployment.redacted()) {
+            if item != NO_EFFECTIVE_CHANGES_MSG && !diff_summary.contains(&item) {
+                diff_summary.push(item);
+            }
+        }
+    }
+    if diff_summary.is_empty() {
+        diff_summary.push(NO_EFFECTIVE_CHANGES_MSG.to_string());
     }
 
     if query.dry_run {
@@ -1037,18 +1054,106 @@ async fn reconcile_storage_profiles(
     Ok(())
 }
 
-fn compute_batch_diff(
+const NO_EFFECTIVE_CHANGES_MSG: &str = "no effective configuration changes";
+
+fn storage_profile_differs(
+    prof: &StorageProfileManifestSpec,
+    existing_by_id: &HashMap<String, StorageProfileRecord>,
+    current_default_loc: &str,
+) -> bool {
+    let norm_id = prof.id.trim().to_ascii_lowercase();
+    if norm_id == "local" && prof.provider.trim().eq_ignore_ascii_case("local") {
+        return prof.is_default_upload != current_default_loc.eq_ignore_ascii_case("local");
+    }
+
+    let Some(existing) = existing_by_id.get(&norm_id) else {
+        return true;
+    };
+    if !existing.provider.eq_ignore_ascii_case(prof.provider.trim())
+        || existing.tenant_id.as_deref()
+            != prof
+                .tenant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        || existing.is_default_upload != prof.is_default_upload
+        || existing.enabled != prof.enabled
+    {
+        return true;
+    }
+
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&existing.config_json) else {
+        return true;
+    };
+    let cfg_str = |key: &str| -> &str { cfg.get(key).and_then(|v| v.as_str()).unwrap_or("") };
+    let cfg_opt_str = |key: &str| -> Option<&str> {
+        cfg.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let cfg_bool = |key: &str| -> bool { cfg.get(key).and_then(|v| v.as_bool()).unwrap_or(false) };
+
+    if cfg_str("bucket").trim() != prof.bucket.as_deref().map(str::trim).unwrap_or("") {
+        return true;
+    }
+    if cfg_bool("delete_raw_after_ready") != prof.delete_raw_after_ready {
+        return true;
+    }
+    let desired_pub = prof
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/'));
+    if cfg_opt_str("public_base_url").map(|s| s.trim_end_matches('/')) != desired_pub {
+        return true;
+    }
+    if let Some(ep) = prof
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cfg_str("endpoint").trim_end_matches('/') != ep.trim_end_matches('/') {
+            return true;
+        }
+    }
+    if let Some(region) = prof
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cfg_str("region") != region {
+            return true;
+        }
+    }
+    if let Some(ak) = prof
+        .access_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cfg_str("access_key_id") != ak {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_batch_diff_items(
     current: &RuntimePolicySnapshot,
     next: &RuntimePolicySnapshot,
     policy_changed: bool,
-    reconciled_ids: &[String],
+    changed_profile_ids: &[String],
     prune_targets: &[String],
 ) -> Vec<String> {
     let mut diffs = Vec::new();
-    if !reconciled_ids.is_empty() {
+    if !changed_profile_ids.is_empty() {
         diffs.push(format!(
-            "storage_profiles reconciled: {}",
-            reconciled_ids.join(", ")
+            "storage_profiles changed: {}",
+            changed_profile_ids.join(", ")
         ));
     }
     if !prune_targets.is_empty() {
@@ -1076,9 +1181,6 @@ fn compute_batch_diff(
                 next.dispatch.worker_executor
             ));
         }
-    }
-    if diffs.is_empty() {
-        diffs.push("no effective configuration changes".to_string());
     }
     diffs
 }

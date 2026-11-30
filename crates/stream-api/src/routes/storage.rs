@@ -1,17 +1,20 @@
 //! Control-plane endpoints for runtime storage inspection and Cloudflare R2 configuration.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    AuditEvent, CoreError, EdgeSigningMode, PlaybackProbeReport, RuntimeR2Config,
-    StorageProfileInput, StorageProfileRegistry, StorageProfileSummary, StorageRuntimeStatus,
-    TenantScope,
+    AuditEvent, CoreError, EdgeSigningMode, PlaybackProbeReport, RuntimeR2Config, StorageBackend,
+    StorageProfileInput, StorageProfileRecord, StorageProfileRegistry, StorageProfileSummary,
+    StorageRuntimeStatus, TenantScope,
 };
-use stream_storage::probe_storage_playback_cors;
+use stream_storage::{probe_storage_playback_cors, probe_storage_roundtrip};
 
 use crate::error::ApiError;
 use crate::state::{
@@ -223,6 +226,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/storage/status", get(get_storage_status))
         .route("/v1/storage/profiles", get(list_storage_profiles))
         .route("/v1/storage/profiles/test", post(test_storage_profile))
+        .route(
+            "/v1/storage/profiles/{id}/test",
+            post(test_saved_storage_profile),
+        )
         .route(
             "/v1/storage/profiles/{id}",
             axum::routing::put(upsert_storage_profile).delete(delete_storage_profile),
@@ -502,6 +509,201 @@ fn resolve_probe_origin(req: &VerifyPlaybackRequest, headers: &HeaderMap) -> Str
     "http://localhost:8080".to_string()
 }
 
+struct ResolvedProfileTarget {
+    id_norm: String,
+    storage: Arc<dyn StorageBackend>,
+    record: Option<StorageProfileRecord>,
+    bucket: String,
+    endpoint: String,
+}
+
+async fn resolve_profile_target(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &TenantScope,
+    raw_id: &str,
+    action_desc: &str,
+) -> Result<ResolvedProfileTarget, ApiError> {
+    let id_norm = raw_id.trim().to_ascii_lowercase();
+    if id_norm.is_empty() {
+        return Err(ApiError(CoreError::Validation(
+            "storage profile id must not be empty".into(),
+        )));
+    }
+
+    if id_norm == state.config.storage.backend.as_str() {
+        require_admin_access(state, headers, scope, action_desc)?;
+        let storage = state.storage_resolver.resolve(&id_norm)?;
+        let bucket = state
+            .config
+            .storage
+            .s3_bucket
+            .clone()
+            .unwrap_or_else(|| id_norm.clone());
+        let endpoint = state
+            .config
+            .storage
+            .s3_endpoint
+            .clone()
+            .unwrap_or_else(|| state.config.storage.local_root.clone());
+        return Ok(ResolvedProfileTarget {
+            id_norm,
+            storage,
+            record: None,
+            bucket,
+            endpoint,
+        });
+    }
+
+    if let Some(existing) = state.metadata.get_storage_profile(&id_norm).await? {
+        let caller_tenant = resolve_profile_tenant_scope(
+            state,
+            headers,
+            scope,
+            existing.tenant_id.as_deref(),
+            action_desc,
+        )?;
+        if state.auth.is_enforced()
+            && !scope.is_admin()
+            && existing.tenant_id.as_deref() != caller_tenant.as_deref()
+        {
+            return Err(ApiError(CoreError::Forbidden(
+                "cannot access storage profile belonging to global scope or another tenant".into(),
+            )));
+        }
+        let storage = state
+            .storage_resolver
+            .resolve_for_tenant(&id_norm, existing.tenant_id.as_deref())?;
+        let cfg_val = serde_json::from_str::<serde_json::Value>(&existing.config_json).ok();
+        let bucket = cfg_val
+            .as_ref()
+            .and_then(|v| v.get("bucket"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let endpoint = cfg_val
+            .as_ref()
+            .and_then(|v| v.get("endpoint"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        return Ok(ResolvedProfileTarget {
+            id_norm,
+            storage,
+            record: Some(existing),
+            bucket,
+            endpoint,
+        });
+    }
+
+    if state.storage_resolver.as_profile_registry().is_none() && id_norm == "r2" {
+        require_admin_access(state, headers, scope, action_desc)?;
+        let storage = state.storage_resolver.resolve(&id_norm)?;
+        let status = state.storage_resolver.status();
+        return Ok(ResolvedProfileTarget {
+            id_norm,
+            storage,
+            record: None,
+            bucket: status.r2.bucket.unwrap_or_default(),
+            endpoint: status.r2.endpoint.unwrap_or_default(),
+        });
+    }
+
+    let _ = resolve_profile_tenant_scope(state, headers, scope, None, action_desc)?;
+    Err(ApiError(CoreError::NotFound(format!(
+        "storage profile '{id_norm}'"
+    ))))
+}
+
+/// `POST /v1/storage/profiles/{id}/test` runs a live Put/Get/Delete round-trip against an
+/// already-saved storage profile (decrypting stored credentials server-side) and updates `last_verified_at`.
+pub async fn test_saved_storage_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<TestR2Response>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    let target =
+        resolve_profile_target(&state, &headers, &scope, &id, "test saved storage profile").await?;
+
+    match probe_storage_roundtrip(target.storage.as_ref()).await {
+        Ok(latency_ms) => {
+            if let Some(mut rec) = target.record {
+                let now = Utc::now();
+                let expected_version = rec.version;
+                rec.last_verified_at = Some(now);
+                rec.updated_at = now;
+                if let Err(err) = state
+                    .metadata
+                    .upsert_storage_profile(&rec, Some(expected_version))
+                    .await
+                {
+                    tracing::warn!(
+                        profile_id = %target.id_norm,
+                        error = %err,
+                        "failed updating last_verified_at after saved profile test"
+                    );
+                } else {
+                    let _ = state.storage_resolver.sync_from_store().await;
+                }
+            }
+            record_control_audit_event(
+                &state,
+                &headers,
+                &scope,
+                AuditRecordInput {
+                    action: "storage.profile.test",
+                    target_type: "storage_profile",
+                    target_id: Some(&target.id_norm),
+                    outcome: "ok",
+                    metadata: serde_json::json!({
+                        "bucket": target.bucket,
+                        "latency_ms": latency_ms,
+                        "saved_profile": true,
+                    }),
+                },
+            )
+            .await;
+            Ok(Json(TestR2Response {
+                ok: true,
+                latency_ms,
+                bucket: target.bucket,
+                endpoint: target.endpoint,
+                message: format!(
+                    "Storage profile '{}' verified (Put/Get/Delete passed in {latency_ms} ms)",
+                    target.id_norm
+                ),
+            }))
+        }
+        Err(err) => {
+            record_control_audit_event(
+                &state,
+                &headers,
+                &scope,
+                AuditRecordInput {
+                    action: "storage.profile.test",
+                    target_type: "storage_profile",
+                    target_id: Some(&target.id_norm),
+                    outcome: "error",
+                    metadata: serde_json::json!({
+                        "bucket": target.bucket,
+                        "error": err.to_string(),
+                        "saved_profile": true,
+                    }),
+                },
+            )
+            .await;
+            Err(ApiError(err))
+        }
+    }
+}
+
 /// `POST /v1/storage/profiles/{id}/verify-playback` verifies direct segment playback (`OPTIONS` +
 /// `GET Range: bytes=0-15` + CORS headers) and cleans up the probe object immediately.
 pub async fn verify_storage_profile_playback(
@@ -518,13 +720,6 @@ pub async fn verify_storage_profile_playback(
     )
     .await?;
 
-    let id_norm = id.trim().to_ascii_lowercase();
-    if id_norm.is_empty() {
-        return Err(ApiError(CoreError::Validation(
-            "storage profile id must not be empty".into(),
-        )));
-    }
-
     let req = if body.is_empty() {
         VerifyPlaybackRequest::default()
     } else {
@@ -535,49 +730,16 @@ pub async fn verify_storage_profile_playback(
         })?
     };
     let origin = resolve_probe_origin(&req, &headers);
-
-    let storage = if id_norm == state.config.storage.backend.as_str() {
-        require_admin_access(&state, &headers, &scope, "verify storage profile playback")?;
-        state.storage_resolver.resolve(&id_norm)?
-    } else if let Some(existing) = state.metadata.get_storage_profile(&id_norm).await? {
-        let caller_tenant = resolve_profile_tenant_scope(
-            &state,
-            &headers,
-            &scope,
-            existing.tenant_id.as_deref(),
-            "verify storage profile playback",
-        )?;
-        if state.auth.is_enforced()
-            && !scope.is_admin()
-            && existing.tenant_id.as_deref() != caller_tenant.as_deref()
-        {
-            return Err(ApiError(CoreError::Forbidden(
-                "cannot verify storage profile belonging to global scope or another tenant".into(),
-            )));
-        }
-        state
-            .storage_resolver
-            .resolve_for_tenant(&id_norm, existing.tenant_id.as_deref())?
-    } else if state.storage_resolver.as_profile_registry().is_none() && id_norm == "r2" {
-        require_admin_access(
-            &state,
-            &headers,
-            &scope,
-            "verify global storage profile playback",
-        )?;
-        state.storage_resolver.resolve(&id_norm)?
-    } else {
-        let _ = resolve_profile_tenant_scope(
-            &state,
-            &headers,
-            &scope,
-            None,
-            "verify storage profile playback",
-        )?;
-        return Err(ApiError(CoreError::NotFound(format!(
-            "storage profile '{id_norm}'"
-        ))));
-    };
+    let target = resolve_profile_target(
+        &state,
+        &headers,
+        &scope,
+        &id,
+        "verify storage profile playback",
+    )
+    .await?;
+    let id_norm = target.id_norm;
+    let storage = target.storage;
 
     let redirect_enabled = state.config.storage.redirect_segments_to_public_url
         && state.config.storage.edge_signing_mode != EdgeSigningMode::None;

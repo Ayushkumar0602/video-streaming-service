@@ -862,14 +862,14 @@ async fn execute_batch_mutations(
         }
     }
 
-    let saved_revision = if let Some(deployment) = last_deployment {
-        Some(persist_redacted_revision(state, deployment, actor, "active").await?)
+    let saved_policy = if let Some(policy) = next_policy {
+        Some(persist_and_broadcast_runtime_policy(state, policy).await?)
     } else {
         None
     };
 
-    let saved_policy = if let Some(policy) = next_policy {
-        Some(persist_and_broadcast_runtime_policy(state, policy).await?)
+    let saved_revision = if let Some(deployment) = last_deployment {
+        Some(persist_redacted_revision(state, deployment, actor, "active").await?)
     } else {
         None
     };
@@ -901,27 +901,29 @@ async fn compensate_batch_step4(
         }
     }
 
-    // 2. Restore modified or pruned profiles with `is_default_upload = false` first, then restore defaults.
-    let mut restore_defaults = Vec::new();
+    // 2. Restore modified or pruned profiles with `is_default_upload = false` first so defaults never collide.
     for id in &touched {
         if let Some(prev) = prior_profiles.get(id) {
             let mut restored = prev.clone();
-            if restored.is_default_upload {
-                restore_defaults.push((restored.id.clone(), restored.tenant_id.clone()));
-                restored.is_default_upload = false;
-            }
+            restored.is_default_upload = false;
             if let Err(err) = state.metadata.upsert_storage_profile(&restored, None).await {
                 tracing::warn!(profile_id = %id, error = %err, "batch compensation failed restoring prior profile");
             }
         }
     }
-    for (id, tenant_id) in restore_defaults {
-        if let Err(err) = state
-            .metadata
-            .set_default_storage_profile(&id, tenant_id.as_deref())
-            .await
-        {
-            tracing::warn!(profile_id = %id, error = %err, "batch compensation failed restoring default profile");
+
+    // 3. Restore ALL prior default-upload flags (including untouched profiles whose default flag was cleared).
+    let mut broadcast_ids = touched.clone();
+    for prev in prior_profiles.values() {
+        if prev.is_default_upload {
+            broadcast_ids.insert(prev.id.trim().to_ascii_lowercase());
+            if let Err(err) = state
+                .metadata
+                .set_default_storage_profile(&prev.id, prev.tenant_id.as_deref())
+                .await
+            {
+                tracing::warn!(profile_id = %prev.id, error = %err, "batch compensation failed restoring default profile");
+            }
         }
     }
 
@@ -936,7 +938,7 @@ async fn compensate_batch_step4(
     }
 
     let _ = state.storage_resolver.sync_from_store().await;
-    for id in &touched {
+    for id in &broadcast_ids {
         let _ = state
             .control_bus
             .publish(ClusterEvent::StorageProfileChanged {

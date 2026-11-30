@@ -25,6 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const ADMIN_TOKEN: &str = "streamctl-it-admin-token-99999";
+const TENANT_A_TOKEN: &str = "streamctl-it-tenant-a-token-11111";
 
 struct TestHarness {
     _dir: TempDir,
@@ -54,11 +55,18 @@ async fn spawn_harness(redirect_segments: bool) -> TestHarness {
     cfg.security.admin_bootstrap_token = Some(ADMIN_TOKEN.to_string());
     cfg.auth = AuthConfig {
         mode: AuthMode::ApiKey,
-        api_keys: vec![ApiKeyEntry {
-            key: ADMIN_TOKEN.to_string(),
-            tenant_id: None,
-            roles: vec!["admin".to_string()],
-        }],
+        api_keys: vec![
+            ApiKeyEntry {
+                key: ADMIN_TOKEN.to_string(),
+                tenant_id: None,
+                roles: vec!["admin".to_string()],
+            },
+            ApiKeyEntry {
+                key: TENANT_A_TOKEN.to_string(),
+                tenant_id: Some("tenant-a".to_string()),
+                roles: vec!["writer".to_string()],
+            },
+        ],
         ..Default::default()
     };
 
@@ -939,4 +947,118 @@ spec:
     assert_eq!(bp_file_code, 0, "blueprint --out failed: {bp_file_err}");
     let env_text = fs::read_to_string(&out_file).expect("read out_file");
     assert!(env_text.contains("STREAM_SERVER__MODE=api"));
+}
+
+#[tokio::test]
+async fn non_admin_api_key_receives_403_auth_error_without_modifying_saved_config() {
+    let s3_ep = spawn_mock_s3_with_cors().await;
+    let h = spawn_harness(false).await;
+
+    // 1. Login with admin token so config.toml exists on disk, then snapshot its bytes.
+    let (login_code, _, login_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "login",
+            "--server",
+            &h.server_url,
+            "--token",
+            ADMIN_TOKEN,
+            "--context",
+            "ops",
+        ],
+    )
+    .await;
+    assert_eq!(login_code, 0, "admin login failed: {login_err}");
+
+    let global_profile = format!(
+        r#"api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-global
+spec:
+  id: r2_global
+  provider: r2
+  endpoint: {s3_ep}
+  bucket: global-bucket
+  region: auto
+  access_key_id: ak_global_12345
+  secret_access_key: sk_global_secret_98765
+  enabled: true
+"#
+    );
+    let (apply_code, _, apply_err) = run_ctl_with_stdin(
+        &h.cfg_path,
+        &["apply", "-f", "-", "--allow-private-urls"],
+        &global_profile,
+    )
+    .await;
+    assert_eq!(apply_code, 0, "apply global profile failed: {apply_err}");
+
+    let saved_before = fs::read_to_string(&h.cfg_path).expect("read saved config before");
+
+    // 2. Non-admin API key (`tenant-a`) running `get overview` -> CliError::Auth (HTTP 403, non-zero exit).
+    let (ov_code, _, ov_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "--server",
+            &h.server_url,
+            "--token",
+            TENANT_A_TOKEN,
+            "get",
+            "overview",
+        ],
+    )
+    .await;
+    assert_ne!(ov_code, 0, "non-admin get overview must exit non-zero");
+    assert_eq!(
+        ov_code, 1,
+        "expected CliError::Auth exit code 1, got {ov_code}: {ov_err}"
+    );
+    assert!(
+        ov_err.contains("403")
+            && ov_err
+                .to_ascii_lowercase()
+                .contains("authentication failed"),
+        "expected 403 CliError::Auth message, got: {ov_err}"
+    );
+
+    // 3. Non-admin API key (`tenant-a`) running `storage test r2_global` -> CliError::Auth (HTTP 403, non-zero exit).
+    let (st_code, _, st_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "--server",
+            &h.server_url,
+            "--token",
+            TENANT_A_TOKEN,
+            "storage",
+            "test",
+            "r2_global",
+        ],
+    )
+    .await;
+    assert_ne!(st_code, 0, "non-admin storage test must exit non-zero");
+    assert_eq!(
+        st_code, 1,
+        "expected CliError::Auth exit code 1, got {st_code}: {st_err}"
+    );
+    assert!(
+        st_err.contains("403")
+            && st_err
+                .to_ascii_lowercase()
+                .contains("authentication failed"),
+        "expected 403 CliError::Auth message, got: {st_err}"
+    );
+
+    // 4. Saved config file must remain completely untouched, and saved admin context still works.
+    let saved_after = fs::read_to_string(&h.cfg_path).expect("read saved config after");
+    assert_eq!(
+        saved_before, saved_after,
+        "non-admin overrides must not modify saved config.toml"
+    );
+
+    let (admin_ov_code, _, admin_ov_err) = run_ctl(&h.cfg_path, &["get", "overview"]).await;
+    assert_eq!(
+        admin_ov_code, 0,
+        "saved admin context should still succeed: {admin_ov_err}"
+    );
 }

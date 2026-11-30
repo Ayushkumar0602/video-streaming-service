@@ -358,6 +358,7 @@
         apiFetch('/v1/admin/overview'),
         fetchJobsList(),
       ]);
+      if (!state.authenticated) return;
       state.overview = overview;
       state.jobs = jobs;
       renderOverview(overview);
@@ -987,6 +988,14 @@
 
     try {
       if (isEditing && !secretAccessKey) {
+        if (accessKeyId) {
+          setBanner(
+            el('sp-form-feedback'),
+            'error',
+            'Enter Secret Access Key as well when rotating Access Key ID, or leave both Access Key ID and Secret Access Key blank to preserve stored credentials.'
+          );
+          return;
+        }
         // Secret Preservation Rule: modular StorageProfile with secret://profile/<id> via batch endpoint.
         const spec = {
           id,
@@ -1002,9 +1011,6 @@
           enabled,
           secret_ref: `secret://profile/${id}`,
         };
-        if (accessKeyId) {
-          spec.access_key_id = accessKeyId;
-        }
         const payload = {
           api_version: 'streamstudio.io/v1alpha1',
           kind: 'StorageProfile',
@@ -1263,6 +1269,15 @@
     return 'none';
   }
 
+  function normalizeTopologyForForm(raw) {
+    const norm = String(raw || '').trim().toLowerCase();
+    if (norm === 'ecs' || norm === 'eks' || norm === 'remote_worker') {
+      return norm;
+    }
+    // Initial runtime server modes ('all', 'api', 'worker', 'worker-once') or unknown values map cleanly to 'embedded'.
+    return 'embedded';
+  }
+
   function renderRuntimePolicyForm(policy) {
     if (!policy) return;
     el('policy-version-badge').textContent = `v${policy.version ?? 0}`;
@@ -1272,7 +1287,7 @@
         : 'Updated: startup defaults';
 
     const d = policy.dispatch || {};
-    el('pol-topology').value = d.topology || 'embedded';
+    el('pol-topology').value = normalizeTopologyForForm(d.topology);
     el('pol-worker-executor').value = d.worker_executor || 'embedded';
     el('pol-accel').value = d.accel || 'auto';
     el('pol-max-concurrent-jobs').value = d.max_concurrent_jobs ?? 2;

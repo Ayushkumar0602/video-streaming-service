@@ -308,6 +308,19 @@ impl Default for RuntimePolicyResource {
     }
 }
 
+/// Alias matching the standalone `DispatchPolicy` specification payload.
+pub type DispatchPolicySpec = ComputeAttachmentSpec;
+
+impl ComputeAttachmentSpec {
+    /// Returns a copy with any embedded URL userinfo credentials scrubbed.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.k8s_api_endpoint = copy.k8s_api_endpoint.as_deref().map(redact_url_userinfo);
+        copy.webhook_url = copy.webhook_url.as_deref().map(redact_url_userinfo);
+        copy
+    }
+}
+
 /// Independent declarative `DispatchPolicy` manifest resource (`kind: "DispatchPolicy"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -354,6 +367,25 @@ impl<'de> Deserialize<'de> for ManifestResource {
         let value = serde_yaml::Value::deserialize(deserializer)?;
         parse_manifest_resource_value(value).map_err(serde::de::Error::custom)
     }
+}
+
+fn redact_url_userinfo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(scheme_end) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            return format!(
+                "{}://[redacted]@{}",
+                &trimmed[..scheme_end],
+                &after_scheme[at_idx + 1..]
+            );
+        }
+    }
+    trimmed.to_string()
 }
 
 fn redact_storage_profile(profile: &mut StorageProfileManifestSpec) {
@@ -594,6 +626,15 @@ pub fn validate_storage_profile(
     Ok(warnings)
 }
 
+/// Validates a slice of storage profile specifications for uniqueness, default-scope conflicts,
+/// secret references, and SSRF URL safety.
+pub fn validate_storage_profiles(
+    profiles: &[&StorageProfileManifestSpec],
+    allow_private_endpoints: bool,
+) -> CoreResult<Vec<String>> {
+    validate_storage_profiles_batch(profiles.iter().copied(), allow_private_endpoints)
+}
+
 fn validate_storage_profiles_batch<'a>(
     profiles: impl Iterator<Item = &'a StorageProfileManifestSpec> + Clone,
     allow_private_endpoints: bool,
@@ -688,7 +729,9 @@ impl RuntimePolicyResource {
 impl DispatchPolicyResource {
     /// Returns a redacted copy of this resource.
     pub fn redacted(&self) -> Self {
-        self.clone()
+        let mut copy = self.clone();
+        copy.spec = copy.spec.redacted();
+        copy
     }
 
     /// Serializes this resource cleanly as YAML.
@@ -917,6 +960,7 @@ impl PlatformManifestV1 {
     /// Returns a copy with all raw secret fields scrubbed and canonical `secret://profile/<id>` refs set.
     pub fn redacted(&self) -> Self {
         let mut copy = self.clone();
+        copy.spec.compute = copy.spec.compute.redacted();
         for profile in &mut copy.spec.storage_profiles {
             redact_storage_profile(profile);
         }

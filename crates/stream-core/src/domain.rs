@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{CoreError, CoreResult};
+use crate::{AuthIdpAttachmentSpec, CoreError, CoreResult, DispatchPolicySpec, MediaDefaultsSpec};
 
 /// Generates a time-ordered UUID v7 string identifier for domain entities.
 pub fn new_id() -> String {
@@ -763,6 +763,70 @@ impl fmt::Debug for MediaEncryptionKey {
             .field("key_hex", &"[redacted]")
             .field("key_uri", &self.key_uri)
             .finish()
+    }
+}
+
+/// Hot-reloadable control-plane runtime policy persisted in `runtime_policies`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimePolicySnapshot {
+    pub media: MediaDefaultsSpec,
+    pub auth: AuthIdpAttachmentSpec,
+    pub dispatch: DispatchPolicySpec,
+    pub version: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for RuntimePolicySnapshot {
+    fn default() -> Self {
+        Self {
+            media: MediaDefaultsSpec::default(),
+            auth: AuthIdpAttachmentSpec::default(),
+            dispatch: DispatchPolicySpec::default(),
+            version: 0,
+            updated_at: DateTime::UNIX_EPOCH,
+        }
+    }
+}
+
+impl RuntimePolicySnapshot {
+    /// Derives an initial [`RuntimePolicySnapshot`] from static startup configuration.
+    pub fn from_config(cfg: &crate::AppConfig) -> Self {
+        Self {
+            media: MediaDefaultsSpec {
+                profiles: cfg.transcoder.profiles.clone(),
+                remux_if_compatible: cfg.transcoder.remux_if_compatible,
+                encryption_mode: cfg.transcoder.encryption_mode.clone(),
+            },
+            auth: AuthIdpAttachmentSpec {
+                mode: cfg.auth.mode.as_str().to_string(),
+                issuer: cfg.auth.jwt_issuer.clone(),
+                jwks_uri: cfg.auth.oidc_jwks_uri.clone(),
+                audience: cfg.auth.jwt_audience.clone(),
+                tenant_claim: cfg.auth.oidc_tenant_claim.clone(),
+            },
+            dispatch: DispatchPolicySpec {
+                topology: cfg.server.mode.as_str().to_string(),
+                worker_executor: "embedded".to_string(),
+                accel: cfg.transcoder.accel.as_str().to_string(),
+                max_concurrent_jobs: cfg.transcoder.max_concurrent_jobs,
+                min_free_staging_gb: cfg.transcoder.min_free_staging_bytes / (1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            version: 0,
+            updated_at: DateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// Returns a copy with any URL userinfo credentials scrubbed.
+    pub fn redacted(&self) -> Self {
+        Self {
+            media: self.media.clone(),
+            auth: self.auth.clone(),
+            dispatch: self.dispatch.redacted(),
+            version: self.version,
+            updated_at: self.updated_at,
+        }
     }
 }
 

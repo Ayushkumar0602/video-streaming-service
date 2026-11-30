@@ -182,6 +182,7 @@ async fn make_cluster_node(
         auth,
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: bus,
+        runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -261,6 +262,38 @@ async fn two_pod_split_shares_storage_profiles_and_propagates_cancel_and_cache_e
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(node_b_resolver.resolve("cluster-r2").is_ok());
     assert_eq!(node_b_resolver.default_upload_location(), "cluster-r2");
+
+    // API Pod A applies a RuntimePolicy via batch endpoint -> Pod B's RuntimePolicyCache hot-reloads.
+    let rt_batch = r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: cluster-rt
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: none
+"#;
+    let rt_resp = node_a_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .body(Body::from(rt_batch))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt_resp.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let pod_b_rt = node_b_state.runtime_policy.get().await;
+    assert_eq!(pod_b_rt.version, 1);
+    assert!(pod_b_rt.media.remux_if_compatible);
+    assert_eq!(pod_b_rt.media.profiles, vec!["360p", "720p"]);
 
     // Seed a video + populate Pod B's ReadyStatusCache, ManifestCache, and active CancellationToken.
     let now = Utc::now();

@@ -26,4 +26,5 @@ pub use rate_limit::TokenBucketRateLimiter;
 pub use routes::{base_api_router, build_router};
 pub use state::{
     auth_context_from_headers, spawn_api_control_bus_listener, AppState, IdempotencyLockPool,
+    RuntimePolicyCache,
 };

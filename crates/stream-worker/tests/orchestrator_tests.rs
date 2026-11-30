@@ -267,6 +267,7 @@ struct InMemoryMetadata {
     renditions: Mutex<HashMap<String, Vec<Rendition>>>,
     status_transitions: Mutex<Vec<TransitionRecord>>,
     outbox: Mutex<Vec<WebhookOutboxEntry>>,
+    runtime_policy: Mutex<Option<stream_core::RuntimePolicySnapshot>>,
 }
 
 impl InMemoryMetadata {
@@ -778,6 +779,23 @@ impl MetadataStore for InMemoryMetadata {
         };
         entry.updated_at = Utc::now();
         Ok(true)
+    }
+
+    async fn get_runtime_policy(&self) -> CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
+        Ok(self.runtime_policy.lock().unwrap().clone())
+    }
+
+    async fn upsert_runtime_policy(
+        &self,
+        policy: &stream_core::RuntimePolicySnapshot,
+    ) -> CoreResult<stream_core::RuntimePolicySnapshot> {
+        let mut guard = self.runtime_policy.lock().unwrap();
+        let next_ver = guard.as_ref().map_or(1, |p| p.version + 1);
+        let mut saved = policy.clone();
+        saved.version = next_ver;
+        saved.updated_at = Utc::now();
+        *guard = Some(saved.clone());
+        Ok(saved)
     }
 }
 
@@ -2855,4 +2873,204 @@ async fn worker_loop_skips_claim_under_low_staging_disk_and_sets_pressure_metric
 
     shutdown.cancel();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn orchestrator_reads_runtime_policy_overrides_at_job_claim_time() {
+    use stream_core::{
+        EncryptionKeyProvider, MediaDefaultsSpec, MediaEncryptionKey, RuntimePolicySnapshot,
+    };
+
+    struct CapturingTranscoder {
+        captured: Mutex<Vec<TranscodeRequest>>,
+    }
+
+    #[async_trait]
+    impl TranscodeEngine for CapturingTranscoder {
+        async fn transcode(
+            &self,
+            req: TranscodeRequest,
+            progress: ProgressSink,
+            _cancel: CancellationToken,
+        ) -> CoreResult<TranscodeArtifacts> {
+            self.captured.lock().unwrap().push(req.clone());
+            progress(100);
+            tokio::fs::create_dir_all(&req.output_dir)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            let poster_path = req.output_dir.join("poster.jpg");
+            tokio::fs::write(&poster_path, b"poster")
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            let mut tracks = Vec::new();
+            for p in &req.profiles {
+                let p_path = req.output_dir.join(format!("{}.mp4", p.name));
+                tokio::fs::write(&p_path, b"track")
+                    .await
+                    .map_err(|e| CoreError::Media(e.to_string()))?;
+                tracks.push(EncodedTrack {
+                    profile_name: p.name.clone(),
+                    codec: Codec::H264,
+                    audio_codec: Some(AudioCodec::Aac),
+                    width: p.max_width,
+                    height: p.max_height,
+                    fps: Some(30.0),
+                    bitrate_kbps: p.maxrate_kbps,
+                    audio_kbps: Some(p.audio_kbps),
+                    file_path: p_path,
+                    size_bytes: Some(5),
+                });
+            }
+            Ok(TranscodeArtifacts {
+                tracks,
+                poster_path: Some(poster_path),
+                storyboard_sprite_path: None,
+                storyboard_vtt_path: None,
+            })
+        }
+    }
+
+    struct CapturingKeyProvider {
+        modes: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl EncryptionKeyProvider for CapturingKeyProvider {
+        async fn issue_key(
+            &self,
+            video_id: &str,
+            mode: &str,
+        ) -> CoreResult<Option<MediaEncryptionKey>> {
+            self.modes.lock().unwrap().push(mode.to_string());
+            if mode == "none" {
+                return Ok(None);
+            }
+            Ok(Some(MediaEncryptionKey {
+                scheme: mode.to_string(),
+                key_id: "kid-rt".into(),
+                key_hex: "00112233445566778899aabbccddeeff".into(),
+                iv_hex: None,
+                key_uri: format!("/streams/{video_id}/encryption.key"),
+            }))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_rt/raw/source.mp4", b"raw");
+
+    let metadata_store = Arc::new(InMemoryMetadata::new());
+    let now = Utc::now();
+    metadata_store
+        .create_video(
+            &VideoAsset {
+                id: "vid_rt".into(),
+                tenant_id: None,
+                title: Some("Runtime Policy".into()),
+                original_filename: Some("source.mp4".into()),
+                source_type: stream_core::SourceType::VodUpload,
+                manifest_mode: stream_core::ManifestMode::Vod,
+                status: VideoStatus::Queued,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_rt/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_rt".into(),
+                video_id: "vid_rt".into(),
+                target_key: "videos/vid_rt/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 3,
+                received_bytes: 3,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Upsert hot-reloaded RuntimePolicy overriding static AppConfig defaults!
+    metadata_store
+        .upsert_runtime_policy(&RuntimePolicySnapshot {
+            media: MediaDefaultsSpec {
+                profiles: vec!["360p".into(), "720p".into()],
+                remux_if_compatible: true,
+                encryption_mode: "aes128".into(),
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let queue_store = Arc::new(InMemoryQueue::new());
+    let job = TranscodeJob {
+        id: "job_rt".into(),
+        video_id: "vid_rt".into(),
+        source_key: "videos/vid_rt/raw/source.mp4".into(),
+        attempts: 1,
+        max_attempts: 3,
+        claimed_by: Some("w-rt".into()),
+        lease_expires_at: Some(now + chrono::Duration::seconds(60)),
+        next_run_at: now,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+    cfg.transcoder.profiles = vec!["360p".into(), "480p".into(), "720p".into(), "1080p".into()];
+    cfg.transcoder.remux_if_compatible = false;
+    cfg.transcoder.encryption_mode = "none".into();
+
+    let transcoder = Arc::new(CapturingTranscoder {
+        captured: Mutex::new(Vec::new()),
+    });
+    let key_provider = Arc::new(CapturingKeyProvider {
+        modes: Mutex::new(Vec::new()),
+    });
+
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        metadata: metadata_store.clone(),
+        queue: queue_store,
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: transcoder.clone(),
+        packager: Arc::new(MockPackager { has_dash: false }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(deps, cfg, WorkerConfig::default())
+        .with_encryption_provider(key_provider.clone());
+
+    orchestrator.process_job(job).await.unwrap();
+
+    let reqs = transcoder.captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0].remux_if_compatible,
+        "expected runtime policy remux_if_compatible=true"
+    );
+    let profile_names: Vec<&str> = reqs[0].profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(profile_names, vec!["720p", "360p"]);
+    assert_eq!(
+        key_provider.modes.lock().unwrap().as_slice(),
+        &["aes128".to_string()]
+    );
 }

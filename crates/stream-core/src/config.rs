@@ -1229,11 +1229,18 @@ impl AppConfig {
 
     /// Resolves configured profile names against built-in presets and custom overrides.
     pub fn resolve_profiles(&self) -> CoreResult<Vec<AbrProfile>> {
-        let builtins = built_in_profiles();
-        let mut resolved = Vec::with_capacity(self.transcoder.profiles.len());
+        Self::resolve_transcoder_profiles(&self.transcoder)
+    }
 
-        for name in &self.transcoder.profiles {
-            if let Some(custom) = self.transcoder.custom_profiles.get(name) {
+    /// Resolves profile names from an arbitrary [`TranscoderConfig`] (e.g. merged with runtime policy).
+    pub fn resolve_transcoder_profiles(
+        transcoder: &TranscoderConfig,
+    ) -> CoreResult<Vec<AbrProfile>> {
+        let builtins = built_in_profiles();
+        let mut resolved = Vec::with_capacity(transcoder.profiles.len());
+
+        for name in &transcoder.profiles {
+            if let Some(custom) = transcoder.custom_profiles.get(name) {
                 resolved.push(AbrProfile {
                     name: name.clone(),
                     max_width: custom.max_width,

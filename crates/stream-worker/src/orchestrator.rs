@@ -14,8 +14,8 @@ use stream_core::{
     HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore, MetricsRecorder,
     PackageArtifacts, PackageRequest, Packager, ProgressSink, StagingDiskProbe, StorageBackend,
     StorageKeys, StorageResolver, TranscodeArtifacts, TranscodeEngine, TranscodeJob,
-    TranscodeRequest, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier, WebhookOutboxEntry,
-    WebhookOutboxStatus,
+    TranscodeRequest, TranscoderConfig, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier,
+    WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -501,6 +501,7 @@ impl PipelineOrchestrator {
                             Ok(ClusterEvent::StorageProfileChanged { .. }) => {
                                 let _ = resolver.sync_from_store().await;
                             }
+                            Ok(ClusterEvent::RuntimePolicyChanged { .. }) => {}
                             Ok(ClusterEvent::VideoInvalidated { .. }) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 let _ = resolver.sync_from_store().await;
@@ -718,6 +719,30 @@ impl PipelineOrchestrator {
         final_res
     }
 
+    async fn resolve_effective_transcoder_config(&self, job_id: &str) -> TranscoderConfig {
+        let mut transcoder = self.config.transcoder.clone();
+        match self.deps.metadata.get_runtime_policy().await {
+            Ok(Some(policy)) => {
+                if !policy.media.profiles.is_empty() {
+                    transcoder.profiles = policy.media.profiles;
+                }
+                transcoder.remux_if_compatible = policy.media.remux_if_compatible;
+                if !policy.media.encryption_mode.trim().is_empty() {
+                    transcoder.encryption_mode = policy.media.encryption_mode;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    job_id = %job_id,
+                    "failed loading runtime policy; falling back to static transcoder config"
+                );
+            }
+        }
+        transcoder
+    }
+
     async fn execute_pipeline(
         &self,
         job: &TranscodeJob,
@@ -809,9 +834,11 @@ impl PipelineOrchestrator {
             res = self.deps.inspector.probe(&input_path) => res.map_err(&wrap_err)?,
         };
 
-        let profiles = self.config.resolve_profiles().map_err(&wrap_err)?;
-        let plan = AbrLadderPlanner::plan(&probe, &profiles, &self.config.transcoder)
-            .map_err(&wrap_err)?;
+        let effective_transcoder = self.resolve_effective_transcoder_config(&job.id).await;
+        let profiles =
+            AppConfig::resolve_transcoder_profiles(&effective_transcoder).map_err(&wrap_err)?;
+        let plan =
+            AbrLadderPlanner::plan(&probe, &profiles, &effective_transcoder).map_err(&wrap_err)?;
         let planned_profiles: Vec<AbrProfile> =
             plan.rungs.iter().map(|r| r.profile.clone()).collect();
 
@@ -827,16 +854,14 @@ impl PipelineOrchestrator {
                     output_dir: transcode_dir,
                     probe: probe.clone(),
                     profiles: planned_profiles,
-                    accel: self.config.transcoder.accel,
-                    segment_duration_secs: self.config.transcoder.segment_duration_secs,
-                    keyframe_interval_secs: self.config.transcoder.keyframe_interval_secs,
-                    chunk_split_min_duration_secs: self
-                        .config
-                        .transcoder
+                    accel: effective_transcoder.accel,
+                    segment_duration_secs: effective_transcoder.segment_duration_secs,
+                    keyframe_interval_secs: effective_transcoder.keyframe_interval_secs,
+                    chunk_split_min_duration_secs: effective_transcoder
                         .chunk_split_min_duration_secs,
-                    chunk_segment_secs: self.config.transcoder.chunk_segment_secs,
-                    chunk_max_parallel: self.config.transcoder.chunk_max_parallel,
-                    remux_if_compatible: self.config.transcoder.remux_if_compatible,
+                    chunk_segment_secs: effective_transcoder.chunk_segment_secs,
+                    chunk_max_parallel: effective_transcoder.chunk_max_parallel,
+                    remux_if_compatible: effective_transcoder.remux_if_compatible,
                     encryption: None,
                 },
                 cancel,
@@ -857,7 +882,7 @@ impl PipelineOrchestrator {
             .await;
         let encryption = if let Some(ref provider) = self.encryption_provider {
             provider
-                .issue_key(&job.video_id, &self.config.transcoder.encryption_mode)
+                .issue_key(&job.video_id, &effective_transcoder.encryption_mode)
                 .await
                 .map_err(&wrap_err)?
                 .map(|k| EncryptionSpec {

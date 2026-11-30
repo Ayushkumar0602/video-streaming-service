@@ -1147,4 +1147,117 @@ async fn postgres_metadata_store_contract_suite() {
         .commit_upload_chunk_and_release(&up, "tok-b", 512, 1024, Some(Utc::now()), None)
         .await
         .unwrap();
+
+    // RuntimePolicy upsert/get & count_active_videos_by_storage parity
+    let mut rt_policy = stream_core::RuntimePolicySnapshot::default();
+    rt_policy.media.profiles = vec!["360p".into(), "720p".into()];
+    rt_policy.media.remux_if_compatible = true;
+    rt_policy.auth.mode = "oidc".into();
+    let saved_rt = store.upsert_runtime_policy(&rt_policy).await.unwrap();
+    assert!(saved_rt.version >= 1);
+    let loaded_rt = store.get_runtime_policy().await.unwrap().unwrap();
+    assert_eq!(loaded_rt.media.profiles, vec!["360p", "720p"]);
+    assert!(loaded_rt.media.remux_if_compatible);
+    assert_eq!(loaded_rt.auth.mode, "oidc");
+
+    let active_local = store.count_active_videos_by_storage("local").await.unwrap();
+    assert!(active_local >= 1);
+}
+
+#[tokio::test]
+async fn metadata_runtime_policy_upsert_get_and_active_video_count() {
+    use stream_core::{
+        AuthIdpAttachmentSpec, DispatchPolicySpec, MediaDefaultsSpec, RuntimePolicySnapshot,
+    };
+
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    assert!(store.get_runtime_policy().await.unwrap().is_none());
+
+    let initial = RuntimePolicySnapshot {
+        media: MediaDefaultsSpec {
+            profiles: vec!["360p".into(), "720p".into()],
+            remux_if_compatible: true,
+            encryption_mode: "aes128".into(),
+        },
+        auth: AuthIdpAttachmentSpec {
+            mode: "api_key".into(),
+            issuer: Some("https://idp.example.com".into()),
+            jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+            audience: Some("stream".into()),
+            tenant_claim: Some("tenant_id".into()),
+        },
+        dispatch: DispatchPolicySpec {
+            topology: "eks".into(),
+            worker_executor: "kubernetes_job".into(),
+            worker_image: Some("ghcr.io/example/worker:latest".into()),
+            max_concurrent_jobs: 4,
+            ..Default::default()
+        },
+        version: 0,
+        updated_at: Utc::now(),
+    };
+
+    let v1 = store.upsert_runtime_policy(&initial).await.unwrap();
+    assert_eq!(v1.version, 1);
+    assert_eq!(v1.media, initial.media);
+    assert_eq!(v1.auth, initial.auth);
+    assert_eq!(v1.dispatch, initial.dispatch);
+
+    let loaded = store.get_runtime_policy().await.unwrap().unwrap();
+    assert_eq!(loaded.version, 1);
+    assert_eq!(loaded.media.profiles, vec!["360p", "720p"]);
+    assert!(loaded.media.remux_if_compatible);
+    assert_eq!(loaded.dispatch.worker_executor, "kubernetes_job");
+
+    let mut next = loaded.clone();
+    next.media.remux_if_compatible = false;
+    next.media.encryption_mode = "none".into();
+    let v2 = store.upsert_runtime_policy(&next).await.unwrap();
+    assert_eq!(v2.version, 2);
+    assert!(!v2.media.remux_if_compatible);
+    assert_eq!(v2.media.encryption_mode, "none");
+
+    // Active video count excludes 'deleted' videos.
+    let mut a1 = VideoAsset::new_vod("vid_r2_1", None, Some("a.mp4".into()), None);
+    a1.storage_location = "r2_primary".into();
+    store
+        .create_video(&a1, &test_upload("up_r2_1", "vid_r2_1", 10))
+        .await
+        .unwrap();
+
+    let mut a2 = VideoAsset::new_vod("vid_r2_2", None, Some("b.mp4".into()), None);
+    a2.storage_location = "r2_primary".into();
+    store
+        .create_video(&a2, &test_upload("up_r2_2", "vid_r2_2", 10))
+        .await
+        .unwrap();
+
+    let mut a3 = VideoAsset::new_vod("vid_r2_del", None, Some("c.mp4".into()), None);
+    a3.storage_location = "r2_primary".into();
+    store
+        .create_video(&a3, &test_upload("up_r2_del", "vid_r2_del", 10))
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_r2_del", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .count_active_videos_by_storage("r2_primary")
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .count_active_videos_by_storage("unused_profile")
+            .await
+            .unwrap(),
+        0
+    );
 }

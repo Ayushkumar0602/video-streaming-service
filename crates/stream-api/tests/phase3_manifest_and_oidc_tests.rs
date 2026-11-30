@@ -79,6 +79,7 @@ async fn setup_test_state(
         auth,
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus,
+        runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -978,5 +979,337 @@ spec:
     assert!(
         changed_profiles.contains(&"s3_backup".to_string()),
         "expected StorageProfileChanged for 's3_backup', got {changed_profiles:?}"
+    );
+}
+
+#[tokio::test]
+async fn batch_apply_is_atomic_on_invalid_third_doc() {
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let resolver = Arc::clone(&state.storage_resolver);
+    let app = build_router(state, None);
+
+    // Doc 1: valid StorageProfile, Doc 2: valid RuntimePolicy, Doc 3: invalid DispatchPolicy (missing worker_image)
+    let multi_yaml = format!(
+        r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: batch-r2
+spec:
+  id: r2_atomic
+  provider: r2
+  endpoint: {s3_ep}
+  bucket: atomic-bucket
+  region: auto
+  access_key_id: ak_atomic
+  secret_access_key: sk_atomic
+  is_default_upload: true
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: batch-rt
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: none
+---
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: broken-dispatch
+spec:
+  topology: eks
+  worker_executor: kubernetes_job
+  max_concurrent_jobs: 4
+"#
+    );
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(multi_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Doc 1 & Doc 2 MUST remain completely unpersisted!
+    assert!(metadata.list_storage_profiles().await.unwrap().is_empty());
+    assert!(resolver.resolve("r2_atomic").is_err());
+    assert!(metadata.get_runtime_policy().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn batch_apply_updates_runtime_policy_and_prunes_with_active_video_guard() {
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let control_bus = Arc::clone(&state.control_bus);
+    let resolver = Arc::clone(&state.storage_resolver);
+    let rt_cache = state.runtime_policy.clone();
+    let app = build_router(state, None);
+    let mut rx = control_bus.subscribe();
+
+    // 1. Dry-run valid batch leaves DB empty
+    let v1_batch = format!(
+        r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-keep
+spec:
+  id: r2_keep
+  provider: r2
+  endpoint: {s3_ep}
+  bucket: keep-bucket
+  region: auto
+  access_key_id: ak_keep
+  secret_access_key: sk_keep
+  is_default_upload: true
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-drop
+spec:
+  id: r2_drop
+  provider: s3
+  endpoint: {s3_ep}
+  bucket: drop-bucket
+  region: us-east-1
+  access_key_id: ak_drop
+  secret_access_key: sk_drop
+  is_default_upload: false
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: runtime-defaults
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: aes128
+---
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: dispatch-defaults
+spec:
+  topology: eks
+  worker_executor: kubernetes_job
+  worker_image: ghcr.io/example/worker:v1
+  max_concurrent_jobs: 4
+"#
+    );
+
+    let dry_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?dry_run=true")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v1_batch.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_resp.status(), StatusCode::OK);
+    let dry_json: Value =
+        serde_json::from_slice(&dry_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(metadata.list_storage_profiles().await.unwrap().is_empty());
+    assert!(metadata.get_runtime_policy().await.unwrap().is_none());
+
+    // 2. Apply batch
+    let apply_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v1_batch))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_resp.status(), StatusCode::OK);
+    assert_eq!(resolver.default_upload_location(), "r2_keep");
+    assert!(resolver.resolve("r2_drop").is_ok());
+
+    let rt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/admin/runtime-policy")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt_resp.status(), StatusCode::OK);
+    let rt_json: Value =
+        serde_json::from_slice(&rt_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rt_json["version"], 1);
+    assert_eq!(rt_json["media"]["remux_if_compatible"], true);
+    assert_eq!(rt_json["media"]["profiles"], json!(["360p", "720p"]));
+    assert_eq!(rt_json["dispatch"]["worker_executor"], "kubernetes_job");
+    assert_eq!(rt_cache.get().await.version, 1);
+    assert!(rt_cache.get().await.media.remux_if_compatible);
+
+    let mut saw_rt_event = false;
+    while let Ok(evt) = rx.try_recv() {
+        if matches!(evt, ClusterEvent::RuntimePolicyChanged { version: 1 }) {
+            saw_rt_event = true;
+        }
+    }
+    assert!(saw_rt_event, "expected ClusterEvent::RuntimePolicyChanged");
+
+    // 3. Create an active non-deleted video on r2_drop, then try prune=true without force_prune -> 409 Conflict
+    let now = Utc::now();
+    let mut vid = VideoAsset::new_vod("vid_drop_ref", None, Some("clip.mp4".into()), None);
+    vid.storage_location = "r2_drop".into();
+    let up = UploadSession {
+        id: "up_drop_ref".into(),
+        video_id: "vid_drop_ref".into(),
+        target_key: "videos/vid_drop_ref/raw/clip.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 100,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    metadata.create_video(&vid, &up).await.unwrap();
+
+    let v2_prune_yaml = format!(
+        r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-keep
+spec:
+  id: r2_keep
+  provider: r2
+  endpoint: {s3_ep}
+  bucket: keep-bucket-v2
+  region: auto
+  is_default_upload: true
+  enabled: true
+  secret_ref: secret://profile/r2_keep
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: runtime-defaults
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p"]
+    remux_if_compatible: false
+    encryption_mode: none
+"#
+    );
+
+    let conflict_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?prune=true")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_prune_yaml.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    // Ensure preflight aborted before mutating r2_keep or RuntimePolicy!
+    assert_eq!(
+        metadata
+            .get_runtime_policy()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+    assert!(metadata
+        .get_storage_profile("r2_drop")
+        .await
+        .unwrap()
+        .is_some());
+
+    // 4. With force_prune=true, r2_drop is deleted and v2 updates take effect
+    let forced_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?prune=true&force_prune=true")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_prune_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forced_resp.status(), StatusCode::OK);
+    assert!(metadata
+        .get_storage_profile("r2_drop")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(resolver.resolve("r2_drop").is_err());
+    assert_eq!(
+        metadata
+            .get_runtime_policy()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        2
     );
 }

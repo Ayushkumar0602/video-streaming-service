@@ -3,6 +3,8 @@
 //! Enforces DRY, strict admin authorization, secret redaction (`secret://profile/<id>`),
 //! zero-mutation dry-run validation, atomic DB revisions, and immutable rollback history.
 
+use std::collections::HashSet;
+
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -10,12 +12,13 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    AuthIdpAttachmentSpec, ComputeAttachmentSpec, CoreError, DeploymentManifestRecord,
-    JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata, MediaDefaultsSpec,
-    MetadataStoreAttachmentSpec, PlatformManifestSpec, PlatformManifestV1,
-    SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec,
-    StorageProfileRegistry, StorageProfileSettingsPatch, TenantScope, MANIFEST_API_VERSION,
-    MANIFEST_KIND,
+    parse_manifest_stream, validate_manifest_stream, validate_storage_profiles,
+    AuthIdpAttachmentSpec, ClusterEvent, ComputeAttachmentSpec, CoreError,
+    DeploymentManifestRecord, JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata,
+    ManifestResource, MediaDefaultsSpec, MetadataStoreAttachmentSpec, PlatformManifestSpec,
+    PlatformManifestV1, RuntimePolicySnapshot, SecretsKmsAttachmentSpec, StorageProfileInput,
+    StorageProfileManifestSpec, StorageProfileRegistry, StorageProfileSettingsPatch, TenantScope,
+    MANIFEST_API_VERSION, MANIFEST_KIND,
 };
 
 use crate::error::ApiError;
@@ -28,6 +31,31 @@ use crate::AppState;
 #[derive(Debug, Default, Deserialize)]
 pub struct ManifestExportQuery {
     pub format: Option<String>,
+}
+
+/// Query options for `POST /v1/admin/manifests/batch`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ManifestBatchQuery {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub prune: bool,
+    #[serde(default)]
+    pub force_prune: bool,
+}
+
+/// Response returned by `POST /v1/admin/manifests/batch`.
+#[derive(Debug, Serialize)]
+pub struct ManifestBatchResponse {
+    pub dry_run: bool,
+    pub applied_resources: usize,
+    pub storage_profiles_reconciled: Vec<String>,
+    pub storage_profiles_pruned: Vec<String>,
+    pub runtime_policy: Option<RuntimePolicySnapshot>,
+    pub revision: Option<ManifestRevisionSummary>,
+    pub warnings: Vec<String>,
+    pub diff_summary: Vec<String>,
+    pub redacted_yaml: String,
 }
 
 /// Body accepted by `POST /v1/admin/manifest/dry-run` and `POST /v1/admin/manifest/apply`.
@@ -68,17 +96,19 @@ impl From<DeploymentManifestRecord> for ManifestRevisionSummary {
     }
 }
 
-/// Registers `/v1/admin/manifest*` routes.
+/// Registers `/v1/admin/manifest*` and `/v1/admin/runtime-policy` routes.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/admin/manifest", get(get_active_manifest))
         .route("/v1/admin/manifest/revisions", get(list_revisions))
         .route("/v1/admin/manifest/dry-run", post(dry_run_manifest))
         .route("/v1/admin/manifest/apply", post(apply_manifest))
+        .route("/v1/admin/manifests/batch", post(batch_manifests))
         .route(
             "/v1/admin/manifest/rollback/{version}",
             post(rollback_manifest),
         )
+        .route("/v1/admin/runtime-policy", get(get_runtime_policy))
 }
 
 /// `GET /v1/admin/manifest` exports the currently active platform manifest (with all secrets redacted).
@@ -198,6 +228,24 @@ pub async fn dry_run_manifest(
     }))
 }
 
+/// `GET /v1/admin/runtime-policy` returns the active hot-reloadable runtime policy snapshot.
+pub async fn get_runtime_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<RuntimePolicySnapshot>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    require_admin_access(&state, &headers, &scope, "read runtime policy")?;
+
+    let snapshot = load_effective_runtime_policy(&state).await?;
+    Ok(Json(snapshot.redacted()))
+}
+
 /// `POST /v1/admin/manifest/apply` validates, reconciles profiles, persists a new revision, and audits.
 pub async fn apply_manifest(
     State(state): State<AppState>,
@@ -216,8 +264,15 @@ pub async fn apply_manifest(
     let current = build_effective_redacted_manifest(&state).await?;
     let parsed = parse_manifest_payload(&body)?;
     let warnings = parsed.validate(state.config.webhooks.allow_private_urls)?;
+    let profile_refs: Vec<&StorageProfileManifestSpec> =
+        parsed.spec.storage_profiles.iter().collect();
+    preflight_storage_profiles(&state, &profile_refs).await?;
 
     reconcile_manifest_profiles(&state, &parsed).await?;
+
+    let current_policy = load_effective_runtime_policy(&state).await?;
+    let next_policy = policy_from_deployment_manifest(&current_policy, &parsed);
+    persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
 
     let actor = scope
         .subject
@@ -256,6 +311,215 @@ pub async fn apply_manifest(
     }))
 }
 
+/// `POST /v1/admin/manifests/batch` atomically pre-validates and applies a multi-resource manifest stream.
+pub async fn batch_manifests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Query(query): Query<ManifestBatchQuery>,
+    body: String,
+) -> Result<Json<ManifestBatchResponse>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    require_admin_access(&state, &headers, &scope, "apply platform manifest batch")?;
+
+    // 1. Preflight-parse and validate ALL documents before any DB or resolver mutation.
+    let resources = parse_manifest_stream(&body)?;
+    let mut warnings =
+        validate_manifest_stream(&resources, state.config.webhooks.allow_private_urls)?;
+
+    let mut all_profiles: Vec<&StorageProfileManifestSpec> = Vec::new();
+    for resource in &resources {
+        match resource {
+            ManifestResource::Deployment(m) => {
+                all_profiles.extend(m.spec.storage_profiles.iter());
+            }
+            ManifestResource::StorageProfile(sp) => {
+                all_profiles.push(&sp.spec);
+            }
+            ManifestResource::RuntimePolicy(_) | ManifestResource::DispatchPolicy(_) => {}
+        }
+    }
+    if !all_profiles.is_empty() {
+        let _ = validate_storage_profiles(&all_profiles, state.config.webhooks.allow_private_urls)?;
+        preflight_storage_profiles(&state, &all_profiles).await?;
+    }
+
+    let submitted_ids: HashSet<String> = all_profiles
+        .iter()
+        .map(|p| p.id.trim().to_ascii_lowercase())
+        .collect();
+
+    // 2. Preflight-check prune candidates BEFORE any mutation.
+    let mut prune_targets = Vec::new();
+    if query.prune {
+        let existing_profiles = state.metadata.list_storage_profiles().await?;
+        for existing in existing_profiles {
+            if existing.tenant_id.is_some() {
+                continue;
+            }
+            let norm_id = existing.id.trim().to_ascii_lowercase();
+            if submitted_ids.contains(&norm_id) || norm_id == "local" {
+                continue;
+            }
+            let active_count = state
+                .metadata
+                .count_active_videos_by_storage(&norm_id)
+                .await?;
+            if active_count > 0 && !query.force_prune {
+                if query.dry_run {
+                    warnings.push(format!(
+                        "prune of global storage profile '{norm_id}' would conflict ({active_count} active non-deleted video(s); pass force_prune=true to force)"
+                    ));
+                } else {
+                    return Err(ApiError(CoreError::Conflict(format!(
+                        "cannot prune storage profile '{norm_id}' referenced by {active_count} active non-deleted video(s); pass force_prune=true to force"
+                    ))));
+                }
+            }
+            prune_targets.push(norm_id);
+        }
+    }
+
+    // 3. Compute proposed runtime policy, redacted YAML stream, and diff summary.
+    let current_policy = load_effective_runtime_policy(&state).await?;
+    let mut next_policy = current_policy.clone();
+    let mut policy_changed = false;
+    let mut last_deployment: Option<&PlatformManifestV1> = None;
+    let mut redacted_docs = Vec::with_capacity(resources.len());
+
+    for resource in &resources {
+        match resource {
+            ManifestResource::Deployment(m) => {
+                next_policy = policy_from_deployment_manifest(&next_policy, m);
+                policy_changed = true;
+                last_deployment = Some(m.as_ref());
+            }
+            ManifestResource::RuntimePolicy(rp) => {
+                next_policy.media = rp.spec.media_defaults.clone();
+                next_policy.auth = rp.spec.auth_idp.clone();
+                policy_changed = true;
+            }
+            ManifestResource::DispatchPolicy(dp) => {
+                next_policy.dispatch = dp.spec.redacted();
+                policy_changed = true;
+            }
+            ManifestResource::StorageProfile(_) => {}
+        }
+        redacted_docs.push(resource.redacted().to_yaml()?);
+    }
+
+    let redacted_yaml = redacted_docs.join("---\n");
+    let reconciled_ids: Vec<String> = all_profiles
+        .iter()
+        .map(|p| p.id.trim().to_ascii_lowercase())
+        .collect();
+    let mut diff_summary = compute_batch_diff(
+        &current_policy,
+        &next_policy,
+        policy_changed,
+        &reconciled_ids,
+        &prune_targets,
+    );
+    if let Some(deployment) = last_deployment {
+        let current_manifest = build_effective_redacted_manifest(&state).await?;
+        let mut manifest_diffs = compute_manifest_diff(&current_manifest, &deployment.redacted());
+        diff_summary.append(&mut manifest_diffs);
+    }
+
+    if query.dry_run {
+        return Ok(Json(ManifestBatchResponse {
+            dry_run: true,
+            applied_resources: resources.len(),
+            storage_profiles_reconciled: reconciled_ids,
+            storage_profiles_pruned: prune_targets,
+            runtime_policy: policy_changed.then_some(next_policy.redacted()),
+            revision: None,
+            warnings,
+            diff_summary,
+            redacted_yaml,
+        }));
+    }
+
+    // 4. Execute mutations after all preflight checks passed.
+    if !all_profiles.is_empty() {
+        reconcile_storage_profiles(&state, &all_profiles).await?;
+    }
+    if !prune_targets.is_empty() {
+        if let Some(registry) = state.storage_resolver.as_profile_registry() {
+            let admin_scope = TenantScope {
+                tenant_id: None,
+                subject: scope.subject.clone(),
+                roles: vec!["admin".into()],
+            };
+            for target_id in &prune_targets {
+                registry
+                    .delete_profile(target_id, &admin_scope, false)
+                    .await?;
+            }
+        }
+    }
+
+    let saved_policy = if policy_changed {
+        Some(persist_and_broadcast_runtime_policy(&state, &next_policy).await?)
+    } else {
+        None
+    };
+
+    let actor = scope
+        .subject
+        .clone()
+        .or_else(|| scope.tenant_id.clone())
+        .or_else(|| Some("admin".to_string()));
+    let saved_revision = if let Some(deployment) = last_deployment {
+        Some(persist_redacted_revision(&state, deployment, actor, "active").await?)
+    } else {
+        None
+    };
+
+    let revision_summary = saved_revision.map(Into::into);
+    let target_id_str = revision_summary
+        .as_ref()
+        .map(|r: &ManifestRevisionSummary| r.version.to_string())
+        .or_else(|| saved_policy.as_ref().map(|p| p.version.to_string()));
+
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "manifest.batch_apply",
+            target_type: "manifest_batch",
+            target_id: target_id_str.as_deref(),
+            outcome: "ok",
+            metadata: serde_json::json!({
+                "applied_resources": resources.len(),
+                "storage_profiles_reconciled": reconciled_ids,
+                "storage_profiles_pruned": prune_targets,
+                "runtime_policy_version": saved_policy.as_ref().map(|p| p.version),
+                "warnings": warnings,
+            }),
+        },
+    )
+    .await;
+
+    Ok(Json(ManifestBatchResponse {
+        dry_run: false,
+        applied_resources: resources.len(),
+        storage_profiles_reconciled: reconciled_ids,
+        storage_profiles_pruned: prune_targets,
+        runtime_policy: saved_policy,
+        revision: revision_summary,
+        warnings,
+        diff_summary,
+        redacted_yaml,
+    }))
+}
+
 /// `POST /v1/admin/manifest/rollback/{version}` promotes a previously applied revision to active.
 pub async fn rollback_manifest(
     State(state): State<AppState>,
@@ -282,6 +546,9 @@ pub async fn rollback_manifest(
             )))
         })?;
     let target_manifest = PlatformManifestV1::parse_yaml_or_json(&target.manifest_yaml)?;
+    let profile_refs: Vec<&StorageProfileManifestSpec> =
+        target_manifest.spec.storage_profiles.iter().collect();
+    preflight_storage_profiles(&state, &profile_refs).await?;
     reconcile_manifest_profiles(&state, &target_manifest).await?;
     let has_global_default = target_manifest
         .spec
@@ -298,6 +565,10 @@ pub async fn rollback_manifest(
         }
     }
     state.storage_resolver.sync_from_store().await?;
+
+    let current_policy = load_effective_runtime_policy(&state).await?;
+    let next_policy = policy_from_deployment_manifest(&current_policy, &target_manifest);
+    persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
 
     let actor = scope.subject.clone().or_else(|| Some("admin".to_string()));
     let saved = state
@@ -446,16 +717,98 @@ async fn build_effective_redacted_manifest(
     Ok(manifest.redacted())
 }
 
+async fn load_effective_runtime_policy(
+    state: &AppState,
+) -> Result<RuntimePolicySnapshot, ApiError> {
+    if let Some(persisted) = state.metadata.get_runtime_policy().await? {
+        state.runtime_policy.set(persisted.clone()).await;
+        return Ok(persisted);
+    }
+    Ok(state.runtime_policy.get().await)
+}
+
+fn policy_from_deployment_manifest(
+    current: &RuntimePolicySnapshot,
+    manifest: &PlatformManifestV1,
+) -> RuntimePolicySnapshot {
+    let mut next = current.clone();
+    next.media = manifest.spec.media_defaults.clone();
+    next.auth = manifest.spec.auth_idp.clone();
+    next.dispatch = manifest.spec.compute.redacted();
+    next
+}
+
+async fn persist_and_broadcast_runtime_policy(
+    state: &AppState,
+    policy: &RuntimePolicySnapshot,
+) -> Result<RuntimePolicySnapshot, ApiError> {
+    let saved = state.metadata.upsert_runtime_policy(policy).await?;
+    state.runtime_policy.set(saved.clone()).await;
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::RuntimePolicyChanged {
+            version: saved.version,
+        })
+        .await;
+    Ok(saved)
+}
+
+async fn preflight_storage_profiles(
+    state: &AppState,
+    profiles: &[&StorageProfileManifestSpec],
+) -> Result<(), ApiError> {
+    if state.storage_resolver.as_profile_registry().is_none() {
+        return Ok(());
+    }
+    for prof in profiles {
+        let has_secret = prof
+            .secret_access_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_secret {
+            continue;
+        }
+        if prof.id.trim().eq_ignore_ascii_case("local")
+            && prof.provider.trim().eq_ignore_ascii_case("local")
+        {
+            continue;
+        }
+        let id_norm = prof.id.trim().to_ascii_lowercase();
+        if state
+            .metadata
+            .get_storage_profile(&id_norm)
+            .await?
+            .is_none()
+        {
+            return Err(ApiError(CoreError::Validation(format!(
+                "storage profile '{}' does not exist and requires secret_access_key on initial apply",
+                prof.id
+            ))));
+        }
+    }
+    Ok(())
+}
+
 async fn reconcile_manifest_profiles(
     state: &AppState,
     manifest: &PlatformManifestV1,
+) -> Result<(), ApiError> {
+    let profile_refs: Vec<&StorageProfileManifestSpec> =
+        manifest.spec.storage_profiles.iter().collect();
+    reconcile_storage_profiles(state, &profile_refs).await
+}
+
+async fn reconcile_storage_profiles(
+    state: &AppState,
+    profiles: &[&StorageProfileManifestSpec],
 ) -> Result<(), ApiError> {
     let Some(registry) = state.storage_resolver.as_profile_registry() else {
         return Ok(());
     };
     let registry_dyn: &dyn StorageProfileRegistry = registry;
 
-    for prof in &manifest.spec.storage_profiles {
+    for &prof in profiles {
         let secret_opt = prof
             .secret_access_key
             .as_deref()
@@ -521,6 +874,52 @@ async fn reconcile_manifest_profiles(
         }
     }
     Ok(())
+}
+
+fn compute_batch_diff(
+    current: &RuntimePolicySnapshot,
+    next: &RuntimePolicySnapshot,
+    policy_changed: bool,
+    reconciled_ids: &[String],
+    prune_targets: &[String],
+) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if !reconciled_ids.is_empty() {
+        diffs.push(format!(
+            "storage_profiles reconciled: {}",
+            reconciled_ids.join(", ")
+        ));
+    }
+    if !prune_targets.is_empty() {
+        diffs.push(format!(
+            "storage_profiles pruned: {}",
+            prune_targets.join(", ")
+        ));
+    }
+    if policy_changed {
+        if current.media != next.media {
+            diffs.push("runtime_policy.media updated".to_string());
+        }
+        if current.auth != next.auth {
+            diffs.push(format!(
+                "runtime_policy.auth.mode: '{}' -> '{}'",
+                current.auth.mode, next.auth.mode
+            ));
+        }
+        if current.dispatch != next.dispatch {
+            diffs.push(format!(
+                "runtime_policy.dispatch: {}/{} -> {}/{}",
+                current.dispatch.topology,
+                current.dispatch.worker_executor,
+                next.dispatch.topology,
+                next.dispatch.worker_executor
+            ));
+        }
+    }
+    if diffs.is_empty() {
+        diffs.push("no effective configuration changes".to_string());
+    }
+    diffs
 }
 
 async fn persist_redacted_revision(

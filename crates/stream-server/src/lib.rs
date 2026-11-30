@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum::Router;
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{
-    build_auth_policy, build_router, spawn_api_control_bus_listener, AppState,
+    build_admin_router, build_auth_policy, build_router, spawn_api_control_bus_listener, AppState,
     BoundedManifestCache, BoundedReadyStatusCache, IdempotencyLockPool, PrometheusMetricsRecorder,
     RuntimePolicyCache, TokenBucketRateLimiter,
 };
@@ -43,11 +43,12 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-/// Fully wired application state, optional HTTP router, media capabilities, and optional worker orchestrator.
+/// Fully wired application state, optional HTTP router(s), media capabilities, and optional worker orchestrator.
 pub struct ServerRuntime {
     pub config: AppConfig,
     pub state: Option<AppState>,
     pub router: Option<Router>,
+    pub admin_router: Option<Router>,
     pub orchestrator: Option<PipelineOrchestrator>,
     pub capabilities: MediaCapabilities,
     pub shutting_down: Arc<AtomicBool>,
@@ -106,7 +107,17 @@ pub async fn build_runtime_with_logs(
         );
     }
 
-    if !is_loopback_host(&cfg.server.host)
+    let admin_listen_addr = cfg
+        .security
+        .admin_listen_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let admin_non_loopback = admin_listen_addr
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .is_some_and(|addr| !is_loopback_host(&addr.ip().to_string()));
+
+    if (!is_loopback_host(&cfg.server.host) || admin_non_loopback)
         && cfg.auth.mode == AuthMode::Disabled
         && cfg.security.protect_admin_routes
         && !cfg.security.allow_unauthenticated_admin
@@ -122,6 +133,7 @@ pub async fn build_runtime_with_logs(
         tracing::warn!(
             admin_bootstrap_token = %token,
             host = %cfg.server.host,
+            admin_listen_addr = ?cfg.security.admin_listen_addr,
             "non-loopback bind without [auth] detected: generated ephemeral admin bootstrap token for /v1/storage/*, /v1/diagnostics/logs, and /v1/audit/events (pass via X-Admin-Token or Bearer header)"
         );
         cfg.security.admin_bootstrap_token = Some(token);
@@ -153,8 +165,15 @@ pub async fn build_runtime_with_logs(
         }
     };
 
-    let (state, router) = match cfg.server.mode {
-        ServerMode::Worker | ServerMode::WorkerOnce => (None, None),
+    let has_admin_listener = cfg
+        .security
+        .admin_listen_addr
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    let (state, router, admin_router) = match cfg.server.mode {
+        ServerMode::Worker | ServerMode::WorkerOnce => (None, None, None),
         ServerMode::Api | ServerMode::All => {
             let state = build_api_state(
                 &cfg,
@@ -164,8 +183,10 @@ pub async fn build_runtime_with_logs(
                 persisted_policy,
             )
             .await?;
-            let router = build_router(state.clone(), web_dir);
-            (Some(state), Some(router))
+            let router = build_router(state.clone(), web_dir.clone());
+            let admin_router =
+                has_admin_listener.then(|| build_admin_router(state.clone(), web_dir));
+            (Some(state), Some(router), admin_router)
         }
     };
 
@@ -173,6 +194,7 @@ pub async fn build_runtime_with_logs(
         config: cfg,
         state,
         router,
+        admin_router,
         orchestrator,
         capabilities,
         shutting_down: core.shutting_down,
@@ -438,12 +460,14 @@ pub async fn run_runtime_with_options(
             let router = runtime
                 .router
                 .ok_or_else(|| CoreError::External("router missing in ServerMode::Api".into()))?;
+            let bound =
+                bind_http_listeners(&runtime.config, router, runtime.admin_router).await?;
             let bus_listener = runtime
                 .state
                 .as_ref()
                 .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
-            let listener = bind_http_listener(&runtime.config).await?;
-            let serve_res = serve_http(listener, router, shutdown, shutting_down, grace_secs).await;
+            let serve_res =
+                serve_bound_listeners(bound, shutdown, shutting_down, grace_secs).await;
             if let Some(h) = bus_listener {
                 let _ = h.await;
             }
@@ -482,11 +506,12 @@ pub async fn run_runtime_with_options(
             let router = runtime
                 .router
                 .ok_or_else(|| CoreError::External("router missing in ServerMode::All".into()))?;
+            let bound =
+                bind_http_listeners(&runtime.config, router, runtime.admin_router).await?;
             let bus_listener = runtime
                 .state
                 .as_ref()
                 .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
-            let listener = bind_http_listener(&runtime.config).await?;
             let worker_id = format!("worker-{}", new_id());
             let worker_shutdown = shutdown.clone();
             let worker_handle = tokio::spawn(async move {
@@ -495,14 +520,8 @@ pub async fn run_runtime_with_options(
                     .await;
             });
 
-            let api_res = serve_http(
-                listener,
-                router,
-                shutdown.clone(),
-                shutting_down,
-                grace_secs,
-            )
-            .await;
+            let api_res =
+                serve_bound_listeners(bound, shutdown.clone(), shutting_down, grace_secs).await;
             shutdown.cancel();
             let _ = worker_handle.await;
             if let Some(h) = bus_listener {
@@ -515,18 +534,104 @@ pub async fn run_runtime_with_options(
     res
 }
 
-async fn bind_http_listener(cfg: &AppConfig) -> CoreResult<TcpListener> {
-    let bind_addr = format!("{}:{}", cfg.server.host, cfg.server.port);
-    let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
-        CoreError::External(format!(
-            "failed to bind HTTP listener on '{bind_addr}': {err}"
-        ))
-    })?;
-    let local_addr: SocketAddr = listener
+struct BoundHttpListeners {
+    public_listener: TcpListener,
+    public_router: Router,
+    admin_listener: Option<(TcpListener, Router)>,
+}
+
+async fn bind_addr(addr: &str) -> CoreResult<TcpListener> {
+    TcpListener::bind(addr)
+        .await
+        .map_err(|err| CoreError::External(format!("failed to bind HTTP listener on '{addr}': {err}")))
+}
+
+async fn bind_http_listeners(
+    cfg: &AppConfig,
+    public_router: Router,
+    admin_router: Option<Router>,
+) -> CoreResult<BoundHttpListeners> {
+    let public_addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let public_listener = bind_addr(&public_addr).await?;
+    let public_local: SocketAddr = public_listener
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], cfg.server.port)));
-    info!(address = %local_addr, "HTTP server listening");
-    Ok(listener)
+    info!(address = %public_local, "HTTP server listening");
+
+    let admin_listener = match (
+        cfg.security
+            .admin_listen_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        admin_router,
+    ) {
+        (Some(addr), Some(router)) => {
+            let listener = bind_addr(addr).await?;
+            let admin_local = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| addr.to_string());
+            info!(address = %admin_local, "Admin control-plane listener active");
+            Some((listener, router))
+        }
+        (Some(_), None) => {
+            return Err(CoreError::External(
+                "admin_router missing while security.admin_listen_addr is configured".into(),
+            ));
+        }
+        (None, _) => None,
+    };
+
+    Ok(BoundHttpListeners {
+        public_listener,
+        public_router,
+        admin_listener,
+    })
+}
+
+async fn serve_bound_listeners(
+    bound: BoundHttpListeners,
+    shutdown: CancellationToken,
+    shutting_down: Arc<AtomicBool>,
+    grace_secs: u64,
+) -> CoreResult<()> {
+    let public_fut = serve_http(
+        bound.public_listener,
+        bound.public_router,
+        shutdown.clone(),
+        Arc::clone(&shutting_down),
+        grace_secs,
+    );
+    let Some((admin_listener, admin_router)) = bound.admin_listener else {
+        return public_fut.await;
+    };
+
+    let admin_fut = serve_http(
+        admin_listener,
+        admin_router,
+        shutdown.clone(),
+        shutting_down,
+        grace_secs,
+    );
+
+    let mut public_task = tokio::spawn(public_fut);
+    let mut admin_task = tokio::spawn(admin_fut);
+
+    let (first_res, second_handle) = tokio::select! {
+        res = &mut public_task => (res, admin_task),
+        res = &mut admin_task => (res, public_task),
+    };
+    shutdown.cancel();
+    let second_res = second_handle.await;
+
+    let first = first_res
+        .map_err(|err| CoreError::External(format!("HTTP server task panicked: {err}")))?;
+    let second = second_res
+        .map_err(|err| CoreError::External(format!("HTTP server task panicked: {err}")))?;
+    first?;
+    second?;
+    Ok(())
 }
 
 async fn serve_http(
@@ -1021,5 +1126,212 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(rt_err, CoreError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn dual_listener_isolates_admin_routes_from_public_port() {
+        let dir = TempDir::new().unwrap();
+        let web_dir = dir.path().join("web");
+        std::fs::create_dir_all(web_dir.join("admin")).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<html>public</html>").unwrap();
+        std::fs::write(web_dir.join("admin").join("index.html"), "<html>admin</html>").unwrap();
+
+        let mut cfg = test_config(&dir, ServerMode::Api, "stream_dual_listener.db");
+        cfg.server.host = "127.0.0.1".to_string();
+        cfg.security.admin_listen_addr = Some("127.0.0.1:0".to_string());
+        cfg.security.public_expose_admin = false;
+        cfg.security.protect_admin_routes = true;
+        cfg.security.allow_unauthenticated_admin = false;
+        cfg.security.admin_bootstrap_token = Some("dual-listener-bootstrap-secret-123".into());
+
+        let diagnostics_logs = Arc::new(RingDiagnosticsLogStore::default());
+        let diagnostics_trait: Arc<dyn DiagnosticsLogStore> = diagnostics_logs.clone();
+        let mut runtime =
+            build_runtime_with_logs(cfg, Some(web_dir), Arc::clone(&diagnostics_trait))
+                .await
+                .unwrap();
+        assert!(runtime.admin_router.is_some());
+        runtime.config.server.port = 0;
+
+        let subscriber =
+            tracing_subscriber::registry().with(RingLogLayer::new(Arc::clone(&diagnostics_trait)));
+        let shutdown = CancellationToken::new();
+        let server_task =
+            tokio::spawn(run_runtime(runtime, shutdown.clone()).with_subscriber(subscriber));
+
+        let extract_addr = |marker: &str| {
+            diagnostics_logs.recent(30).into_iter().find_map(|entry| {
+                let start = entry.message.find(marker)? + marker.len();
+                let rest = &entry.message[start..];
+                let end = rest.find(']')?;
+                rest[..end].parse::<SocketAddr>().ok()
+            })
+        };
+
+        let (public_addr, admin_addr) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let (Some(pub_addr), Some(adm_addr)) = (
+                    extract_addr("HTTP server listening [address="),
+                    extract_addr("Admin control-plane listener active [address="),
+                ) {
+                    return (pub_addr, adm_addr);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for dual listener addresses");
+
+        let client = reqwest::Client::new();
+
+        // Public port: serves /healthz and /v1/videos, rejects admin routes and /admin UI with 404.
+        assert_eq!(
+            client
+                .get(format!("http://{public_addr}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{public_addr}/v1/videos"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        for blocked_public_path in [
+            "/v1/admin/overview",
+            "/v1/storage/profiles",
+            "/v1/audit/events",
+            "/v1/diagnostics/logs",
+            "/admin",
+            "/admin/",
+            "/admin/index.html",
+        ] {
+            let resp = client
+                .get(format!("http://{public_addr}{blocked_public_path}"))
+                .header("x-admin-token", "dual-listener-bootstrap-secret-123")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "expected public port to return 404 for {blocked_public_path}"
+            );
+        }
+
+        // Admin port: enforces bootstrap token on /v1/admin/overview and hides public media routes.
+        assert_eq!(
+            client
+                .get(format!("http://{admin_addr}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{admin_addr}/v1/admin/overview"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{admin_addr}/v1/admin/overview"))
+                .header("x-admin-token", "dual-listener-bootstrap-secret-123")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{admin_addr}/v1/storage/profiles"))
+                .header("x-admin-token", "dual-listener-bootstrap-secret-123")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{admin_addr}/admin/index.html"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        for hidden_media_path in ["/v1/videos", "/streams/vid-1/master.m3u8"] {
+            assert_eq!(
+                client
+                    .get(format!("http://{admin_addr}{hidden_media_path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "expected admin port to return 404 for {hidden_media_path}"
+            );
+        }
+
+        shutdown.cancel();
+        let exit = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("dual-listener shutdown timed out")
+            .expect("server task should not panic");
+        assert!(exit.is_ok(), "run_runtime returned error: {exit:?}");
+    }
+
+    #[tokio::test]
+    async fn non_loopback_admin_listen_addr_generates_ephemeral_bootstrap_token_and_fails_early_on_bind_conflict() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Api, "stream_admin_nonloopback.db");
+        cfg.server.host = "127.0.0.1".to_string();
+        cfg.security.admin_listen_addr = Some("0.0.0.0:9099".to_string());
+        cfg.security.admin_bootstrap_token = None;
+        cfg.auth.mode = AuthMode::Disabled;
+        cfg.security.protect_admin_routes = true;
+        cfg.security.allow_unauthenticated_admin = false;
+
+        let runtime = build_runtime(cfg, None).await.unwrap();
+        assert!(
+            runtime
+                .config
+                .security
+                .admin_bootstrap_token
+                .as_deref()
+                .is_some_and(|t| t.starts_with("stream_adm_")),
+            "expected ephemeral bootstrap token when admin_listen_addr binds non-loopback"
+        );
+
+        // Occupy a port and verify run_runtime fails upfront when binding admin_listen_addr.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+
+        let mut conflict_cfg = test_config(&dir, ServerMode::Api, "stream_admin_conflict.db");
+        conflict_cfg.server.host = "127.0.0.1".to_string();
+        conflict_cfg.security.admin_listen_addr = Some(occupied_addr.to_string());
+        let mut conflict_runtime = build_runtime(conflict_cfg, None).await.unwrap();
+        conflict_runtime.config.server.port = 0;
+
+        let err = run_runtime(conflict_runtime, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::External(ref msg) if msg.contains("failed to bind HTTP listener")),
+            "expected upfront bind error, got {err:?}"
+        );
     }
 }

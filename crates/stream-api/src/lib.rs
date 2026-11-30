@@ -23,7 +23,7 @@ pub use manifest::{
 pub use metrics::PrometheusMetricsRecorder;
 pub use range::{parse_http_range, RangeError};
 pub use rate_limit::TokenBucketRateLimiter;
-pub use routes::{base_api_router, build_router};
+pub use routes::{base_api_router, build_admin_router, build_router};
 pub use state::{
     auth_context_from_headers, spawn_api_control_bus_listener, AppState, IdempotencyLockPool,
     RuntimePolicyCache,

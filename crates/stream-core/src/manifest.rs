@@ -553,10 +553,18 @@ pub fn validate_storage_profile(
                 "invalid secret_ref '{trimmed_ref}' on storage profile '{id}' (must start with 'secret://')"
             )));
         }
-        if trimmed_ref.contains(&format!("secret://profile/{id}/self"))
+        if trimmed_ref
+            .to_ascii_lowercase()
+            .contains(&format!("secret://profile/{id}/self"))
             || trimmed_ref
                 .strip_prefix("secret://profile/")
-                .is_some_and(|target| target != id && !known_profile_ids.contains(&target))
+                .is_some_and(|target| {
+                    let normalized_target = target.trim().to_ascii_lowercase();
+                    normalized_target != id
+                        && !known_profile_ids
+                            .iter()
+                            .any(|known| known.trim().eq_ignore_ascii_case(&normalized_target))
+                })
         {
             warnings.push(format!(
                 "storage profile '{id}' references external secret_ref '{trimmed_ref}' (resolved from existing DB/KMS store)"
@@ -590,7 +598,11 @@ fn validate_storage_profiles_batch<'a>(
     profiles: impl Iterator<Item = &'a StorageProfileManifestSpec> + Clone,
     allow_private_endpoints: bool,
 ) -> CoreResult<Vec<String>> {
-    let known_ids: Vec<&str> = profiles.clone().map(|p| p.id.as_str()).collect();
+    let known_ids: Vec<String> = profiles
+        .clone()
+        .map(|p| p.id.trim().to_ascii_lowercase())
+        .collect();
+    let known_id_refs: Vec<&str> = known_ids.iter().map(String::as_str).collect();
     let mut warnings = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut default_scopes: HashSet<Option<String>> = HashSet::new();
@@ -598,7 +610,7 @@ fn validate_storage_profiles_batch<'a>(
     for profile in profiles {
         let id = profile.id.trim().to_ascii_lowercase();
         let mut profile_warnings =
-            validate_storage_profile(profile, allow_private_endpoints, &known_ids)?;
+            validate_storage_profile(profile, allow_private_endpoints, &known_id_refs)?;
         warnings.append(&mut profile_warnings);
 
         if !seen_ids.insert(id.clone()) {
@@ -637,13 +649,17 @@ impl StorageProfileResource {
         to_yaml_value(self, "storage profile resource")
     }
 
-    /// Validates schema version, kind, `metadata.name`, storage profile fields, and SSRF URL safety.
-    pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+    fn validate_envelope(&self) -> CoreResult<()> {
         validate_api_version(&self.api_version)?;
         validate_expected_kind(&self.kind, STORAGE_PROFILE_KIND)?;
-        validate_non_empty_metadata_name(&self.metadata, STORAGE_PROFILE_KIND)?;
-        let known_ids = [self.spec.id.as_str()];
-        validate_storage_profile(&self.spec, allow_private_endpoints, &known_ids)
+        validate_non_empty_metadata_name(&self.metadata, STORAGE_PROFILE_KIND)
+    }
+
+    /// Validates schema version, kind, `metadata.name`, storage profile fields, and SSRF URL safety.
+    pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        self.validate_envelope()?;
+        let known_id = self.spec.id.trim().to_ascii_lowercase();
+        validate_storage_profile(&self.spec, allow_private_endpoints, &[known_id.as_str()])
     }
 }
 
@@ -859,7 +875,10 @@ pub fn validate_manifest_stream(
 ) -> CoreResult<Vec<String>> {
     let mut warnings = Vec::new();
     for resource in resources {
-        warnings.extend(resource.validate(allow_private_endpoints)?);
+        match resource {
+            ManifestResource::StorageProfile(sp) => sp.validate_envelope()?,
+            other => warnings.extend(other.validate(allow_private_endpoints)?),
+        }
     }
 
     let standalone_profiles = resources.iter().filter_map(|res| match res {
@@ -1289,5 +1308,54 @@ spec:
 "#;
         let parsed_conflict = parse_manifest_stream(conflicting_stream).unwrap();
         assert!(validate_manifest_stream(&parsed_conflict, false).is_err());
+    }
+
+    #[test]
+    fn validate_manifest_stream_avoids_duplicate_and_false_positive_secret_ref_warnings() {
+        // Profile A references profile B (both present in the same stream, with mixed case/whitespace):
+        // must produce zero false-positive external secret_ref warnings.
+        let shared_stream = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: profile-a
+spec:
+  id: profile_a
+  provider: r2
+  secret_ref: secret://profile/Profile_B
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: profile-b
+spec:
+  id: " Profile_B "
+  provider: r2
+"#;
+        let parsed_shared = parse_manifest_stream(shared_stream).unwrap();
+        let shared_warnings = validate_manifest_stream(&parsed_shared, false).unwrap();
+        assert!(
+            shared_warnings.is_empty(),
+            "expected zero warnings when referenced profile is in stream, got: {shared_warnings:?}"
+        );
+
+        // Profile referencing a truly external secret_ref must emit exactly ONE warning (not duplicated).
+        let external_stream = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: profile-ext
+spec:
+  id: profile_ext
+  provider: s3
+  secret_ref: secret://profile/existing-db-profile
+"#;
+        let parsed_ext = parse_manifest_stream(external_stream).unwrap();
+        let ext_warnings = validate_manifest_stream(&parsed_ext, false).unwrap();
+        assert_eq!(
+            ext_warnings.len(),
+            1,
+            "expected exactly 1 warning for external secret_ref, got: {ext_warnings:?}"
+        );
     }
 }

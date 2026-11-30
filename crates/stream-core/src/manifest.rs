@@ -578,17 +578,27 @@ pub fn validate_storage_profile(
             "unsupported storage profile provider '{provider}' on '{id}'"
         )));
     }
+    if let Some(ref raw_secret) = profile.secret_access_key {
+        if raw_secret
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("secret://")
+        {
+            return Err(CoreError::Validation(format!(
+                "storage profile '{id}' placed a secret reference inside secret_access_key; use secret_ref for references"
+            )));
+        }
+    }
     if let Some(ref sref) = profile.secret_ref {
         let trimmed_ref = sref.trim();
-        if !trimmed_ref.starts_with("secret://") || trimmed_ref == "secret://" {
+        let lower_ref = trimmed_ref.to_ascii_lowercase();
+        if !lower_ref.starts_with("secret://") || trimmed_ref == "secret://" {
             return Err(CoreError::Validation(format!(
                 "invalid secret_ref '{trimmed_ref}' on storage profile '{id}' (must start with 'secret://')"
             )));
         }
-        if trimmed_ref
-            .to_ascii_lowercase()
-            .contains(&format!("secret://profile/{id}/self"))
-            || trimmed_ref
+        if lower_ref.contains(&format!("secret://profile/{id}/self"))
+            || lower_ref
                 .strip_prefix("secret://profile/")
                 .is_some_and(|target| {
                     let normalized_target = target.trim().to_ascii_lowercase();

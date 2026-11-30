@@ -62,8 +62,8 @@ CMD ["--config", "/etc/stream/stream.toml", "--mode", "worker"]
 
 FROM worker AS all-in-one
 
-COPY --from=builder /build/target/release/streamctl /usr/local/bin/streamctl
-COPY web/ /app/web/
+COPY --chown=stream:stream --from=builder /build/target/release/streamctl /usr/local/bin/streamctl
+COPY --chown=stream:stream web/ /app/web/
 
 EXPOSE 8080
 

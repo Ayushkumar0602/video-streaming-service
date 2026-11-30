@@ -1893,7 +1893,7 @@ async fn batch_apply_updates_runtime_policy_and_prunes_with_active_video_guard()
     let control_bus = Arc::clone(&state.control_bus);
     let resolver = Arc::clone(&state.storage_resolver);
     let rt_cache = state.runtime_policy.clone();
-    let app = build_router(state, None);
+    let app = build_router(state.clone(), None);
     let mut rx = control_bus.subscribe();
 
     // 1. Dry-run valid batch leaves DB empty
@@ -2123,4 +2123,45 @@ spec:
             .version,
         2
     );
+
+    // 5. Policy-only batch with prune=true must NOT wipe existing global profiles like r2_keep.
+    let policy_only_yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: media-only-update
+spec:
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: false
+    encryption_mode: none
+"#;
+    let policy_prune_resp = build_router(state.clone(), None)
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?prune=true")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(policy_only_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy_prune_resp.status(), StatusCode::OK);
+    let policy_prune_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(policy_prune_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(policy_prune_json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap_or("").contains("prune ignored")));
+    assert!(metadata
+        .get_storage_profile("r2_keep")
+        .await
+        .unwrap()
+        .is_some());
 }

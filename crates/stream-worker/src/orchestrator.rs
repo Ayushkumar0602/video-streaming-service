@@ -912,6 +912,10 @@ impl PipelineOrchestrator {
                     key_hex: Some(k.key_hex),
                     iv_hex: k.iv_hex,
                 })
+        } else if crate::compute::is_aes128_encryption_mode(&effective_transcoder.encryption_mode) {
+            return Err(wrap_err(CoreError::Validation(
+                "runtime policy requires aes128 encryption, but worker has no EncryptionKeyProvider configured (configure STREAM_MASTER_KEY or auth.jwt_hs256_secret)".into(),
+            )));
         } else {
             None
         };

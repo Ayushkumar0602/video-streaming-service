@@ -333,19 +333,25 @@ pub async fn batch_manifests(
         validate_manifest_stream(&resources, state.config.webhooks.allow_private_urls)?;
 
     let mut all_profiles: Vec<&StorageProfileManifestSpec> = Vec::new();
+    let mut has_storage_declarations = false;
     for resource in &resources {
         match resource {
             ManifestResource::Deployment(m) => {
+                has_storage_declarations = true;
                 all_profiles.extend(m.spec.storage_profiles.iter());
             }
             ManifestResource::StorageProfile(sp) => {
+                has_storage_declarations = true;
                 all_profiles.push(&sp.spec);
             }
             ManifestResource::RuntimePolicy(_) | ManifestResource::DispatchPolicy(_) => {}
         }
     }
     if !all_profiles.is_empty() {
-        let _ = validate_storage_profiles(&all_profiles, state.config.webhooks.allow_private_urls)?;
+        warnings.extend(validate_storage_profiles(
+            &all_profiles,
+            state.config.webhooks.allow_private_urls,
+        )?);
         preflight_storage_profiles(&state, &all_profiles, !query.dry_run).await?;
     }
 
@@ -362,7 +368,13 @@ pub async fn batch_manifests(
 
     // 2. Preflight-check prune candidates BEFORE any mutation.
     let mut prune_targets = Vec::new();
-    if query.prune {
+    if query.prune && !has_storage_declarations {
+        warnings.push(
+            "prune ignored: batch contains no DeploymentManifest or StorageProfile declarations"
+                .to_string(),
+        );
+    }
+    if query.prune && has_storage_declarations {
         for existing in &existing_profiles {
             if existing.tenant_id.is_some() {
                 continue;

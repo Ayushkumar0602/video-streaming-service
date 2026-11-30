@@ -1063,6 +1063,153 @@ spec:
 }
 
 #[tokio::test]
+async fn batch_apply_preflights_storage_profile_credentials_and_aborts_atomically() {
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let resolver = Arc::clone(&state.storage_resolver);
+    let app = build_router(state, None);
+
+    // Doc 1 is completely valid; Doc 2 is a valid RuntimePolicy; Doc 3 has secret_access_key set
+    // but omits required `bucket` (would fail inside ClusterStorageResolver::upsert_profile).
+    let missing_bucket_yaml = format!(
+        r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: valid-first
+spec:
+  id: r2_valid_first
+  provider: r2
+  endpoint: {s3_ep}
+  bucket: valid-bucket
+  region: auto
+  access_key_id: ak_valid
+  secret_access_key: sk_valid
+  is_default_upload: true
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: valid-rt
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: none
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: missing-bucket-third
+spec:
+  id: s3_missing_bucket
+  provider: s3
+  endpoint: {s3_ep}
+  region: us-east-1
+  access_key_id: ak_third
+  secret_access_key: sk_third
+  enabled: true
+"#
+    );
+
+    // Both dry-run and apply MUST reject Doc 3 upfront with 400 Bad Request, leaving Doc 1 & 2 unpersisted.
+    let dry_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?dry_run=true")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(missing_bucket_yaml.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_resp.status(), StatusCode::BAD_REQUEST);
+
+    let apply_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(missing_bucket_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Crucial atomicity check: Doc 1 must NOT be persisted in DB or resolver!
+    assert!(metadata.list_storage_profiles().await.unwrap().is_empty());
+    assert!(resolver.resolve("r2_valid_first").is_err());
+    assert!(metadata.get_runtime_policy().await.unwrap().is_none());
+
+    // Also verify missing access_key_id and invalid profile id syntax fail upfront without persisting Doc 1.
+    let bad_id_yaml = format!(
+        r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: valid-first
+spec:
+  id: r2_valid_first
+  provider: r2
+  endpoint: {s3_ep}
+  bucket: valid-bucket
+  region: auto
+  access_key_id: ak_valid
+  secret_access_key: sk_valid
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: bad-id-doc
+spec:
+  id: "bad/id*chars"
+  provider: s3
+  endpoint: {s3_ep}
+  bucket: some-bucket
+  access_key_id: ak_bad
+  secret_access_key: sk_bad
+  enabled: true
+"#
+    );
+    let bad_id_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(bad_id_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_id_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(metadata.list_storage_profiles().await.unwrap().is_empty());
+    assert!(resolver.resolve("r2_valid_first").is_err());
+}
+
+#[tokio::test]
 async fn batch_apply_updates_runtime_policy_and_prunes_with_active_video_guard() {
     let s3_ep = spawn_mock_s3_endpoint().await;
     let dir = TempDir::new().unwrap();
@@ -1270,19 +1417,10 @@ spec:
     assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
     // Ensure preflight aborted before mutating r2_keep or RuntimePolicy!
     assert_eq!(
-        metadata
-            .get_runtime_policy()
-            .await
-            .unwrap()
-            .unwrap()
-            .version,
+        metadata.get_runtime_policy().await.unwrap().unwrap().version,
         1
     );
-    assert!(metadata
-        .get_storage_profile("r2_drop")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(metadata.get_storage_profile("r2_drop").await.unwrap().is_some());
 
     // 4. With force_prune=true, r2_drop is deleted and v2 updates take effect
     let forced_resp = app
@@ -1297,19 +1435,10 @@ spec:
         .await
         .unwrap();
     assert_eq!(forced_resp.status(), StatusCode::OK);
-    assert!(metadata
-        .get_storage_profile("r2_drop")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(metadata.get_storage_profile("r2_drop").await.unwrap().is_none());
     assert!(resolver.resolve("r2_drop").is_err());
     assert_eq!(
-        metadata
-            .get_runtime_policy()
-            .await
-            .unwrap()
-            .unwrap()
-            .version,
+        metadata.get_runtime_policy().await.unwrap().unwrap().version,
         2
     );
 }

@@ -1144,6 +1144,18 @@ pub trait StorageProfileRegistry: Send + Sync {
         id: &str,
         tenant_id: Option<&str>,
     ) -> CoreResult<StorageProfileSummary>;
+    /// Validates and constructs the backend for a full profile input without mutating state.
+    async fn preflight_profile_input(&self, _input: &StorageProfileInput) -> CoreResult<()> {
+        Ok(())
+    }
+    /// Validates and constructs the backend for a partial profile patch without mutating state.
+    async fn preflight_profile_patch(
+        &self,
+        _id: &str,
+        _patch: &StorageProfileSettingsPatch,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Cross-pod control-plane cluster synchronization event published over [`ClusterControlBus`].

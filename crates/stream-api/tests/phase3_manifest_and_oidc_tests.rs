@@ -1210,6 +1210,116 @@ spec:
 }
 
 #[tokio::test]
+async fn batch_apply_probes_endpoints_in_preflight_and_aborts_before_persisting_first_doc() {
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dead_ep = format!("http://127.0.0.1:{dead_port}");
+
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let resolver = Arc::clone(&state.storage_resolver);
+    let app = build_router(state, None);
+
+    let multi_yaml = format!(
+        r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: reachable-first
+spec:
+  id: r2_reachable
+  provider: r2
+  endpoint: {s3_ep}
+  bucket: reachable-bucket
+  region: auto
+  access_key_id: ak_ok
+  secret_access_key: sk_ok
+  is_default_upload: true
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: valid-rt
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: none
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: unreachable-third
+spec:
+  id: s3_unreachable
+  provider: s3
+  endpoint: {dead_ep}
+  bucket: dead-bucket
+  region: us-east-1
+  access_key_id: ak_dead
+  secret_access_key: sk_dead
+  enabled: true
+"#
+    );
+
+    // Dry-run validates syntax/fields/SSRF/backend build without hitting external network endpoints.
+    let dry_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?dry_run=true")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(multi_yaml.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_resp.status(), StatusCode::OK);
+
+    // Live apply runs connectivity probe in preflight and fails BEFORE persisting Doc 1 or Doc 2.
+    let apply_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(multi_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !apply_resp.status().is_success(),
+        "expected non-2xx when Doc 3 endpoint is unreachable, got {}",
+        apply_resp.status()
+    );
+    assert!(
+        metadata.list_storage_profiles().await.unwrap().is_empty(),
+        "Doc 1 must NOT be persisted when Doc 3 connectivity probe fails"
+    );
+    assert!(resolver.resolve("r2_reachable").is_err());
+    assert!(metadata.get_runtime_policy().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn batch_apply_updates_runtime_policy_and_prunes_with_active_video_guard() {
     let s3_ep = spawn_mock_s3_endpoint().await;
     let dir = TempDir::new().unwrap();
@@ -1417,10 +1527,19 @@ spec:
     assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
     // Ensure preflight aborted before mutating r2_keep or RuntimePolicy!
     assert_eq!(
-        metadata.get_runtime_policy().await.unwrap().unwrap().version,
+        metadata
+            .get_runtime_policy()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
         1
     );
-    assert!(metadata.get_storage_profile("r2_drop").await.unwrap().is_some());
+    assert!(metadata
+        .get_storage_profile("r2_drop")
+        .await
+        .unwrap()
+        .is_some());
 
     // 4. With force_prune=true, r2_drop is deleted and v2 updates take effect
     let forced_resp = app
@@ -1435,10 +1554,19 @@ spec:
         .await
         .unwrap();
     assert_eq!(forced_resp.status(), StatusCode::OK);
-    assert!(metadata.get_storage_profile("r2_drop").await.unwrap().is_none());
+    assert!(metadata
+        .get_storage_profile("r2_drop")
+        .await
+        .unwrap()
+        .is_none());
     assert!(resolver.resolve("r2_drop").is_err());
     assert_eq!(
-        metadata.get_runtime_policy().await.unwrap().unwrap().version,
+        metadata
+            .get_runtime_policy()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
         2
     );
 }

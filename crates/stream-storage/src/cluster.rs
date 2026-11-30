@@ -207,16 +207,20 @@ impl ClusterStorageResolver {
         }
     }
 
-    fn validate_profile_input(
-        &self,
-        input: &StorageProfileInput,
-    ) -> CoreResult<(String, String, RuntimeR2Config, OpenDalStorage)> {
+    fn ensure_cipher_can_persist(&self) -> CoreResult<()> {
         if self.cipher.provider_name() == "noop_dev" && !self.allow_plaintext_dev_secrets {
             return Err(CoreError::Validation(
                 "refusing to persist storage profile secret with NoopDevCipher without STREAM_MASTER_KEY or allow_plaintext_dev_secrets = true"
                     .into(),
             ));
         }
+        Ok(())
+    }
+
+    fn validate_profile_input(
+        &self,
+        input: &StorageProfileInput,
+    ) -> CoreResult<(String, String, RuntimeR2Config, OpenDalStorage)> {
         let id = normalize_profile_id(&input.id)?;
         let provider = normalize_provider(&input.provider)?;
         let normalized = normalize_profile_credentials(input, self.allow_private_endpoints)?;
@@ -356,6 +360,7 @@ impl ClusterStorageResolver {
         expected_version: Option<i64>,
         verified_at: Option<DateTime<Utc>>,
     ) -> CoreResult<StorageProfileRecord> {
+        self.ensure_cipher_can_persist()?;
         let (id, provider, normalized, _backend) = self.validate_profile_input(&input)?;
         let cfg_json = ProfileConfigJson::from_normalized(&normalized);
         let cfg_str = serde_json::to_string(&cfg_json).map_err(|err| {
@@ -832,6 +837,7 @@ impl StorageProfileRegistry for ClusterStorageResolver {
     }
 
     async fn preflight_profile_input(&self, input: &StorageProfileInput) -> CoreResult<()> {
+        self.ensure_cipher_can_persist()?;
         self.validate_profile_input(input).map(|_| ())
     }
 

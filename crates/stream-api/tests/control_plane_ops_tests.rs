@@ -1675,3 +1675,614 @@ spec:
         "expected unreachable dispatch failure diagnostic log, got: {entries_2:?}"
     );
 }
+
+#[tokio::test]
+async fn blueprints_require_admin_auth_and_reject_invalid_params() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![
+        ApiKeyEntry {
+            key: "tenant_writer_key_123456".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec!["writer".into()],
+        },
+        ApiKeyEntry {
+            key: "super_admin_key_123456".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        },
+    ];
+
+    let (_state, _meta, app) = setup_ops_state(&dir, cfg).await;
+
+    // 1. Unauthenticated caller -> 401 Unauthorized.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/env")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Non-admin tenant token -> 403 Forbidden.
+    let forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/env")
+                .header("x-api-key", "tenant_writer_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 3. Unknown target -> 400 Bad Request.
+    let unknown_target = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/nomad")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_target.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Invalid query parameters & newline/template injection -> 400 Bad Request.
+    for bad_uri in [
+        "/v1/admin/blueprints/env?db=mysql",
+        "/v1/admin/blueprints/env?topology=mesh",
+        "/v1/admin/blueprints/env?worker_mode=cron",
+        "/v1/admin/blueprints/env?format=toml",
+        "/v1/admin/blueprints/docker-compose?api_image=stream-server%3Aapi%0Amalicious%3A%20true",
+        "/v1/admin/blueprints/k8s-scaledjob?worker_image=stream-server%3Aworker%0D%0Aevil%3A%201",
+        "/v1/admin/blueprints/systemd?api_image=stream-server%3Brm%20-rf",
+        "/v1/admin/blueprints/ecs-fargate?worker_image=",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(bad_uri)
+                    .header("x-api-key", "super_admin_key_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 Bad Request for {bad_uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blueprints_generate_valid_zero_secret_manifests_across_all_five_targets() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.security.protect_admin_routes = true;
+    cfg.security.admin_bootstrap_token = Some("SUPER_SECRET_BOOTSTRAP_TOKEN_XYZ".into());
+    cfg.auth.mode = AuthMode::Jwt;
+    cfg.auth.jwt_hs256_secret = Some("SUPER_SECRET_JWT_HS256_KEY_0123456789ABCDEF".into());
+    cfg.auth.playback_signing_secret = Some("SUPER_SECRET_PLAYBACK_SIGNING_KEY_0123456789".into());
+    cfg.webhooks.secret = Some("SUPER_SECRET_WEBHOOK_HMAC_XYZ".into());
+    cfg.storage.redirect_segments_to_public_url = true;
+    cfg.transcoder.profiles = vec!["360p".into(), "720p".into(), "1080p".into()];
+    cfg.transcoder.encryption_mode = "aes128".into();
+
+    let (state, metadata, app) = setup_ops_state(&dir, cfg).await;
+
+    // Seed an active R2 storage profile with encrypted secret that MUST NEVER appear in output.
+    let now = Utc::now();
+    let cipher = LocalAesGcmCipher::from_key_bytes("ops-key", [9u8; 32]);
+    let sealed = cipher
+        .encrypt(
+            "storage_profile:r2_prod_bp",
+            b"SUPER_SECRET_R2_KEY_DO_NOT_LEAK",
+        )
+        .await
+        .unwrap();
+    let profile = StorageProfileRecord {
+        id: "r2_prod_bp".into(),
+        tenant_id: None,
+        provider: "r2".into(),
+        config_json: json!({
+            "endpoint": "https://acct.r2.cloudflarestorage.com",
+            "bucket": "prod-vod-bp",
+            "region": "auto",
+            "delete_raw_after_ready": true,
+            "access_key_id": "AKIA_TEST_BLUEPRINT_SECRET"
+        })
+        .to_string(),
+        encrypted_secrets_json: Some(serde_json::to_string(&sealed).unwrap()),
+        is_default_upload: true,
+        enabled: true,
+        version: 1,
+        last_verified_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    metadata
+        .upsert_storage_profile(&profile, None)
+        .await
+        .unwrap();
+    state.storage_resolver.sync_from_store().await.unwrap();
+
+    let forbidden_secrets = [
+        "SUPER_SECRET_BOOTSTRAP_TOKEN_XYZ",
+        "SUPER_SECRET_JWT_HS256_KEY_0123456789ABCDEF",
+        "SUPER_SECRET_PLAYBACK_SIGNING_KEY_0123456789",
+        "SUPER_SECRET_WEBHOOK_HMAC_XYZ",
+        "SUPER_SECRET_R2_KEY_DO_NOT_LEAK",
+        "AKIA_TEST_BLUEPRINT_SECRET",
+    ];
+
+    let assert_no_secrets = |label: &str, text: &str| {
+        for secret in forbidden_secrets {
+            assert!(
+                !text.contains(secret),
+                "{label} leaked secret '{secret}' in output:\n{text}"
+            );
+        }
+    };
+
+    let sign_admin_jwt = |secret: &str| -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let exp = (Utc::now() + chrono::Duration::hours(1)).timestamp();
+        let payload = URL_SAFE_NO_PAD.encode(
+            json!({
+                "sub": "admin-ops",
+                "roles": ["admin"],
+                "exp": exp,
+            })
+            .to_string(),
+        );
+        let signing_input = format!("{hdr}.{payload}");
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(signing_input.as_bytes());
+        let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("{signing_input}.{sig}")
+    };
+    let admin_bearer = format!(
+        "Bearer {}",
+        sign_admin_jwt("SUPER_SECRET_JWT_HS256_KEY_0123456789ABCDEF")
+    );
+
+    // 1. env target (split + postgres + worker-once)
+    let env_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/env?db=postgres&worker_mode=worker-once")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(env_resp.status(), StatusCode::OK);
+    let env_raw_body = String::from_utf8(
+        env_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("env", &env_raw_body);
+    let env_json: Value = serde_json::from_str(&env_raw_body).unwrap();
+    assert_eq!(env_json["target"], "env");
+    assert_eq!(env_json["db"], "postgres");
+    assert_eq!(env_json["topology"], "split");
+    assert_eq!(env_json["active_storage_target"], "r2_prod_bp");
+    let profile_ids: Vec<&str> = env_json["storage_profile_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(profile_ids.contains(&"r2_prod_bp"));
+    let env_content = env_json["content"].as_str().unwrap();
+    assert!(env_content.contains("${STREAM_MASTER_KEY}"));
+    assert!(env_content.contains("STREAM_DATABASE__URL"));
+    assert!(env_content.contains("STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL=true"));
+    assert!(env_content.contains("STREAM_TRANSCODER__ENCRYPTION_MODE=aes128"));
+    assert!(env_content.contains("STREAM_AUTH__MODE=jwt"));
+    assert!(env_content.contains("720p"));
+    assert!(env_content.contains("r2_prod_bp"));
+    assert!(env_content.contains("--mode api"));
+    assert!(env_content.contains("--mode worker-once --claim-next"));
+    assert!(env_content.contains("streamctl apply"));
+
+    // 2. docker-compose target (split + postgres + custom images + worker-once)
+    let dc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/docker-compose?db=postgres&worker_mode=worker-once&api_image=ghcr.io/acme/stream-api:v2&worker_image=ghcr.io/acme/stream-worker:v2")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dc_resp.status(), StatusCode::OK);
+    let dc_raw_body = String::from_utf8(
+        dc_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("docker-compose", &dc_raw_body);
+    let dc_json: Value = serde_json::from_str(&dc_raw_body).unwrap();
+    assert_eq!(dc_json["target"], "docker-compose");
+    let dc_content = dc_json["content"].as_str().unwrap();
+    let dc_yaml: serde_yaml::Value =
+        serde_yaml::from_str(dc_content).expect("docker-compose must parse as valid YAML");
+    let services = dc_yaml["services"].as_mapping().unwrap();
+    assert!(services.contains_key("control-plane"));
+    assert!(services.contains_key("worker"));
+    assert!(services.contains_key("postgres"));
+    assert_eq!(
+        services["control-plane"]["image"].as_str(),
+        Some("ghcr.io/acme/stream-api:v2")
+    );
+    assert_eq!(
+        services["control-plane"]["build"]["target"].as_str(),
+        Some("control-plane")
+    );
+    assert_eq!(
+        services["worker"]["image"].as_str(),
+        Some("ghcr.io/acme/stream-worker:v2")
+    );
+    assert_eq!(
+        services["worker"]["build"]["target"].as_str(),
+        Some("worker")
+    );
+    let cp_cmd: Vec<&str> = services["control-plane"]["command"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(cp_cmd, vec!["--mode", "api"]);
+    let wk_cmd: Vec<&str> = services["worker"]["command"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(wk_cmd, vec!["--mode", "worker-once", "--claim-next"]);
+    assert!(dc_content.contains("r2_prod_bp"));
+    assert!(dc_content.contains("${STREAM_MASTER_KEY}"));
+
+    // 3. k8s-scaledjob target (defaults to worker-once + multi-doc YAML)
+    let k8s_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/k8s-scaledjob")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k8s_resp.status(), StatusCode::OK);
+    let k8s_raw_body = String::from_utf8(
+        k8s_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("k8s-scaledjob", &k8s_raw_body);
+    let k8s_json: Value = serde_json::from_str(&k8s_raw_body).unwrap();
+    assert_eq!(k8s_json["target"], "k8s-scaledjob");
+    assert_eq!(k8s_json["db"], "sqlite");
+    let k8s_content = k8s_json["content"].as_str().unwrap();
+    let docs: Vec<serde_yaml::Value> = serde_yaml::Deserializer::from_str(k8s_content)
+        .map(|doc| serde::Deserialize::deserialize(doc).expect("valid YAML document"))
+        .collect();
+    assert!(
+        docs.len() >= 3,
+        "expected Deployment + Service + ScaledJob/Job docs, got {}",
+        docs.len()
+    );
+    let kinds: Vec<&str> = docs.iter().filter_map(|d| d["kind"].as_str()).collect();
+    assert!(kinds.contains(&"Deployment"));
+    assert!(kinds.contains(&"Service"));
+    assert!(kinds.contains(&"ScaledJob") || kinds.contains(&"Job"));
+    assert!(k8s_content.contains("r2_prod_bp"));
+    let deploy_doc = docs
+        .iter()
+        .find(|d| d["kind"].as_str() == Some("Deployment"))
+        .unwrap();
+    let deploy_args: Vec<&str> = deploy_doc["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(deploy_args, vec!["--mode", "api"]);
+    let scaled_doc = docs
+        .iter()
+        .find(|d| d["kind"].as_str() == Some("ScaledJob") || d["kind"].as_str() == Some("Job"))
+        .unwrap();
+    let worker_args: Vec<&str> = if scaled_doc["kind"].as_str() == Some("ScaledJob") {
+        scaled_doc["spec"]["jobTargetRef"]["template"]["spec"]["containers"][0]["args"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect()
+    } else {
+        scaled_doc["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(worker_args, vec!["--mode", "worker-once", "--claim-next"]);
+
+    // 4. ecs-fargate target (defaults to worker-once + valid JSON)
+    let ecs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/ecs-fargate")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ecs_resp.status(), StatusCode::OK);
+    let ecs_raw_body = String::from_utf8(
+        ecs_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("ecs-fargate", &ecs_raw_body);
+    let ecs_json: Value = serde_json::from_str(&ecs_raw_body).unwrap();
+    assert_eq!(ecs_json["target"], "ecs-fargate");
+    let ecs_content = ecs_json["content"].as_str().unwrap();
+    let ecs_parsed: Value =
+        serde_json::from_str(ecs_content).expect("ecs-fargate must parse as valid JSON");
+    assert_eq!(
+        ecs_parsed["control_plane_task_definition"]["containerDefinitions"][0]["command"],
+        json!(["--mode", "api"])
+    );
+    assert_eq!(
+        ecs_parsed["worker_task_definition"]["containerDefinitions"][0]["command"],
+        json!(["--mode", "worker-once", "--claim-next"])
+    );
+    assert!(ecs_content.contains("r2_prod_bp"));
+
+    // 5. systemd target (worker-once)
+    let sysd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/systemd?worker_mode=worker-once")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sysd_resp.status(), StatusCode::OK);
+    let sysd_raw_body = String::from_utf8(
+        sysd_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("systemd", &sysd_raw_body);
+    let sysd_json: Value = serde_json::from_str(&sysd_raw_body).unwrap();
+    assert_eq!(sysd_json["target"], "systemd");
+    let sysd_content = sysd_json["content"].as_str().unwrap();
+    assert!(sysd_content.contains("stream-control-plane.service"));
+    assert!(sysd_content.contains("stream-worker.service"));
+    assert!(sysd_content.contains("--mode api"));
+    assert!(sysd_content.contains("--mode worker-once --claim-next"));
+    assert!(sysd_content.contains("${STREAM_MASTER_KEY}"));
+    assert!(sysd_content.contains("r2_prod_bp"));
+
+    // 6. format=raw and Accept header negotiation + topology=all
+    let raw_dc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/docker-compose?format=raw")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_dc.status(), StatusCode::OK);
+    assert!(raw_dc
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/yaml"));
+    let raw_dc_text = String::from_utf8(
+        raw_dc
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("docker-compose raw", &raw_dc_text);
+    let _: serde_yaml::Value = serde_yaml::from_str(&raw_dc_text).unwrap();
+
+    let accept_yaml = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/k8s-scaledjob")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .header(header::ACCEPT, "application/yaml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accept_yaml.status(), StatusCode::OK);
+    assert!(accept_yaml
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/yaml"));
+
+    let all_env = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/env?topology=all&db=sqlite")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_env.status(), StatusCode::OK);
+    let all_env_json: Value =
+        serde_json::from_slice(&all_env.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(all_env_json["topology"], "all");
+    assert_eq!(all_env_json["db"], "sqlite");
+    assert!(all_env_json["content"]
+        .as_str()
+        .unwrap()
+        .contains("STREAM_SERVER__MODE=all"));
+
+    // 7. Verify format=raw on ecs-fargate, Accept: text/plain on systemd, and topology=all across targets
+    let raw_ecs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/ecs-fargate?format=raw&worker_mode=worker")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_ecs.status(), StatusCode::OK);
+    assert!(raw_ecs
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    let raw_ecs_val: Value =
+        serde_json::from_slice(&raw_ecs.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        raw_ecs_val["worker_task_definition"]["containerDefinitions"][0]["command"],
+        json!(["--mode", "worker"])
+    );
+
+    let accept_text = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/systemd")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .header(header::ACCEPT, "text/plain")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accept_text.status(), StatusCode::OK);
+    assert!(accept_text
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let accept_text_body = String::from_utf8(
+        accept_text
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("systemd raw", &accept_text_body);
+    assert!(accept_text_body.contains("--mode worker"));
+
+    for target_all in ["docker-compose", "k8s-scaledjob", "ecs-fargate", "systemd"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/admin/blueprints/{target_all}?topology=all"))
+                    .header(header::AUTHORIZATION, admin_bearer.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_str = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_no_secrets(&format!("{target_all} topology=all"), &body_str);
+        let parsed: Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(parsed["topology"], "all");
+    }
+}

@@ -460,14 +460,12 @@ pub async fn run_runtime_with_options(
             let router = runtime
                 .router
                 .ok_or_else(|| CoreError::External("router missing in ServerMode::Api".into()))?;
-            let bound =
-                bind_http_listeners(&runtime.config, router, runtime.admin_router).await?;
+            let bound = bind_http_listeners(&runtime.config, router, runtime.admin_router).await?;
             let bus_listener = runtime
                 .state
                 .as_ref()
                 .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
-            let serve_res =
-                serve_bound_listeners(bound, shutdown, shutting_down, grace_secs).await;
+            let serve_res = serve_bound_listeners(bound, shutdown, shutting_down, grace_secs).await;
             if let Some(h) = bus_listener {
                 let _ = h.await;
             }
@@ -506,8 +504,7 @@ pub async fn run_runtime_with_options(
             let router = runtime
                 .router
                 .ok_or_else(|| CoreError::External("router missing in ServerMode::All".into()))?;
-            let bound =
-                bind_http_listeners(&runtime.config, router, runtime.admin_router).await?;
+            let bound = bind_http_listeners(&runtime.config, router, runtime.admin_router).await?;
             let bus_listener = runtime
                 .state
                 .as_ref()
@@ -541,9 +538,9 @@ struct BoundHttpListeners {
 }
 
 async fn bind_addr(addr: &str) -> CoreResult<TcpListener> {
-    TcpListener::bind(addr)
-        .await
-        .map_err(|err| CoreError::External(format!("failed to bind HTTP listener on '{addr}': {err}")))
+    TcpListener::bind(addr).await.map_err(|err| {
+        CoreError::External(format!("failed to bind HTTP listener on '{addr}': {err}"))
+    })
 }
 
 async fn bind_http_listeners(
@@ -1134,7 +1131,11 @@ mod tests {
         let web_dir = dir.path().join("web");
         std::fs::create_dir_all(web_dir.join("admin")).unwrap();
         std::fs::write(web_dir.join("index.html"), "<html>public</html>").unwrap();
-        std::fs::write(web_dir.join("admin").join("index.html"), "<html>admin</html>").unwrap();
+        std::fs::write(
+            web_dir.join("admin").join("index.html"),
+            "<html>admin</html>",
+        )
+        .unwrap();
 
         let mut cfg = test_config(&dir, ServerMode::Api, "stream_dual_listener.db");
         cfg.server.host = "127.0.0.1".to_string();
@@ -1295,7 +1296,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_loopback_admin_listen_addr_generates_ephemeral_bootstrap_token_and_fails_early_on_bind_conflict() {
+    async fn non_loopback_admin_listen_addr_generates_ephemeral_bootstrap_token_and_fails_early_on_bind_conflict(
+    ) {
         let dir = TempDir::new().unwrap();
         let mut cfg = test_config(&dir, ServerMode::Api, "stream_admin_nonloopback.db");
         cfg.server.host = "127.0.0.1".to_string();

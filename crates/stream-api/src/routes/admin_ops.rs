@@ -30,13 +30,17 @@ pub struct ListAdminJobsQuery {
     pub limit: Option<u32>,
 }
 
-/// Registers `/v1/admin/overview` and `/v1/admin/jobs*` endpoints on the control-plane router.
+/// Registers `/v1/admin/overview`, `/v1/admin/jobs*`, and `/v1/admin/blueprints/{target}` endpoints on the control-plane router.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/admin/overview", get(get_admin_overview))
         .route("/v1/admin/jobs", get(list_admin_jobs))
         .route("/v1/admin/jobs/{id}/retry", post(retry_admin_job))
         .route("/v1/admin/jobs/{id}/cancel", post(cancel_admin_job))
+        .route(
+            "/v1/admin/blueprints/{target}",
+            get(super::blueprints::get_blueprint),
+        )
 }
 
 /// `GET /v1/admin/overview` returns bounded cluster queue, upload, video, staging, and cost telemetry.

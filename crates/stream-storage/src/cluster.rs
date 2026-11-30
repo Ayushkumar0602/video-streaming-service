@@ -255,11 +255,12 @@ impl ClusterStorageResolver {
             }
         }
 
-        let cfg: ProfileConfigJson = serde_json::from_str(&existing.config_json).map_err(|err| {
-            CoreError::Validation(format!(
-                "invalid config_json on storage profile '{id_norm}': {err}"
-            ))
-        })?;
+        let cfg: ProfileConfigJson =
+            serde_json::from_str(&existing.config_json).map_err(|err| {
+                CoreError::Validation(format!(
+                    "invalid config_json on storage profile '{id_norm}': {err}"
+                ))
+            })?;
         let secret_access_key = self.decrypt_profile_secret(&existing).await?;
 
         let provider = match patch
@@ -303,7 +304,9 @@ impl ClusterStorageResolver {
         let delete_raw_after_ready = patch
             .delete_raw_after_ready
             .unwrap_or(cfg.delete_raw_after_ready);
-        let is_default_upload = patch.is_default_upload.unwrap_or(existing.is_default_upload);
+        let is_default_upload = patch
+            .is_default_upload
+            .unwrap_or(existing.is_default_upload);
         let enabled = patch.enabled.unwrap_or(existing.enabled);
 
         let merged_input = StorageProfileInput {
@@ -321,7 +324,8 @@ impl ClusterStorageResolver {
             is_default_upload,
             enabled,
         };
-        let normalized = normalize_profile_credentials(&merged_input, self.allow_private_endpoints)?;
+        let normalized =
+            normalize_profile_credentials(&merged_input, self.allow_private_endpoints)?;
         // Validate and ensure the runtime StorageBackend builds cleanly before persisting.
         let _rebuilt_backend = StorageProviderFactory::build_profile_backend(
             &provider,

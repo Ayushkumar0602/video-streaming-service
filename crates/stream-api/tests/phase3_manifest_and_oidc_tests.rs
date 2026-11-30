@@ -1320,6 +1320,492 @@ spec:
 }
 
 #[tokio::test]
+async fn batch_apply_step4_failure_compensates_profiles_untouched_default_and_manifest() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use stream_core::{
+        CoreError, CoreResult, DeploymentManifestRecord, Rendition, RuntimePolicySnapshot,
+        StorageProfileRecord, UploadPartRecord,
+    };
+
+    struct FailingBatchMeta {
+        inner: Arc<SqliteMetadataStore>,
+        fail_upsert_runtime_policy: AtomicBool,
+        fail_save_deployment_manifest: AtomicBool,
+    }
+
+    #[async_trait]
+    impl MetadataStore for FailingBatchMeta {
+        async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
+            self.inner.create_video(asset, upload).await
+        }
+        async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
+            self.inner.get_video(video_id).await
+        }
+        async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>> {
+            self.inner.list_videos(limit, offset).await
+        }
+        async fn transition_video_status(
+            &self,
+            video_id: &str,
+            next: VideoStatus,
+            progress_pct: Option<u8>,
+            error_message: Option<&str>,
+        ) -> CoreResult<()> {
+            self.inner
+                .transition_video_status(video_id, next, progress_pct, error_message)
+                .await
+        }
+        async fn set_video_metadata(
+            &self,
+            video_id: &str,
+            duration_secs: f64,
+            width: u32,
+            height: u32,
+            has_dash: bool,
+        ) -> CoreResult<()> {
+            self.inner
+                .set_video_metadata(video_id, duration_secs, width, height, has_dash)
+                .await
+        }
+        async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()> {
+            self.inner.save_renditions(video_id, renditions).await
+        }
+        async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
+            self.inner.get_renditions(video_id).await
+        }
+        async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
+            self.inner.get_upload_session(upload_id).await
+        }
+        async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>> {
+            self.inner.get_upload_by_video(video_id).await
+        }
+        async fn update_upload_offset(
+            &self,
+            upload_id: &str,
+            bytes_received: u64,
+            completed_at: Option<chrono::DateTime<Utc>>,
+        ) -> CoreResult<()> {
+            self.inner
+                .update_upload_offset(upload_id, bytes_received, completed_at)
+                .await
+        }
+        async fn acquire_upload_writer(
+            &self,
+            upload_id: &str,
+            expected_offset: u64,
+            writer_token: &str,
+            lease_secs: i64,
+        ) -> CoreResult<()> {
+            self.inner
+                .acquire_upload_writer(upload_id, expected_offset, writer_token, lease_secs)
+                .await
+        }
+        async fn renew_upload_writer(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+            lease_secs: i64,
+        ) -> CoreResult<()> {
+            self.inner
+                .renew_upload_writer(upload_id, writer_token, lease_secs)
+                .await
+        }
+        async fn record_upload_chunk(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+            expected_offset: u64,
+            new_offset: u64,
+            part: Option<&UploadPartRecord>,
+        ) -> CoreResult<()> {
+            self.inner
+                .record_upload_chunk(upload_id, writer_token, expected_offset, new_offset, part)
+                .await
+        }
+        async fn commit_upload_chunk_and_release(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+            expected_offset: u64,
+            new_offset: u64,
+            completed_at: Option<chrono::DateTime<Utc>>,
+            part: Option<&UploadPartRecord>,
+        ) -> CoreResult<()> {
+            self.inner
+                .commit_upload_chunk_and_release(
+                    upload_id,
+                    writer_token,
+                    expected_offset,
+                    new_offset,
+                    completed_at,
+                    part,
+                )
+                .await
+        }
+        async fn release_upload_writer(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+        ) -> CoreResult<()> {
+            self.inner
+                .release_upload_writer(upload_id, writer_token)
+                .await
+        }
+        async fn mark_upload_expired(
+            &self,
+            upload_id: &str,
+            writer_token: &str,
+        ) -> CoreResult<()> {
+            self.inner.mark_upload_expired(upload_id, writer_token).await
+        }
+        async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
+            self.inner.list_upload_parts(upload_id).await
+        }
+        async fn find_expired_uploads(
+            &self,
+            older_than: chrono::DateTime<Utc>,
+            limit: u32,
+        ) -> CoreResult<Vec<UploadSession>> {
+            self.inner.find_expired_uploads(older_than, limit).await
+        }
+        async fn list_storage_profiles(&self) -> CoreResult<Vec<StorageProfileRecord>> {
+            self.inner.list_storage_profiles().await
+        }
+        async fn get_storage_profile(&self, id: &str) -> CoreResult<Option<StorageProfileRecord>> {
+            self.inner.get_storage_profile(id).await
+        }
+        async fn upsert_storage_profile(
+            &self,
+            profile: &StorageProfileRecord,
+            expected_version: Option<i64>,
+        ) -> CoreResult<StorageProfileRecord> {
+            self.inner
+                .upsert_storage_profile(profile, expected_version)
+                .await
+        }
+        async fn set_default_storage_profile(
+            &self,
+            id: &str,
+            tenant_id: Option<&str>,
+        ) -> CoreResult<StorageProfileRecord> {
+            self.inner.set_default_storage_profile(id, tenant_id).await
+        }
+        async fn delete_storage_profile(&self, id: &str) -> CoreResult<bool> {
+            self.inner.delete_storage_profile(id).await
+        }
+        async fn list_deployment_manifests(
+            &self,
+            limit: u32,
+        ) -> CoreResult<Vec<DeploymentManifestRecord>> {
+            self.inner.list_deployment_manifests(limit).await
+        }
+        async fn get_deployment_manifest(
+            &self,
+            version: i64,
+        ) -> CoreResult<Option<DeploymentManifestRecord>> {
+            self.inner.get_deployment_manifest(version).await
+        }
+        async fn get_active_deployment_manifest(
+            &self,
+        ) -> CoreResult<Option<DeploymentManifestRecord>> {
+            self.inner.get_active_deployment_manifest().await
+        }
+        async fn save_deployment_manifest(
+            &self,
+            checksum_sha256: &str,
+            manifest_yaml: &str,
+            applied_by: Option<&str>,
+        ) -> CoreResult<DeploymentManifestRecord> {
+            if self.fail_save_deployment_manifest.load(Ordering::SeqCst) {
+                return Err(CoreError::Database(
+                    "simulated save_deployment_manifest failure".into(),
+                ));
+            }
+            self.inner
+                .save_deployment_manifest(checksum_sha256, manifest_yaml, applied_by)
+                .await
+        }
+        async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
+            self.inner.get_runtime_policy().await
+        }
+        async fn upsert_runtime_policy(
+            &self,
+            policy: &RuntimePolicySnapshot,
+        ) -> CoreResult<RuntimePolicySnapshot> {
+            if self.fail_upsert_runtime_policy.load(Ordering::SeqCst) {
+                return Err(CoreError::Database(
+                    "simulated upsert_runtime_policy failure".into(),
+                ));
+            }
+            self.inner.upsert_runtime_policy(policy).await
+        }
+    }
+
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.storage.backend = StorageBackendKind::Local;
+    cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.webhooks.allow_private_urls = true;
+    cfg.security.allow_unauthenticated_admin = false;
+    cfg.security.admin_bootstrap_token = Some("admin-bootstrap-test-secret-012345".into());
+
+    let db_path = dir.path().join("comp.db");
+    let raw_meta = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            db_path.display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let failing_meta = Arc::new(FailingBatchMeta {
+        inner: Arc::clone(&raw_meta),
+        fail_upsert_runtime_policy: AtomicBool::new(false),
+        fail_save_deployment_manifest: AtomicBool::new(false),
+    });
+    let metadata: Arc<dyn MetadataStore> = failing_meta.clone();
+
+    let queue = Arc::new(SqliteJobQueue::new(raw_meta.pool().clone()));
+    let primary: Arc<dyn stream_core::StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+    let cipher = Arc::new(LocalAesGcmCipher::from_key_bytes("comp-key", [9u8; 32]));
+    let control_bus = Arc::new(InProcessControlBus::default());
+    let resolver: Arc<dyn StorageResolver> = Arc::new(
+        ClusterStorageResolver::new(
+            StorageBackendKind::Local,
+            Arc::clone(&primary),
+            Arc::clone(&metadata),
+            cipher,
+            Some(control_bus.clone()),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: primary,
+        storage_resolver: Arc::clone(&resolver),
+        metadata: Arc::clone(&metadata),
+        queue,
+        auth: build_auth_policy(&cfg.auth).unwrap(),
+        cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus,
+        runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
+        capabilities: MediaCapabilities::default(),
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: AppState::build_playback_signer(&cfg.auth),
+        metrics: Arc::new(PrometheusMetricsRecorder::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+    };
+    let rt_cache = state.runtime_policy.clone();
+    let app = build_router(state, None);
+
+    // 1. Seed initial DeploymentManifest v1 with default profile `r2_default` and `remux_if_compatible: false`.
+    let seed_yaml = format!(
+        r#"api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: seed-v1
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+  storage_profiles:
+    - id: r2_default
+      provider: r2
+      endpoint: {s3_ep}
+      bucket: default-bucket
+      region: auto
+      access_key_id: ak_def
+      secret_access_key: sk_def
+      is_default_upload: true
+      enabled: true
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p"]
+    remux_if_compatible: false
+    encryption_mode: none
+"#
+    );
+    let seed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(seed_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_resp.status(), StatusCode::OK);
+    assert_eq!(resolver.default_upload_location(), "r2_default");
+    assert_eq!(
+        raw_meta
+            .get_active_deployment_manifest()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+
+    // 2. Inject failure on `upsert_runtime_policy` while submitting a batch that adds `r2_new`
+    //    (with `is_default_upload: true`, which clears untouched `r2_default`'s default flag!)
+    //    AND includes a new `DeploymentManifest` (without listing `r2_default` in its own profiles).
+    failing_meta
+        .fail_upsert_runtime_policy
+        .store(true, Ordering::SeqCst);
+    let next_batch = format!(
+        r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: new-default
+spec:
+  id: r2_new
+  provider: s3
+  endpoint: {s3_ep}
+  bucket: new-bucket
+  region: us-east-1
+  access_key_id: ak_new
+  secret_access_key: sk_new
+  is_default_upload: true
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: v2-should-rollback
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: none
+"#
+    );
+    let fail_rt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(next_batch.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_rt_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Verify untouched `r2_default` keeps `is_default_upload == true`, `r2_new` is deleted,
+    // runtime_policy remains at v1, and deployment_manifests remains at v1!
+    let restored_default = raw_meta
+        .get_storage_profile("r2_default")
+        .await
+        .unwrap()
+        .expect("untouched r2_default must still exist");
+    assert!(
+        restored_default.is_default_upload,
+        "untouched r2_default must retain is_default_upload=true after compensation"
+    );
+    assert_eq!(resolver.default_upload_location(), "r2_default");
+    assert!(raw_meta.get_storage_profile("r2_new").await.unwrap().is_none());
+    assert!(resolver.resolve("r2_new").is_err());
+    let rt_after_fail1 = raw_meta.get_runtime_policy().await.unwrap().unwrap();
+    assert_eq!(rt_after_fail1.version, 1);
+    assert!(!rt_after_fail1.media.remux_if_compatible);
+    assert_eq!(
+        raw_meta
+            .get_active_deployment_manifest()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+
+    // 3. Also test failure at the final step (`save_deployment_manifest`), proving profiles,
+    //    untouched default, and runtime_policy/cache are all compensated cleanly.
+    failing_meta
+        .fail_upsert_runtime_policy
+        .store(false, Ordering::SeqCst);
+    failing_meta
+        .fail_save_deployment_manifest
+        .store(true, Ordering::SeqCst);
+
+    let fail_rev_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(next_batch))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_rev_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    assert!(
+        raw_meta
+            .get_storage_profile("r2_default")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_default_upload
+    );
+    assert_eq!(resolver.default_upload_location(), "r2_default");
+    assert!(raw_meta.get_storage_profile("r2_new").await.unwrap().is_none());
+    assert!(resolver.resolve("r2_new").is_err());
+    assert!(!raw_meta
+        .get_runtime_policy()
+        .await
+        .unwrap()
+        .unwrap()
+        .media
+        .remux_if_compatible);
+    assert!(!rt_cache.get().await.media.remux_if_compatible);
+    assert_eq!(
+        raw_meta
+            .get_active_deployment_manifest()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+}
+
+#[tokio::test]
 async fn batch_apply_updates_runtime_policy_and_prunes_with_active_video_guard() {
     let s3_ep = spawn_mock_s3_endpoint().await;
     let dir = TempDir::new().unwrap();

@@ -11,8 +11,9 @@ use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use stream_api::{
-    build_auth_policy, build_router, AppState, BoundedManifestCache, BoundedReadyStatusCache,
-    IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
+    build_admin_router, build_auth_policy, build_router, AppState, BoundedManifestCache,
+    BoundedReadyStatusCache, IdempotencyLockPool, PrometheusMetricsRecorder,
+    TokenBucketRateLimiter,
 };
 use stream_core::{
     AdminOverviewSnapshot, ApiKeyEntry, AppConfig, AuthMode, ClusterEvent, ComputeDispatchRequest,
@@ -2285,4 +2286,214 @@ async fn blueprints_generate_valid_zero_secret_manifests_across_all_five_targets
         let parsed: Value = serde_json::from_str(&body_str).unwrap();
         assert_eq!(parsed["topology"], "all");
     }
+}
+
+#[tokio::test]
+async fn public_vs_admin_ui_route_isolation() {
+    let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    assert!(
+        web_dir.is_dir(),
+        "expected web dir at {}",
+        web_dir.display()
+    );
+
+    // 1. build_router with public_expose_admin = true:
+    //    - / serves clean testing studio HTML without admin manifest/R2 config controls
+    //    - /admin/ serves dedicated admin portal HTML containing admin-control-plane-root
+    let dir_pub_exposed = TempDir::new().unwrap();
+    let mut cfg_exposed = AppConfig::default();
+    cfg_exposed.security.public_expose_admin = true;
+    let (state_exposed, _meta_exposed, _) = setup_ops_state(&dir_pub_exposed, cfg_exposed).await;
+    let router_exposed = build_router(state_exposed, Some(web_dir.clone()));
+
+    let root_resp = router_exposed
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    let root_ct = root_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        root_ct.contains("text/html"),
+        "unexpected root content-type: {root_ct}"
+    );
+    let root_html = String::from_utf8(
+        root_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !root_html.contains("manifest-yaml-input"),
+        "public testing studio must not expose manifest-yaml-input"
+    );
+    assert!(
+        !root_html.contains("r2-config-card"),
+        "public testing studio must not expose r2-config-card"
+    );
+
+    let admin_ui_resp = router_exposed
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_ui_resp.status(), StatusCode::OK);
+    let admin_ct = admin_ui_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        admin_ct.contains("text/html"),
+        "unexpected /admin/ content-type: {admin_ct}"
+    );
+    let admin_html = String::from_utf8(
+        admin_ui_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        admin_html.contains("admin-control-plane-root"),
+        "expected /admin/ HTML to contain admin-control-plane-root"
+    );
+
+    let admin_bare_resp = router_exposed
+        .oneshot(
+            Request::builder()
+                .uri("/admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        admin_bare_resp.status() == StatusCode::TEMPORARY_REDIRECT
+            || admin_bare_resp.status() == StatusCode::OK,
+        "expected /admin to redirect or serve cleanly when exposed, got {}",
+        admin_bare_resp.status()
+    );
+
+    // 2. build_router with public_expose_admin = false:
+    //    - / serves testing studio HTML
+    //    - /admin, /admin/, /admin/index.html, /v1/admin/*, /v1/storage/*, /v1/audit/events, /v1/diagnostics/logs return 404
+    let dir_pub_hidden = TempDir::new().unwrap();
+    let mut cfg_hidden = AppConfig::default();
+    cfg_hidden.security.public_expose_admin = false;
+    let (state_hidden, _meta_hidden, _) = setup_ops_state(&dir_pub_hidden, cfg_hidden).await;
+    let router_hidden = build_router(state_hidden, Some(web_dir.clone()));
+
+    let hidden_root = router_hidden
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(hidden_root.status(), StatusCode::OK);
+
+    for (method, blocked_uri) in [
+        (Method::GET, "/admin"),
+        (Method::GET, "/admin/"),
+        (Method::GET, "/admin/index.html"),
+        (Method::GET, "/v1/admin/overview"),
+        (Method::POST, "/v1/admin/jobs/job-1/retry"),
+        (Method::GET, "/v1/storage/profiles"),
+        (Method::PUT, "/v1/storage/r2"),
+        (Method::GET, "/v1/audit/events"),
+        (Method::GET, "/v1/diagnostics/logs"),
+    ] {
+        let resp = router_hidden
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(blocked_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 on public router (public_expose_admin=false) for {method} {blocked_uri}"
+        );
+    }
+
+    // 3. build_admin_router:
+    //    - / redirects to /admin/ (307)
+    //    - /admin/ serves admin HTML containing admin-control-plane-root
+    //    - /v1/videos returns 404 Not Found
+    let dir_admin = TempDir::new().unwrap();
+    let cfg_admin = AppConfig::default();
+    let (state_admin, _meta_admin, _) = setup_ops_state(&dir_admin, cfg_admin).await;
+    let admin_router = build_admin_router(state_admin, Some(web_dir));
+
+    let admin_root_redir = admin_router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(admin_root_redir.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        admin_root_redir
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/admin/")
+    );
+
+    let admin_dash = admin_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_dash.status(), StatusCode::OK);
+    let admin_dash_html = String::from_utf8(
+        admin_dash
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(admin_dash_html.contains("admin-control-plane-root"));
+
+    let videos_on_admin = admin_router
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(videos_on_admin.status(), StatusCode::NOT_FOUND);
 }

@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, MatchedPath, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response as AxumResponse;
+use axum::response::{Redirect, Response as AxumResponse};
 use axum::routing::{any, get, options, post};
 use axum::Router;
 use tower_http::compression::{CompressionLayer, Predicate};
@@ -135,10 +135,24 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         router = router
             .route("/admin", any(not_found_handler))
             .route("/admin/", any(not_found_handler))
-            .route("/admin/{*path}", any(not_found_handler));
+            .route("/admin/{*path}", any(not_found_handler))
+            .route("/v1/admin", any(not_found_handler))
+            .route("/v1/admin/", any(not_found_handler))
+            .route("/v1/admin/{*path}", any(not_found_handler))
+            .route("/v1/storage", any(not_found_handler))
+            .route("/v1/storage/", any(not_found_handler))
+            .route("/v1/storage/{*path}", any(not_found_handler))
+            .route("/v1/audit/events", any(not_found_handler))
+            .route("/v1/diagnostics/logs", any(not_found_handler));
     }
 
     if let Some(dir) = web_dir {
+        if state.config.security.public_expose_admin {
+            let admin_dir = dir.join("admin");
+            if admin_dir.is_dir() {
+                router = router.nest_service("/admin", ServeDir::new(admin_dir));
+            }
+        }
         if dir.exists() {
             router = router.fallback_service(ServeDir::new(dir));
         }
@@ -167,7 +181,9 @@ pub fn build_admin_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     if let Some(dir) = web_dir {
         let admin_dir = dir.join("admin");
         if admin_dir.is_dir() {
-            router = router.nest_service("/admin", ServeDir::new(admin_dir));
+            router = router
+                .route("/", get(|| async { Redirect::temporary("/admin/") }))
+                .nest_service("/admin", ServeDir::new(admin_dir));
         }
     }
 

@@ -1091,6 +1091,8 @@ fn mime_type_for_path(path: &str) -> &'static str {
         "text/vtt; charset=utf-8"
     } else if ext.eq_ignore_ascii_case("m4s") {
         "video/iso.segment"
+    } else if ext.eq_ignore_ascii_case("ts") {
+        "video/mp2t"
     } else if ext.eq_ignore_ascii_case("mp4") {
         "video/mp4"
     } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
@@ -1102,7 +1104,10 @@ fn mime_type_for_path(path: &str) -> &'static str {
 
 fn intended_ttl_for_path(path: &str) -> Option<u64> {
     let ext = path_extension(path)?;
-    if ext.eq_ignore_ascii_case("m4s") || ext.eq_ignore_ascii_case("mp4") {
+    if ext.eq_ignore_ascii_case("m4s")
+        || ext.eq_ignore_ascii_case("mp4")
+        || ext.eq_ignore_ascii_case("ts")
+    {
         Some(31_536_000)
     } else if ext.eq_ignore_ascii_case("m3u8")
         || ext.eq_ignore_ascii_case("mpd")
@@ -1118,7 +1123,10 @@ fn intended_ttl_for_path(path: &str) -> Option<u64> {
 
 fn cache_control_for_path(path: &str) -> Option<&'static str> {
     let ext = path_extension(path)?;
-    if ext.eq_ignore_ascii_case("m4s") || ext.eq_ignore_ascii_case("mp4") {
+    if ext.eq_ignore_ascii_case("m4s")
+        || ext.eq_ignore_ascii_case("mp4")
+        || ext.eq_ignore_ascii_case("ts")
+    {
         Some("public, max-age=31536000, immutable")
     } else if ext.eq_ignore_ascii_case("m3u8")
         || ext.eq_ignore_ascii_case("mpd")

@@ -16,12 +16,12 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    new_id, AudioCodec, AuditEvent, AuthIdpAttachmentSpec, Codec, CoreError, CoreResult,
-    DatabaseBackendKind, DatabaseConfig, DeploymentManifestRecord, DispatchPolicySpec,
-    IdempotencyRecord, ManifestMode, MediaDefaultsSpec, MetadataStore, Rendition,
-    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, UploadPartRecord,
-    UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry,
-    WebhookOutboxStatus,
+    new_id, AdminJobRecord, AdminOverviewSnapshot, AudioCodec, AuditEvent, AuthIdpAttachmentSpec,
+    Codec, CoreError, CoreResult, DatabaseBackendKind, DatabaseConfig, DeploymentManifestRecord,
+    DispatchPolicySpec, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaDefaultsSpec,
+    MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord,
+    UploadBacklogSummary, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
+    VideoLibrarySummary, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -1969,6 +1969,510 @@ impl MetadataStore for SqliteMetadataStore {
 
         i64_to_u64(count, "active_video_count")
     }
+
+    async fn get_admin_overview(&self, now: DateTime<Utc>) -> CoreResult<AdminOverviewSnapshot> {
+        let now_ts = to_sqlite_ts(now);
+        let expiry_cutoff_ts = to_sqlite_ts(upload_expiry_cutoff(now));
+
+        let job_row = sqlx::query(
+            "SELECT
+                COUNT(CASE WHEN status IN ('pending', 'queued') THEN 1 END) AS queued,
+                COUNT(CASE WHEN status IN ('leased', 'running') THEN 1 END) AS running,
+                COUNT(CASE WHEN status IN ('dead', 'failed') THEN 1 END) AS failed,
+                COUNT(CASE WHEN status = 'completed' THEN 1 END) AS completed,
+                COUNT(CASE WHEN status = 'cancelled' THEN 1 END) AS cancelled,
+                COUNT(CASE
+                    WHEN status IN ('leased', 'running')
+                     AND lease_expires_at IS NOT NULL
+                     AND lease_expires_at > ?1
+                    THEN 1
+                END) AS active_leases,
+                MIN(CASE WHEN status IN ('pending', 'queued') THEN created_at END) AS oldest_queued_created_at
+             FROM jobs",
+        )
+        .bind(&now_ts)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let oldest_queued_raw: Option<String> = job_row
+            .try_get("oldest_queued_created_at")
+            .map_err(map_sqlx_err)?;
+        let oldest_queued_created_at = oldest_queued_raw
+            .as_deref()
+            .map(|raw| from_sqlite_ts(raw, "oldest_queued_created_at"))
+            .transpose()?;
+
+        let queue = JobQueueSummary {
+            queued: i64_to_u64(job_row.try_get("queued").map_err(map_sqlx_err)?, "queued")?,
+            running: i64_to_u64(job_row.try_get("running").map_err(map_sqlx_err)?, "running")?,
+            failed: i64_to_u64(job_row.try_get("failed").map_err(map_sqlx_err)?, "failed")?,
+            completed: i64_to_u64(
+                job_row.try_get("completed").map_err(map_sqlx_err)?,
+                "completed",
+            )?,
+            cancelled: i64_to_u64(
+                job_row.try_get("cancelled").map_err(map_sqlx_err)?,
+                "cancelled",
+            )?,
+            active_leases: i64_to_u64(
+                job_row.try_get("active_leases").map_err(map_sqlx_err)?,
+                "active_leases",
+            )?,
+            oldest_queued_age_secs: compute_oldest_queued_age_secs(now, oldest_queued_created_at),
+        };
+
+        let upload_row = sqlx::query(
+            "SELECT
+                COUNT(CASE
+                    WHEN u.completed = 0 AND v.status = 'uploading'
+                     AND NOT (
+                         u.updated_at < ?1
+                         AND (u.in_flight_token IS NULL OR u.in_flight_expires_at <= ?2)
+                     )
+                    THEN 1
+                END) AS active_sessions,
+                COUNT(CASE
+                    WHEN u.completed = 0 AND v.status = 'uploading'
+                     AND u.updated_at < ?1
+                     AND (u.in_flight_token IS NULL OR u.in_flight_expires_at <= ?2)
+                    THEN 1
+                END) AS expired_uncleaned
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id",
+        )
+        .bind(&expiry_cutoff_ts)
+        .bind(&now_ts)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let uploads = UploadBacklogSummary {
+            active_sessions: i64_to_u64(
+                upload_row
+                    .try_get("active_sessions")
+                    .map_err(map_sqlx_err)?,
+                "active_sessions",
+            )?,
+            expired_uncleaned: i64_to_u64(
+                upload_row
+                    .try_get("expired_uncleaned")
+                    .map_err(map_sqlx_err)?,
+                "expired_uncleaned",
+            )?,
+        };
+
+        let video_row = sqlx::query(
+            "SELECT
+                COUNT(CASE WHEN status != 'deleted' THEN 1 END) AS total,
+                COUNT(CASE WHEN status = 'ready' THEN 1 END) AS ready,
+                COUNT(CASE WHEN status = 'processing' THEN 1 END) AS processing,
+                COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed
+             FROM videos",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let videos = VideoLibrarySummary {
+            total: i64_to_u64(video_row.try_get("total").map_err(map_sqlx_err)?, "total")?,
+            ready: i64_to_u64(video_row.try_get("ready").map_err(map_sqlx_err)?, "ready")?,
+            processing: i64_to_u64(
+                video_row.try_get("processing").map_err(map_sqlx_err)?,
+                "processing",
+            )?,
+            failed: i64_to_u64(video_row.try_get("failed").map_err(map_sqlx_err)?, "failed")?,
+        };
+
+        let runtime_policy_version: Option<i64> =
+            sqlx::query_scalar("SELECT version FROM runtime_policies WHERE id = 'active'")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+
+        Ok(AdminOverviewSnapshot {
+            generated_at: now,
+            server_mode: String::new(),
+            database_backend: "sqlite".to_string(),
+            active_default_storage: String::new(),
+            queue,
+            uploads,
+            videos,
+            staging_pressure_active: false,
+            cost_hints: Vec::new(),
+            runtime_policy_version,
+        })
+    }
+
+    async fn list_admin_jobs(
+        &self,
+        status_filter: Option<&str>,
+        limit: u32,
+    ) -> CoreResult<Vec<AdminJobRecord>> {
+        let canonical_filter = parse_admin_job_status_filter(status_filter)?;
+        let clamped_limit = i64::from(limit.clamp(1, 200));
+
+        let rows = sqlx::query(
+            "SELECT
+                j.id AS job_id,
+                j.video_id,
+                j.status,
+                j.attempts,
+                j.max_attempts,
+                j.claimed_by,
+                j.lease_expires_at,
+                j.last_error,
+                v.stage_detail,
+                COALESCE(v.progress_pct, 0) AS progress_pct,
+                j.created_at,
+                j.updated_at
+             FROM jobs j
+             LEFT JOIN videos v ON v.id = j.video_id
+             WHERE (?1 IS NULL
+                OR (?1 = 'queued' AND j.status IN ('pending', 'queued'))
+                OR (?1 = 'running' AND j.status IN ('leased', 'running'))
+                OR (?1 = 'failed' AND j.status IN ('dead', 'failed'))
+                OR (?1 = 'completed' AND j.status = 'completed')
+                OR (?1 = 'cancelled' AND j.status = 'cancelled'))
+             ORDER BY j.created_at DESC, j.id DESC
+             LIMIT ?2",
+        )
+        .bind(canonical_filter)
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_admin_job_record).collect()
+    }
+
+    async fn retry_admin_job(
+        &self,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<AdminJobRecord> {
+        if job_id.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "job_id must not be empty".to_string(),
+            ));
+        }
+        let now_ts = to_sqlite_ts(now);
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+
+        let res = async {
+            let row = sqlx::query(
+                "SELECT
+                    j.id AS job_id,
+                    j.video_id,
+                    j.status,
+                    j.max_attempts,
+                    j.created_at,
+                    v.status AS video_status
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE j.id = ?1",
+            )
+            .bind(job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
+
+            let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
+            let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+            let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
+            validate_admin_job_retry_preconditions(job_id, &job_status, &video_id, &video_status)?;
+
+            let updated_job = sqlx::query(
+                "UPDATE jobs
+                 SET status = 'pending',
+                     attempts = 0,
+                     claimed_by = NULL,
+                     lease_expires_at = NULL,
+                     next_run_at = ?1,
+                     last_error = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2 AND status IN ('dead', 'failed', 'cancelled')",
+            )
+            .bind(&now_ts)
+            .bind(job_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if updated_job.rows_affected() != 1 {
+                return Err(CoreError::Conflict(format!(
+                    "job '{job_id}' state changed concurrently during retry"
+                )));
+            }
+
+            sqlx::query(
+                "UPDATE videos
+                 SET status = 'processing',
+                     stage_detail = 'queued_for_retry',
+                     progress_pct = 0,
+                     error_message = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2 AND status NOT IN ('deleted', 'ready')",
+            )
+            .bind(&now_ts)
+            .bind(&video_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+
+            Ok(AdminJobRecord {
+                job_id: job_id.to_string(),
+                video_id,
+                status: "queued".to_string(),
+                attempt: 0,
+                max_attempts: i64_to_u32(max_attempts_raw, "max_attempts")?,
+                claimed_by: None,
+                lease_expires_at: None,
+                last_error: None,
+                stage_detail: Some("queued_for_retry".to_string()),
+                progress_pct: 0,
+                created_at: from_sqlite_ts(&created_raw, "created_at")?,
+                updated_at: now,
+            })
+        }
+        .await;
+
+        match res {
+            Ok(record) => {
+                tx.commit().await?;
+                Ok(record)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn cancel_admin_job(
+        &self,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<AdminJobRecord> {
+        if job_id.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "job_id must not be empty".to_string(),
+            ));
+        }
+        let now_ts = to_sqlite_ts(now);
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+
+        let res = async {
+            let row = sqlx::query(
+                "SELECT
+                    j.id AS job_id,
+                    j.video_id,
+                    j.status,
+                    j.attempts,
+                    j.max_attempts,
+                    j.last_error,
+                    j.created_at,
+                    v.status AS video_status,
+                    v.stage_detail,
+                    COALESCE(v.progress_pct, 0) AS progress_pct
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE j.id = ?1",
+            )
+            .bind(job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
+
+            let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
+            let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+            validate_admin_job_cancel_preconditions(job_id, &job_status)?;
+
+            let updated_job = sqlx::query(
+                "UPDATE jobs
+                 SET status = 'cancelled',
+                     claimed_by = NULL,
+                     lease_expires_at = NULL,
+                     last_error = COALESCE(last_error, 'cancelled by admin'),
+                     updated_at = ?1
+                 WHERE id = ?2 AND status IN ('pending', 'queued', 'leased', 'running')",
+            )
+            .bind(&now_ts)
+            .bind(job_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if updated_job.rows_affected() != 1 {
+                return Err(CoreError::Conflict(format!(
+                    "job '{job_id}' state changed concurrently during cancel"
+                )));
+            }
+
+            let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
+            let mut stage_detail: Option<String> =
+                row.try_get("stage_detail").map_err(map_sqlx_err)?;
+            if matches!(video_status.as_str(), "queued" | "processing") {
+                sqlx::query(
+                    "UPDATE videos
+                     SET status = 'failed',
+                         stage_detail = 'cancelled',
+                         error_message = 'job cancelled by admin',
+                         updated_at = ?1
+                     WHERE id = ?2 AND status IN ('queued', 'processing')",
+                )
+                .bind(&now_ts)
+                .bind(&video_id)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+                stage_detail = Some("cancelled".to_string());
+            }
+
+            let attempts_raw: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+            let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let progress_raw: i64 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
+            let existing_error: Option<String> = row.try_get("last_error").map_err(map_sqlx_err)?;
+            let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+
+            Ok(AdminJobRecord {
+                job_id: job_id.to_string(),
+                video_id,
+                status: "cancelled".to_string(),
+                attempt: i64_to_u32(attempts_raw, "attempts")?,
+                max_attempts: i64_to_u32(max_attempts_raw, "max_attempts")?,
+                claimed_by: None,
+                lease_expires_at: None,
+                last_error: existing_error.or_else(|| Some("cancelled by admin".to_string())),
+                stage_detail,
+                progress_pct: i64_to_u8(progress_raw, "progress_pct")?,
+                created_at: from_sqlite_ts(&created_raw, "created_at")?,
+                updated_at: now,
+            })
+        }
+        .await;
+
+        match res {
+            Ok(record) => {
+                tx.commit().await?;
+                Ok(record)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+}
+
+pub(crate) const DEFAULT_ADMIN_UPLOAD_EXPIRY_SECS: i64 = 86_400;
+
+pub(crate) fn upload_expiry_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::seconds(DEFAULT_ADMIN_UPLOAD_EXPIRY_SECS)
+}
+
+pub(crate) fn compute_oldest_queued_age_secs(
+    now: DateTime<Utc>,
+    oldest_created_at: Option<DateTime<Utc>>,
+) -> Option<u64> {
+    oldest_created_at.map(|created| {
+        let secs = now.signed_duration_since(created).num_seconds();
+        u64::try_from(secs.max(0)).unwrap_or(0)
+    })
+}
+
+pub(crate) fn normalize_admin_job_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending" | "queued" => "queued".to_string(),
+        "leased" | "running" => "running".to_string(),
+        "dead" | "failed" => "failed".to_string(),
+        "completed" => "completed".to_string(),
+        "cancelled" | "canceled" => "cancelled".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn parse_admin_job_status_filter(raw: Option<&str>) -> CoreResult<Option<&'static str>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "pending" | "queued" => Ok(Some("queued")),
+        "leased" | "running" => Ok(Some("running")),
+        "dead" | "failed" => Ok(Some("failed")),
+        "completed" => Ok(Some("completed")),
+        "cancelled" | "canceled" => Ok(Some("cancelled")),
+        other => Err(CoreError::Validation(format!(
+            "unsupported job status filter '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn validate_admin_job_retry_preconditions(
+    job_id: &str,
+    job_status: &str,
+    video_id: &str,
+    video_status: &str,
+) -> CoreResult<()> {
+    if matches!(video_status, "deleted" | "ready") {
+        return Err(CoreError::Conflict(format!(
+            "cannot retry job '{job_id}' because parent video '{video_id}' is '{video_status}'"
+        )));
+    }
+    if matches!(job_status, "dead" | "failed" | "cancelled") {
+        return Ok(());
+    }
+    Err(CoreError::Conflict(format!(
+        "job '{job_id}' cannot be retried from status '{}'",
+        normalize_admin_job_status(job_status)
+    )))
+}
+
+pub(crate) fn validate_admin_job_cancel_preconditions(
+    job_id: &str,
+    job_status: &str,
+) -> CoreResult<()> {
+    if matches!(job_status, "pending" | "queued" | "leased" | "running") {
+        return Ok(());
+    }
+    Err(CoreError::Conflict(format!(
+        "job '{job_id}' cannot be cancelled from status '{}'",
+        normalize_admin_job_status(job_status)
+    )))
+}
+
+fn row_to_admin_job_record(row: &SqliteRow) -> CoreResult<AdminJobRecord> {
+    let raw_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let attempts_raw: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+    let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+    let lease_expires_raw: Option<String> =
+        row.try_get("lease_expires_at").map_err(map_sqlx_err)?;
+    let progress_raw: i64 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
+    let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let updated_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+
+    Ok(AdminJobRecord {
+        job_id: row.try_get("job_id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        status: normalize_admin_job_status(&raw_status),
+        attempt: i64_to_u32(attempts_raw, "attempts")?,
+        max_attempts: i64_to_u32(max_attempts_raw, "max_attempts")?,
+        claimed_by: row.try_get("claimed_by").map_err(map_sqlx_err)?,
+        lease_expires_at: lease_expires_raw
+            .as_deref()
+            .map(|raw| from_sqlite_ts(raw, "lease_expires_at"))
+            .transpose()?,
+        last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        stage_detail: row.try_get("stage_detail").map_err(map_sqlx_err)?,
+        progress_pct: i64_to_u8(progress_raw, "progress_pct")?,
+        created_at: from_sqlite_ts(&created_raw, "created_at")?,
+        updated_at: from_sqlite_ts(&updated_raw, "updated_at")?,
+    })
 }
 
 pub(crate) fn serialize_runtime_policy_parts(

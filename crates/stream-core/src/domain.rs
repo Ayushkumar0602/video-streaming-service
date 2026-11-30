@@ -830,6 +830,76 @@ impl RuntimePolicySnapshot {
     }
 }
 
+/// Aggregated queue depth, lease activity, and oldest queued age for `/v1/admin/overview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobQueueSummary {
+    pub queued: u64,
+    pub running: u64,
+    pub failed: u64,
+    pub completed: u64,
+    pub cancelled: u64,
+    pub active_leases: u64,
+    pub oldest_queued_age_secs: Option<u64>,
+}
+
+/// Aggregated incomplete and expired upload backlog summary for `/v1/admin/overview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadBacklogSummary {
+    pub active_sessions: u64,
+    pub expired_uncleaned: u64,
+}
+
+/// Aggregated non-deleted video library status counts for `/v1/admin/overview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoLibrarySummary {
+    pub total: u64,
+    pub ready: u64,
+    pub processing: u64,
+    pub failed: u64,
+}
+
+/// Actionable storage, egress, or capacity optimization hint surfaced on `/v1/admin/overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostOptimizationHint {
+    pub code: String,
+    pub severity: String,
+    pub profile_id: Option<String>,
+    pub message: String,
+    pub recommendation: String,
+}
+
+/// Bounded control-plane telemetry snapshot returned by `GET /v1/admin/overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminOverviewSnapshot {
+    pub generated_at: DateTime<Utc>,
+    pub server_mode: String,
+    pub database_backend: String,
+    pub active_default_storage: String,
+    pub queue: JobQueueSummary,
+    pub uploads: UploadBacklogSummary,
+    pub videos: VideoLibrarySummary,
+    pub staging_pressure_active: bool,
+    pub cost_hints: Vec<CostOptimizationHint>,
+    pub runtime_policy_version: Option<i64>,
+}
+
+/// Summary DTO describing a transcode job joined with parent video progress for `/v1/admin/jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminJobRecord {
+    pub job_id: String,
+    pub video_id: String,
+    pub status: String,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub claimed_by: Option<String>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub stage_detail: Option<String>,
+    pub progress_pct: u8,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

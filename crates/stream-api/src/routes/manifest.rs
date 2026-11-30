@@ -3,7 +3,7 @@
 //! Enforces DRY, strict admin authorization, secret redaction (`secret://profile/<id>`),
 //! zero-mutation dry-run validation, atomic DB revisions, and immutable rollback history.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -17,8 +17,8 @@ use stream_core::{
     DeploymentManifestRecord, JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata,
     ManifestResource, MediaDefaultsSpec, MetadataStoreAttachmentSpec, PlatformManifestSpec,
     PlatformManifestV1, RuntimePolicySnapshot, SecretsKmsAttachmentSpec, StorageProfileInput,
-    StorageProfileManifestSpec, StorageProfileRegistry, StorageProfileSettingsPatch, TenantScope,
-    MANIFEST_API_VERSION, MANIFEST_KIND,
+    StorageProfileManifestSpec, StorageProfileRecord, StorageProfileRegistry,
+    StorageProfileSettingsPatch, TenantScope, MANIFEST_API_VERSION, MANIFEST_KIND,
 };
 
 use crate::error::ApiError;
@@ -266,7 +266,7 @@ pub async fn apply_manifest(
     let warnings = parsed.validate(state.config.webhooks.allow_private_urls)?;
     let profile_refs: Vec<&StorageProfileManifestSpec> =
         parsed.spec.storage_profiles.iter().collect();
-    preflight_storage_profiles(&state, &profile_refs).await?;
+    preflight_storage_profiles(&state, &profile_refs, true).await?;
 
     reconcile_manifest_profiles(&state, &parsed).await?;
 
@@ -346,7 +346,7 @@ pub async fn batch_manifests(
     }
     if !all_profiles.is_empty() {
         let _ = validate_storage_profiles(&all_profiles, state.config.webhooks.allow_private_urls)?;
-        preflight_storage_profiles(&state, &all_profiles).await?;
+        preflight_storage_profiles(&state, &all_profiles, !query.dry_run).await?;
     }
 
     let submitted_ids: HashSet<String> = all_profiles
@@ -445,38 +445,47 @@ pub async fn batch_manifests(
         }));
     }
 
-    // 4. Execute mutations after all preflight checks passed.
-    if !all_profiles.is_empty() {
-        reconcile_storage_profiles(&state, &all_profiles).await?;
-    }
-    if !prune_targets.is_empty() {
-        if let Some(registry) = state.storage_resolver.as_profile_registry() {
-            let admin_scope = TenantScope {
-                tenant_id: None,
-                subject: scope.subject.clone(),
-                roles: vec!["admin".into()],
-            };
-            for target_id in &prune_targets {
-                registry.delete_profile(target_id, &admin_scope, false).await?;
-            }
-        }
-    }
-
-    let saved_policy = if policy_changed {
-        Some(persist_and_broadcast_runtime_policy(&state, &next_policy).await?)
-    } else {
-        None
-    };
-
+    // 4. Execute mutations with compensation rollback on mid-apply failure.
+    let prior_profiles: HashMap<String, StorageProfileRecord> = state
+        .metadata
+        .list_storage_profiles()
+        .await?
+        .into_iter()
+        .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec))
+        .collect();
+    let prior_default_target = state.storage_resolver.default_upload_location();
+    let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
     let actor = scope
         .subject
         .clone()
         .or_else(|| scope.tenant_id.clone())
         .or_else(|| Some("admin".to_string()));
-    let saved_revision = if let Some(deployment) = last_deployment {
-        Some(persist_redacted_revision(&state, deployment, actor, "active").await?)
-    } else {
-        None
+
+    let mutation_res = execute_batch_mutations(
+        &state,
+        &scope,
+        &all_profiles,
+        &prune_targets,
+        policy_changed.then_some(&next_policy),
+        last_deployment,
+        actor,
+    )
+    .await;
+
+    let (saved_policy, saved_revision) = match mutation_res {
+        Ok(res) => res,
+        Err(err) => {
+            compensate_batch_step4(
+                &state,
+                &prior_profiles,
+                &reconciled_ids,
+                &prune_targets,
+                &prior_default_target,
+                prior_runtime_policy.as_ref(),
+            )
+            .await;
+            return Err(err);
+        }
     };
 
     let revision_summary = saved_revision.map(Into::into);
@@ -546,7 +555,7 @@ pub async fn rollback_manifest(
     let target_manifest = PlatformManifestV1::parse_yaml_or_json(&target.manifest_yaml)?;
     let profile_refs: Vec<&StorageProfileManifestSpec> =
         target_manifest.spec.storage_profiles.iter().collect();
-    preflight_storage_profiles(&state, &profile_refs).await?;
+    preflight_storage_profiles(&state, &profile_refs, false).await?;
     reconcile_manifest_profiles(&state, &target_manifest).await?;
     let has_global_default = target_manifest
         .spec
@@ -787,6 +796,7 @@ fn manifest_profile_to_patch(prof: &StorageProfileManifestSpec) -> StorageProfil
 async fn preflight_storage_profiles(
     state: &AppState,
     profiles: &[&StorageProfileManifestSpec],
+    probe_connections: bool,
 ) -> Result<(), ApiError> {
     let Some(registry) = state.storage_resolver.as_profile_registry() else {
         return Ok(());
@@ -800,6 +810,9 @@ async fn preflight_storage_profiles(
         if let Some(secret) = secret_opt {
             let input = manifest_profile_to_input(prof, secret);
             registry.preflight_profile_input(&input).await?;
+            if probe_connections {
+                registry.test_profile_connection(&input).await?;
+            }
             continue;
         }
         if prof.id.trim().eq_ignore_ascii_case("local")
@@ -820,6 +833,137 @@ async fn preflight_storage_profiles(
         }
     }
     Ok(())
+}
+
+async fn execute_batch_mutations(
+    state: &AppState,
+    scope: &TenantScope,
+    all_profiles: &[&StorageProfileManifestSpec],
+    prune_targets: &[String],
+    next_policy: Option<&RuntimePolicySnapshot>,
+    last_deployment: Option<&PlatformManifestV1>,
+    actor: Option<String>,
+) -> Result<(Option<RuntimePolicySnapshot>, Option<DeploymentManifestRecord>), ApiError> {
+    if !all_profiles.is_empty() {
+        reconcile_storage_profiles(state, all_profiles).await?;
+    }
+    if !prune_targets.is_empty() {
+        if let Some(registry) = state.storage_resolver.as_profile_registry() {
+            let admin_scope = TenantScope {
+                tenant_id: None,
+                subject: scope.subject.clone(),
+                roles: vec!["admin".into()],
+            };
+            for target_id in prune_targets {
+                registry
+                    .delete_profile(target_id, &admin_scope, false)
+                    .await?;
+            }
+        }
+    }
+
+    let saved_revision = if let Some(deployment) = last_deployment {
+        Some(persist_redacted_revision(state, deployment, actor, "active").await?)
+    } else {
+        None
+    };
+
+    let saved_policy = if let Some(policy) = next_policy {
+        Some(persist_and_broadcast_runtime_policy(state, policy).await?)
+    } else {
+        None
+    };
+
+    Ok((saved_policy, saved_revision))
+}
+
+async fn compensate_batch_step4(
+    state: &AppState,
+    prior_profiles: &HashMap<String, StorageProfileRecord>,
+    reconciled_ids: &[String],
+    prune_targets: &[String],
+    prior_default_target: &str,
+    prior_runtime_policy: Option<&RuntimePolicySnapshot>,
+) {
+    let mut touched: HashSet<String> = HashSet::new();
+    for id in reconciled_ids.iter().chain(prune_targets.iter()) {
+        if !id.eq_ignore_ascii_case("local") {
+            touched.insert(id.clone());
+        }
+    }
+
+    // 1. Delete newly created profiles first to free unique default-upload index slots.
+    for id in &touched {
+        if !prior_profiles.contains_key(id) {
+            if let Err(err) = state.metadata.delete_storage_profile(id).await {
+                tracing::warn!(profile_id = %id, error = %err, "batch compensation failed deleting new profile");
+            }
+        }
+    }
+
+    // 2. Restore modified or pruned profiles with `is_default_upload = false` first, then restore defaults.
+    let mut restore_defaults = Vec::new();
+    for id in &touched {
+        if let Some(prev) = prior_profiles.get(id) {
+            let mut restored = prev.clone();
+            if restored.is_default_upload {
+                restore_defaults.push((restored.id.clone(), restored.tenant_id.clone()));
+                restored.is_default_upload = false;
+            }
+            if let Err(err) = state.metadata.upsert_storage_profile(&restored, None).await {
+                tracing::warn!(profile_id = %id, error = %err, "batch compensation failed restoring prior profile");
+            }
+        }
+    }
+    for (id, tenant_id) in restore_defaults {
+        if let Err(err) = state
+            .metadata
+            .set_default_storage_profile(&id, tenant_id.as_deref())
+            .await
+        {
+            tracing::warn!(profile_id = %id, error = %err, "batch compensation failed restoring default profile");
+        }
+    }
+
+    if !prior_profiles
+        .values()
+        .any(|p| p.tenant_id.is_none() && p.enabled && p.is_default_upload)
+    {
+        let _ = state
+            .storage_resolver
+            .set_active_upload_target(prior_default_target)
+            .await;
+    }
+
+    let _ = state.storage_resolver.sync_from_store().await;
+    for id in &touched {
+        let _ = state
+            .control_bus
+            .publish(ClusterEvent::StorageProfileChanged {
+                profile_id: id.clone(),
+                version: prior_profiles.get(id).map_or(0, |p| p.version),
+            })
+            .await;
+    }
+
+    if let Some(prev_policy) = prior_runtime_policy {
+        if let Ok(Some(current)) = state.metadata.get_runtime_policy().await {
+            if current.media != prev_policy.media
+                || current.auth != prev_policy.auth
+                || current.dispatch != prev_policy.dispatch
+            {
+                if let Ok(restored) = state.metadata.upsert_runtime_policy(prev_policy).await {
+                    state.runtime_policy.set(restored.clone()).await;
+                    let _ = state
+                        .control_bus
+                        .publish(ClusterEvent::RuntimePolicyChanged {
+                            version: restored.version,
+                        })
+                        .await;
+                }
+            }
+        }
+    }
 }
 
 async fn reconcile_manifest_profiles(

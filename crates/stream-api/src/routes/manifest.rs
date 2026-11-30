@@ -497,11 +497,11 @@ async fn reconcile_manifest_profiles(
 
         let patch = StorageProfileSettingsPatch {
             provider: Some(prof.provider.clone()),
-            account_id: prof.account_id.clone(),
+            account_id: Some(prof.account_id.clone().unwrap_or_default()),
             endpoint: prof.endpoint.clone(),
             bucket: prof.bucket.clone(),
             region: prof.region.clone(),
-            public_base_url: prof.public_base_url.clone(),
+            public_base_url: Some(prof.public_base_url.clone().unwrap_or_default()),
             delete_raw_after_ready: Some(prof.delete_raw_after_ready),
             is_default_upload: Some(prof.is_default_upload),
             enabled: Some(prof.enabled),

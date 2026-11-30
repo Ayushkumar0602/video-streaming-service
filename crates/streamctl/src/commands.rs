@@ -1,0 +1,1451 @@
+//! Operational `streamctl` subcommands (`get`, `diff`, `apply`, `rollback`, `storage`, `jobs`, `audit`, `blueprint`).
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use clap::{Args, Subcommand, ValueEnum};
+use serde::Serialize;
+use stream_core::{
+    AdminJobRecord, AdminOverviewSnapshot, AuditEvent, ManifestResource, PlaybackProbeReport,
+    RuntimePolicySnapshot, StorageProfileSummary, StorageRuntimeStatus,
+};
+
+use crate::client::{
+    BlueprintOptions, ControlPlaneClient, ManifestApplyResponse, ManifestBatchOptions,
+    ManifestBatchResponse, ManifestRevisionSummary, StorageTestResponse,
+};
+use crate::config::resolve_effective_connection;
+use crate::error::{CliError, CliResult};
+use crate::loader::{load_manifest_inputs, LoadedManifestBundle};
+use crate::{write_json, write_yaml, Cli, OutputFormat};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Arguments for `streamctl get`.
+#[derive(Debug, Args)]
+pub struct GetArgs {
+    #[command(subcommand)]
+    pub resource: GetResource,
+}
+
+/// Inspectable cluster resources under `streamctl get`.
+#[derive(Debug, Subcommand)]
+pub enum GetResource {
+    /// Fetch cluster overview (mode, DB, active storage, queue depths, staging pressure, cost hints).
+    Overview,
+    /// Export the currently active redacted platform manifest.
+    Manifest,
+    /// List immutable platform manifest revisions.
+    Revisions,
+    /// List configured storage profiles.
+    Storage,
+    /// List recent transcode jobs.
+    Jobs(JobsListArgs),
+    /// Fetch active hot-reloadable runtime policy.
+    RuntimePolicy,
+}
+
+/// Shared list filter arguments for `get jobs` and `jobs list`.
+#[derive(Debug, Args, Clone)]
+pub struct JobsListArgs {
+    /// Filter by job status (`queued`, `running`, `completed`, `failed`, `cancelled`).
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// Maximum number of jobs to return (1..=200).
+    #[arg(long)]
+    pub limit: Option<u32>,
+}
+
+/// Arguments for `streamctl diff`.
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Manifest file, directory, or `-` for stdin (repeatable).
+    #[arg(short = 'f', long = "file", required = true, value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+
+    /// Recursively walk directories for `.yaml`, `.yml`, and `.json` manifests.
+    #[arg(short = 'R', long = "recursive")]
+    pub recursive: bool,
+
+    /// Exit with code 2 when drift exists, 0 when in sync, 1 on error.
+    #[arg(long)]
+    pub exit_code: bool,
+
+    /// Include prune drift preview for unmanaged global storage profiles.
+    #[arg(long)]
+    pub prune: bool,
+
+    /// Allow private/loopback URLs during client-side manifest validation.
+    #[arg(long)]
+    pub allow_private_urls: bool,
+}
+
+/// Arguments for `streamctl apply`.
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Manifest file, directory, or `-` for stdin (repeatable).
+    #[arg(short = 'f', long = "file", required = true, value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+
+    /// Recursively walk directories for `.yaml`, `.yml`, and `.json` manifests.
+    #[arg(short = 'R', long = "recursive")]
+    pub recursive: bool,
+
+    /// Delete global storage profiles not present in the submitted manifests.
+    #[arg(long)]
+    pub prune: bool,
+
+    /// Force pruning even when active non-deleted videos still reference the profile.
+    #[arg(long)]
+    pub force_prune: bool,
+
+    /// Confirm destructive mutations (required with `--prune`).
+    #[arg(short = 'y', long = "yes")]
+    pub yes: bool,
+
+    /// Allow private/loopback URLs during client-side manifest validation.
+    #[arg(long)]
+    pub allow_private_urls: bool,
+}
+
+/// Arguments for `streamctl rollback`.
+#[derive(Debug, Args)]
+pub struct RollbackArgs {
+    /// Target immutable manifest revision version to promote.
+    pub version: i64,
+
+    /// Skip confirmation prompt (accepted for scripting consistency).
+    #[arg(short = 'y', long = "yes")]
+    pub yes: bool,
+}
+
+/// Arguments for `streamctl storage`.
+#[derive(Debug, Args)]
+pub struct StorageArgs {
+    #[command(subcommand)]
+    pub action: StorageCommand,
+}
+
+/// Storage profile subcommands.
+#[derive(Debug, Subcommand)]
+pub enum StorageCommand {
+    /// List configured storage profiles (alias for `get storage`).
+    List,
+    /// Show active runtime storage status.
+    Status,
+    /// Run a Put/Get/Delete connectivity probe on a saved profile ID or `-f <profile.yaml>`.
+    Test(StorageTestArgs),
+    /// Verify direct browser playback (CORS OPTIONS + GET Range bytes=0-15) on a storage profile.
+    VerifyPlayback(VerifyPlaybackArgs),
+    /// Set the active global default upload target (`local` or profile ID).
+    SetDefault {
+        /// Profile ID (or `local`) to make default.
+        id: String,
+    },
+}
+
+/// Arguments for `streamctl storage test`.
+#[derive(Debug, Args)]
+pub struct StorageTestArgs {
+    /// Saved storage profile ID to probe (omit when testing an unsaved profile via `-f`).
+    pub id: Option<String>,
+
+    /// Optional manifest file containing a `StorageProfile` to test without persisting.
+    #[arg(short = 'f', long = "file", value_name = "PATH")]
+    pub file: Option<PathBuf>,
+
+    /// Allow private/loopback URLs during client-side manifest validation.
+    #[arg(long)]
+    pub allow_private_urls: bool,
+}
+
+/// Arguments for `streamctl storage verify-playback`.
+#[derive(Debug, Args)]
+pub struct VerifyPlaybackArgs {
+    /// Storage profile ID (or `local`) to probe.
+    pub id: String,
+
+    /// Browser Origin header to send during CORS preflight and range check.
+    #[arg(long)]
+    pub origin: Option<String>,
+}
+
+/// Arguments for `streamctl jobs`.
+#[derive(Debug, Args)]
+pub struct JobsArgs {
+    #[command(subcommand)]
+    pub action: JobsCommand,
+}
+
+/// Job inspection and control subcommands.
+#[derive(Debug, Subcommand)]
+pub enum JobsCommand {
+    /// List recent transcode jobs (alias for `get jobs`).
+    List(JobsListArgs),
+    /// Watch jobs or a specific job ID with backoff on transient errors (Ctrl-C to exit).
+    Watch(JobsWatchArgs),
+    /// Retry a `failed` or `cancelled` transcode job.
+    Retry {
+        /// Job ID to retry.
+        job_id: String,
+    },
+    /// Cancel a `queued` or `running` transcode job.
+    Cancel {
+        /// Job ID to cancel.
+        job_id: String,
+    },
+}
+
+/// Arguments for `streamctl jobs watch`.
+#[derive(Debug, Args)]
+pub struct JobsWatchArgs {
+    /// Optional job ID to watch until it reaches `completed`, `failed`, or `cancelled`.
+    pub job_id: Option<String>,
+
+    /// Poll interval in milliseconds.
+    #[arg(long, default_value_t = 1500)]
+    pub interval_ms: u64,
+
+    /// Filter by status when watching all jobs.
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// Maximum number of jobs per poll when watching all jobs.
+    #[arg(long)]
+    pub limit: Option<u32>,
+}
+
+/// Arguments for `streamctl audit`.
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Maximum number of recent audit events to return (1..=500).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+}
+
+/// Supported deployment blueprint targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BlueprintTargetArg {
+    Env,
+    #[value(name = "docker-compose")]
+    DockerCompose,
+    #[value(name = "k8s-scaledjob")]
+    K8sScaledJob,
+    #[value(name = "ecs-fargate")]
+    EcsFargate,
+    Systemd,
+}
+
+impl BlueprintTargetArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::DockerCompose => "docker-compose",
+            Self::K8sScaledJob => "k8s-scaledjob",
+            Self::EcsFargate => "ecs-fargate",
+            Self::Systemd => "systemd",
+        }
+    }
+}
+
+/// Database backend override for blueprint generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BlueprintDbArg {
+    Postgres,
+    Sqlite,
+}
+
+impl BlueprintDbArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
+/// Topology override for blueprint generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BlueprintTopologyArg {
+    Split,
+    All,
+}
+
+impl BlueprintTopologyArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Worker execution mode override for blueprint generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BlueprintWorkerModeArg {
+    #[value(name = "worker-once")]
+    WorkerOnce,
+    Worker,
+}
+
+impl BlueprintWorkerModeArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkerOnce => "worker-once",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+/// Arguments for `streamctl blueprint`.
+#[derive(Debug, Args)]
+pub struct BlueprintArgs {
+    /// Target blueprint format.
+    #[arg(value_enum)]
+    pub target: BlueprintTargetArg,
+
+    /// Database backend (`postgres` or `sqlite`).
+    #[arg(long, value_enum)]
+    pub db: Option<BlueprintDbArg>,
+
+    /// Deployment topology (`split` or `all`).
+    #[arg(long, value_enum)]
+    pub topology: Option<BlueprintTopologyArg>,
+
+    /// Worker mode (`worker-once` or `worker`).
+    #[arg(long = "worker-mode", value_enum)]
+    pub worker_mode: Option<BlueprintWorkerModeArg>,
+
+    /// Override control-plane container image reference.
+    #[arg(long = "api-image")]
+    pub api_image: Option<String>,
+
+    /// Override worker container image reference.
+    #[arg(long = "worker-image")]
+    pub worker_image: Option<String>,
+
+    /// Write rendered blueprint content atomically to a file instead of stdout.
+    #[arg(long = "out", alias = "output-file", value_name = "PATH")]
+    pub out_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct BlueprintWriteOutput {
+    target: String,
+    output_file: String,
+    bytes: usize,
+    topology: String,
+    db: String,
+    worker_mode: String,
+}
+
+fn build_client(cli: &Cli, stderr: &mut dyn Write) -> CliResult<ControlPlaneClient> {
+    let conn = resolve_effective_connection(
+        cli.config.as_deref(),
+        cli.context.as_deref(),
+        cli.server.as_deref(),
+        cli.token.as_deref(),
+    )?;
+    if cli.verbose {
+        let ctx_label = conn.context_name.as_deref().unwrap_or("<ephemeral>");
+        let _ = writeln!(
+            stderr,
+            "[streamctl] target={} context={} auth={}",
+            conn.server,
+            ctx_label,
+            conn.auth_header.as_str()
+        );
+    }
+    ControlPlaneClient::new(&conn)
+}
+
+fn load_bundle_from_args(
+    files: &[PathBuf],
+    recursive: bool,
+    allow_private_urls: bool,
+    stdin: &mut dyn Read,
+    verbose: bool,
+    stderr: &mut dyn Write,
+) -> CliResult<LoadedManifestBundle> {
+    let stdin_content = if files.iter().any(|p| p == Path::new("-")) {
+        let mut buf = String::new();
+        stdin.read_to_string(&mut buf)?;
+        Some(buf)
+    } else {
+        None
+    };
+
+    let bundle = load_manifest_inputs(
+        files,
+        recursive,
+        stdin_content.as_deref(),
+        allow_private_urls,
+    )?;
+
+    if verbose {
+        // Never print `bundle.to_batch_yaml()` which contains plaintext env secrets!
+        let _ = writeln!(
+            stderr,
+            "[streamctl] loaded {} resource(s) from {} source(s): {}",
+            bundle.resources.len(),
+            bundle.source_files.len(),
+            bundle.source_files.join(", ")
+        );
+    }
+
+    Ok(bundle)
+}
+
+pub(crate) async fn handle_get(
+    cli: &Cli,
+    args: &GetArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, stderr)?;
+    match &args.resource {
+        GetResource::Overview => {
+            let snapshot = client.get_overview().await?;
+            render_overview(cli.output, &snapshot, stdout)
+        }
+        GetResource::Manifest => match cli.output {
+            OutputFormat::Json => {
+                let manifest = client.get_manifest_json().await?;
+                write_json(stdout, &manifest)
+            }
+            OutputFormat::Yaml | OutputFormat::Table | OutputFormat::Wide => {
+                let yaml = client.get_manifest_yaml().await?;
+                write!(stdout, "{yaml}")?;
+                if !yaml.ends_with('\n') {
+                    writeln!(stdout)?;
+                }
+                Ok(())
+            }
+        },
+        GetResource::Revisions => {
+            let revisions = client.get_revisions().await?;
+            render_revisions(cli.output, &revisions, stdout)
+        }
+        GetResource::Storage => {
+            let profiles = client.list_storage_profiles().await?;
+            render_storage_profiles(cli.output, &profiles, stdout)
+        }
+        GetResource::Jobs(list_args) => {
+            let jobs = client
+                .list_jobs(list_args.status.as_deref(), list_args.limit)
+                .await?;
+            render_jobs(cli.output, &jobs, stdout)
+        }
+        GetResource::RuntimePolicy => {
+            let policy = client.get_runtime_policy().await?;
+            render_runtime_policy(cli.output, &policy, stdout)
+        }
+    }
+}
+
+pub(crate) async fn handle_diff(
+    cli: &Cli,
+    args: &DiffArgs,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, stderr)?;
+    let bundle = load_bundle_from_args(
+        &args.files,
+        args.recursive,
+        args.allow_private_urls,
+        stdin,
+        cli.verbose,
+        stderr,
+    )?;
+
+    let batch_yaml = bundle.to_batch_yaml()?;
+    let resp = client
+        .batch_manifests(
+            &batch_yaml,
+            ManifestBatchOptions {
+                dry_run: true,
+                prune: args.prune,
+                force_prune: false,
+            },
+        )
+        .await?;
+
+    render_batch_response(cli.output, &resp, "Diff Preview", stdout)?;
+
+    if args.exit_code && has_effective_drift(&resp.diff_summary) {
+        return Err(CliError::DiffDrift);
+    }
+    Ok(())
+}
+
+pub(crate) async fn handle_apply(
+    cli: &Cli,
+    args: &ApplyArgs,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    if args.prune && !args.yes {
+        return Err(CliError::Validation(
+            "--prune deletes unmanaged global storage profiles; pass `--yes` to confirm"
+                .to_string(),
+        ));
+    }
+
+    let client = build_client(cli, stderr)?;
+    let bundle = load_bundle_from_args(
+        &args.files,
+        args.recursive,
+        args.allow_private_urls,
+        stdin,
+        cli.verbose,
+        stderr,
+    )?;
+
+    let batch_yaml = bundle.to_batch_yaml()?;
+    let preview = client
+        .batch_manifests(
+            &batch_yaml,
+            ManifestBatchOptions {
+                dry_run: true,
+                prune: args.prune,
+                force_prune: args.force_prune,
+            },
+        )
+        .await?;
+
+    if matches!(cli.output, OutputFormat::Table | OutputFormat::Wide) {
+        writeln!(stdout, "Dry-run diff preview:")?;
+        for line in &preview.diff_summary {
+            writeln!(stdout, "  - {line}")?;
+        }
+        for warn in &preview.warnings {
+            writeln!(stdout, "warning: {warn}")?;
+        }
+    }
+
+    let applied = client
+        .batch_manifests(
+            &batch_yaml,
+            ManifestBatchOptions {
+                dry_run: false,
+                prune: args.prune,
+                force_prune: args.force_prune,
+            },
+        )
+        .await?;
+
+    render_batch_response(cli.output, &applied, "Applied", stdout)
+}
+
+pub(crate) async fn handle_rollback(
+    cli: &Cli,
+    args: &RollbackArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, stderr)?;
+    let resp = client.rollback_manifest(args.version).await?;
+    render_apply_response(cli.output, &resp, stdout)
+}
+
+pub(crate) async fn handle_storage(
+    cli: &Cli,
+    args: &StorageArgs,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, stderr)?;
+    match &args.action {
+        StorageCommand::List => {
+            let profiles = client.list_storage_profiles().await?;
+            render_storage_profiles(cli.output, &profiles, stdout)
+        }
+        StorageCommand::Status => {
+            let status = client.get_storage_status().await?;
+            render_storage_status(cli.output, &status, stdout)
+        }
+        StorageCommand::Test(test_args) => {
+            let resp = if let Some(ref file_path) = test_args.file {
+                let bundle = load_bundle_from_args(
+                    std::slice::from_ref(file_path),
+                    false,
+                    test_args.allow_private_urls,
+                    stdin,
+                    cli.verbose,
+                    stderr,
+                )?;
+                let profiles: Vec<_> = bundle
+                    .resources
+                    .iter()
+                    .filter_map(|r| match r {
+                        ManifestResource::StorageProfile(sp) => Some(&sp.spec),
+                        _ => None,
+                    })
+                    .collect();
+                let target = if let Some(ref wanted_id) = test_args.id {
+                    profiles
+                        .into_iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(wanted_id.trim()))
+                        .ok_or_else(|| {
+                            CliError::Validation(format!(
+                                "storage profile '{}' not found in '{}'",
+                                wanted_id,
+                                file_path.display()
+                            ))
+                        })?
+                } else if profiles.len() == 1 {
+                    profiles[0]
+                } else {
+                    return Err(CliError::Validation(format!(
+                        "expected exactly 1 StorageProfile in '{}' (or specify `<id>`), found {}",
+                        file_path.display(),
+                        profiles.len()
+                    )));
+                };
+                client.test_storage_profile_spec(target).await?
+            } else if let Some(ref id) = test_args.id {
+                client.test_saved_storage_profile(id).await?
+            } else {
+                return Err(CliError::Validation(
+                    "provide a saved storage profile `<id>` or `-f <profile.yaml>`".to_string(),
+                ));
+            };
+            render_storage_test(cli.output, &resp, stdout)
+        }
+        StorageCommand::VerifyPlayback(vp_args) => {
+            let report = client
+                .verify_storage_playback(&vp_args.id, vp_args.origin.as_deref())
+                .await?;
+            render_playback_report(cli.output, &report, stdout)
+        }
+        StorageCommand::SetDefault { id } => {
+            let trimmed = id.trim();
+            if trimmed.eq_ignore_ascii_case("local") {
+                let status = client.set_upload_target("local").await?;
+                render_storage_status(cli.output, &status, stdout)
+            } else {
+                let summary = client.set_default_storage_profile(trimmed).await?;
+                match cli.output {
+                    OutputFormat::Json => write_json(stdout, &summary),
+                    OutputFormat::Yaml => write_yaml(stdout, &summary),
+                    OutputFormat::Table | OutputFormat::Wide => {
+                        writeln!(
+                            stdout,
+                            "Active default storage profile set to '{}' (provider={}, version={}).",
+                            summary.id, summary.provider, summary.version
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn handle_jobs(
+    cli: &Cli,
+    args: &JobsArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, stderr)?;
+    match &args.action {
+        JobsCommand::List(list_args) => {
+            let jobs = client
+                .list_jobs(list_args.status.as_deref(), list_args.limit)
+                .await?;
+            render_jobs(cli.output, &jobs, stdout)
+        }
+        JobsCommand::Retry { job_id } => {
+            let job = client.retry_job(job_id).await?;
+            render_single_job(cli.output, &job, "Retried", stdout)
+        }
+        JobsCommand::Cancel { job_id } => {
+            let job = client.cancel_job(job_id).await?;
+            render_single_job(cli.output, &job, "Cancelled", stdout)
+        }
+        JobsCommand::Watch(watch_args) => {
+            watch_jobs(&client, cli.output, watch_args, stdout, stderr).await
+        }
+    }
+}
+
+async fn watch_jobs(
+    client: &ControlPlaneClient,
+    output: OutputFormat,
+    args: &JobsWatchArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let base_interval = Duration::from_millis(args.interval_ms.max(50));
+    let mut backoff = Duration::from_secs(1);
+    let max_backoff = Duration::from_secs(8);
+    let mut last_snapshot: Option<String> = None;
+
+    loop {
+        let poll_res = if args.job_id.is_some() {
+            client.list_jobs(None, Some(200)).await
+        } else {
+            client.list_jobs(args.status.as_deref(), args.limit).await
+        };
+
+        let delay = match poll_res {
+            Ok(jobs) => {
+                backoff = Duration::from_secs(1);
+                if let Some(ref target_id) = args.job_id {
+                    let found = jobs.into_iter().find(|j| j.job_id == target_id.trim());
+                    if let Some(job) = found {
+                        let is_terminal =
+                            matches!(job.status.as_str(), "completed" | "failed" | "cancelled");
+                        let key =
+                            format!("{}:{}:{:?}", job.status, job.progress_pct, job.stage_detail);
+                        if is_terminal {
+                            render_single_job(output, &job, "Job", stdout)?;
+                            return Ok(());
+                        }
+                        if matches!(output, OutputFormat::Table | OutputFormat::Wide)
+                            && last_snapshot.as_deref() != Some(&key)
+                        {
+                            writeln!(
+                                stdout,
+                                "[{}] job={} video={} status={} progress={}% stage={}",
+                                job.updated_at.format("%H:%M:%S"),
+                                job.job_id,
+                                job.video_id,
+                                job.status,
+                                job.progress_pct,
+                                job.stage_detail.as_deref().unwrap_or("-")
+                            )?;
+                            let _ = stdout.flush();
+                            last_snapshot = Some(key);
+                        }
+                    } else if matches!(output, OutputFormat::Table | OutputFormat::Wide)
+                        && last_snapshot.as_deref() != Some("<not-found>")
+                    {
+                        writeln!(stdout, "Waiting for job '{}'...", target_id.trim())?;
+                        let _ = stdout.flush();
+                        last_snapshot = Some("<not-found>".to_string());
+                    }
+                } else {
+                    render_jobs(output, &jobs, stdout)?;
+                    let _ = stdout.flush();
+                }
+                base_interval
+            }
+            Err(err) if is_transient_watch_error(&err) => {
+                let _ = writeln!(
+                    stderr,
+                    "[streamctl] transient error polling jobs ({err}); retrying in {}s",
+                    backoff.as_secs()
+                );
+                let current = backoff;
+                backoff = (backoff * 2).min(max_backoff);
+                current
+            }
+            Err(err) => return Err(err),
+        };
+
+        tokio::select! {
+            ctrl = tokio::signal::ctrl_c() => {
+                let _ = ctrl;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn is_transient_watch_error(err: &CliError) -> bool {
+    match err {
+        CliError::Network(_) => true,
+        CliError::Api { status, .. } => *status >= 500,
+        _ => false,
+    }
+}
+
+pub(crate) async fn handle_audit(
+    cli: &Cli,
+    args: &AuditArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, stderr)?;
+    let events = client.list_audit_events(args.limit).await?;
+    render_audit_events(cli.output, &events, stdout)
+}
+
+pub(crate) async fn handle_blueprint(
+    cli: &Cli,
+    args: &BlueprintArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, stderr)?;
+    let opts = BlueprintOptions {
+        db: args.db.map(|d| d.as_str().to_string()),
+        topology: args.topology.map(|t| t.as_str().to_string()),
+        worker_mode: args.worker_mode.map(|w| w.as_str().to_string()),
+        api_image: args.api_image.clone(),
+        worker_image: args.worker_image.clone(),
+    };
+    let resp = client.get_blueprint(args.target.as_str(), &opts).await?;
+
+    if let Some(ref out_path) = args.out_file {
+        write_file_atomic(out_path, resp.content.as_bytes())?;
+        let summary = BlueprintWriteOutput {
+            target: resp.target,
+            output_file: out_path.display().to_string(),
+            bytes: resp.content.len(),
+            topology: resp.topology,
+            db: resp.db,
+            worker_mode: resp.worker_mode,
+        };
+        return match cli.output {
+            OutputFormat::Json => write_json(stdout, &summary),
+            OutputFormat::Yaml => write_yaml(stdout, &summary),
+            OutputFormat::Table | OutputFormat::Wide => {
+                writeln!(
+                    stdout,
+                    "Wrote {} blueprint ({} bytes) to '{}'",
+                    summary.target, summary.bytes, summary.output_file
+                )?;
+                Ok(())
+            }
+        };
+    }
+
+    match cli.output {
+        OutputFormat::Json => write_json(stdout, &resp),
+        OutputFormat::Yaml => write_yaml(stdout, &resp),
+        OutputFormat::Table | OutputFormat::Wide => {
+            write!(stdout, "{}", resp.content)?;
+            if !resp.content.ends_with('\n') {
+                writeln!(stdout)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("blueprint"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let res = (|| -> CliResult<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn has_effective_drift(diff_summary: &[String]) -> bool {
+    if diff_summary.is_empty() {
+        return false;
+    }
+    !(diff_summary.len() == 1 && diff_summary[0] == "no effective configuration changes")
+}
+
+fn render_overview(
+    format: OutputFormat,
+    s: &AdminOverviewSnapshot,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, s),
+        OutputFormat::Yaml => write_yaml(out, s),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(out, "Cluster Overview ({})", s.generated_at.to_rfc3339())?;
+            writeln!(out, "  Mode:                  {}", s.server_mode)?;
+            writeln!(out, "  Database:              {}", s.database_backend)?;
+            writeln!(out, "  Active Storage:        {}", s.active_default_storage)?;
+            writeln!(
+                out,
+                "  Runtime Policy Ver:    {}",
+                s.runtime_policy_version
+                    .map_or_else(|| "-".to_string(), |v| v.to_string())
+            )?;
+            writeln!(
+                out,
+                "  Staging Pressure:      {}",
+                s.staging_pressure_active
+            )?;
+            writeln!(
+                out,
+                "  Queue:                 queued={} running={} failed={} completed={} cancelled={} active_leases={} oldest_queued_s={}",
+                s.queue.queued,
+                s.queue.running,
+                s.queue.failed,
+                s.queue.completed,
+                s.queue.cancelled,
+                s.queue.active_leases,
+                s.queue
+                    .oldest_queued_age_secs
+                    .map_or_else(|| "-".to_string(), |v| v.to_string())
+            )?;
+            writeln!(
+                out,
+                "  Uploads:               active_sessions={} expired_uncleaned={}",
+                s.uploads.active_sessions, s.uploads.expired_uncleaned
+            )?;
+            writeln!(
+                out,
+                "  Videos:                total={} ready={} processing={} failed={}",
+                s.videos.total, s.videos.ready, s.videos.processing, s.videos.failed
+            )?;
+            if s.cost_hints.is_empty() {
+                writeln!(out, "  Cost Hints:            none")?;
+            } else {
+                writeln!(out, "  Cost Hints ({}):", s.cost_hints.len())?;
+                for hint in &s.cost_hints {
+                    writeln!(
+                        out,
+                        "    - [{}] {}: {}",
+                        hint.severity, hint.code, hint.message
+                    )?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_revisions(
+    format: OutputFormat,
+    revisions: &[ManifestRevisionSummary],
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, &revisions),
+        OutputFormat::Yaml => write_yaml(out, &revisions),
+        OutputFormat::Table | OutputFormat::Wide => {
+            if revisions.is_empty() {
+                writeln!(out, "No manifest revisions recorded.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<8} {:<10} {:<18} {:<26} CHECKSUM",
+                "VERSION", "STATUS", "APPLIED_BY", "APPLIED_AT"
+            )?;
+            for r in revisions {
+                let checksum = if format == OutputFormat::Wide || r.checksum_sha256.len() <= 16 {
+                    r.checksum_sha256.as_str()
+                } else {
+                    &r.checksum_sha256[..16]
+                };
+                writeln!(
+                    out,
+                    "{:<8} {:<10} {:<18} {:<26} {}",
+                    r.version,
+                    r.status,
+                    r.applied_by.as_deref().unwrap_or("-"),
+                    r.applied_at,
+                    checksum
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_storage_profiles(
+    format: OutputFormat,
+    profiles: &[StorageProfileSummary],
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, &profiles),
+        OutputFormat::Yaml => write_yaml(out, &profiles),
+        OutputFormat::Table => {
+            if profiles.is_empty() {
+                writeln!(out, "No storage profiles configured.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<16} {:<8} {:<22} {:<8} {:<8} {:<8} TENANT",
+                "ID", "PROVIDER", "BUCKET", "DEFAULT", "ENABLED", "VERSION"
+            )?;
+            for p in profiles {
+                writeln!(
+                    out,
+                    "{:<16} {:<8} {:<22} {:<8} {:<8} {:<8} {}",
+                    p.id,
+                    p.provider,
+                    p.bucket.as_deref().unwrap_or("-"),
+                    p.is_default_upload,
+                    p.enabled,
+                    p.version,
+                    p.tenant_id.as_deref().unwrap_or("global")
+                )?;
+            }
+            Ok(())
+        }
+        OutputFormat::Wide => {
+            if profiles.is_empty() {
+                writeln!(out, "No storage profiles configured.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<16} {:<8} {:<18} {:<7} {:<7} {:<4} {:<14} {:<10} {:<32} LAST_VERIFIED",
+                "ID",
+                "PROVIDER",
+                "BUCKET",
+                "DEFAULT",
+                "ENABLED",
+                "VER",
+                "ACCESS_KEY",
+                "DEL_RAW",
+                "ENDPOINT"
+            )?;
+            for p in profiles {
+                let verified = p
+                    .last_verified_at
+                    .map_or_else(|| "-".to_string(), |t| t.to_rfc3339());
+                writeln!(
+                    out,
+                    "{:<16} {:<8} {:<18} {:<7} {:<7} {:<4} {:<14} {:<10} {:<32} {}",
+                    p.id,
+                    p.provider,
+                    p.bucket.as_deref().unwrap_or("-"),
+                    p.is_default_upload,
+                    p.enabled,
+                    p.version,
+                    p.access_key_id_masked.as_deref().unwrap_or("-"),
+                    p.delete_raw_after_ready,
+                    p.endpoint.as_deref().unwrap_or("-"),
+                    verified
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_storage_status(
+    format: OutputFormat,
+    status: &StorageRuntimeStatus,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, status),
+        OutputFormat::Yaml => write_yaml(out, status),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(out, "Default Backend:       {}", status.default_backend)?;
+            writeln!(
+                out,
+                "Active Upload Target:  {}",
+                status.active_upload_target
+            )?;
+            writeln!(
+                out,
+                "Available Targets:     {}",
+                status.available_targets.join(", ")
+            )?;
+            writeln!(
+                out,
+                "Presigned Targets:     {}",
+                if status.presigned_targets.is_empty() {
+                    "-".to_string()
+                } else {
+                    status.presigned_targets.join(", ")
+                }
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn render_storage_test(
+    format: OutputFormat,
+    resp: &StorageTestResponse,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, resp),
+        OutputFormat::Yaml => write_yaml(out, resp),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(out, "{}", resp.message)?;
+            writeln!(
+                out,
+                "  ok={} latency_ms={} bucket={} endpoint={}",
+                resp.ok, resp.latency_ms, resp.bucket, resp.endpoint
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn render_playback_report(
+    format: OutputFormat,
+    report: &PlaybackProbeReport,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, report),
+        OutputFormat::Yaml => write_yaml(out, report),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(
+                out,
+                "Playback Probe [profile={}]: ok={} delivery_mode={} presign_ok={}",
+                report.profile_id, report.ok, report.delivery_mode, report.presign_ok
+            )?;
+            writeln!(
+                out,
+                "  options_status={} range_status={}",
+                report
+                    .options_status
+                    .map_or_else(|| "-".to_string(), |s| s.to_string()),
+                report
+                    .range_status
+                    .map_or_else(|| "-".to_string(), |s| s.to_string())
+            )?;
+            if let Some(ref origin) = report.cors_allow_origin {
+                writeln!(out, "  access-control-allow-origin:  {origin}")?;
+            }
+            if let Some(ref expose) = report.cors_expose_headers {
+                writeln!(out, "  access-control-expose-headers: {expose}")?;
+            }
+            if let Some(ref rem) = report.remediation {
+                writeln!(out, "  remediation: {rem}")?;
+            }
+            if let Some(ref cors_json) = report.suggested_cors_json {
+                let pretty = serde_json::to_string_pretty(cors_json).unwrap_or_default();
+                writeln!(out, "  suggested_cors_json:\n{pretty}")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_jobs(
+    format: OutputFormat,
+    jobs: &[AdminJobRecord],
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, &jobs),
+        OutputFormat::Yaml => write_yaml(out, &jobs),
+        OutputFormat::Table => {
+            if jobs.is_empty() {
+                writeln!(out, "No transcode jobs found.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<26} {:<20} {:<11} {:<8} {:<9} {:<16} STAGE",
+                "JOB_ID", "VIDEO_ID", "STATUS", "ATTEMPT", "PROGRESS", "CLAIMED_BY"
+            )?;
+            for j in jobs {
+                writeln!(
+                    out,
+                    "{:<26} {:<20} {:<11} {:<8} {:<9} {:<16} {}",
+                    j.job_id,
+                    j.video_id,
+                    j.status,
+                    format!("{}/{}", j.attempt, j.max_attempts),
+                    format!("{}%", j.progress_pct),
+                    j.claimed_by.as_deref().unwrap_or("-"),
+                    j.stage_detail.as_deref().unwrap_or("-")
+                )?;
+            }
+            Ok(())
+        }
+        OutputFormat::Wide => {
+            if jobs.is_empty() {
+                writeln!(out, "No transcode jobs found.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<26} {:<20} {:<11} {:<8} {:<9} {:<14} {:<22} LAST_ERROR",
+                "JOB_ID", "VIDEO_ID", "STATUS", "ATTEMPT", "PROGRESS", "CLAIMED_BY", "UPDATED_AT"
+            )?;
+            for j in jobs {
+                writeln!(
+                    out,
+                    "{:<26} {:<20} {:<11} {:<8} {:<9} {:<14} {:<22} {}",
+                    j.job_id,
+                    j.video_id,
+                    j.status,
+                    format!("{}/{}", j.attempt, j.max_attempts),
+                    format!("{}%", j.progress_pct),
+                    j.claimed_by.as_deref().unwrap_or("-"),
+                    j.updated_at.to_rfc3339(),
+                    j.last_error.as_deref().unwrap_or("-")
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_single_job(
+    format: OutputFormat,
+    job: &AdminJobRecord,
+    verb: &str,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, job),
+        OutputFormat::Yaml => write_yaml(out, job),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(
+                out,
+                "{verb} job '{}' (video={}, status={}, attempt={}/{}, progress={}%)",
+                job.job_id,
+                job.video_id,
+                job.status,
+                job.attempt,
+                job.max_attempts,
+                job.progress_pct
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn render_runtime_policy(
+    format: OutputFormat,
+    policy: &RuntimePolicySnapshot,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, policy),
+        OutputFormat::Yaml => write_yaml(out, policy),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(
+                out,
+                "Runtime Policy (version={}, updated_at={})",
+                policy.version,
+                policy.updated_at.to_rfc3339()
+            )?;
+            writeln!(out, "  auth.mode:                  {}", policy.auth.mode)?;
+            writeln!(
+                out,
+                "  media.profiles:             {}",
+                policy.media.profiles.join(", ")
+            )?;
+            writeln!(
+                out,
+                "  media.remux_if_compatible:  {}",
+                policy.media.remux_if_compatible
+            )?;
+            writeln!(
+                out,
+                "  media.encryption_mode:      {}",
+                policy.media.encryption_mode
+            )?;
+            writeln!(
+                out,
+                "  dispatch.topology:          {}",
+                policy.dispatch.topology
+            )?;
+            writeln!(
+                out,
+                "  dispatch.worker_executor:   {}",
+                policy.dispatch.worker_executor
+            )?;
+            writeln!(
+                out,
+                "  dispatch.accel:             {}",
+                policy.dispatch.accel
+            )?;
+            writeln!(
+                out,
+                "  dispatch.max_concurrent:    {}",
+                policy.dispatch.max_concurrent_jobs
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn render_batch_response(
+    format: OutputFormat,
+    resp: &ManifestBatchResponse,
+    heading: &str,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, resp),
+        OutputFormat::Yaml => write_yaml(out, resp),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(
+                out,
+                "{heading}: dry_run={} resources={}",
+                resp.dry_run, resp.applied_resources
+            )?;
+            if let Some(ref rev) = resp.revision {
+                writeln!(
+                    out,
+                    "  revision: version={} status={} checksum={}",
+                    rev.version, rev.status, rev.checksum_sha256
+                )?;
+            }
+            if let Some(ref rp) = resp.runtime_policy {
+                writeln!(out, "  runtime_policy: version={}", rp.version)?;
+            }
+            if !resp.storage_profiles_reconciled.is_empty() {
+                writeln!(
+                    out,
+                    "  storage_profiles_reconciled: {}",
+                    resp.storage_profiles_reconciled.join(", ")
+                )?;
+            }
+            if !resp.storage_profiles_pruned.is_empty() {
+                writeln!(
+                    out,
+                    "  storage_profiles_pruned: {}",
+                    resp.storage_profiles_pruned.join(", ")
+                )?;
+            }
+            if !resp.warnings.is_empty() {
+                writeln!(out, "  warnings:")?;
+                for w in &resp.warnings {
+                    writeln!(out, "    - {w}")?;
+                }
+            }
+            writeln!(out, "  diff_summary:")?;
+            for d in &resp.diff_summary {
+                writeln!(out, "    - {d}")?;
+            }
+            if resp.dry_run && !resp.redacted_yaml.trim().is_empty() {
+                writeln!(
+                    out,
+                    "---\n# Redacted Manifest Preview\n{}",
+                    resp.redacted_yaml
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_apply_response(
+    format: OutputFormat,
+    resp: &ManifestApplyResponse,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, resp),
+        OutputFormat::Yaml => write_yaml(out, resp),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(
+                out,
+                "Rolled back to revision {} (status={}, checksum={})",
+                resp.revision.version, resp.revision.status, resp.revision.checksum_sha256
+            )?;
+            writeln!(out, "  diff_summary:")?;
+            for d in &resp.diff_summary {
+                writeln!(out, "    - {d}")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_audit_events(
+    format: OutputFormat,
+    events: &[AuditEvent],
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, &events),
+        OutputFormat::Yaml => write_yaml(out, &events),
+        OutputFormat::Table => {
+            if events.is_empty() {
+                writeln!(out, "No audit events recorded.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<26} {:<16} {:<10} {:<28} {:<20} OUTCOME",
+                "OCCURRED_AT", "ACTOR", "ROLE", "ACTION", "TARGET"
+            )?;
+            for e in events {
+                let target = match e.target_id.as_deref() {
+                    Some(id) => format!("{}:{}", e.target_type, id),
+                    None => e.target_type.clone(),
+                };
+                writeln!(
+                    out,
+                    "{:<26} {:<16} {:<10} {:<28} {:<20} {}",
+                    e.occurred_at.to_rfc3339(),
+                    e.actor_subject.as_deref().unwrap_or("-"),
+                    e.actor_role,
+                    e.action,
+                    target,
+                    e.outcome
+                )?;
+            }
+            Ok(())
+        }
+        OutputFormat::Wide => {
+            if events.is_empty() {
+                writeln!(out, "No audit events recorded.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<26} {:<14} {:<8} {:<24} {:<18} {:<8} {:<12} METADATA",
+                "OCCURRED_AT", "ACTOR", "ROLE", "ACTION", "TARGET", "OUTCOME", "TENANT"
+            )?;
+            for e in events {
+                let target = match e.target_id.as_deref() {
+                    Some(id) => format!("{}:{}", e.target_type, id),
+                    None => e.target_type.clone(),
+                };
+                writeln!(
+                    out,
+                    "{:<26} {:<14} {:<8} {:<24} {:<18} {:<8} {:<12} {}",
+                    e.occurred_at.to_rfc3339(),
+                    e.actor_subject.as_deref().unwrap_or("-"),
+                    e.actor_role,
+                    e.action,
+                    target,
+                    e.outcome,
+                    e.tenant_id.as_deref().unwrap_or("global"),
+                    e.metadata_json.as_deref().unwrap_or("-")
+                )?;
+            }
+            Ok(())
+        }
+    }
+}

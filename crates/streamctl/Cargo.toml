@@ -28,4 +28,10 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+stream-api = { path = "../stream-api" }
+stream-media = { path = "../stream-media" }
+stream-metadata = { path = "../stream-metadata" }
+stream-queue = { path = "../stream-queue" }
+stream-storage = { path = "../stream-storage" }
+stream-worker = { path = "../stream-worker" }
 tempfile = "3"

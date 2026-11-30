@@ -1,10 +1,15 @@
 //! Typed HTTP client for verifying connectivity and driving control-plane endpoints.
 
+use std::fmt;
 use std::time::Duration;
 
-use reqwest::{RequestBuilder, Response, StatusCode};
-use serde::Deserialize;
-use stream_core::AdminOverviewSnapshot;
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use stream_core::{
+    AdminJobRecord, AdminOverviewSnapshot, AuditEvent, PlatformManifestV1, PlaybackProbeReport,
+    RuntimePolicySnapshot, StorageProfileManifestSpec, StorageProfileSummary, StorageRuntimeStatus,
+};
 
 use crate::config::{normalize_server_url, AuthHeaderMode, ResolvedConnection};
 use crate::error::{CliError, CliResult};
@@ -16,6 +21,104 @@ const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
 pub struct LoginVerification {
     pub health: serde_json::Value,
     pub overview: AdminOverviewSnapshot,
+}
+
+/// Revision metadata returned by manifest apply, batch, list, and rollback endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestRevisionSummary {
+    pub version: i64,
+    pub checksum_sha256: String,
+    pub applied_by: Option<String>,
+    pub applied_at: String,
+    pub status: String,
+}
+
+/// Response returned by `POST /v1/admin/manifests/batch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestBatchResponse {
+    pub dry_run: bool,
+    pub applied_resources: usize,
+    pub storage_profiles_reconciled: Vec<String>,
+    pub storage_profiles_pruned: Vec<String>,
+    pub runtime_policy: Option<RuntimePolicySnapshot>,
+    pub revision: Option<ManifestRevisionSummary>,
+    pub warnings: Vec<String>,
+    pub diff_summary: Vec<String>,
+    pub redacted_yaml: String,
+}
+
+/// Response returned by `POST /v1/admin/manifest/rollback/{version}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestApplyResponse {
+    pub revision: ManifestRevisionSummary,
+    pub manifest: PlatformManifestV1,
+    pub redacted_yaml: String,
+    pub diff_summary: Vec<String>,
+}
+
+/// Response returned by `POST /v1/storage/profiles/{id}/test` and `POST /v1/storage/profiles/test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageTestResponse {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub bucket: String,
+    pub endpoint: String,
+    pub message: String,
+}
+
+/// Query options for `POST /v1/admin/manifests/batch`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ManifestBatchOptions {
+    pub dry_run: bool,
+    pub prune: bool,
+    pub force_prune: bool,
+}
+
+/// Query options for `GET /v1/admin/blueprints/{target}`.
+#[derive(Debug, Clone, Default)]
+pub struct BlueprintOptions {
+    pub db: Option<String>,
+    pub topology: Option<String>,
+    pub worker_mode: Option<String>,
+    pub api_image: Option<String>,
+    pub worker_image: Option<String>,
+}
+
+/// Structured blueprint payload returned by `GET /v1/admin/blueprints/{target}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlueprintResponse {
+    pub target: String,
+    pub content_type: String,
+    pub filename: String,
+    pub topology: String,
+    pub db: String,
+    pub worker_mode: String,
+    pub active_storage_target: String,
+    pub storage_profile_ids: Vec<String>,
+    pub content: String,
+    pub instructions: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct StorageProfileTestPayload<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<&'a str>,
+    provider: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<&'a str>,
+    bucket: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<&'a str>,
+    access_key_id: &'a str,
+    secret_access_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_base_url: Option<&'a str>,
+    delete_raw_after_ready: bool,
+    is_default_upload: bool,
+    enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +136,16 @@ pub struct ControlPlaneClient {
     base_url: String,
     token: String,
     auth_header: AuthHeaderMode,
+}
+
+impl fmt::Debug for ControlPlaneClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlPlaneClient")
+            .field("base_url", &self.base_url)
+            .field("token", &"[redacted]")
+            .field("auth_header", &self.auth_header)
+            .finish()
+    }
 }
 
 impl ControlPlaneClient {
@@ -81,6 +194,73 @@ impl ControlPlaneClient {
         }
     }
 
+    async fn send_authed(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        action: &str,
+        configure: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> CliResult<Response> {
+        let url = format!("{}{}", self.base_url, path_and_query);
+        let req = configure(self.apply_auth(self.http.request(method, &url)));
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| CliError::Network(format!("failed to reach {url}: {err}")))?;
+
+        if !resp.status().is_success() {
+            return Err(extract_http_error(resp, action).await);
+        }
+        Ok(resp)
+    }
+
+    fn build_path_with_query(path: &str, params: &[(&str, &str)]) -> CliResult<String> {
+        let mut url = reqwest::Url::parse(&format!("http://placeholder.local{path}"))
+            .map_err(|err| CliError::Validation(format!("invalid request path '{path}': {err}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in params {
+                pairs.append_pair(k, v);
+            }
+        }
+        let mut out = url.path().to_string();
+        if let Some(q) = url.query() {
+            if !q.is_empty() {
+                out.push('?');
+                out.push_str(q);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, path: &str, action: &str) -> CliResult<T> {
+        let resp = self.send_authed(Method::GET, path, action, |r| r).await?;
+        resp.json::<T>()
+            .await
+            .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))
+    }
+
+    async fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        action: &str,
+    ) -> CliResult<T> {
+        let resp = self
+            .send_authed(Method::POST, path, action, |r| r.json(body))
+            .await?;
+        resp.json::<T>()
+            .await
+            .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))
+    }
+
+    async fn post_empty<T: DeserializeOwned>(&self, path: &str, action: &str) -> CliResult<T> {
+        let resp = self.send_authed(Method::POST, path, action, |r| r).await?;
+        resp.json::<T>()
+            .await
+            .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))
+    }
+
     /// Calls `GET /healthz` to verify server reachability and basic liveness.
     pub async fn healthz(&self) -> CliResult<serde_json::Value> {
         let url = format!("{}/healthz", self.base_url);
@@ -104,25 +284,248 @@ impl ControlPlaneClient {
     /// or unreachable servers before any context is persisted.
     pub async fn verify_login(&self) -> CliResult<LoginVerification> {
         let health = self.healthz().await?;
-
-        let overview_url = format!("{}/v1/admin/overview", self.base_url);
-        let req = self.apply_auth(self.http.get(&overview_url));
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| CliError::Network(format!("failed to reach {overview_url}: {err}")))?;
-
-        if !resp.status().is_success() {
-            return Err(extract_http_error(resp, "admin overview authentication").await);
-        }
-
-        let overview = resp
-            .json::<AdminOverviewSnapshot>()
-            .await
-            .map_err(|err| CliError::Network(format!("invalid JSON from {overview_url}: {err}")))?;
-
+        let overview = self.get_overview().await?;
         Ok(LoginVerification { health, overview })
     }
+
+    /// `GET /v1/admin/overview`
+    pub async fn get_overview(&self) -> CliResult<AdminOverviewSnapshot> {
+        self.get_json("/v1/admin/overview", "admin overview").await
+    }
+
+    /// `GET /v1/admin/manifest` (redacted YAML)
+    pub async fn get_manifest_yaml(&self) -> CliResult<String> {
+        let resp = self
+            .send_authed(
+                Method::GET,
+                "/v1/admin/manifest",
+                "get active manifest",
+                |r| r.header("Accept", "application/yaml"),
+            )
+            .await?;
+        resp.text()
+            .await
+            .map_err(|err| CliError::Network(format!("failed reading manifest YAML: {err}")))
+    }
+
+    /// `GET /v1/admin/manifest?format=json` (redacted structured manifest)
+    pub async fn get_manifest_json(&self) -> CliResult<PlatformManifestV1> {
+        self.get_json("/v1/admin/manifest?format=json", "get active manifest")
+            .await
+    }
+
+    /// `GET /v1/admin/manifest/revisions`
+    pub async fn get_revisions(&self) -> CliResult<Vec<ManifestRevisionSummary>> {
+        self.get_json("/v1/admin/manifest/revisions", "list manifest revisions")
+            .await
+    }
+
+    /// `GET /v1/admin/runtime-policy`
+    pub async fn get_runtime_policy(&self) -> CliResult<RuntimePolicySnapshot> {
+        self.get_json("/v1/admin/runtime-policy", "get runtime policy")
+            .await
+    }
+
+    /// `POST /v1/admin/manifests/batch`
+    pub async fn batch_manifests(
+        &self,
+        batch_yaml: &str,
+        opts: ManifestBatchOptions,
+    ) -> CliResult<ManifestBatchResponse> {
+        let action = if opts.dry_run {
+            "manifest diff"
+        } else {
+            "manifest apply"
+        };
+        let dry_run = opts.dry_run.to_string();
+        let prune = opts.prune.to_string();
+        let force_prune = opts.force_prune.to_string();
+        let path = Self::build_path_with_query(
+            "/v1/admin/manifests/batch",
+            &[
+                ("dry_run", &dry_run),
+                ("prune", &prune),
+                ("force_prune", &force_prune),
+            ],
+        )?;
+        let resp = self
+            .send_authed(Method::POST, &path, action, |r| {
+                r.header("Content-Type", "application/yaml")
+                    .body(batch_yaml.to_string())
+            })
+            .await?;
+        resp.json::<ManifestBatchResponse>()
+            .await
+            .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))
+    }
+
+    /// `POST /v1/admin/manifest/rollback/{version}`
+    pub async fn rollback_manifest(&self, version: i64) -> CliResult<ManifestApplyResponse> {
+        self.post_empty(
+            &format!("/v1/admin/manifest/rollback/{version}"),
+            "manifest rollback",
+        )
+        .await
+    }
+
+    /// `GET /v1/storage/profiles`
+    pub async fn list_storage_profiles(&self) -> CliResult<Vec<StorageProfileSummary>> {
+        self.get_json("/v1/storage/profiles", "list storage profiles")
+            .await
+    }
+
+    /// `GET /v1/storage/status`
+    pub async fn get_storage_status(&self) -> CliResult<StorageRuntimeStatus> {
+        self.get_json("/v1/storage/status", "get storage status")
+            .await
+    }
+
+    /// `POST /v1/storage/profiles/{id}/test`
+    pub async fn test_saved_storage_profile(&self, id: &str) -> CliResult<StorageTestResponse> {
+        let clean = sanitize_path_segment("storage profile id", id)?;
+        self.post_empty(
+            &format!("/v1/storage/profiles/{clean}/test"),
+            "test storage profile",
+        )
+        .await
+    }
+
+    /// `POST /v1/storage/profiles/test`
+    pub async fn test_storage_profile_spec(
+        &self,
+        spec: &StorageProfileManifestSpec,
+    ) -> CliResult<StorageTestResponse> {
+        let payload = StorageProfileTestPayload {
+            id: &spec.id,
+            tenant_id: spec.tenant_id.as_deref(),
+            provider: &spec.provider,
+            account_id: spec.account_id.as_deref(),
+            endpoint: spec.endpoint.as_deref(),
+            bucket: spec.bucket.as_deref().unwrap_or(""),
+            region: spec.region.as_deref(),
+            access_key_id: spec.access_key_id.as_deref().unwrap_or(""),
+            secret_access_key: spec.secret_access_key.as_deref().unwrap_or(""),
+            public_base_url: spec.public_base_url.as_deref(),
+            delete_raw_after_ready: spec.delete_raw_after_ready,
+            is_default_upload: spec.is_default_upload,
+            enabled: spec.enabled,
+        };
+        self.post_json(
+            "/v1/storage/profiles/test",
+            &payload,
+            "test storage profile",
+        )
+        .await
+    }
+
+    /// `POST /v1/storage/profiles/{id}/verify-playback`
+    pub async fn verify_storage_playback(
+        &self,
+        id: &str,
+        origin: Option<&str>,
+    ) -> CliResult<PlaybackProbeReport> {
+        let clean = sanitize_path_segment("storage profile id", id)?;
+        let body = serde_json::json!({ "origin": origin });
+        self.post_json(
+            &format!("/v1/storage/profiles/{clean}/verify-playback"),
+            &body,
+            "verify storage playback",
+        )
+        .await
+    }
+
+    /// `POST /v1/storage/profiles/{id}/default`
+    pub async fn set_default_storage_profile(&self, id: &str) -> CliResult<StorageProfileSummary> {
+        let clean = sanitize_path_segment("storage profile id", id)?;
+        self.post_empty(
+            &format!("/v1/storage/profiles/{clean}/default"),
+            "set default storage profile",
+        )
+        .await
+    }
+
+    /// `POST /v1/storage/target`
+    pub async fn set_upload_target(&self, target: &str) -> CliResult<StorageRuntimeStatus> {
+        let body = serde_json::json!({ "target": target });
+        self.post_json("/v1/storage/target", &body, "set upload target")
+            .await
+    }
+
+    /// `GET /v1/admin/jobs`
+    pub async fn list_jobs(
+        &self,
+        status: Option<&str>,
+        limit: Option<u32>,
+    ) -> CliResult<Vec<AdminJobRecord>> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", s.to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit", l.to_string()));
+        }
+        let borrowed: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = Self::build_path_with_query("/v1/admin/jobs", &borrowed)?;
+        self.get_json(&path, "list admin jobs").await
+    }
+
+    /// `POST /v1/admin/jobs/{id}/retry`
+    pub async fn retry_job(&self, job_id: &str) -> CliResult<AdminJobRecord> {
+        let clean = sanitize_path_segment("job id", job_id)?;
+        self.post_empty(&format!("/v1/admin/jobs/{clean}/retry"), "retry job")
+            .await
+    }
+
+    /// `POST /v1/admin/jobs/{id}/cancel`
+    pub async fn cancel_job(&self, job_id: &str) -> CliResult<AdminJobRecord> {
+        let clean = sanitize_path_segment("job id", job_id)?;
+        self.post_empty(&format!("/v1/admin/jobs/{clean}/cancel"), "cancel job")
+            .await
+    }
+
+    /// `GET /v1/audit/events`
+    pub async fn list_audit_events(&self, limit: u32) -> CliResult<Vec<AuditEvent>> {
+        let limit_str = limit.to_string();
+        let path = Self::build_path_with_query("/v1/audit/events", &[("limit", &limit_str)])?;
+        self.get_json(&path, "list audit events").await
+    }
+
+    /// `GET /v1/admin/blueprints/{target}`
+    pub async fn get_blueprint(
+        &self,
+        target: &str,
+        opts: &BlueprintOptions,
+    ) -> CliResult<BlueprintResponse> {
+        let clean = sanitize_path_segment("blueprint target", target)?;
+        let base_path = format!("/v1/admin/blueprints/{clean}");
+        let mut params: Vec<(&str, &str)> = vec![("format", "json")];
+        if let Some(ref db) = opts.db {
+            params.push(("db", db.as_str()));
+        }
+        if let Some(ref topo) = opts.topology {
+            params.push(("topology", topo.as_str()));
+        }
+        if let Some(ref wm) = opts.worker_mode {
+            params.push(("worker_mode", wm.as_str()));
+        }
+        if let Some(ref img) = opts.api_image {
+            params.push(("api_image", img.as_str()));
+        }
+        if let Some(ref img) = opts.worker_image {
+            params.push(("worker_image", img.as_str()));
+        }
+        let path = Self::build_path_with_query(&base_path, &params)?;
+        self.get_json(&path, "blueprint").await
+    }
+}
+
+fn sanitize_path_segment(label: &str, raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#')
+    {
+        return Err(CliError::Validation(format!("invalid {label} '{trimmed}'")));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn looks_like_jwt(token: &str) -> bool {
@@ -237,7 +640,7 @@ mod tests {
             .route("/v1/admin/overview", get(mock_overview))
             .with_state(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
+        let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve");
         });
@@ -292,5 +695,20 @@ mod tests {
         let client = ControlPlaneClient::new(&conn).expect("client");
         let verified = client.verify_login().await.expect("JWT login must succeed");
         assert_eq!(verified.overview.database_backend, "sqlite");
+    }
+
+    #[test]
+    fn client_debug_redacts_token() {
+        let conn = ResolvedConnection {
+            context_name: Some("prod".to_string()),
+            server: "https://stream.example.com".to_string(),
+            token: "client-super-secret-token-xyz".to_string(),
+            auth_header: AuthHeaderMode::Auto,
+            tls_insecure: false,
+        };
+        let client = ControlPlaneClient::new(&conn).expect("client");
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains("client-super-secret-token-xyz"));
+        assert!(dbg.contains("[redacted]"));
     }
 }

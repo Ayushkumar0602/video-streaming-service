@@ -1,6 +1,7 @@
 //! Library entry point for `streamctl` CLI argument parsing and command execution.
 
 pub mod client;
+pub mod commands;
 pub mod config;
 pub mod error;
 pub mod loader;
@@ -14,6 +15,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::client::ControlPlaneClient;
+use crate::commands::{
+    handle_apply, handle_audit, handle_blueprint, handle_diff, handle_get, handle_jobs,
+    handle_rollback, handle_storage, ApplyArgs, AuditArgs, BlueprintArgs, DiffArgs, GetArgs,
+    JobsArgs, RollbackArgs, StorageArgs,
+};
 use crate::config::{
     load_config, normalize_server_url, resolve_config_path, save_config, AuthHeaderMode,
     ContextEntry, ResolvedConnection,
@@ -25,6 +31,7 @@ use crate::error::{CliError, CliResult};
 pub enum OutputFormat {
     #[default]
     Table,
+    Wide,
     Json,
     Yaml,
 }
@@ -72,6 +79,22 @@ pub enum Commands {
     Login(LoginArgs),
     /// Inspect or switch saved CLI contexts.
     Context(ContextArgs),
+    /// Inspect cluster overview, manifest, revisions, storage profiles, jobs, or runtime policy.
+    Get(GetArgs),
+    /// Validate and preview declarative manifest changes without mutating cluster state.
+    Diff(DiffArgs),
+    /// Apply declarative manifests (files, directories, or stdin) to the control plane.
+    Apply(ApplyArgs),
+    /// Roll back the active platform manifest to a previous immutable revision.
+    Rollback(RollbackArgs),
+    /// Manage and probe storage profiles.
+    Storage(StorageArgs),
+    /// Inspect, watch, retry, or cancel transcode jobs.
+    Jobs(JobsArgs),
+    /// Inspect immutable control-plane security audit events.
+    Audit(AuditArgs),
+    /// Render zero-secret deployment blueprints from live control-plane state.
+    Blueprint(BlueprintArgs),
 }
 
 /// Arguments for `streamctl login`.
@@ -196,6 +219,14 @@ async fn dispatch_command(
     match &cli.command {
         Commands::Login(args) => handle_login(cli, args, stdin, stdout, stderr).await,
         Commands::Context(args) => handle_context(cli, args, stdout),
+        Commands::Get(args) => handle_get(cli, args, stdout, stderr).await,
+        Commands::Diff(args) => handle_diff(cli, args, stdin, stdout, stderr).await,
+        Commands::Apply(args) => handle_apply(cli, args, stdin, stdout, stderr).await,
+        Commands::Rollback(args) => handle_rollback(cli, args, stdout, stderr).await,
+        Commands::Storage(args) => handle_storage(cli, args, stdin, stdout, stderr).await,
+        Commands::Jobs(args) => handle_jobs(cli, args, stdout, stderr).await,
+        Commands::Audit(args) => handle_audit(cli, args, stdout, stderr).await,
+        Commands::Blueprint(args) => handle_blueprint(cli, args, stdout, stderr).await,
     }
 }
 
@@ -326,7 +357,7 @@ async fn handle_login(
     match cli.output {
         OutputFormat::Json => write_json(stdout, &out)?,
         OutputFormat::Yaml => write_yaml(stdout, &out)?,
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Wide => {
             writeln!(
                 stdout,
                 "Logged in to context '{}' ({}) [mode={}, db={}, storage={}]",
@@ -363,7 +394,7 @@ fn handle_context(cli: &Cli, args: &ContextArgs, stdout: &mut dyn Write) -> CliR
             match cli.output {
                 OutputFormat::Json => write_json(stdout, &summaries)?,
                 OutputFormat::Yaml => write_yaml(stdout, &summaries)?,
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Wide => {
                     if summaries.is_empty() {
                         writeln!(stdout, "No contexts configured.")?;
                     } else {
@@ -405,7 +436,7 @@ fn handle_context(cli: &Cli, args: &ContextArgs, stdout: &mut dyn Write) -> CliR
             match cli.output {
                 OutputFormat::Json => write_json(stdout, &out)?,
                 OutputFormat::Yaml => write_yaml(stdout, &out)?,
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Wide => {
                     writeln!(stdout, "Switched to context '{name}'.")?;
                 }
             }
@@ -424,7 +455,7 @@ fn handle_context(cli: &Cli, args: &ContextArgs, stdout: &mut dyn Write) -> CliR
             match cli.output {
                 OutputFormat::Json => write_json(stdout, &out)?,
                 OutputFormat::Yaml => write_yaml(stdout, &out)?,
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Wide => {
                     writeln!(stdout, "{current}")?;
                 }
             }
@@ -448,7 +479,7 @@ fn handle_context(cli: &Cli, args: &ContextArgs, stdout: &mut dyn Write) -> CliR
             match cli.output {
                 OutputFormat::Json => write_json(stdout, &out)?,
                 OutputFormat::Yaml => write_yaml(stdout, &out)?,
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Wide => {
                     writeln!(stdout, "Deleted context '{name}'.")?;
                 }
             }
@@ -457,14 +488,14 @@ fn handle_context(cli: &Cli, args: &ContextArgs, stdout: &mut dyn Write) -> CliR
     }
 }
 
-fn write_json<T: Serialize>(out: &mut dyn Write, value: &T) -> CliResult<()> {
+pub(crate) fn write_json<T: Serialize>(out: &mut dyn Write, value: &T) -> CliResult<()> {
     let serialized = serde_json::to_string_pretty(value)
         .map_err(|err| CliError::Validation(format!("JSON serialization failed: {err}")))?;
     writeln!(out, "{serialized}")?;
     Ok(())
 }
 
-fn write_yaml<T: Serialize>(out: &mut dyn Write, value: &T) -> CliResult<()> {
+pub(crate) fn write_yaml<T: Serialize>(out: &mut dyn Write, value: &T) -> CliResult<()> {
     let serialized = serde_yaml::to_string(value)
         .map_err(|err| CliError::Validation(format!("YAML serialization failed: {err}")))?;
     write!(out, "{serialized}")?;

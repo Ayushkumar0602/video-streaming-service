@@ -1012,7 +1012,8 @@ fn normalize_profile_credentials(
     })
 }
 
-async fn probe_storage_roundtrip(storage: &OpenDalStorage) -> CoreResult<u64> {
+/// Performs a live Put/Get/Delete round-trip probe against any [`StorageBackend`], returning latency in milliseconds.
+pub async fn probe_storage_roundtrip(storage: &dyn StorageBackend) -> CoreResult<u64> {
     let started = Instant::now();
     let probe_key = format!("_stream_probe/{}.txt", new_id());
     let payload = Bytes::from_static(b"stream-storage-connectivity-probe");

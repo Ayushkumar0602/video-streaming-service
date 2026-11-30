@@ -11,7 +11,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release -p stream-server
+RUN cargo build --release -p stream-server -p streamctl
 
 FROM debian:bookworm-slim AS runtime-base
 
@@ -33,6 +33,7 @@ VOLUME ["/data"]
 FROM runtime-base AS control-plane
 
 COPY --from=builder /build/target/release/stream-server /usr/local/bin/stream-server
+COPY --from=builder /build/target/release/streamctl /usr/local/bin/streamctl
 COPY stream.example.toml /etc/stream/stream.toml
 COPY web/ /app/web/
 
@@ -61,6 +62,7 @@ CMD ["--config", "/etc/stream/stream.toml", "--mode", "worker"]
 
 FROM worker AS all-in-one
 
+COPY --from=builder /build/target/release/streamctl /usr/local/bin/streamctl
 COPY web/ /app/web/
 
 EXPOSE 8080

@@ -1,6 +1,7 @@
 //! HTTP route registration for `/healthz`, `/v1/videos`, `/v1/uploads`, and `/streams`.
 
 pub mod admin_ops;
+pub mod blueprints;
 pub mod health;
 pub mod manifest;
 pub mod storage;

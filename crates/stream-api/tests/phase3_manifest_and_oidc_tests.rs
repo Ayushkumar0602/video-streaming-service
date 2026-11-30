@@ -865,8 +865,9 @@ spec:
         .unwrap();
     assert_eq!(apply1.status(), StatusCode::OK);
     assert_eq!(resolver.default_upload_location(), "r2");
+    assert_eq!(resolver.status().r2.public_base_url, None);
 
-    // 2. Apply v2: flip is_default_upload to s3_backup and toggle delete_raw_after_ready: true (using secret_ref)
+    // 2. Apply v2: flip is_default_upload to s3_backup, set public_base_url on r2, and toggle delete_raw_after_ready: true (using secret_ref)
     let v2_yaml = format!(
         r#"
 api_version: streamstudio.io/v1alpha1
@@ -883,6 +884,7 @@ spec:
       endpoint: {s3_ep}
       bucket: r2-bucket
       region: auto
+      public_base_url: https://cdn.example.com
       delete_raw_after_ready: true
       is_default_upload: false
       enabled: true
@@ -915,6 +917,14 @@ spec:
     assert_eq!(apply2.status(), StatusCode::OK);
     assert_eq!(resolver.default_upload_location(), "s3_backup");
     assert_eq!(resolver.delete_raw_after_ready("r2"), Some(true));
+    assert_eq!(
+        resolver.status().r2.public_base_url.as_deref(),
+        Some("https://cdn.example.com")
+    );
+    assert_eq!(
+        resolver.resolve("r2").unwrap().public_url("k").as_deref(),
+        Some("https://cdn.example.com/k")
+    );
 
     // 3. Subscribe to ClusterControlBus, then rollback to v1
     let mut rx = control_bus.subscribe();
@@ -931,10 +941,12 @@ spec:
         .unwrap();
     assert_eq!(rb.status(), StatusCode::OK);
 
-    // 4. Verify live StorageResolver & DB revert to v1 default & flags
+    // 4. Verify live StorageResolver & DB revert to v1 default, flags, and cleared public_base_url
     assert_eq!(resolver.default_upload_location(), "r2");
     assert_eq!(resolver.delete_raw_after_ready("r2"), Some(false));
     assert_eq!(resolver.delete_raw_after_ready("s3_backup"), Some(false));
+    assert_eq!(resolver.status().r2.public_base_url, None);
+    assert_eq!(resolver.resolve("r2").unwrap().public_url("k"), None);
     assert!(
         metadata
             .get_storage_profile("r2")

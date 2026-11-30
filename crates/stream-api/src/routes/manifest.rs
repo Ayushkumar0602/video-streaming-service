@@ -457,9 +457,7 @@ pub async fn batch_manifests(
                 roles: vec!["admin".into()],
             };
             for target_id in &prune_targets {
-                registry
-                    .delete_profile(target_id, &admin_scope, false)
-                    .await?;
+                registry.delete_profile(target_id, &admin_scope, false).await?;
             }
         }
     }
@@ -717,9 +715,7 @@ async fn build_effective_redacted_manifest(
     Ok(manifest.redacted())
 }
 
-async fn load_effective_runtime_policy(
-    state: &AppState,
-) -> Result<RuntimePolicySnapshot, ApiError> {
+async fn load_effective_runtime_policy(state: &AppState) -> Result<RuntimePolicySnapshot, ApiError> {
     if let Some(persisted) = state.metadata.get_runtime_policy().await? {
         state.runtime_policy.set(persisted.clone()).await;
         return Ok(persisted);
@@ -753,20 +749,57 @@ async fn persist_and_broadcast_runtime_policy(
     Ok(saved)
 }
 
+fn manifest_profile_to_input(
+    prof: &StorageProfileManifestSpec,
+    secret: &str,
+) -> StorageProfileInput {
+    StorageProfileInput {
+        id: prof.id.clone(),
+        tenant_id: prof.tenant_id.clone(),
+        provider: prof.provider.clone(),
+        account_id: prof.account_id.clone(),
+        endpoint: prof.endpoint.clone().unwrap_or_default(),
+        bucket: prof.bucket.clone().unwrap_or_default(),
+        region: prof.region.clone().unwrap_or_default(),
+        access_key_id: prof.access_key_id.clone().unwrap_or_default(),
+        secret_access_key: secret.to_string(),
+        public_base_url: prof.public_base_url.clone(),
+        delete_raw_after_ready: prof.delete_raw_after_ready,
+        is_default_upload: prof.is_default_upload,
+        enabled: prof.enabled,
+    }
+}
+
+fn manifest_profile_to_patch(prof: &StorageProfileManifestSpec) -> StorageProfileSettingsPatch {
+    StorageProfileSettingsPatch {
+        provider: Some(prof.provider.clone()),
+        account_id: Some(prof.account_id.clone().unwrap_or_default()),
+        endpoint: prof.endpoint.clone(),
+        bucket: prof.bucket.clone(),
+        region: prof.region.clone(),
+        public_base_url: Some(prof.public_base_url.clone().unwrap_or_default()),
+        delete_raw_after_ready: Some(prof.delete_raw_after_ready),
+        is_default_upload: Some(prof.is_default_upload),
+        enabled: Some(prof.enabled),
+    }
+}
+
 async fn preflight_storage_profiles(
     state: &AppState,
     profiles: &[&StorageProfileManifestSpec],
 ) -> Result<(), ApiError> {
-    if state.storage_resolver.as_profile_registry().is_none() {
+    let Some(registry) = state.storage_resolver.as_profile_registry() else {
         return Ok(());
-    }
-    for prof in profiles {
-        let has_secret = prof
+    };
+    for &prof in profiles {
+        let secret_opt = prof
             .secret_access_key
             .as_deref()
             .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        if has_secret {
+            .filter(|s| !s.is_empty());
+        if let Some(secret) = secret_opt {
+            let input = manifest_profile_to_input(prof, secret);
+            registry.preflight_profile_input(&input).await?;
             continue;
         }
         if prof.id.trim().eq_ignore_ascii_case("local")
@@ -774,17 +807,16 @@ async fn preflight_storage_profiles(
         {
             continue;
         }
-        let id_norm = prof.id.trim().to_ascii_lowercase();
-        if state
-            .metadata
-            .get_storage_profile(&id_norm)
-            .await?
-            .is_none()
-        {
-            return Err(ApiError(CoreError::Validation(format!(
-                "storage profile '{}' does not exist and requires secret_access_key on initial apply",
-                prof.id
-            ))));
+        let patch = manifest_profile_to_patch(prof);
+        match registry.preflight_profile_patch(&prof.id, &patch).await {
+            Ok(()) => {}
+            Err(CoreError::NotFound(_)) => {
+                return Err(ApiError(CoreError::Validation(format!(
+                    "storage profile '{}' does not exist and requires secret_access_key on initial apply",
+                    prof.id
+                ))));
+            }
+            Err(err) => return Err(ApiError(err)),
         }
     }
     Ok(())
@@ -816,22 +848,7 @@ async fn reconcile_storage_profiles(
             .filter(|s| !s.is_empty());
 
         if let Some(secret) = secret_opt {
-            let access_key = prof.access_key_id.clone().unwrap_or_default();
-            let input = StorageProfileInput {
-                id: prof.id.clone(),
-                tenant_id: prof.tenant_id.clone(),
-                provider: prof.provider.clone(),
-                account_id: prof.account_id.clone(),
-                endpoint: prof.endpoint.clone().unwrap_or_default(),
-                bucket: prof.bucket.clone().unwrap_or_default(),
-                region: prof.region.clone().unwrap_or_default(),
-                access_key_id: access_key,
-                secret_access_key: secret.to_string(),
-                public_base_url: prof.public_base_url.clone(),
-                delete_raw_after_ready: prof.delete_raw_after_ready,
-                is_default_upload: prof.is_default_upload,
-                enabled: prof.enabled,
-            };
+            let input = manifest_profile_to_input(prof, secret);
             registry_dyn.upsert_profile(input, None).await?;
             continue;
         }
@@ -848,17 +865,7 @@ async fn reconcile_storage_profiles(
             continue;
         }
 
-        let patch = StorageProfileSettingsPatch {
-            provider: Some(prof.provider.clone()),
-            account_id: Some(prof.account_id.clone().unwrap_or_default()),
-            endpoint: prof.endpoint.clone(),
-            bucket: prof.bucket.clone(),
-            region: prof.region.clone(),
-            public_base_url: Some(prof.public_base_url.clone().unwrap_or_default()),
-            delete_raw_after_ready: Some(prof.delete_raw_after_ready),
-            is_default_upload: Some(prof.is_default_upload),
-            enabled: Some(prof.enabled),
-        };
+        let patch = manifest_profile_to_patch(prof);
         match registry_dyn
             .update_profile_settings(&prof.id, patch, None)
             .await

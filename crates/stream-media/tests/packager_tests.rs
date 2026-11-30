@@ -147,6 +147,39 @@ fn ffmpeg_packager_args_for_layout_emits_single_file_byte_range_flags() {
 }
 
 #[test]
+fn ffmpeg_packager_args_with_encryption_switches_to_mpegts_for_aes128() {
+    let req = test_package_request(true);
+    let track = &req.tracks[0];
+
+    let single_file = stream_media::build_ffmpeg_packager_args_with_encryption(
+        track,
+        Some(Path::new("/tmp/work/audio.m4a")),
+        Path::new("/tmp/out"),
+        2,
+        PackagingLayout::SingleFileByteRange,
+        Some(Path::new("/tmp/out/_aes128.keyinfo")),
+    )
+    .join(" ");
+    assert!(single_file.contains("-hls_segment_type mpegts"));
+    assert!(!single_file.contains("-hls_segment_type fmp4"));
+    assert!(single_file.contains("-hls_segment_filename /tmp/out/v_720p/media.ts"));
+    assert!(single_file.contains("-hls_key_info_file /tmp/out/_aes128.keyinfo"));
+
+    let multi_seg = stream_media::build_ffmpeg_packager_args_with_encryption(
+        track,
+        None,
+        Path::new("/tmp/out"),
+        2,
+        PackagingLayout::MultiSegment,
+        Some(Path::new("/tmp/out/_aes128.keyinfo")),
+    )
+    .join(" ");
+    assert!(multi_seg.contains("-hls_segment_type mpegts"));
+    assert!(!multi_seg.contains("-hls_fmp4_init_filename"));
+    assert!(multi_seg.contains("-hls_segment_filename /tmp/out/v_720p/seg_%05d.ts"));
+}
+
+#[test]
 fn shaka_args_for_layout_supports_single_file_and_forces_multi_segment_for_live() {
     let mut vod_single = test_package_request(true);
     vod_single.packaging_layout = PackagingLayout::SingleFileByteRange;

@@ -523,31 +523,48 @@ pub fn build_ffmpeg_packager_args_with_encryption(
         args.push("-shortest".to_string());
     }
 
+    // FFmpeg's HLS muxer does not support encrypted fMP4 (`Encrypted fmp4 not yet supported`),
+    // so AES-128 HLS output uses MPEG-TS segments while unencrypted output stays CMAF fMP4.
+    let encrypted_hls = key_info_path.is_some();
     args.extend([
         "-f".to_string(),
         "hls".to_string(),
         "-hls_time".to_string(),
         segment_duration_secs.to_string(),
         "-hls_segment_type".to_string(),
-        "fmp4".to_string(),
+        if encrypted_hls { "mpegts" } else { "fmp4" }.to_string(),
         "-hls_playlist_type".to_string(),
         "vod".to_string(),
     ]);
 
     match layout {
         PackagingLayout::MultiSegment => {
-            let seg_pattern = track_dir.join("seg_%05d.m4s");
-            args.extend([
-                "-hls_flags".to_string(),
-                "independent_segments".to_string(),
-                "-hls_fmp4_init_filename".to_string(),
-                "init.mp4".to_string(),
-                "-hls_segment_filename".to_string(),
-                seg_pattern.to_string_lossy().into_owned(),
-            ]);
+            if encrypted_hls {
+                let seg_pattern = track_dir.join("seg_%05d.ts");
+                args.extend([
+                    "-hls_flags".to_string(),
+                    "independent_segments".to_string(),
+                    "-hls_segment_filename".to_string(),
+                    seg_pattern.to_string_lossy().into_owned(),
+                ]);
+            } else {
+                let seg_pattern = track_dir.join("seg_%05d.m4s");
+                args.extend([
+                    "-hls_flags".to_string(),
+                    "independent_segments".to_string(),
+                    "-hls_fmp4_init_filename".to_string(),
+                    "init.mp4".to_string(),
+                    "-hls_segment_filename".to_string(),
+                    seg_pattern.to_string_lossy().into_owned(),
+                ]);
+            }
         }
         PackagingLayout::SingleFileByteRange => {
-            let media_file = track_dir.join("media.mp4");
+            let media_file = track_dir.join(if encrypted_hls {
+                "media.ts"
+            } else {
+                "media.mp4"
+            });
             args.extend([
                 "-hls_flags".to_string(),
                 "single_file+independent_segments".to_string(),

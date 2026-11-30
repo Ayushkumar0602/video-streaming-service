@@ -193,6 +193,7 @@ export AWS_SECRET_ACCESS_KEY="your-secret-key"
 
 ## Documentation
 
+- [**Operator & Developer Usage Guide (`docs/USAGE.md`)**](./docs/USAGE.md)
 - [Documentation Index](./docs/README.md)
 - [01 — Protocols & Adaptive Bitrate (ABR) Research](./docs/01-research-protocols-and-abr.md)
 - [02 — Language, Tech Stack & Libraries](./docs/02-tech-stack-and-libraries.md)

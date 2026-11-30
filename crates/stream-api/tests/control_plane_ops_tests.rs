@@ -16,14 +16,16 @@ use stream_api::{
 };
 use stream_core::{
     AdminOverviewSnapshot, ApiKeyEntry, AppConfig, AuthMode, ClusterEvent, InProcessControlBus,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, PlaybackProbeReport, SecretCipher,
-    StorageBackendKind, StorageProfileRecord, StorageResolver, UploadSession, VideoAsset,
-    VideoStatus,
+    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, PlaybackProbeReport,
+    RuntimeR2Config, SecretCipher, StorageBackendKind, StorageProfileRecord, StorageResolver,
+    UploadSession, VideoAsset, VideoStatus,
 };
 use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
-use stream_storage::{ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage};
+use stream_storage::{
+    ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage, RuntimeStorageResolver,
+};
 use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -924,4 +926,127 @@ async fn verify_playback_cors_probe_detects_missing_cors_missing_expose_and_full
             && e.target_id.as_deref() == Some("r2_tenant_a")
     }));
     let _ = state;
+}
+
+#[tokio::test]
+async fn verify_playback_rejects_non_admin_tenant_probing_runtime_global_r2_backend() {
+    let (s3_endpoint, mock_state) = spawn_mock_cors_s3_server(MockCorsMode::FullValid).await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.storage.backend = StorageBackendKind::Local;
+    cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.storage.redirect_segments_to_public_url = true;
+    cfg.webhooks.allow_private_urls = true;
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![
+        ApiKeyEntry {
+            key: "super_admin_key_123456".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        },
+        ApiKeyEntry {
+            key: "tenant_a_key_123456".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec!["writer".into()],
+        },
+    ];
+
+    let db_path = dir.path().join("runtime_r2.db");
+    let metadata = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            db_path.display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let queue = Arc::new(SqliteJobQueue::new(metadata.pool().clone()));
+    let primary: Arc<dyn stream_core::StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+    let runtime_resolver = Arc::new(
+        RuntimeStorageResolver::with_options(
+            StorageBackendKind::Local,
+            Arc::clone(&primary),
+            None,
+            true,
+        )
+        .await,
+    );
+    assert!(runtime_resolver.as_profile_registry().is_none());
+    runtime_resolver
+        .configure_r2(
+            RuntimeR2Config {
+                account_id: None,
+                endpoint: s3_endpoint,
+                bucket: "runtime-r2-bucket".into(),
+                region: "auto".into(),
+                access_key_id: "AKIA_RUNTIME_1".into(),
+                secret_access_key: "SECRET_RUNTIME_1".into(),
+                public_base_url: None,
+                delete_raw_after_ready: false,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    let state = AppState {
+        config: cfg.clone(),
+        storage: primary,
+        storage_resolver: runtime_resolver,
+        metadata,
+        queue,
+        auth: build_auth_policy(&cfg.auth).unwrap(),
+        cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(InProcessControlBus::default()),
+        runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
+        capabilities: MediaCapabilities::default(),
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: None,
+        metrics: Arc::new(PrometheusMetricsRecorder::new()),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let app = build_router(state, None);
+
+    // Non-admin tenant caller MUST be rejected with 403 Forbidden (and must NOT write probe objects).
+    let non_admin_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2/verify-playback")
+                .header("x-api-key", "tenant_a_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_admin_resp.status(), StatusCode::FORBIDDEN);
+    assert!(mock_state.objects.lock().unwrap().is_empty());
+
+    // Admin caller succeeds on global runtime "r2" backend.
+    let admin_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2/verify-playback")
+                .header("x-api-key", "super_admin_key_123456")
+                .header(header::ORIGIN, "https://player.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), StatusCode::OK);
+    let report: PlaybackProbeReport =
+        serde_json::from_slice(&admin_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(report.ok);
+    assert_eq!(report.profile_id, "r2");
+    assert!(mock_state.objects.lock().unwrap().is_empty());
 }

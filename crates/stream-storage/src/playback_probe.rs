@@ -111,6 +111,8 @@ async fn probe_remote_object_cors(
             CoreError::Storage(format!("playback probe OPTIONS request failed: {err}"))
         })?;
     let options_status = Some(options_resp.status().as_u16());
+    let options_allow_origin =
+        header_to_trimmed_string(options_resp.headers(), ACCESS_CONTROL_ALLOW_ORIGIN);
     drop(options_resp);
 
     let get_resp = client
@@ -135,6 +137,7 @@ async fn probe_remote_object_cors(
         delivery_mode,
         origin,
         options_status,
+        options_allow_origin,
         range_status,
         cors_allow_origin,
         cors_expose_headers,
@@ -171,11 +174,17 @@ async fn resolve_probe_url(
     Ok(None)
 }
 
+fn origin_allowed_for(header_val: Option<&str>, origin: &str) -> bool {
+    header_val.is_some_and(|val| val == "*" || val.eq_ignore_ascii_case(origin))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn evaluate_probe_response(
     profile_id: &str,
     delivery_mode: &str,
     origin: &str,
     options_status: Option<u16>,
+    options_allow_origin: Option<String>,
     range_status: Option<u16>,
     cors_allow_origin: Option<String>,
     cors_expose_headers: Option<String>,
@@ -186,6 +195,10 @@ fn evaluate_probe_response(
         if !(200..300).contains(&status) {
             issues.push(format!(
                 "CORS preflight OPTIONS returned HTTP {status} (expected 200 or 204)."
+            ));
+        } else if !origin_allowed_for(options_allow_origin.as_deref(), origin) {
+            issues.push(format!(
+                "CORS preflight OPTIONS returned HTTP {status} without Access-Control-Allow-Origin allowing '{origin}'."
             ));
         }
     }
@@ -205,10 +218,7 @@ fn evaluate_probe_response(
         }
     }
 
-    let origin_allowed = cors_allow_origin
-        .as_deref()
-        .is_some_and(|val| val == "*" || val.eq_ignore_ascii_case(origin));
-    if !origin_allowed {
+    if !origin_allowed_for(cors_allow_origin.as_deref(), origin) {
         match cors_allow_origin.as_deref() {
             Some(actual) => issues.push(format!(
                 "Access-Control-Allow-Origin '{actual}' does not allow requested origin '{origin}'."

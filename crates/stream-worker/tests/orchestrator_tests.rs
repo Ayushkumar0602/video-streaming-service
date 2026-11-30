@@ -3167,3 +3167,98 @@ async fn execute_next_job_claims_one_pending_job_and_returns_none_when_empty() {
         .unwrap();
     assert_eq!(empty, None);
 }
+
+#[tokio::test]
+async fn worker_fails_job_if_runtime_policy_enables_aes128_without_key_provider() {
+    let tmp = TempDir::new().unwrap();
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_aes_err/raw/source.mp4", b"raw");
+
+    let metadata_store = Arc::new(InMemoryMetadata::new());
+    let now = Utc::now();
+    metadata_store
+        .create_video(
+            &VideoAsset {
+                id: "vid_aes_err".into(),
+                tenant_id: None,
+                title: Some("aes missing provider".into()),
+                original_filename: Some("source.mp4".into()),
+                source_type: stream_core::SourceType::VodUpload,
+                manifest_mode: stream_core::ManifestMode::Vod,
+                status: VideoStatus::Queued,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_aes_err/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_aes_err".into(),
+                video_id: "vid_aes_err".into(),
+                target_key: "videos/vid_aes_err/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 3,
+                received_bytes: 3,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut policy = stream_core::RuntimePolicySnapshot::default();
+    policy.media.encryption_mode = "aes128".into();
+    metadata_store.upsert_runtime_policy(&policy).await.unwrap();
+
+    let queue_store = Arc::new(InMemoryQueue::new());
+    let _ = queue_store.enqueue("vid_aes_err", 1).await.unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+    cfg.transcoder.profiles = vec!["360p".into()];
+
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        metadata: metadata_store.clone(),
+        queue: Arc::clone(&queue_store) as Arc<dyn JobQueue>,
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![50],
+                delay: std::time::Duration::ZERO,
+            },
+        }),
+        packager: Arc::new(MockPackager { has_dash: false }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(deps, cfg, WorkerConfig::default());
+    let err = orchestrator
+        .execute_next_job("worker-once-aes")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("no EncryptionKeyProvider configured"),
+        "unexpected error: {err}"
+    );
+    let video = metadata_store.get_video("vid_aes_err").await.unwrap();
+    assert_eq!(video.status, VideoStatus::Failed);
+    let failed = queue_store.failed_jobs();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].2.contains("no EncryptionKeyProvider configured"));
+}

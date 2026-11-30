@@ -2291,7 +2291,11 @@ async fn blueprints_generate_valid_zero_secret_manifests_across_all_five_targets
 #[tokio::test]
 async fn public_vs_admin_ui_route_isolation() {
     let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
-    assert!(web_dir.is_dir(), "expected web dir at {}", web_dir.display());
+    assert!(
+        web_dir.is_dir(),
+        "expected web dir at {}",
+        web_dir.display()
+    );
 
     // 1. build_router with public_expose_admin = true:
     //    - / serves clean testing studio HTML without admin manifest/R2 config controls
@@ -2315,7 +2319,10 @@ async fn public_vs_admin_ui_route_isolation() {
         .to_str()
         .unwrap()
         .to_string();
-    assert!(root_ct.contains("text/html"), "unexpected root content-type: {root_ct}");
+    assert!(
+        root_ct.contains("text/html"),
+        "unexpected root content-type: {root_ct}"
+    );
     let root_html = String::from_utf8(
         root_resp
             .into_body()

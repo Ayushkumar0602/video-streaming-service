@@ -1,0 +1,31 @@
+[package]
+name = "streamctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Control-plane developer and CI/CD CLI for the video streaming platform"
+
+[lib]
+name = "streamctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "streamctl"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { workspace = true }
+clap = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+stream-core = { path = "../stream-core" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = "3"

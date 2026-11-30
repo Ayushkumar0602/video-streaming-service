@@ -3,6 +3,12 @@
 ARG SHAKA_PACKAGER_IMAGE=google/shaka-packager:v3.9.3
 
 FROM ${SHAKA_PACKAGER_IMAGE} AS shaka
+RUN mkdir -p /opt/shaka && \
+    cp -L /lib/ld-musl-*.so.1 /opt/shaka/ && \
+    cp -L /usr/lib/libstdc++.so.6 /opt/shaka/libstdc++.so.6 && \
+    cp -L /usr/lib/libgcc_s.so.1 /opt/shaka/libgcc_s.so.1 && \
+    cp /usr/bin/packager /opt/shaka/packager && \
+    chmod 0755 /opt/shaka/*
 
 FROM rust:1-bookworm AS builder
 
@@ -50,8 +56,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=shaka /usr/bin/packager /usr/local/bin/packager
-RUN ffmpeg -version && ffprobe -version && packager --version
+COPY --from=shaka /opt/shaka/ /opt/shaka/
+RUN LOADER=$(ls /opt/shaka/ld-musl-*.so.1 | head -n 1) && \
+    printf '#!/bin/sh\nexec "%s" --library-path /opt/shaka /opt/shaka/packager "$@"\n' "$LOADER" > /usr/local/bin/packager && \
+    chmod 0755 /usr/local/bin/packager && \
+    ffmpeg -version && ffprobe -version && packager --version
 COPY --from=builder /build/target/release/stream-server /usr/local/bin/stream-server
 COPY stream.example.toml /etc/stream/stream.toml
 

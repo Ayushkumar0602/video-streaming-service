@@ -2291,11 +2291,7 @@ async fn blueprints_generate_valid_zero_secret_manifests_across_all_five_targets
 #[tokio::test]
 async fn public_vs_admin_ui_route_isolation() {
     let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
-    assert!(
-        web_dir.is_dir(),
-        "expected web dir at {}",
-        web_dir.display()
-    );
+    assert!(web_dir.is_dir(), "expected web dir at {}", web_dir.display());
 
     // 1. build_router with public_expose_admin = true:
     //    - / serves clean testing studio HTML without admin manifest/R2 config controls
@@ -2319,10 +2315,7 @@ async fn public_vs_admin_ui_route_isolation() {
         .to_str()
         .unwrap()
         .to_string();
-    assert!(
-        root_ct.contains("text/html"),
-        "unexpected root content-type: {root_ct}"
-    );
+    assert!(root_ct.contains("text/html"), "unexpected root content-type: {root_ct}");
     let root_html = String::from_utf8(
         root_resp
             .into_body()
@@ -2496,4 +2489,136 @@ async fn public_vs_admin_ui_route_isolation() {
         .await
         .unwrap();
     assert_eq!(videos_on_admin.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_saved_storage_profile_enforces_403_cross_tenant_and_allows_owner() {
+    let (s3_endpoint, mock_state) = spawn_mock_cors_s3_server(MockCorsMode::FullValid).await;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![
+        ApiKeyEntry {
+            key: "super_admin_key_123456".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        },
+        ApiKeyEntry {
+            key: "tenant_a_key_123456".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec!["writer".into()],
+        },
+        ApiKeyEntry {
+            key: "tenant_b_key_123456".into(),
+            tenant_id: Some("tenant-b".into()),
+            roles: vec!["writer".into()],
+        },
+    ];
+
+    let (_state, _metadata, app) = setup_ops_state(&dir, cfg).await;
+
+    // Seed global, tenant-a, and tenant-b storage profiles pointing at the mock S3 server.
+    for (id, tenant_id) in [
+        ("r2_global", None),
+        ("r2_tenant_a", Some("tenant-a")),
+        ("r2_tenant_b", Some("tenant-b")),
+    ] {
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v1/storage/profiles/{id}"))
+                    .header("x-api-key", "super_admin_key_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "r2",
+                            "tenant_id": tenant_id,
+                            "endpoint": s3_endpoint,
+                            "bucket": "probe-bucket",
+                            "region": "auto",
+                            "access_key_id": "AKIA_TEST_1",
+                            "secret_access_key": "SECRET_TEST_1",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+    }
+
+    // 1. Unauthenticated caller -> 401 Unauthorized.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_tenant_a/test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Non-admin tenant-a calling POST /test on global profile -> 403 Forbidden.
+    let tenant_a_on_global = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_global/test")
+                .header("x-api-key", "tenant_a_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tenant_a_on_global.status(), StatusCode::FORBIDDEN);
+
+    // 3. Non-admin tenant-a calling POST /test on tenant-b profile -> 403 Forbidden.
+    let tenant_a_on_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_tenant_b/test")
+                .header("x-api-key", "tenant_a_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tenant_a_on_b.status(), StatusCode::FORBIDDEN);
+    assert!(
+        mock_state.objects.lock().unwrap().is_empty(),
+        "forbidden probes must not touch S3 mock state"
+    );
+
+    // 4. Owning tenant-a calling POST /test on tenant-a profile -> 200 OK.
+    let tenant_a_own = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_tenant_a/test")
+                .header("x-api-key", "tenant_a_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tenant_a_own.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&tenant_a_own.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["bucket"], "probe-bucket");
+    assert!(
+        mock_state.objects.lock().unwrap().is_empty(),
+        "roundtrip probe object must be deleted after test"
+    );
 }

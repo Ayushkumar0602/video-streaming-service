@@ -1162,6 +1162,12 @@ async fn postgres_metadata_store_contract_suite() {
 
     let active_local = store.count_active_videos_by_storage("local").await.unwrap();
     assert!(active_local >= 1);
+
+    let overview = store.get_admin_overview(Utc::now()).await.unwrap();
+    assert_eq!(overview.database_backend, "postgres");
+    assert!(overview.videos.total >= 1);
+    assert_eq!(overview.runtime_policy_version, Some(saved_rt.version));
+    let _jobs = store.list_admin_jobs(None, 25).await.unwrap();
 }
 
 #[tokio::test]
@@ -1260,4 +1266,221 @@ async fn metadata_runtime_policy_upsert_get_and_active_video_count() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn metadata_admin_overview_and_job_control_lifecycle() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+
+    // Seed videos across statuses + 1 deleted video (excluded from total).
+    let mut v_active_up = VideoAsset::new_vod("vid_active_up", None, Some("up1.mp4".into()), None);
+    v_active_up.created_at = now;
+    v_active_up.updated_at = now;
+    store
+        .create_video(
+            &v_active_up,
+            &test_upload("up_active", "vid_active_up", 100),
+        )
+        .await
+        .unwrap();
+
+    let mut v_exp_up = VideoAsset::new_vod("vid_exp_up", None, Some("up2.mp4".into()), None);
+    v_exp_up.created_at = now - chrono::Duration::hours(26);
+    v_exp_up.updated_at = now - chrono::Duration::hours(26);
+    let mut exp_upload = test_upload("up_expired", "vid_exp_up", 100);
+    exp_upload.created_at = now - chrono::Duration::hours(26);
+    exp_upload.updated_at = now - chrono::Duration::hours(26);
+    store.create_video(&v_exp_up, &exp_upload).await.unwrap();
+
+    let v_ready = VideoAsset::new_vod("vid_ready", None, Some("r.mp4".into()), None);
+    store
+        .create_video(&v_ready, &test_upload("up_ready", "vid_ready", 100))
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_ready", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_ready", VideoStatus::Processing, Some(50), None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_ready", VideoStatus::Ready, Some(100), None)
+        .await
+        .unwrap();
+
+    let v_proc = VideoAsset::new_vod("vid_proc", None, Some("p.mp4".into()), None);
+    store
+        .create_video(&v_proc, &test_upload("up_proc", "vid_proc", 100))
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_proc", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_proc", VideoStatus::Processing, Some(42), None)
+        .await
+        .unwrap();
+    store
+        .set_video_stage_progress("vid_proc", 42, Some("transcoding"))
+        .await
+        .unwrap();
+
+    let v_failed = VideoAsset::new_vod("vid_failed", None, Some("f.mp4".into()), None);
+    store
+        .create_video(&v_failed, &test_upload("up_failed", "vid_failed", 100))
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_failed", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_failed", VideoStatus::Failed, None, Some("boom"))
+        .await
+        .unwrap();
+
+    let v_queued_old = VideoAsset::new_vod("vid_q_old", None, Some("q1.mp4".into()), None);
+    store
+        .create_video(&v_queued_old, &test_upload("up_q_old", "vid_q_old", 100))
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_q_old", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+
+    let v_queued_new = VideoAsset::new_vod("vid_q_new", None, Some("q2.mp4".into()), None);
+    store
+        .create_video(&v_queued_new, &test_upload("up_q_new", "vid_q_new", 100))
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_q_new", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+
+    let v_deleted = VideoAsset::new_vod("vid_deleted", None, Some("d.mp4".into()), None);
+    store
+        .create_video(&v_deleted, &test_upload("up_del", "vid_deleted", 100))
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_deleted", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+
+    // Mark completed uploads as completed so only up_active & up_expired remain incomplete.
+    for uid in [
+        "up_ready",
+        "up_proc",
+        "up_failed",
+        "up_q_old",
+        "up_q_new",
+        "up_del",
+    ] {
+        sqlx::query("UPDATE upload_sessions SET completed = 1 WHERE id = ?1")
+            .bind(uid)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    let ts_now = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let ts_old =
+        (now - chrono::Duration::seconds(180)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let ts_recent =
+        (now - chrono::Duration::seconds(15)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let ts_lease =
+        (now + chrono::Duration::seconds(60)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+
+    // Insert jobs: 2 pending (180s old, 15s old), 1 leased with active lease, 1 dead, 1 completed.
+    sqlx::query(
+        "INSERT INTO jobs (id, video_id, source_key, status, attempts, max_attempts, claimed_by, lease_expires_at, next_run_at, last_error, created_at, updated_at)
+         VALUES
+         ('job_q_old', 'vid_q_old', 'videos/vid_q_old/raw.mp4', 'pending', 0, 3, NULL, NULL, ?1, NULL, ?1, ?1),
+         ('job_q_new', 'vid_q_new', 'videos/vid_q_new/raw.mp4', 'pending', 0, 3, NULL, NULL, ?2, NULL, ?2, ?2),
+         ('job_running', 'vid_proc', 'videos/vid_proc/raw.mp4', 'leased', 1, 3, 'worker-1', ?3, ?4, NULL, ?4, ?4),
+         ('job_failed', 'vid_failed', 'videos/vid_failed/raw.mp4', 'dead', 3, 3, NULL, NULL, ?4, 'ffmpeg exited 1', ?4, ?4),
+         ('job_done', 'vid_ready', 'videos/vid_ready/raw.mp4', 'completed', 1, 3, 'worker-1', NULL, ?4, NULL, ?4, ?4)"
+    )
+    .bind(&ts_old)
+    .bind(&ts_recent)
+    .bind(&ts_lease)
+    .bind(&ts_now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let overview = store.get_admin_overview(now).await.unwrap();
+    assert_eq!(overview.database_backend, "sqlite");
+    assert_eq!(overview.queue.queued, 2);
+    assert_eq!(overview.queue.running, 1);
+    assert_eq!(overview.queue.failed, 1);
+    assert_eq!(overview.queue.completed, 1);
+    assert_eq!(overview.queue.cancelled, 0);
+    assert_eq!(overview.queue.active_leases, 1);
+    assert_eq!(overview.queue.oldest_queued_age_secs, Some(180));
+    assert_eq!(overview.uploads.active_sessions, 1);
+    assert_eq!(overview.uploads.expired_uncleaned, 1);
+    assert_eq!(overview.videos.total, 7);
+    assert_eq!(overview.videos.ready, 1);
+    assert_eq!(overview.videos.processing, 1);
+    assert_eq!(overview.videos.failed, 1);
+
+    let all_jobs = store.list_admin_jobs(None, 500).await.unwrap();
+    assert_eq!(all_jobs.len(), 5);
+    let running_jobs = store.list_admin_jobs(Some("running"), 10).await.unwrap();
+    assert_eq!(running_jobs.len(), 1);
+    assert_eq!(running_jobs[0].job_id, "job_running");
+    assert_eq!(running_jobs[0].stage_detail.as_deref(), Some("transcoding"));
+    assert_eq!(running_jobs[0].progress_pct, 42);
+
+    // Retrying an actively running or completed job MUST return Conflict; missing -> NotFound.
+    assert!(matches!(
+        store.retry_admin_job("job_running", now).await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.retry_admin_job("job_done", now).await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.retry_admin_job("job_missing", now).await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // Retrying a failed (dead) job resets attempts/error/video state and allows re-claiming.
+    let retried = store.retry_admin_job("job_failed", now).await.unwrap();
+    assert_eq!(retried.status, "queued");
+    assert_eq!(retried.attempt, 0);
+    assert!(retried.claimed_by.is_none());
+    assert!(retried.last_error.is_none());
+    assert_eq!(retried.stage_detail.as_deref(), Some("queued_for_retry"));
+    assert_eq!(retried.progress_pct, 0);
+
+    let retried_video = store.get_video("vid_failed").await.unwrap();
+    assert_eq!(retried_video.status, VideoStatus::Processing);
+    assert_eq!(
+        retried_video.stage_detail.as_deref(),
+        Some("queued_for_retry")
+    );
+    assert_eq!(retried_video.progress_pct, 0);
+
+    // Cancelling a queued job transitions it to cancelled; cancelling again -> Conflict.
+    let cancelled = store.cancel_admin_job("job_q_new", now).await.unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert!(matches!(
+        store.cancel_admin_job("job_q_new", now).await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.cancel_admin_job("job_done", now).await,
+        Err(CoreError::Conflict(_))
+    ));
 }

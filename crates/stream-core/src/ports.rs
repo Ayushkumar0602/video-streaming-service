@@ -15,12 +15,13 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbrProfile, AccelMode, AudioCodec, AuditEvent, Codec, ComputeDispatchReceipt,
-    ComputeDispatchRequest, CoreError, CoreResult, DeploymentManifestRecord, IdempotencyRecord,
-    ManifestMode, MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
-    RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
-    StorageProfileSummary, TranscodeJob, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
-    VideoStatus, WebhookOutboxEntry,
+    AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, AudioCodec, AuditEvent, Codec,
+    ComputeDispatchReceipt, ComputeDispatchRequest, CoreError, CoreResult,
+    DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaEncryptionKey,
+    MediaProbe, PackagerMode, PackagingLayout, Rendition, RuntimePolicySnapshot,
+    StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch, StorageProfileSummary,
+    TranscodeJob, UploadBacklogSummary, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
+    VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -641,6 +642,49 @@ pub trait MetadataStore: Send + Sync {
     /// Counts live non-deleted videos referencing `storage_location`.
     async fn count_active_videos_by_storage(&self, _storage_location: &str) -> CoreResult<u64> {
         Ok(0)
+    }
+
+    /// Aggregates bounded O(1) queue, upload backlog, and video library telemetry for `/v1/admin/overview`.
+    async fn get_admin_overview(&self, now: DateTime<Utc>) -> CoreResult<AdminOverviewSnapshot> {
+        Ok(AdminOverviewSnapshot {
+            generated_at: now,
+            server_mode: String::new(),
+            database_backend: "unknown".to_string(),
+            active_default_storage: String::new(),
+            queue: JobQueueSummary::default(),
+            uploads: UploadBacklogSummary::default(),
+            videos: VideoLibrarySummary::default(),
+            staging_pressure_active: false,
+            cost_hints: Vec::new(),
+            runtime_policy_version: None,
+        })
+    }
+
+    /// Lists up to `limit` (clamped `1..=200`) transcode jobs newest-first, optionally filtered by status.
+    async fn list_admin_jobs(
+        &self,
+        _status_filter: Option<&str>,
+        _limit: u32,
+    ) -> CoreResult<Vec<AdminJobRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Resets a `failed` or `cancelled` job back to `queued` and its parent video to `processing` (`queued_for_retry`).
+    async fn retry_admin_job(
+        &self,
+        job_id: &str,
+        _now: DateTime<Utc>,
+    ) -> CoreResult<AdminJobRecord> {
+        Err(CoreError::NotFound(format!("job '{job_id}'")))
+    }
+
+    /// Transitions a `queued` or `running` job to `cancelled` atomically.
+    async fn cancel_admin_job(
+        &self,
+        job_id: &str,
+        _now: DateTime<Utc>,
+    ) -> CoreResult<AdminJobRecord> {
+        Err(CoreError::NotFound(format!("job '{job_id}'")))
     }
 }
 

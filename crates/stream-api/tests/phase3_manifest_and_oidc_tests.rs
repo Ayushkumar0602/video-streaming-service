@@ -1422,7 +1422,11 @@ async fn batch_apply_step4_failure_compensates_profiles_untouched_default_and_ma
                 .set_video_metadata(video_id, duration_secs, width, height, has_dash)
                 .await
         }
-        async fn save_renditions(&self, video_id: &str, renditions: &[Rendition]) -> CoreResult<()> {
+        async fn save_renditions(
+            &self,
+            video_id: &str,
+            renditions: &[Rendition],
+        ) -> CoreResult<()> {
             self.inner.save_renditions(video_id, renditions).await
         }
         async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
@@ -1506,12 +1510,10 @@ async fn batch_apply_step4_failure_compensates_profiles_untouched_default_and_ma
                 .release_upload_writer(upload_id, writer_token)
                 .await
         }
-        async fn mark_upload_expired(
-            &self,
-            upload_id: &str,
-            writer_token: &str,
-        ) -> CoreResult<()> {
-            self.inner.mark_upload_expired(upload_id, writer_token).await
+        async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
+            self.inner
+                .mark_upload_expired(upload_id, writer_token)
+                .await
         }
         async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
             self.inner.list_upload_parts(upload_id).await
@@ -1792,7 +1794,11 @@ spec:
         "untouched r2_default must retain is_default_upload=true after compensation"
     );
     assert_eq!(resolver.default_upload_location(), "r2_default");
-    assert!(raw_meta.get_storage_profile("r2_new").await.unwrap().is_none());
+    assert!(raw_meta
+        .get_storage_profile("r2_new")
+        .await
+        .unwrap()
+        .is_none());
     assert!(resolver.resolve("r2_new").is_err());
     let rt_after_fail1 = raw_meta.get_runtime_policy().await.unwrap().unwrap();
     assert_eq!(rt_after_fail1.version, 1);
@@ -1838,15 +1844,21 @@ spec:
             .is_default_upload
     );
     assert_eq!(resolver.default_upload_location(), "r2_default");
-    assert!(raw_meta.get_storage_profile("r2_new").await.unwrap().is_none());
-    assert!(resolver.resolve("r2_new").is_err());
-    assert!(!raw_meta
-        .get_runtime_policy()
+    assert!(raw_meta
+        .get_storage_profile("r2_new")
         .await
         .unwrap()
-        .unwrap()
-        .media
-        .remux_if_compatible);
+        .is_none());
+    assert!(resolver.resolve("r2_new").is_err());
+    assert!(
+        !raw_meta
+            .get_runtime_policy()
+            .await
+            .unwrap()
+            .unwrap()
+            .media
+            .remux_if_compatible
+    );
     assert!(!rt_cache.get().await.media.remux_if_compatible);
     assert_eq!(
         raw_meta

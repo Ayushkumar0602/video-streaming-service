@@ -24,7 +24,6 @@
     serverLogsPollTimer: null,
     serverLogsAutoPoll: false,
     health: null,
-    storageStatus: null,
     storageFilter: 'all', // 'all' | 'local' | 'r2'
     videos: [],
     selectedVideo: null,
@@ -610,14 +609,13 @@
   }
 
   function switchTab(tabName) {
-    if (!['watch', 'library', 'lab', 'manifest'].includes(tabName)) return;
+    if (!['watch', 'library', 'lab'].includes(tabName)) return;
     state.activeTab = tabName;
 
     const map = [
       { key: 'watch', btn: dom.navTabWatch, panel: dom.tabPanelWatch },
       { key: 'library', btn: dom.navTabLibrary, panel: dom.tabPanelLibrary },
       { key: 'lab', btn: dom.navTabLab, panel: dom.tabPanelLab },
-      { key: 'manifest', btn: dom.navTabManifest, panel: dom.tabPanelManifest },
     ];
     for (const item of map) {
       const active = item.key === tabName;
@@ -664,22 +662,14 @@
 
   function cacheDom() {
     const ids = [
-      'nav-tab-watch', 'nav-tab-library', 'nav-tab-lab', 'nav-tab-manifest', 'nav-library-badge',
-      'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab', 'tab-panel-manifest',
-      'box-attach-compute', 'box-attach-auth', 'box-attach-storage', 'box-attach-media',
-      'manifest-yaml-input', 'manifest-export-btn', 'manifest-dryrun-btn', 'manifest-apply-btn',
-      'manifest-refresh-btn', 'manifest-feedback', 'manifest-diff-preview',
-      'storage-profiles-list', 'manifest-revisions-list',
+      'nav-tab-watch', 'nav-tab-library', 'nav-tab-lab', 'nav-library-badge',
+      'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab',
       'toggle-settings-btn', 'connection-drawer',
       'api-base-input', 'auth-token-input', 'apply-config-btn', 'auto-refresh-toggle',
       'refresh-now-btn', 'header-storage-pill', 'connection-pill', 'health-updated-at', 'health-mode',
       'health-storage', 'health-encoder', 'health-concurrency', 'health-tools',
       'health-profiles', 'count-uploading', 'count-queued', 'count-processing',
       'count-ready', 'count-failed', 'probe-tus-options-btn',
-      'r2-status-pill', 'r2-summary-line', 'r2-account-id-input', 'r2-endpoint-input',
-      'r2-bucket-input', 'r2-access-key-input', 'r2-secret-key-input', 'r2-public-url-input',
-      'r2-make-active-checkbox', 'r2-delete-raw-checkbox', 'test-r2-btn', 'save-r2-btn', 'use-local-default-btn',
-      'use-r2-default-btn', 'disconnect-r2-btn', 'r2-feedback',
       'dropzone', 'file-input',
       'selected-file-label', 'upload-title-input', 'upload-webhook-input',
       'upload-mode-select', 'chunk-size-field', 'chunk-size-select', 'upload-storage-select',
@@ -767,238 +757,11 @@
     renderWatchQueue(state.videos);
   }
 
-  function setR2Feedback(message, kind = 'neutral') {
-    if (!dom.r2Feedback) return;
-    dom.r2Feedback.textContent = message;
-    dom.r2Feedback.classList.remove('is-ok', 'is-err');
-    if (kind === 'ok') dom.r2Feedback.classList.add('is-ok');
-    if (kind === 'err') dom.r2Feedback.classList.add('is-err');
-  }
-
-  function renderStorageStatus(status) {
-    if (!status) return;
-    state.storageStatus = status;
-    const r2 = status.r2 || {};
-    const configured = Boolean(r2.configured);
-    const activeTarget = status.active_upload_target || status.default_backend || 'local';
-
-    if (dom.healthStorage) {
-      dom.healthStorage.textContent = configured
-        ? `${activeTarget} default (EC2 local + R2 attached)`
-        : `${activeTarget} (EC2 local)`;
-    }
-
-    if (dom.r2StatusPill) {
-      dom.r2StatusPill.className = `status-pill ${configured ? 'status-ready' : 'status-uploading'}`;
-      dom.r2StatusPill.textContent = configured
-        ? `Connected: ${r2.bucket || 'R2'}`
-        : 'Not Connected';
-    }
-
-    if (dom.headerStoragePill) {
-      dom.headerStoragePill.className = `status-pill storage-nav-pill ${configured ? 'status-ready' : 'status-uploading'}`;
-      dom.headerStoragePill.textContent = configured
-        ? `R2: ${r2.bucket || 'Connected'} (${activeTarget === 'r2' ? 'Default' : 'Standby'})`
-        : 'Storage: EC2 Local (Setup R2)';
-    }
-
-    if (dom.r2SummaryLine) {
-      const targetText = activeTarget === 'r2' ? 'Cloudflare R2 (r2)' : `${activeTarget} (EC2 disk)`;
-      dom.r2SummaryLine.textContent = configured
-        ? `Default upload target: ${targetText} | Bucket: ${r2.bucket || '—'} | Key: ${r2.access_key_id_masked || 'hidden'}`
-        : `Default upload target: ${targetText} | No external R2 bucket connected`;
-    }
-
-    if (dom.r2EndpointInput && !dom.r2EndpointInput.value && r2.endpoint) {
-      dom.r2EndpointInput.placeholder = r2.endpoint;
-    }
-    if (dom.r2BucketInput && !dom.r2BucketInput.value && r2.bucket) {
-      dom.r2BucketInput.placeholder = r2.bucket;
-    }
-    if (dom.r2AccessKeyInput && !dom.r2AccessKeyInput.value && r2.access_key_id_masked) {
-      dom.r2AccessKeyInput.placeholder = `${r2.access_key_id_masked} (saved on server)`;
-    }
-    if (dom.r2SecretKeyInput && configured && !dom.r2SecretKeyInput.value) {
-      dom.r2SecretKeyInput.placeholder = '•••••••• (saved on server — re-enter to update)';
-    }
-    if (dom.r2DeleteRawCheckbox && configured) {
-      dom.r2DeleteRawCheckbox.checked = Boolean(r2.delete_raw_after_ready);
-    }
-
-    if (dom.disconnectR2Btn) dom.disconnectR2Btn.disabled = !configured;
-    if (dom.useLocalDefaultBtn) dom.useLocalDefaultBtn.disabled = activeTarget === 'local';
-    if (dom.useR2DefaultBtn) dom.useR2DefaultBtn.disabled = !configured || activeTarget === 'r2';
-
-    const presignedTargets = Array.isArray(status.presigned_targets) ? status.presigned_targets : [];
-    const effectiveTarget = dom.uploadStorageSelect?.value && dom.uploadStorageSelect.value !== 'auto'
-      ? dom.uploadStorageSelect.value
-      : activeTarget;
-    if (dom.uploadModeSelect) {
-      const presignOpt = dom.uploadModeSelect.querySelector('option[value="presigned"]');
-      if (presignOpt) {
-        const supportsPresign = presignedTargets.includes(effectiveTarget);
-        presignOpt.disabled = !supportsPresign;
-        presignOpt.textContent = supportsPresign
-          ? `Direct Presigned PUT (0 API bandwidth — ${effectiveTarget})`
-          : 'Direct Presigned PUT (S3/R2 only)';
-        if (!supportsPresign && dom.uploadModeSelect.value === 'presigned') {
-          dom.uploadModeSelect.value = 'tus';
-        }
-      }
-    }
-
-    if (dom.uploadStorageSelect) {
-      const r2Opt = dom.uploadStorageSelect.querySelector('option[value="r2"]');
-      const autoOpt = dom.uploadStorageSelect.querySelector('option[value="auto"]');
-      if (autoOpt) {
-        autoOpt.textContent = activeTarget === 'r2'
-          ? 'Default (Active: Cloudflare R2)'
-          : 'Default (Active: EC2 Local)';
-      }
-      if (r2Opt) {
-        r2Opt.disabled = !configured;
-        r2Opt.textContent = configured
-          ? `Cloudflare R2 (${r2.bucket || 'r2'})`
-          : 'Cloudflare R2 (connect R2 first)';
-        if (!configured && dom.uploadStorageSelect.value === 'r2') {
-          dom.uploadStorageSelect.value = 'auto';
-        }
-      }
-    }
-  }
-
-  function readR2FormPayload() {
-    const accountId = (dom.r2AccountIdInput?.value || '').trim();
-    const rawEndpoint = (dom.r2EndpointInput?.value || '').trim();
-    const bucket = (dom.r2BucketInput?.value || '').trim();
-    const accessKeyId = (dom.r2AccessKeyInput?.value || '').trim();
-    const secretAccessKey = (dom.r2SecretKeyInput?.value || '').trim();
-    const publicBaseUrl = (dom.r2PublicUrlInput?.value || '').trim();
-    const makeActive = Boolean(dom.r2MakeActiveCheckbox?.checked);
-    const deleteRawAfterReady = Boolean(dom.r2DeleteRawCheckbox?.checked);
-
-    if (!accountId && !rawEndpoint) {
-      throw new Error('Enter your Cloudflare Account ID or R2 S3 Endpoint URL.');
-    }
-    if (!bucket) throw new Error('Enter your R2 Bucket Name.');
-    if (!accessKeyId) throw new Error('Enter your R2 Access Key ID.');
-    if (!secretAccessKey) throw new Error('Enter your R2 Secret Access Key.');
-
-    return {
-      account_id: accountId || null,
-      endpoint: rawEndpoint || null,
-      bucket,
-      region: 'auto',
-      access_key_id: accessKeyId,
-      secret_access_key: secretAccessKey,
-      public_base_url: publicBaseUrl || null,
-      delete_raw_after_ready: deleteRawAfterReady,
-      make_active: makeActive,
-    };
-  }
-
-  async function testR2Connection() {
-    try {
-      const body = readR2FormPayload();
-      dom.testR2Btn.disabled = true;
-      setR2Feedback('Running live Put / Get / Delete probe against Cloudflare R2…');
-      const res = await apiFetch('/v1/storage/r2/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const msg = await safeReadErrorMessage(res);
-        throw new Error(msg);
-      }
-      const data = await res.json();
-      setR2Feedback(data.message || `R2 test passed in ${data.latency_ms} ms.`, 'ok');
-      logEvent('ok', `Cloudflare R2 probe passed (${data.bucket}, ${data.latency_ms} ms)`, 'network');
-    } catch (err) {
-      setR2Feedback(`Test failed: ${err.message}`, 'err');
-      logEvent('err', `Cloudflare R2 probe failed: ${err.message}`, 'error');
-    } finally {
-      if (dom.testR2Btn) dom.testR2Btn.disabled = false;
-    }
-  }
-
-  async function saveR2Config() {
-    try {
-      const body = readR2FormPayload();
-      dom.saveR2Btn.disabled = true;
-      setR2Feedback('Verifying credentials & connecting Cloudflare R2…');
-      const res = await apiFetch('/v1/storage/r2', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const msg = await safeReadErrorMessage(res);
-        throw new Error(msg);
-      }
-      const status = await res.json();
-      renderStorageStatus(status);
-      if (dom.r2SecretKeyInput) dom.r2SecretKeyInput.value = '';
-      setR2Feedback(
-        `Connected Cloudflare R2 bucket '${status.r2?.bucket || body.bucket}'. Default upload target: ${status.active_upload_target}.`,
-        'ok',
-      );
-      logEvent('ok', `Connected Cloudflare R2 bucket '${body.bucket}' (active=${status.active_upload_target})`, 'network');
-    } catch (err) {
-      setR2Feedback(`Connect failed: ${err.message}`, 'err');
-      logEvent('err', `Cloudflare R2 connect failed: ${err.message}`, 'error');
-    } finally {
-      if (dom.saveR2Btn) dom.saveR2Btn.disabled = false;
-    }
-  }
-
-  async function disconnectR2() {
-    if (!window.confirm('Disconnect Cloudflare R2? New uploads will use EC2 Local storage, and existing R2 videos will stay listed (but won\'t play until R2 is reconnected).')) {
-      return;
-    }
-    try {
-      const res = await apiFetch('/v1/storage/r2', { method: 'DELETE' });
-      if (!res.ok) {
-        const msg = await safeReadErrorMessage(res);
-        throw new Error(msg);
-      }
-      const status = await res.json();
-      renderStorageStatus(status);
-      setR2Feedback('Disconnected Cloudflare R2. Active default upload target reverted to EC2 Local.', 'ok');
-      logEvent('info', 'Disconnected Cloudflare R2; reverted upload target to local', 'network');
-    } catch (err) {
-      setR2Feedback(`Disconnect failed: ${err.message}`, 'err');
-      logEvent('err', `Disconnect R2 failed: ${err.message}`, 'error');
-    }
-  }
-
-  async function setDefaultStorageTarget(target) {
-    try {
-      const res = await apiFetch('/v1/storage/target', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target }),
-      });
-      if (!res.ok) {
-        const msg = await safeReadErrorMessage(res);
-        throw new Error(msg);
-      }
-      const status = await res.json();
-      renderStorageStatus(status);
-      setR2Feedback(`Default upload target set to '${status.active_upload_target}'.`, 'ok');
-      logEvent('ok', `Default upload target switched to '${status.active_upload_target}'`, 'network');
-    } catch (err) {
-      setR2Feedback(`Target switch failed: ${err.message}`, 'err');
-      logEvent('err', `Switch storage target failed: ${err.message}`, 'error');
-    }
-  }
-
   async function pollSystemState(manual = false) {
     try {
-      const [healthRes, videosRes, storageRes] = await Promise.all([
+      const [healthRes, videosRes] = await Promise.all([
         apiFetch('/healthz'),
         apiFetch('/v1/videos?limit=50&offset=0'),
-        apiFetch('/v1/storage/status'),
       ]);
 
       if (!healthRes.ok) {
@@ -1007,11 +770,6 @@
       const health = await healthRes.json();
       state.health = health;
       renderHealth(health);
-
-      if (storageRes.ok) {
-        const storageStatus = await storageRes.json();
-        renderStorageStatus(storageStatus);
-      }
 
       if (videosRes.ok) {
         const data = await videosRes.json();
@@ -1041,6 +799,11 @@
   function renderHealth(health) {
     dom.healthMode.textContent = `${health.status || 'ok'} / ${health.mode || '—'}`;
     dom.healthStorage.textContent = health.storage_backend || '—';
+    if (dom.headerStoragePill) {
+      const backend = health.storage_backend || 'local';
+      dom.headerStoragePill.className = 'status-pill status-neutral';
+      dom.headerStoragePill.textContent = `Storage: ${backend}`;
+    }
 
     if (health.worker_enabled === false) {
       dom.healthEncoder.textContent = 'disabled';
@@ -3118,16 +2881,6 @@
     dom.navTabWatch.addEventListener('click', () => switchTab('watch'));
     dom.navTabLibrary.addEventListener('click', () => switchTab('library'));
     dom.navTabLab.addEventListener('click', () => switchTab('lab'));
-    if (dom.navTabManifest) {
-      dom.navTabManifest.addEventListener('click', () => {
-        switchTab('manifest');
-        refreshBoxManifestTab();
-      });
-    }
-    if (dom.manifestExportBtn) dom.manifestExportBtn.addEventListener('click', loadActiveManifestYaml);
-    if (dom.manifestDryrunBtn) dom.manifestDryrunBtn.addEventListener('click', dryRunManifestYaml);
-    if (dom.manifestApplyBtn) dom.manifestApplyBtn.addEventListener('click', applyManifestYaml);
-    if (dom.manifestRefreshBtn) dom.manifestRefreshBtn.addEventListener('click', refreshBoxManifestTab);
     dom.jumpToUploadBtn.addEventListener('click', () => switchTab('library'));
     dom.jumpToLabBtn.addEventListener('click', () => switchTab('lab'));
 
@@ -3353,41 +3106,6 @@
       }
     }
 
-    // Cloudflare R2 runtime configuration controls
-    if (dom.headerStoragePill) {
-      dom.headerStoragePill.addEventListener('click', () => {
-        switchTab('library');
-        const r2Card = document.getElementById('r2-config-card');
-        if (r2Card && typeof r2Card.scrollIntoView === 'function') {
-          r2Card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      });
-    }
-    if (dom.r2AccountIdInput) {
-      dom.r2AccountIdInput.addEventListener('input', () => {
-        const acct = dom.r2AccountIdInput.value.trim();
-        if (!dom.r2EndpointInput) return;
-        const currentEp = dom.r2EndpointInput.value.trim();
-        if (!currentEp || currentEp.endsWith('.r2.cloudflarestorage.com')) {
-          dom.r2EndpointInput.value = acct ? `https://${acct}.r2.cloudflarestorage.com` : '';
-        }
-      });
-    }
-    if (dom.testR2Btn) dom.testR2Btn.addEventListener('click', testR2Connection);
-    if (dom.saveR2Btn) dom.saveR2Btn.addEventListener('click', saveR2Config);
-    if (dom.disconnectR2Btn) dom.disconnectR2Btn.addEventListener('click', disconnectR2);
-    if (dom.useLocalDefaultBtn) {
-      dom.useLocalDefaultBtn.addEventListener('click', () => setDefaultStorageTarget('local'));
-    }
-    if (dom.useR2DefaultBtn) {
-      dom.useR2DefaultBtn.addEventListener('click', () => setDefaultStorageTarget('r2'));
-    }
-    if (dom.uploadStorageSelect) {
-      dom.uploadStorageSelect.addEventListener('change', () => {
-        if (state.storageStatus) renderStorageStatus(state.storageStatus);
-      });
-    }
-
     // Diagnostics log controls
     dom.logFilterPills.addEventListener('click', (e) => {
       const btn = e.target.closest('.filter-pill');
@@ -3406,168 +3124,6 @@
       state.serverLogs = [];
       renderDiagnosticsLogs();
     });
-  }
-
-  async function refreshBoxManifestTab() {
-    await Promise.all([loadActiveManifestYaml(), loadStorageProfilesPanel(), loadManifestRevisions()]);
-  }
-
-  async function loadActiveManifestYaml() {
-    if (!dom.manifestYamlInput) return;
-    try {
-      const jsonResp = await apiFetch('/v1/admin/manifest?format=json');
-      if (jsonResp.ok) {
-        const m = await jsonResp.json();
-        const spec = m.spec || {};
-        if (dom.boxAttachCompute && spec.compute) {
-          dom.boxAttachCompute.textContent = `${spec.compute.topology}/${spec.compute.worker_executor} (jobs=${spec.compute.max_concurrent_jobs}, ${spec.compute.accel})`;
-        }
-        if (dom.boxAttachAuth && spec.auth_idp) {
-          dom.boxAttachAuth.textContent = `${spec.auth_idp.mode}`;
-        }
-        if (dom.boxAttachStorage) {
-          const profiles = Array.isArray(spec.storage_profiles) ? spec.storage_profiles : [];
-          const def = profiles.find((p) => p.is_default_upload);
-          dom.boxAttachStorage.textContent = def ? `${def.id} (${def.provider})` : 'local';
-        }
-        if (dom.boxAttachMedia && spec.media_defaults) {
-          dom.boxAttachMedia.textContent = `enc=${spec.media_defaults.encryption_mode} · remux=${Boolean(spec.media_defaults.remux_if_compatible)}`;
-        }
-      }
-      const yamlResp = await apiFetch('/v1/admin/manifest');
-      if (!yamlResp.ok) {
-        if (dom.manifestFeedback) dom.manifestFeedback.textContent = `GET /v1/admin/manifest -> ${yamlResp.status}`;
-        return;
-      }
-      dom.manifestYamlInput.value = await yamlResp.text();
-      if (dom.manifestFeedback) dom.manifestFeedback.textContent = 'Loaded active redacted PlatformManifest YAML.';
-    } catch (err) {
-      if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Manifest load error: ${err.message || err}`;
-    }
-  }
-
-  async function dryRunManifestYaml() {
-    if (!dom.manifestYamlInput || !dom.manifestDiffPreview) return;
-    try {
-      const resp = await apiFetch('/v1/admin/manifest/dry-run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-        body: dom.manifestYamlInput.value,
-      });
-      const report = await resp.json();
-      dom.manifestDiffPreview.textContent = JSON.stringify(report, null, 2);
-      if (dom.manifestFeedback) {
-        dom.manifestFeedback.textContent = report.valid
-          ? `Dry-Run OK (sha256=${String(report.checksum_sha256 || '').slice(0, 12)})`
-          : `Dry-Run INVALID: ${(report.errors || []).join('; ')}`;
-      }
-    } catch (err) {
-      if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Dry-Run error: ${err.message || err}`;
-    }
-  }
-
-  async function applyManifestYaml() {
-    if (!dom.manifestYamlInput) return;
-    try {
-      const resp = await apiFetch('/v1/admin/manifest/apply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-        body: dom.manifestYamlInput.value,
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Apply failed (${resp.status}): ${data.message || JSON.stringify(data)}`;
-        return;
-      }
-      if (dom.manifestFeedback) {
-        dom.manifestFeedback.textContent = `Applied manifest revision v${data.revision.version} cleanly.`;
-      }
-      if (dom.manifestDiffPreview) {
-        dom.manifestDiffPreview.textContent = JSON.stringify(data.diff_summary || [], null, 2);
-      }
-      await refreshBoxManifestTab();
-      await pollSystemState(false);
-    } catch (err) {
-      if (dom.manifestFeedback) dom.manifestFeedback.textContent = `Apply error: ${err.message || err}`;
-    }
-  }
-
-  async function loadStorageProfilesPanel() {
-    if (!dom.storageProfilesList) return;
-    try {
-      const resp = await apiFetch('/v1/storage/profiles');
-      if (!resp.ok) return;
-      const profiles = await resp.json();
-      dom.storageProfilesList.textContent = '';
-      if (!Array.isArray(profiles) || profiles.length === 0) {
-        const p = document.createElement('p');
-        p.className = 'empty-state';
-        p.textContent = 'Only primary EC2 local storage is attached.';
-        dom.storageProfilesList.appendChild(p);
-        return;
-      }
-      for (const prof of profiles) {
-        const row = document.createElement('div');
-        row.className = 'video-card';
-        const info = document.createElement('div');
-        info.innerHTML = '';
-        const title = document.createElement('strong');
-        title.textContent = `${prof.id} (${String(prof.provider || '').toUpperCase()})`;
-        const meta = document.createElement('div');
-        meta.className = 'mono muted';
-        meta.textContent = `bucket=${prof.bucket || '—'} · region=${prof.region || '—'} · default=${Boolean(prof.is_default_upload)}`;
-        info.appendChild(title);
-        info.appendChild(meta);
-        row.appendChild(info);
-        dom.storageProfilesList.appendChild(row);
-      }
-    } catch (_) {
-      // ignore non-admin or offline errors
-    }
-  }
-
-  async function loadManifestRevisions() {
-    if (!dom.manifestRevisionsList) return;
-    try {
-      const resp = await apiFetch('/v1/admin/manifest/revisions');
-      if (!resp.ok) return;
-      const revs = await resp.json();
-      dom.manifestRevisionsList.textContent = '';
-      if (!Array.isArray(revs) || revs.length === 0) {
-        const p = document.createElement('p');
-        p.className = 'empty-state';
-        p.textContent = 'No manifest revisions applied yet.';
-        dom.manifestRevisionsList.appendChild(p);
-        return;
-      }
-      for (const rev of revs) {
-        const row = document.createElement('div');
-        row.className = 'video-card';
-        const left = document.createElement('div');
-        const label = document.createElement('strong');
-        label.textContent = `v${rev.version} [${rev.status}]`;
-        const meta = document.createElement('div');
-        meta.className = 'mono muted';
-        meta.textContent = `${String(rev.checksum_sha256 || '').slice(0, 12)} · ${rev.applied_by || 'admin'} · ${rev.applied_at}`;
-        left.appendChild(label);
-        left.appendChild(meta);
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn btn-ghost btn-sm';
-        btn.textContent = `Rollback to v${rev.version}`;
-        btn.addEventListener('click', async () => {
-          const r = await apiFetch(`/v1/admin/manifest/rollback/${rev.version}`, { method: 'POST' });
-          if (r.ok) {
-            await refreshBoxManifestTab();
-          }
-        });
-        row.appendChild(left);
-        row.appendChild(btn);
-        dom.manifestRevisionsList.appendChild(row);
-      }
-    } catch (_) {
-      // ignore non-admin errors
-    }
   }
 
   async function init() {

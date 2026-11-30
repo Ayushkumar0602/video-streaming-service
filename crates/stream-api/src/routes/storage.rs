@@ -1,14 +1,17 @@
 //! Control-plane endpoints for runtime storage inspection and Cloudflare R2 configuration.
 
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    AuditEvent, CoreError, RuntimeR2Config, StorageProfileInput, StorageProfileRegistry,
-    StorageProfileSummary, StorageRuntimeStatus, TenantScope,
+    AuditEvent, CoreError, EdgeSigningMode, PlaybackProbeReport, RuntimeR2Config,
+    StorageProfileInput, StorageProfileRegistry, StorageProfileSummary, StorageRuntimeStatus,
+    TenantScope,
 };
+use stream_storage::probe_storage_playback_cors;
 
 use crate::error::ApiError;
 use crate::state::{
@@ -227,6 +230,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/storage/profiles/{id}/default",
             post(set_default_storage_profile),
+        )
+        .route(
+            "/v1/storage/profiles/{id}/verify-playback",
+            post(verify_storage_profile_playback),
         )
         .route("/v1/storage/r2/test", post(test_r2_connection))
         .route(
@@ -454,6 +461,180 @@ pub async fn set_default_storage_profile(
     )
     .await;
     Ok(Json(summary))
+}
+
+/// Optional payload accepted by `POST /v1/storage/profiles/{id}/verify-playback`.
+#[derive(Debug, Default, Deserialize)]
+pub struct VerifyPlaybackRequest {
+    pub origin: Option<String>,
+}
+
+fn resolve_probe_origin(req: &VerifyPlaybackRequest, headers: &HeaderMap) -> String {
+    if let Some(origin) = req
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return origin.to_string();
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return origin.to_string();
+    }
+    if let Some(referer) = headers
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(parsed) = reqwest::Url::parse(referer) {
+            let origin = parsed.origin().ascii_serialization();
+            if origin != "null" && !origin.is_empty() {
+                return origin;
+            }
+        }
+    }
+    "http://localhost:8080".to_string()
+}
+
+/// `POST /v1/storage/profiles/{id}/verify-playback` verifies direct segment playback (`OPTIONS` +
+/// `GET Range: bytes=0-15` + CORS headers) and cleans up the probe object immediately.
+pub async fn verify_storage_profile_playback(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    body: Bytes,
+) -> Result<Json<PlaybackProbeReport>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+
+    let id_norm = id.trim().to_ascii_lowercase();
+    if id_norm.is_empty() {
+        return Err(ApiError(CoreError::Validation(
+            "storage profile id must not be empty".into(),
+        )));
+    }
+
+    let req = if body.is_empty() {
+        VerifyPlaybackRequest::default()
+    } else {
+        serde_json::from_slice::<VerifyPlaybackRequest>(&body).map_err(|err| {
+            ApiError(CoreError::Validation(format!(
+                "invalid verify-playback JSON payload: {err}"
+            )))
+        })?
+    };
+    let origin = resolve_probe_origin(&req, &headers);
+
+    let storage = if id_norm == state.config.storage.backend.as_str() {
+        require_admin_access(&state, &headers, &scope, "verify storage profile playback")?;
+        state.storage_resolver.resolve(&id_norm)?
+    } else if let Some(existing) = state.metadata.get_storage_profile(&id_norm).await? {
+        let caller_tenant = resolve_profile_tenant_scope(
+            &state,
+            &headers,
+            &scope,
+            existing.tenant_id.as_deref(),
+            "verify storage profile playback",
+        )?;
+        if state.auth.is_enforced()
+            && !scope.is_admin()
+            && existing.tenant_id.as_deref() != caller_tenant.as_deref()
+        {
+            return Err(ApiError(CoreError::Forbidden(
+                "cannot verify storage profile belonging to global scope or another tenant".into(),
+            )));
+        }
+        state
+            .storage_resolver
+            .resolve_for_tenant(&id_norm, existing.tenant_id.as_deref())?
+    } else {
+        let _ = resolve_profile_tenant_scope(
+            &state,
+            &headers,
+            &scope,
+            None,
+            "verify storage profile playback",
+        )?;
+        if state.storage_resolver.as_profile_registry().is_none() && id_norm == "r2" {
+            state.storage_resolver.resolve(&id_norm)?
+        } else {
+            return Err(ApiError(CoreError::NotFound(format!(
+                "storage profile '{id_norm}'"
+            ))));
+        }
+    };
+
+    let redirect_enabled = state.config.storage.redirect_segments_to_public_url
+        && state.config.storage.edge_signing_mode != EdgeSigningMode::None;
+    let url_signer = if state.config.storage.edge_signing_mode == EdgeSigningMode::PresignedGet {
+        None
+    } else {
+        Some(state.url_signer.as_ref())
+    };
+
+    match probe_storage_playback_cors(
+        storage.as_ref(),
+        url_signer,
+        &id_norm,
+        redirect_enabled,
+        &origin,
+        state.config.webhooks.allow_private_urls,
+    )
+    .await
+    {
+        Ok(report) => {
+            record_control_audit_event(
+                &state,
+                &headers,
+                &scope,
+                AuditRecordInput {
+                    action: "storage.profile.verify_playback",
+                    target_type: "storage_profile",
+                    target_id: Some(&id_norm),
+                    outcome: if report.ok { "ok" } else { "failed" },
+                    metadata: serde_json::json!({
+                        "origin": origin,
+                        "delivery_mode": report.delivery_mode,
+                        "ok": report.ok,
+                        "options_status": report.options_status,
+                        "range_status": report.range_status,
+                    }),
+                },
+            )
+            .await;
+            Ok(Json(report))
+        }
+        Err(err) => {
+            record_control_audit_event(
+                &state,
+                &headers,
+                &scope,
+                AuditRecordInput {
+                    action: "storage.profile.verify_playback",
+                    target_type: "storage_profile",
+                    target_id: Some(&id_norm),
+                    outcome: "error",
+                    metadata: serde_json::json!({
+                        "origin": origin,
+                        "error": err.to_string(),
+                    }),
+                },
+            )
+            .await;
+            Err(ApiError(err))
+        }
+    }
 }
 
 /// `GET /v1/audit/events` returns recent immutable control-plane security audit events.

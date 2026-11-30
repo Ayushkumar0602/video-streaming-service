@@ -1,7 +1,12 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::http::{header, Method, Request, StatusCode};
+use axum::extract::{Path as AxumPath, Query, State as AxumState};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{any, get};
+use axum::Router;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -11,8 +16,9 @@ use stream_api::{
 };
 use stream_core::{
     AdminOverviewSnapshot, ApiKeyEntry, AppConfig, AuthMode, ClusterEvent, InProcessControlBus,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, SecretCipher, StorageBackendKind,
-    StorageProfileRecord, StorageResolver, UploadSession, VideoAsset, VideoStatus,
+    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, PlaybackProbeReport, SecretCipher,
+    StorageBackendKind, StorageProfileRecord, StorageResolver, UploadSession, VideoAsset,
+    VideoStatus,
 };
 use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
@@ -447,4 +453,475 @@ async fn admin_overview_reports_telemetry_cost_hints_staging_pressure_and_job_co
         .expect("retried job should be claimable");
     assert_eq!(claimed.id, "job_fail");
     assert_eq!(claimed.attempts, 1);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockCorsMode {
+    MissingAllowOrigin,
+    MissingExposeContentRange,
+    FullValid,
+}
+
+#[derive(Clone)]
+struct MockS3CorsState {
+    mode: Arc<Mutex<MockCorsMode>>,
+    objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    seen_options: Arc<Mutex<bool>>,
+    seen_range_header: Arc<Mutex<Option<String>>>,
+}
+
+async fn mock_s3_bucket_root(
+    AxumState(state): AxumState<MockS3CorsState>,
+    method: Method,
+    AxumPath(bucket): AxumPath<String>,
+    Query(params): Query<BTreeMap<String, String>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if method == Method::GET {
+        let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+        let keys: Vec<String> = state
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        let mut contents_xml = String::new();
+        for key in &keys {
+            contents_xml.push_str(&format!(
+                "<Contents><Key>{key}</Key><LastModified>2026-11-30T00:00:00.000Z</LastModified><ETag>\"mock-etag\"</ETag><Size>64</Size></Contents>"
+            ));
+        }
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{bucket}</Name><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents_xml}</ListBucketResult>",
+            keys.len()
+        );
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            xml,
+        )
+            .into_response();
+    }
+    if method == Method::POST {
+        // S3 DeleteObjects batch XML support if OpenDAL uses it.
+        let body_str = String::from_utf8_lossy(&body);
+        let mut objs = state.objects.lock().unwrap();
+        let mut rest = body_str.as_ref();
+        while let Some(start) = rest.find("<Key>") {
+            let after = &rest[start + 5..];
+            let Some(end) = after.find("</Key>") else {
+                break;
+            };
+            objs.remove(&after[..end]);
+            rest = &after[end + 6..];
+        }
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>",
+        )
+            .into_response();
+    }
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
+async fn mock_s3_object_handler(
+    AxumState(state): AxumState<MockS3CorsState>,
+    method: Method,
+    AxumPath((_bucket, key)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let mode = *state.mode.lock().unwrap();
+    let req_origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    match method {
+        Method::PUT => {
+            state.objects.lock().unwrap().insert(key, body.to_vec());
+            (
+                StatusCode::OK,
+                [(header::ETAG, "\"mock-etag\"")],
+                Body::empty(),
+            )
+                .into_response()
+        }
+        Method::HEAD => {
+            let len_opt = state.objects.lock().unwrap().get(&key).map(Vec::len);
+            match len_opt {
+                Some(len) => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_LENGTH, len.to_string()),
+                        (header::ETAG, "\"mock-etag\"".to_string()),
+                    ],
+                    Body::empty(),
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        Method::DELETE => {
+            state.objects.lock().unwrap().remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Method::OPTIONS => {
+            *state.seen_options.lock().unwrap() = true;
+            match mode {
+                MockCorsMode::MissingAllowOrigin => StatusCode::FORBIDDEN.into_response(),
+                MockCorsMode::MissingExposeContentRange | MockCorsMode::FullValid => {
+                    let mut resp_headers = HeaderMap::new();
+                    if let Some(origin) = req_origin {
+                        resp_headers
+                            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.parse().unwrap());
+                    }
+                    resp_headers.insert(
+                        header::ACCESS_CONTROL_ALLOW_METHODS,
+                        "GET, HEAD, PUT, OPTIONS".parse().unwrap(),
+                    );
+                    resp_headers.insert(
+                        header::ACCESS_CONTROL_ALLOW_HEADERS,
+                        "*, Range".parse().unwrap(),
+                    );
+                    (StatusCode::NO_CONTENT, resp_headers, Body::empty()).into_response()
+                }
+            }
+        }
+        Method::GET => {
+            let data = state.objects.lock().unwrap().get(&key).cloned();
+            let Some(bytes) = data else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let range_hdr = headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            if range_hdr.is_some() {
+                *state.seen_range_header.lock().unwrap() = range_hdr.clone();
+            }
+
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(header::ETAG, "\"mock-etag\"".parse().unwrap());
+            resp_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+
+            match mode {
+                MockCorsMode::MissingAllowOrigin => {}
+                MockCorsMode::MissingExposeContentRange => {
+                    if let Some(origin) = req_origin {
+                        resp_headers
+                            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.parse().unwrap());
+                    }
+                    resp_headers.insert(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        "ETag, Accept-Ranges".parse().unwrap(),
+                    );
+                }
+                MockCorsMode::FullValid => {
+                    if let Some(origin) = req_origin {
+                        resp_headers
+                            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.parse().unwrap());
+                    }
+                    resp_headers.insert(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        "Content-Range, Accept-Ranges, ETag".parse().unwrap(),
+                    );
+                }
+            }
+
+            if range_hdr.as_deref() == Some("bytes=0-15") && bytes.len() >= 16 {
+                resp_headers.insert(
+                    header::CONTENT_RANGE,
+                    format!("bytes 0-15/{}", bytes.len()).parse().unwrap(),
+                );
+                return (
+                    StatusCode::PARTIAL_CONTENT,
+                    resp_headers,
+                    bytes[..16].to_vec(),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, resp_headers, bytes).into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+async fn spawn_mock_cors_s3_server(mode: MockCorsMode) -> (String, MockS3CorsState) {
+    let state = MockS3CorsState {
+        mode: Arc::new(Mutex::new(mode)),
+        objects: Arc::new(Mutex::new(BTreeMap::new())),
+        seen_options: Arc::new(Mutex::new(false)),
+        seen_range_header: Arc::new(Mutex::new(None)),
+    };
+    let app = Router::new()
+        .route(
+            "/{bucket}",
+            get(mock_s3_bucket_root).post(mock_s3_bucket_root),
+        )
+        .route(
+            "/{bucket}/",
+            get(mock_s3_bucket_root).post(mock_s3_bucket_root),
+        )
+        .route("/{bucket}/{*key}", any(mock_s3_object_handler))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), state)
+}
+
+#[tokio::test]
+async fn verify_playback_cors_probe_detects_missing_cors_missing_expose_and_full_pass() {
+    let (s3_endpoint, mock_state) =
+        spawn_mock_cors_s3_server(MockCorsMode::MissingAllowOrigin).await;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.storage.redirect_segments_to_public_url = true;
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![
+        ApiKeyEntry {
+            key: "super_admin_key_123456".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        },
+        ApiKeyEntry {
+            key: "tenant_a_key_123456".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec!["writer".into()],
+        },
+        ApiKeyEntry {
+            key: "tenant_b_key_123456".into(),
+            tenant_id: Some("tenant-b".into()),
+            roles: vec!["writer".into()],
+        },
+    ];
+
+    let (state, metadata, app) = setup_ops_state(&dir, cfg).await;
+
+    // Seed global R2 profile + tenant-a BYOS profile pointing to mock S3 server.
+    for (id, tenant_id) in [("r2_global", None), ("r2_tenant_a", Some("tenant-a"))] {
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v1/storage/profiles/{id}"))
+                    .header("x-api-key", "super_admin_key_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "r2",
+                            "tenant_id": tenant_id,
+                            "endpoint": s3_endpoint,
+                            "bucket": "probe-bucket",
+                            "region": "auto",
+                            "access_key_id": "AKIA_PROBE_1",
+                            "secret_access_key": "SECRET_PROBE_1",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+    }
+
+    // (a) Missing Access-Control-Allow-Origin -> ok: false + suggested_cors_json + remediation + cleanup.
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_global/verify-playback")
+                .header("x-api-key", "super_admin_key_123456")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "origin": "https://player.example.com" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let report_a: PlaybackProbeReport =
+        serde_json::from_slice(&resp_a.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!report_a.ok);
+    assert_eq!(report_a.profile_id, "r2_global");
+    assert_eq!(report_a.delivery_mode, "redirect");
+    assert!(report_a.presign_ok);
+    assert_eq!(report_a.options_status, Some(403));
+    assert_eq!(report_a.range_status, Some(206));
+    assert!(report_a.cors_allow_origin.is_none());
+    let rem_a = report_a.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem_a.contains("Access-Control-Allow-Origin") || rem_a.contains("CORS"),
+        "expected CORS remediation, got: {rem_a}"
+    );
+    let cors_json = report_a
+        .suggested_cors_json
+        .expect("suggested_cors_json must be provided on CORS failure");
+    assert!(cors_json.to_string().contains("https://player.example.com"));
+    assert!(cors_json.to_string().contains("Content-Range"));
+    assert!(
+        mock_state.objects.lock().unwrap().is_empty(),
+        "probe object must be cleaned up after failed CORS probe"
+    );
+    assert!(*mock_state.seen_options.lock().unwrap());
+    assert_eq!(
+        mock_state.seen_range_header.lock().unwrap().as_deref(),
+        Some("bytes=0-15")
+    );
+
+    // (b) Access-Control-Allow-Origin present + 206, but missing Content-Range in Expose-Headers -> ok: false + warns clearly.
+    *mock_state.mode.lock().unwrap() = MockCorsMode::MissingExposeContentRange;
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_global/verify-playback")
+                .header("x-api-key", "super_admin_key_123456")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "origin": "https://player.example.com" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let report_b: PlaybackProbeReport =
+        serde_json::from_slice(&resp_b.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!report_b.ok);
+    assert_eq!(report_b.options_status, Some(204));
+    assert_eq!(report_b.range_status, Some(206));
+    assert_eq!(
+        report_b.cors_allow_origin.as_deref(),
+        Some("https://player.example.com")
+    );
+    let rem_b = report_b.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem_b.contains("Content-Range"),
+        "expected warning about Content-Range, got: {rem_b}"
+    );
+    assert!(report_b.suggested_cors_json.is_some());
+    assert!(mock_state.objects.lock().unwrap().is_empty());
+
+    // (c) Full 206 Partial Content + Allow-Origin + Expose-Headers: Content-Range, Accept-Ranges, ETag -> ok: true.
+    *mock_state.mode.lock().unwrap() = MockCorsMode::FullValid;
+    let resp_c = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_tenant_a/verify-playback")
+                .header("x-api-key", "tenant_a_key_123456")
+                .header(header::ORIGIN, "https://tenant-a.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_c.status(), StatusCode::OK);
+    let report_c: PlaybackProbeReport =
+        serde_json::from_slice(&resp_c.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(report_c.ok);
+    assert_eq!(report_c.profile_id, "r2_tenant_a");
+    assert_eq!(report_c.delivery_mode, "redirect");
+    assert!(report_c.presign_ok);
+    assert_eq!(report_c.options_status, Some(204));
+    assert_eq!(report_c.range_status, Some(206));
+    assert_eq!(
+        report_c.cors_allow_origin.as_deref(),
+        Some("https://tenant-a.example.com")
+    );
+    assert!(report_c
+        .cors_expose_headers
+        .as_deref()
+        .unwrap_or("")
+        .contains("Content-Range"));
+    assert!(report_c.suggested_cors_json.is_none());
+    assert!(mock_state.objects.lock().unwrap().is_empty());
+
+    // (d) Cross-tenant and unauthorized access rejected cleanly (401/403).
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_tenant_a/verify-playback")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let cross_tenant = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_tenant_a/verify-playback")
+                .header("x-api-key", "tenant_b_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_tenant.status(), StatusCode::FORBIDDEN);
+
+    let tenant_probing_global = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/r2_global/verify-playback")
+                .header("x-api-key", "tenant_a_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tenant_probing_global.status(), StatusCode::FORBIDDEN);
+
+    // Local profile reports proxy mode cleanly for admin.
+    let local_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/storage/profiles/local/verify-playback")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_resp.status(), StatusCode::OK);
+    let local_report: PlaybackProbeReport =
+        serde_json::from_slice(&local_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(local_report.ok);
+    assert_eq!(local_report.profile_id, "local");
+    assert_eq!(local_report.delivery_mode, "proxy");
+    assert!(!local_report.presign_ok);
+    assert!(local_report.range_status.is_none());
+
+    // Audit event recorded for verify_playback.
+    let events = metadata.list_audit_events(None, 20).await.unwrap();
+    assert!(events.iter().any(|e| {
+        e.action == "storage.profile.verify_playback"
+            && e.target_id.as_deref() == Some("r2_tenant_a")
+    }));
+    let _ = state;
 }

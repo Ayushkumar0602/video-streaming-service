@@ -900,6 +900,21 @@ pub struct AdminJobRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Diagnostic report returned by `POST /v1/storage/profiles/{id}/verify-playback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackProbeReport {
+    pub ok: bool,
+    pub profile_id: String,
+    pub delivery_mode: String,
+    pub presign_ok: bool,
+    pub options_status: Option<u16>,
+    pub range_status: Option<u16>,
+    pub cors_allow_origin: Option<String>,
+    pub cors_expose_headers: Option<String>,
+    pub remediation: Option<String>,
+    pub suggested_cors_json: Option<serde_json::Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

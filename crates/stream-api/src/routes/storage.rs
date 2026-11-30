@@ -558,6 +558,14 @@ pub async fn verify_storage_profile_playback(
         state
             .storage_resolver
             .resolve_for_tenant(&id_norm, existing.tenant_id.as_deref())?
+    } else if state.storage_resolver.as_profile_registry().is_none() && id_norm == "r2" {
+        require_admin_access(
+            &state,
+            &headers,
+            &scope,
+            "verify global storage profile playback",
+        )?;
+        state.storage_resolver.resolve(&id_norm)?
     } else {
         let _ = resolve_profile_tenant_scope(
             &state,
@@ -566,13 +574,9 @@ pub async fn verify_storage_profile_playback(
             None,
             "verify storage profile playback",
         )?;
-        if state.storage_resolver.as_profile_registry().is_none() && id_norm == "r2" {
-            state.storage_resolver.resolve(&id_norm)?
-        } else {
-            return Err(ApiError(CoreError::NotFound(format!(
-                "storage profile '{id_norm}'"
-            ))));
-        }
+        return Err(ApiError(CoreError::NotFound(format!(
+            "storage profile '{id_norm}'"
+        ))));
     };
 
     let redirect_enabled = state.config.storage.redirect_segments_to_public_url

@@ -104,6 +104,7 @@ async fn setup_ops_state_with_logs(
     let metrics: Arc<dyn stream_core::MetricsRecorder> = Arc::new(PrometheusMetricsRecorder::new());
     let dispatch_bridge = Arc::new(
         ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
+            .with_webhook_secret(cfg.webhooks.secret.clone())
             .with_metrics(Arc::clone(&metrics))
             .with_diagnostics_logs(Arc::clone(&diagnostics_logs)),
     );
@@ -1090,9 +1091,16 @@ async fn verify_playback_rejects_non_admin_tenant_probing_runtime_global_r2_back
     assert!(mock_state.objects.lock().unwrap().is_empty());
 }
 
+#[derive(Clone)]
+struct CapturedDispatchWebhook {
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+    payload: ComputeDispatchRequest,
+}
+
 #[derive(Clone, Default)]
 struct MockDispatchWebhookState {
-    received: Arc<Mutex<Vec<ComputeDispatchRequest>>>,
+    received: Arc<Mutex<Vec<CapturedDispatchWebhook>>>,
     fail_status: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1103,8 +1111,14 @@ async fn spawn_mock_dispatch_webhook() -> (String, MockDispatchWebhookState) {
             "/dispatch",
             post(
                 |AxumState(st): AxumState<MockDispatchWebhookState>,
-                 axum::Json(payload): axum::Json<ComputeDispatchRequest>| async move {
-                    st.received.lock().unwrap().push(payload);
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| async move {
+                    let payload: ComputeDispatchRequest = serde_json::from_slice(&body).unwrap();
+                    st.received.lock().unwrap().push(CapturedDispatchWebhook {
+                        headers,
+                        raw_body: body,
+                        payload,
+                    });
                     if st.fail_status.load(std::sync::atomic::Ordering::Acquire) {
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1128,9 +1142,30 @@ async fn spawn_mock_dispatch_webhook() -> (String, MockDispatchWebhookState) {
     (format!("http://{addr}/dispatch"), state)
 }
 
+fn assert_valid_dispatch_hmac(captured: &CapturedDispatchWebhook, secret: &str) {
+    let ts = captured
+        .headers
+        .get("x-stream-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .expect("missing X-Stream-Timestamp header");
+    assert!(ts.parse::<i64>().is_ok(), "invalid timestamp header: {ts}");
+    let sig = captured
+        .headers
+        .get("x-stream-signature")
+        .and_then(|v| v.to_str().ok())
+        .expect("missing X-Stream-Signature header");
+    let expected = stream_worker::HttpWebhookNotifier::sign_payload_with_timestamp(
+        secret,
+        ts,
+        &captured.raw_body,
+    );
+    assert_eq!(sig, expected, "HMAC dispatch signature mismatch");
+}
+
 #[tokio::test]
 async fn compute_dispatch_external_webhook_fires_after_upload_and_admin_retry() {
     let (webhook_url, webhook_state) = spawn_mock_dispatch_webhook().await;
+    let dispatch_secret = "test-dispatch-hmac-secret-123";
     let dir = TempDir::new().unwrap();
     let mut cfg = AppConfig::default();
     cfg.auth.mode = AuthMode::ApiKey;
@@ -1147,6 +1182,7 @@ async fn compute_dispatch_external_webhook_fires_after_upload_and_admin_retry() 
         },
     ];
     cfg.observability.metrics_enabled = true;
+    cfg.webhooks.secret = Some(dispatch_secret.into());
 
     let logs = Arc::new(InMemoryDiagnosticsStore::default());
     let (_state, metadata, app) =
@@ -1228,10 +1264,11 @@ spec:
     }
 
     let first = webhook_state.received.lock().unwrap()[0].clone();
-    assert!(!first.job_id.trim().is_empty());
-    assert_eq!(first.video_id, video_id);
-    assert_eq!(first.storage_location, "local");
-    assert_eq!(first.tenant_id.as_deref(), Some("tenant-a"));
+    assert_valid_dispatch_hmac(&first, dispatch_secret);
+    assert!(!first.payload.job_id.trim().is_empty());
+    assert_eq!(first.payload.video_id, video_id);
+    assert_eq!(first.payload.storage_location, "local");
+    assert_eq!(first.payload.tenant_id.as_deref(), Some("tenant-a"));
 
     // 2. Also verify tus final PATCH /v1/uploads/{id} dispatches cleanly.
     let tus_create = app
@@ -1284,8 +1321,9 @@ spec:
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let second = webhook_state.received.lock().unwrap()[1].clone();
-    assert_eq!(second.video_id, tus_video_id);
-    assert_eq!(second.storage_location, "local");
+    assert_valid_dispatch_hmac(&second, dispatch_secret);
+    assert_eq!(second.payload.video_id, tus_video_id);
+    assert_eq!(second.payload.storage_location, "local");
 
     // 3. Verify POST /v1/admin/jobs/{id}/retry also dispatches ComputeDispatchRequest.
     let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
@@ -1350,9 +1388,10 @@ spec:
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let third = webhook_state.received.lock().unwrap()[2].clone();
-    assert_eq!(third.job_id, "job_retry_disp");
-    assert_eq!(third.video_id, "vid_retry_disp");
-    assert_eq!(third.storage_location, "local");
+    assert_valid_dispatch_hmac(&third, dispatch_secret);
+    assert_eq!(third.payload.job_id, "job_retry_disp");
+    assert_eq!(third.payload.video_id, "vid_retry_disp");
+    assert_eq!(third.payload.storage_location, "local");
 }
 
 #[tokio::test]
@@ -1506,5 +1545,133 @@ spec:
                 .is_some_and(|m| m.contains("vid_fail_hook") && m.contains("dispatch"))
         }),
         "expected dispatch failure diagnostic log, got: {entries:?}"
+    );
+
+    // Also verify unreachable/closed-port webhook endpoint does not fail PUT upload and records failure.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let unreachable_yaml = format!(
+        r#"api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: unreachable-webhook
+spec:
+  topology: remote_worker
+  worker_executor: external_webhook
+  webhook_url: http://{closed_addr}/dispatch
+  max_concurrent_jobs: 4
+"#
+    );
+    let update_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::from(unreachable_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status(), StatusCode::OK);
+
+    let create_unreach = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("x-api-key", "tenant_a_key_123456")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "title": "unreachable hook", "filename": "clip.mp4" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_unreach.status(), StatusCode::CREATED);
+    let created_unreach: Value = serde_json::from_slice(
+        &create_unreach
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let unreach_vid = created_unreach["video_id"].as_str().unwrap().to_string();
+    let unreach_up = created_unreach["upload_id"].as_str().unwrap().to_string();
+
+    let put_unreach = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/v1/uploads/{unreach_up}"))
+                .header("x-api-key", "tenant_a_key_123456")
+                .body(Body::from("unreachable-payload"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_unreach.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let metrics_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let text = String::from_utf8(
+            metrics_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        if text.contains("compute_dispatch_failed\"} 2") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for compute_dispatch_failed == 2; got:\n{text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let logs_resp_2 = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/diagnostics/logs")
+                .header("x-api-key", "super_admin_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs_resp_2.status(), StatusCode::OK);
+    let logs_json_2: Value =
+        serde_json::from_slice(&logs_resp_2.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let entries_2 = logs_json_2["logs"].as_array().unwrap();
+    assert!(
+        entries_2.iter().any(|e| {
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(&unreach_vid) && m.contains("dispatch"))
+        }),
+        "expected unreachable dispatch failure diagnostic log, got: {entries_2:?}"
     );
 }

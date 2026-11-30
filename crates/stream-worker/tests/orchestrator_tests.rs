@@ -3074,3 +3074,96 @@ async fn orchestrator_reads_runtime_policy_overrides_at_job_claim_time() {
         &["aes128".to_string()]
     );
 }
+
+#[tokio::test]
+async fn execute_next_job_claims_one_pending_job_and_returns_none_when_empty() {
+    let tmp = TempDir::new().unwrap();
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_next/raw/source.mp4", b"raw");
+
+    let metadata_store = Arc::new(InMemoryMetadata::new());
+    let now = Utc::now();
+    metadata_store
+        .create_video(
+            &VideoAsset {
+                id: "vid_next".into(),
+                tenant_id: None,
+                title: Some("Next Job".into()),
+                original_filename: Some("source.mp4".into()),
+                source_type: stream_core::SourceType::VodUpload,
+                manifest_mode: stream_core::ManifestMode::Vod,
+                status: VideoStatus::Queued,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_next/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_next".into(),
+                video_id: "vid_next".into(),
+                target_key: "videos/vid_next/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 3,
+                received_bytes: 3,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    let queue_store = Arc::new(InMemoryQueue::new());
+    let enqueued = queue_store.enqueue("vid_next", 3).await.unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+    cfg.transcoder.profiles = vec!["360p".into()];
+
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        metadata: metadata_store.clone(),
+        queue: queue_store,
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![50, 100],
+                delay: std::time::Duration::ZERO,
+            },
+        }),
+        packager: Arc::new(MockPackager { has_dash: false }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(deps, cfg, WorkerConfig::default());
+
+    let claimed = orchestrator
+        .execute_next_job("worker-once-1")
+        .await
+        .unwrap();
+    assert_eq!(claimed.as_deref(), Some(enqueued.as_str()));
+    assert_eq!(
+        metadata_store.get_video("vid_next").await.unwrap().status,
+        VideoStatus::Ready
+    );
+
+    let empty = orchestrator
+        .execute_next_job("worker-once-2")
+        .await
+        .unwrap();
+    assert_eq!(empty, None);
+}

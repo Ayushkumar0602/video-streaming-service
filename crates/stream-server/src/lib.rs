@@ -35,8 +35,8 @@ use stream_storage::{
     NoopDevCipher, OpenDalStorage,
 };
 use stream_worker::{
-    CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps, PipelineOrchestrator,
-    StaticAes128KeyProvider,
+    is_aes128_encryption_mode, CancellationRegistry, HttpWebhookNotifier, OrchestratorDeps,
+    PipelineOrchestrator, StaticAes128KeyProvider,
 };
 pub use telemetry::{init_tracing, OtelGuard};
 use tokio::net::TcpListener;
@@ -129,6 +129,20 @@ pub async fn build_runtime_with_logs(
 
     let core = build_core_deps(&cfg).await?;
 
+    let persisted_policy = core.metadata.get_runtime_policy().await?;
+    let effective_encryption_mode = persisted_policy
+        .as_ref()
+        .map(|p| p.media.encryption_mode.as_str())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(cfg.transcoder.encryption_mode.as_str());
+    if is_aes128_encryption_mode(effective_encryption_mode)
+        && stream_worker::resolve_aes128_derivation_secret(&cfg, None).is_none()
+    {
+        return Err(CoreError::Validation(
+            "encryption_mode = 'aes-128' requires shared STREAM_MASTER_KEY (>= 32 bytes) or [auth].jwt_hs256_secret (cannot fall back to ephemeral security.admin_bootstrap_token)".into(),
+        ));
+    }
+
     let (capabilities, orchestrator) = match cfg.server.mode {
         ServerMode::Api => (MediaCapabilities::default(), None),
         ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::All => {
@@ -142,7 +156,14 @@ pub async fn build_runtime_with_logs(
     let (state, router) = match cfg.server.mode {
         ServerMode::Worker | ServerMode::WorkerOnce => (None, None),
         ServerMode::Api | ServerMode::All => {
-            let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs).await?;
+            let state = build_api_state(
+                &cfg,
+                &core,
+                &capabilities,
+                diagnostics_logs,
+                persisted_policy,
+            )
+            .await?;
             let router = build_router(state.clone(), web_dir);
             (Some(state), Some(router))
         }
@@ -277,15 +298,9 @@ fn build_worker_orchestrator(
     )
     .with_control_bus(Arc::clone(&core.control_bus));
 
-    if cfg
-        .transcoder
-        .encryption_mode
-        .eq_ignore_ascii_case("aes-128")
-    {
-        if let Some(secret) = resolve_aes128_derivation_secret(cfg) {
-            if let Ok(provider) = StaticAes128KeyProvider::new(secret) {
-                orchestrator = orchestrator.with_encryption_provider(Arc::new(provider));
-            }
+    if let Some(secret) = stream_worker::resolve_aes128_derivation_secret(cfg, None) {
+        if let Ok(provider) = StaticAes128KeyProvider::new(secret) {
+            orchestrator = orchestrator.with_encryption_provider(Arc::new(provider));
         }
     }
     orchestrator
@@ -293,26 +308,7 @@ fn build_worker_orchestrator(
 
 /// Resolves the deterministic AES-128 content key derivation secret shared by `stream-worker` and `stream-api`.
 pub fn resolve_aes128_derivation_secret(cfg: &AppConfig) -> Option<String> {
-    if let Ok(master) = std::env::var("STREAM_MASTER_KEY") {
-        let trimmed = master.trim();
-        if trimmed.len() >= stream_core::MIN_HMAC_SECRET_BYTES {
-            return Some(trimmed.to_string());
-        }
-    }
-    cfg.auth
-        .jwt_hs256_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            cfg.security
-                .admin_bootstrap_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-                .map(ToOwned::to_owned)
-        })
+    stream_worker::resolve_aes128_derivation_secret(cfg, None)
 }
 
 async fn build_api_state(
@@ -320,16 +316,15 @@ async fn build_api_state(
     core: &CoreRuntimeDeps,
     capabilities: &MediaCapabilities,
     diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
+    persisted_policy: Option<RuntimePolicySnapshot>,
 ) -> CoreResult<AppState> {
     let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
     let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
     let url_signer: Arc<dyn EdgeUrlSigner> = build_edge_url_signer(&cfg.storage)?;
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&cfg.server));
     let playback_signer = AppState::build_playback_signer(&cfg.auth);
-    let initial_policy = match core.metadata.get_runtime_policy().await {
-        Ok(Some(policy)) => policy,
-        _ => RuntimePolicySnapshot::from_config(cfg),
-    };
+    let initial_policy =
+        persisted_policy.unwrap_or_else(|| RuntimePolicySnapshot::from_config(cfg));
     let runtime_policy = RuntimePolicyCache::new(initial_policy);
 
     Ok(AppState {
@@ -355,15 +350,51 @@ async fn build_api_state(
     })
 }
 
+/// Target selection for [`ServerMode::WorkerOnce`] execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerOnceTarget {
+    /// Claim and execute one explicit job by ID (`--job-id` / `STREAM_JOB_ID`).
+    JobId(String),
+    /// Atomically claim and execute the next pending job (`--claim-next` / `STREAM_CLAIM_NEXT`).
+    ClaimNext,
+}
+
+fn resolve_worker_once_target(
+    job_id: Option<&str>,
+    claim_next: bool,
+) -> CoreResult<WorkerOnceTarget> {
+    let trimmed_job = job_id.map(str::trim).filter(|s| !s.is_empty());
+    match (trimmed_job, claim_next) {
+        (Some(_), true) => Err(CoreError::Validation(
+            "--mode worker-once cannot combine --job-id with --claim-next".into(),
+        )),
+        (Some(id), false) => Ok(WorkerOnceTarget::JobId(id.to_string())),
+        (None, true) => Ok(WorkerOnceTarget::ClaimNext),
+        (None, false) => Err(CoreError::Validation(
+            "--mode worker-once requires --job-id <JOB_ID> (or STREAM_JOB_ID) or --claim-next (or STREAM_CLAIM_NEXT=true)".into(),
+        )),
+    }
+}
+
 /// Runs the configured server mode (`all`, `api`, or `worker`) until `shutdown` is cancelled.
 pub async fn run_runtime(runtime: ServerRuntime, shutdown: CancellationToken) -> CoreResult<()> {
-    run_runtime_with_job(runtime, None, shutdown).await
+    run_runtime_with_options(runtime, None, false, shutdown).await
 }
 
 /// Runs the configured server mode (`all`, `api`, `worker`, or `worker-once`) cleanly.
 pub async fn run_runtime_with_job(
     runtime: ServerRuntime,
     job_id: Option<String>,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    run_runtime_with_options(runtime, job_id, false, shutdown).await
+}
+
+/// Runs the configured server mode with explicit `worker-once` target options (`job_id` or `claim_next`).
+pub async fn run_runtime_with_options(
+    runtime: ServerRuntime,
+    job_id: Option<String>,
+    claim_next: bool,
     shutdown: CancellationToken,
 ) -> CoreResult<()> {
     let mode = runtime.config.server.mode;
@@ -419,19 +450,18 @@ pub async fn run_runtime_with_job(
             let orchestrator = runtime.orchestrator.ok_or_else(|| {
                 CoreError::External("worker orchestrator missing in ServerMode::WorkerOnce".into())
             })?;
-            let target_job = job_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "--mode worker-once requires --job-id <JOB_ID> (or STREAM_JOB_ID)".into(),
-                    )
-                })?;
+            let target = resolve_worker_once_target(job_id.as_deref(), claim_next)?;
             let worker_id = format!("worker-once-{}", new_id());
-            let _ = orchestrator
-                .execute_single_job(&worker_id, target_job)
-                .await?;
+            match target {
+                WorkerOnceTarget::JobId(target_job) => {
+                    let _ = orchestrator
+                        .execute_single_job(&worker_id, &target_job)
+                        .await?;
+                }
+                WorkerOnceTarget::ClaimNext => {
+                    let _ = orchestrator.execute_next_job(&worker_id).await?;
+                }
+            }
             Ok(())
         }
         ServerMode::All => {
@@ -834,5 +864,142 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_once_claim_next_processes_one_job_and_exits_cleanly() {
+        use chrono::Utc;
+        use stream_core::{UploadSession, VideoAsset, VideoStatus};
+        use stream_metadata::SqliteMetadataStore;
+        use stream_queue::SqliteJobQueue;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir, ServerMode::WorkerOnce, "stream_claim_next_one.db");
+        let metadata = SqliteMetadataStore::connect_and_migrate(&cfg.database.url)
+            .await
+            .unwrap();
+        let queue = SqliteJobQueue::new(metadata.pool().clone());
+
+        let now = Utc::now();
+        for vid in ["vid_cn_1", "vid_cn_2"] {
+            let mut video =
+                VideoAsset::new_vod(vid, Some(vid.into()), Some("src.mp4".into()), None);
+            video.status = VideoStatus::Ready;
+            let upload = UploadSession {
+                id: format!("upl_{vid}"),
+                video_id: vid.into(),
+                target_key: format!("videos/{vid}/raw/src.mp4"),
+                storage_upload_id: None,
+                total_bytes: 10,
+                received_bytes: 10,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            };
+            metadata.create_video(&video, &upload).await.unwrap();
+            queue.enqueue(vid, 3).await.unwrap();
+        }
+
+        let runtime = build_runtime(cfg, None).await.unwrap();
+        run_runtime_with_options(runtime, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+
+        // Exactly one job should have been processed; the second must remain claimable.
+        let remaining = queue.claim_next("verifier-worker", 30).await.unwrap();
+        assert!(
+            remaining.is_some(),
+            "expected second queued job to remain pending after --claim-next processed one job"
+        );
+        assert!(
+            queue.claim_next("verifier-worker", 30).await.unwrap().is_none(),
+            "expected no third job in queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_once_claim_next_exits_ok_when_queue_empty() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir, ServerMode::WorkerOnce, "stream_claim_next_empty.db");
+        let runtime = build_runtime(cfg.clone(), None).await.unwrap();
+
+        run_runtime_with_options(runtime, None, true, CancellationToken::new())
+            .await
+            .unwrap();
+
+        // Combining --job-id and --claim-next must be rejected as ambiguous Validation error.
+        let runtime_both = build_runtime(cfg, None).await.unwrap();
+        let err = run_runtime_with_options(
+            runtime_both,
+            Some("job_123".into()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn aes128_mode_rejects_ambiguous_bootstrap_fallback_on_non_loopback() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::All, "stream_aes128_guard.db");
+        cfg.server.host = "0.0.0.0".to_string();
+        cfg.auth.mode = AuthMode::Disabled;
+        cfg.security.protect_admin_routes = true;
+        cfg.security.allow_unauthenticated_admin = false;
+        cfg.security.admin_bootstrap_token = None;
+        cfg.auth.jwt_hs256_secret = None;
+        cfg.transcoder.encryption_mode = "aes-128".to_string();
+
+        // Ephemeral bootstrap token generated on non-loopback bind must NOT satisfy AES-128 key guard.
+        let err = match build_runtime(cfg.clone(), None).await {
+            Ok(_) => panic!("expected build_runtime to fail fast without shared AES-128 secret"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "expected CoreError::Validation, got {err:?}"
+        );
+
+        // Even an explicit admin_bootstrap_token must never be used for AES-128 key derivation.
+        cfg.security.admin_bootstrap_token =
+            Some("explicit-bootstrap-token-32-bytes-long!".to_string());
+        assert!(stream_worker::resolve_aes128_derivation_secret(&cfg, Some("")).is_none());
+        let err2 = match build_runtime(cfg.clone(), None).await {
+            Ok(_) => panic!("expected build_runtime to reject explicit admin_bootstrap_token fallback"),
+            Err(err) => err,
+        };
+        assert!(matches!(err2, CoreError::Validation(_)));
+
+        // Providing an explicit shared jwt_hs256_secret succeeds.
+        cfg.auth.jwt_hs256_secret = Some("shared-cluster-aes128-secret-32-bytes!".to_string());
+        assert!(build_runtime(cfg, None).await.is_ok());
+
+        // Persisted RuntimePolicy with encryption_mode = "aes128" must also fail fast without shared secret.
+        let dir_rt = TempDir::new().unwrap();
+        let mut rt_cfg = test_config(&dir_rt, ServerMode::WorkerOnce, "stream_aes128_rt.db");
+        rt_cfg.transcoder.encryption_mode = "none".to_string();
+        rt_cfg.security.admin_bootstrap_token =
+            Some("explicit-bootstrap-token-32-bytes-long!".to_string());
+        let rt_meta = stream_metadata::SqliteMetadataStore::connect_and_migrate(&rt_cfg.database.url)
+            .await
+            .unwrap();
+        rt_meta
+            .upsert_runtime_policy(&RuntimePolicySnapshot {
+                media: stream_core::MediaDefaultsSpec {
+                    encryption_mode: "aes128".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        drop(rt_meta);
+        let rt_err = match build_runtime(rt_cfg, None).await {
+            Ok(_) => panic!("expected persisted RuntimePolicy aes128 to reject missing shared secret"),
+            Err(err) => err,
+        };
+        assert!(matches!(rt_err, CoreError::Validation(_)));
     }
 }

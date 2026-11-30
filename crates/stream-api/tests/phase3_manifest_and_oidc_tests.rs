@@ -633,6 +633,60 @@ async fn aes128_encryption_key_endpoint_enforces_auth_and_matches_worker_key() {
         .unwrap()
         .derive_raw_key("vid_aes_1");
     assert_eq!(&body[..], &expected_key[..]);
+
+    // 4. RuntimePolicy encryption_mode: "aes128" activates key endpoint even when boot config is "none"
+    let dir2 = TempDir::new().unwrap();
+    let mut cfg2 = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            allow_public_streams: false,
+            api_keys: vec![ApiKeyEntry {
+                key: "tenant-a-key".into(),
+                tenant_id: Some("tenant-a".into()),
+                roles: vec!["reader".into()],
+            }],
+            jwt_hs256_secret: Some(master.into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg2.transcoder.encryption_mode = "none".into();
+    let (state2, metadata2) = setup_test_state(&dir2, cfg2).await;
+    state2
+        .runtime_policy
+        .set(stream_core::RuntimePolicySnapshot {
+            media: stream_core::MediaDefaultsSpec {
+                encryption_mode: "aes128".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let mut video2 = video.clone();
+    video2.id = "vid_aes_rt".into();
+    let mut upload2 = upload.clone();
+    upload2.id = "upl_aes_rt".into();
+    upload2.video_id = "vid_aes_rt".into();
+    metadata2.create_video(&video2, &upload2).await.unwrap();
+
+    let app2 = build_router(state2, None);
+    let rt_resp = app2
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_aes_rt/encryption.key")
+                .header(header::AUTHORIZATION, "Bearer tenant-a-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt_resp.status(), StatusCode::OK);
+    let rt_body = rt_resp.into_body().collect().await.unwrap().to_bytes();
+    let expected_rt_key = StaticAes128KeyProvider::new(master)
+        .unwrap()
+        .derive_raw_key("vid_aes_rt");
+    assert_eq!(&rt_body[..], &expected_rt_key[..]);
 }
 
 #[tokio::test]

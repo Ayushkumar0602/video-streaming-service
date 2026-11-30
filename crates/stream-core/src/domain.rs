@@ -692,6 +692,21 @@ impl fmt::Debug for StorageProfileInput {
     }
 }
 
+/// Non-secret patch payload for updating an existing storage profile's metadata and flags
+/// without requiring or overwriting its stored encrypted credentials.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageProfileSettingsPatch {
+    pub provider: Option<String>,
+    pub account_id: Option<String>,
+    pub endpoint: Option<String>,
+    pub bucket: Option<String>,
+    pub region: Option<String>,
+    pub public_base_url: Option<String>,
+    pub delete_raw_after_ready: Option<bool>,
+    pub is_default_upload: Option<bool>,
+    pub enabled: Option<bool>,
+}
+
 /// Persisted declarative platform deployment manifest revision (`deployment_manifests`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentManifestRecord {

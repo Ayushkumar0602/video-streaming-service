@@ -200,42 +200,20 @@ pub async fn get_encryption_key(
         Err(early_resp) => return Ok(early_resp),
     };
 
-    if !state
-        .config
-        .transcoder
-        .encryption_mode
-        .eq_ignore_ascii_case("aes-128")
-    {
+    let policy = state.runtime_policy.get().await;
+    let effective_encryption_mode = if policy.media.encryption_mode.trim().is_empty() {
+        state.config.transcoder.encryption_mode.as_str()
+    } else {
+        policy.media.encryption_mode.as_str()
+    };
+    if !stream_worker::is_aes128_encryption_mode(effective_encryption_mode) {
         return Err(ApiError(CoreError::NotFound(
             "encryption key is not enabled for this stream".into(),
         )));
     }
 
-    let secret = std::env::var("STREAM_MASTER_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-        .or_else(|| {
-            state
-                .config
-                .auth
-                .jwt_hs256_secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| {
-            state
-                .config
-                .security
-                .admin_bootstrap_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-                .map(ToOwned::to_owned)
-        })
-        .ok_or_else(|| {
+    let secret =
+        stream_worker::resolve_aes128_derivation_secret(&state.config, None).ok_or_else(|| {
             ApiError(CoreError::External(
                 "AES-128 encryption key derivation secret not configured".into(),
             ))

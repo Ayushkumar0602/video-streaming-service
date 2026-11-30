@@ -154,6 +154,14 @@ impl PipelineOrchestrator {
         self
     }
 
+    async fn run_claimed_once(&self, job: TranscodeJob, worker_id: &str) -> CoreResult<String> {
+        let job_id = job.id.clone();
+        self.process_job_with_worker(job, worker_id.to_string())
+            .await?;
+        let _ = self.outbox.dispatch_due_once().await;
+        Ok(job_id)
+    }
+
     /// Claims and executes a single job by `job_id` (`ServerMode::WorkerOnce`).
     ///
     /// Returns `Ok(true)` if the job was claimed and processed, or `Ok(false)` idempotently if
@@ -169,10 +177,22 @@ impl PipelineOrchestrator {
             info!(job_id = %job_id, worker_id = %worker_id, "job already claimed or finished; worker-once exiting idempotently");
             return Ok(false);
         };
-        self.process_job_with_worker(job, worker_id.to_string())
-            .await?;
-        let _ = self.outbox.dispatch_due_once().await;
+        let _ = self.run_claimed_once(job, worker_id).await?;
         Ok(true)
+    }
+
+    /// Atomically claims and executes the next pending job from the queue (`ServerMode::WorkerOnce --claim-next`).
+    ///
+    /// Returns `Ok(Some(job_id))` if a job was claimed and processed, or `Ok(None)` idempotently
+    /// when the queue has no ready jobs.
+    pub async fn execute_next_job(&self, worker_id: &str) -> CoreResult<Option<String>> {
+        let lease_secs = self.worker.effective_lease_secs();
+        let Some(job) = self.deps.queue.claim_next(worker_id, lease_secs).await? else {
+            info!(worker_id = %worker_id, "no pending job available; worker-once --claim-next exiting idempotently");
+            return Ok(None);
+        };
+        let job_id = self.run_claimed_once(job, worker_id).await?;
+        Ok(Some(job_id))
     }
 
     /// Returns the shared [`OutboxDispatcher`].

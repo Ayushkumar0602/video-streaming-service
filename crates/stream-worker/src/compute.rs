@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use stream_core::{
-    validate_webhook_target_url, ComputeDispatchReceipt, ComputeDispatchRequest, ComputeExecutor,
-    CoreError, CoreResult, EncryptionKeyProvider, MediaEncryptionKey, MIN_HMAC_SECRET_BYTES,
+    validate_webhook_target_url, AppConfig, ComputeDispatchReceipt, ComputeDispatchRequest,
+    ComputeExecutor, CoreError, CoreResult, EncryptionKeyProvider, MediaEncryptionKey,
+    MIN_HMAC_SECRET_BYTES,
 };
 use zeroize::Zeroize;
 
@@ -360,6 +361,45 @@ impl ComputeExecutor for ExternalWebhookExecutor {
     }
 }
 
+/// Returns `true` when `mode` enables HLS AES-128 encryption (`"aes-128"` or `"aes128"`).
+pub fn is_aes128_encryption_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "aes-128" | "aes128"
+    )
+}
+
+/// Resolves the deterministic AES-128 content key derivation secret shared by `stream-worker` and `stream-api`.
+///
+/// Checks `master_key_override` (if provided) or `STREAM_MASTER_KEY` first, then explicit
+/// `[auth].jwt_hs256_secret`. Never falls back to `[security].admin_bootstrap_token`, which can
+/// be generated ephemerally per process and diverge between API and worker pods.
+pub fn resolve_aes128_derivation_secret(
+    cfg: &AppConfig,
+    master_key_override: Option<&str>,
+) -> Option<String> {
+    let env_master;
+    let master = match master_key_override {
+        Some(val) => Some(val),
+        None => {
+            env_master = std::env::var("STREAM_MASTER_KEY").ok();
+            env_master.as_deref()
+        }
+    };
+    if let Some(trimmed) = master
+        .map(str::trim)
+        .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
+    {
+        return Some(trimmed.to_string());
+    }
+    cfg.auth
+        .jwt_hs256_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
+        .map(ToOwned::to_owned)
+}
+
 /// Deterministic HMAC-SHA256 [`EncryptionKeyProvider`] issuing 128-bit HLS AES-128 keys
 /// derived from the cluster master secret so `stream-worker` and `stream-api` agree without
 /// storing plaintext keys in the database or CDN manifests.
@@ -425,7 +465,7 @@ impl EncryptionKeyProvider for StaticAes128KeyProvider {
         video_id: &str,
         mode: &str,
     ) -> CoreResult<Option<MediaEncryptionKey>> {
-        if !mode.trim().eq_ignore_ascii_case("aes-128") {
+        if !is_aes128_encryption_mode(mode) {
             return Ok(None);
         }
         let raw_key = self.derive_raw_key(video_id);
@@ -469,6 +509,36 @@ mod tests {
         assert_eq!(k1.key_hex.len(), 32);
         assert_eq!(k1.key_uri, "/streams/vid_1/encryption.key");
         assert!(!format!("{k1:?}").contains(&k1.key_hex));
+
+        // Manifest schema uses "aes128"; both spellings must derive the identical key.
+        let k_manifest = provider
+            .issue_key("vid_1", "aes128")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(k_manifest.key_hex, k1.key_hex);
+        assert_eq!(k_manifest.iv_hex, k1.iv_hex);
+        assert_eq!(k_manifest.scheme, "aes-128");
+    }
+
+    #[test]
+    fn resolve_aes128_secret_prefers_master_key_then_jwt_and_never_uses_bootstrap_token() {
+        let mut cfg = AppConfig::default();
+        cfg.security.admin_bootstrap_token =
+            Some("bootstrap-token-must-never-be-used-for-aes128".into());
+        assert_eq!(resolve_aes128_derivation_secret(&cfg, Some("")), None);
+
+        cfg.auth.jwt_hs256_secret = Some("shared-jwt-secret-at-least-32-bytes!".into());
+        assert_eq!(
+            resolve_aes128_derivation_secret(&cfg, Some("")).as_deref(),
+            Some("shared-jwt-secret-at-least-32-bytes!")
+        );
+
+        assert_eq!(
+            resolve_aes128_derivation_secret(&cfg, Some("explicit-master-key-at-least-32-bytes!"))
+                .as_deref(),
+            Some("explicit-master-key-at-least-32-bytes!")
+        );
     }
 
     #[tokio::test]

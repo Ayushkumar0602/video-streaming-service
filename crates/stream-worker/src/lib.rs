@@ -9,7 +9,8 @@ pub mod webhook;
 
 pub use cancellation::CancellationRegistry;
 pub use compute::{
-    EcsTaskExecutor, EmbeddedWorkerExecutor, ExternalWebhookExecutor, KubernetesJobExecutor,
+    is_aes128_encryption_mode, resolve_aes128_derivation_secret, EcsTaskExecutor,
+    EmbeddedWorkerExecutor, ExternalWebhookExecutor, KubernetesJobExecutor,
     StaticAes128KeyProvider,
 };
 pub use disk::{cleanup_stale_staging_dirs, OsStagingDiskProbe};

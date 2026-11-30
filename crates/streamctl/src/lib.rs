@@ -3,6 +3,7 @@
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod loader;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

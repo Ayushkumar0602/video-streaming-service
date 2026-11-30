@@ -724,7 +724,9 @@ async fn build_effective_redacted_manifest(
     Ok(manifest.redacted())
 }
 
-async fn load_effective_runtime_policy(state: &AppState) -> Result<RuntimePolicySnapshot, ApiError> {
+async fn load_effective_runtime_policy(
+    state: &AppState,
+) -> Result<RuntimePolicySnapshot, ApiError> {
     if let Some(persisted) = state.metadata.get_runtime_policy().await? {
         state.runtime_policy.set(persisted.clone()).await;
         return Ok(persisted);
@@ -843,7 +845,13 @@ async fn execute_batch_mutations(
     next_policy: Option<&RuntimePolicySnapshot>,
     last_deployment: Option<&PlatformManifestV1>,
     actor: Option<String>,
-) -> Result<(Option<RuntimePolicySnapshot>, Option<DeploymentManifestRecord>), ApiError> {
+) -> Result<
+    (
+        Option<RuntimePolicySnapshot>,
+        Option<DeploymentManifestRecord>,
+    ),
+    ApiError,
+> {
     if !all_profiles.is_empty() {
         reconcile_storage_profiles(state, all_profiles).await?;
     }

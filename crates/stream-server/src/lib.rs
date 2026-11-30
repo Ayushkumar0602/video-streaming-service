@@ -912,7 +912,11 @@ mod tests {
             "expected second queued job to remain pending after --claim-next processed one job"
         );
         assert!(
-            queue.claim_next("verifier-worker", 30).await.unwrap().is_none(),
+            queue
+                .claim_next("verifier-worker", 30)
+                .await
+                .unwrap()
+                .is_none(),
             "expected no third job in queue"
         );
     }
@@ -967,7 +971,9 @@ mod tests {
             Some("explicit-bootstrap-token-32-bytes-long!".to_string());
         assert!(stream_worker::resolve_aes128_derivation_secret(&cfg, Some("")).is_none());
         let err2 = match build_runtime(cfg.clone(), None).await {
-            Ok(_) => panic!("expected build_runtime to reject explicit admin_bootstrap_token fallback"),
+            Ok(_) => {
+                panic!("expected build_runtime to reject explicit admin_bootstrap_token fallback")
+            }
             Err(err) => err,
         };
         assert!(matches!(err2, CoreError::Validation(_)));
@@ -982,9 +988,10 @@ mod tests {
         rt_cfg.transcoder.encryption_mode = "none".to_string();
         rt_cfg.security.admin_bootstrap_token =
             Some("explicit-bootstrap-token-32-bytes-long!".to_string());
-        let rt_meta = stream_metadata::SqliteMetadataStore::connect_and_migrate(&rt_cfg.database.url)
-            .await
-            .unwrap();
+        let rt_meta =
+            stream_metadata::SqliteMetadataStore::connect_and_migrate(&rt_cfg.database.url)
+                .await
+                .unwrap();
         rt_meta
             .upsert_runtime_policy(&RuntimePolicySnapshot {
                 media: stream_core::MediaDefaultsSpec {
@@ -997,7 +1004,9 @@ mod tests {
             .unwrap();
         drop(rt_meta);
         let rt_err = match build_runtime(rt_cfg, None).await {
-            Ok(_) => panic!("expected persisted RuntimePolicy aes128 to reject missing shared secret"),
+            Ok(_) => {
+                panic!("expected persisted RuntimePolicy aes128 to reject missing shared secret")
+            }
             Err(err) => err,
         };
         assert!(matches!(rt_err, CoreError::Validation(_)));

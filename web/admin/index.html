@@ -4,11 +4,903 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Stream Studio Control Plane — Admin</title>
+  <link rel="stylesheet" href="./admin.css">
+  <script src="./admin.js" defer></script>
 </head>
 <body>
-  <main id="admin-control-plane-root">
-    <h1>Stream Studio Control Plane — Admin</h1>
-    <p>Dedicated admin console shell. Full operations console loading in Phase 4 Task 2.</p>
-  </main>
+  <div id="admin-control-plane-root" class="ops-root">
+    <!-- ==================== LOGIN GATE ==================== -->
+    <section id="login-gate" class="login-gate" aria-label="Control Plane Sign In">
+      <div class="login-card">
+        <div class="login-brand">
+          <div class="brand-mark" aria-hidden="true"></div>
+          <div>
+            <h1>Stream Studio Control Plane</h1>
+            <p class="muted">Dedicated Operations, Multi-Cloud Storage &amp; Policy Console</p>
+          </div>
+        </div>
+
+        <form id="login-form" class="login-form" novalidate>
+          <label class="field">
+            <span>Control Plane API Base URL</span>
+            <input id="login-api-base" type="url" spellcheck="false" autocomplete="url" required placeholder="https://control.example.com">
+            <small class="field-hint">Defaults to current origin. Change only if managing a remote control plane.</small>
+          </label>
+
+          <label class="field">
+            <span>Admin Token / API Key / Bearer JWT</span>
+            <input id="login-token" type="password" autocomplete="off" placeholder="Enter admin bootstrap token, API key, or JWT">
+            <small class="field-hint">Sent via <code>Authorization: Bearer</code> (and <code>X-Admin-Token</code> for opaque tokens). Never stored in URLs.</small>
+          </label>
+
+          <label class="checkbox-row">
+            <input id="login-remember-session" type="checkbox">
+            <span>Keep in this browser tab session (<code>sessionStorage</code>)</span>
+          </label>
+
+          <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+
+          <div class="login-actions">
+            <button id="login-submit-btn" type="submit" class="btn btn-primary">Verify &amp; Sign In</button>
+            <button id="login-quick-connect-btn" type="button" class="btn btn-secondary">Connect without Token (Localhost / Auth Disabled)</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- ==================== AUTHENTICATED DASHBOARD ==================== -->
+    <div id="admin-dashboard" class="ops-shell hidden">
+      <header class="ops-header">
+        <div class="ops-header-left">
+          <div class="brand-mark" aria-hidden="true"></div>
+          <div class="brand-copy">
+            <span class="brand-title">Stream Studio Control Plane</span>
+            <span class="brand-subtitle mono" id="hdr-api-base">—</span>
+          </div>
+          <div class="hdr-badges">
+            <span id="hdr-server-mode" class="badge badge-neutral mono">mode: —</span>
+            <span id="hdr-db-backend" class="badge badge-neutral mono">db: —</span>
+            <span id="hdr-default-storage" class="badge badge-info mono">storage: —</span>
+            <span id="hdr-policy-version" class="badge badge-neutral mono">policy: —</span>
+            <span id="hdr-staging-badge" class="badge badge-ok mono">staging: ok</span>
+          </div>
+        </div>
+
+        <div class="ops-header-right">
+          <span id="hdr-poll-status" class="badge badge-ok mono">Live 4s</span>
+          <label class="toggle-inline" title="Pause or resume automatic overview/jobs polling">
+            <input id="hdr-poll-toggle" type="checkbox" checked>
+            <span>Auto-Poll</span>
+          </label>
+          <button id="hdr-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+          <button id="hdr-signout-btn" type="button" class="btn btn-danger-ghost btn-sm">Sign Out</button>
+        </div>
+      </header>
+
+      <div class="ops-body">
+        <nav class="ops-sidebar" aria-label="Control Plane Sections">
+          <button id="nav-overview" type="button" class="side-nav-btn active" data-section="overview">
+            <span class="nav-dot" aria-hidden="true"></span>
+            <span>1. Overview &amp; Jobs</span>
+          </button>
+          <button id="nav-topology" type="button" class="side-nav-btn" data-section="topology">
+            <span class="nav-dot" aria-hidden="true"></span>
+            <span>2. Topology Map</span>
+          </button>
+          <button id="nav-storage" type="button" class="side-nav-btn" data-section="storage">
+            <span class="nav-dot" aria-hidden="true"></span>
+            <span>3. Storage &amp; CORS</span>
+          </button>
+          <button id="nav-policy" type="button" class="side-nav-btn" data-section="policy">
+            <span class="nav-dot" aria-hidden="true"></span>
+            <span>4. Dispatch, Auth &amp; Media</span>
+          </button>
+          <button id="nav-manifests" type="button" class="side-nav-btn" data-section="manifests">
+            <span class="nav-dot" aria-hidden="true"></span>
+            <span>5. Manifests &amp; Rollback</span>
+          </button>
+          <button id="nav-audit" type="button" class="side-nav-btn" data-section="audit">
+            <span class="nav-dot" aria-hidden="true"></span>
+            <span>6. Security Audit</span>
+          </button>
+          <button id="nav-blueprints" type="button" class="side-nav-btn" data-section="blueprints">
+            <span class="nav-dot" aria-hidden="true"></span>
+            <span>7. Blueprints &amp; CLI</span>
+          </button>
+        </nav>
+
+        <main class="ops-main">
+          <div id="global-status-banner" class="alert hidden" role="status"></div>
+
+          <!-- ========== SECTION 1: OVERVIEW & LIVE MONITORING ========== -->
+          <section id="section-overview" class="ops-section">
+            <div class="section-head">
+              <div>
+                <h2>Cluster Overview &amp; Live Queue Monitoring</h2>
+                <p class="muted">Real-time transcode queue depth, staging disk pressure, cost optimization hints, and job intervention.</p>
+              </div>
+              <div class="section-head-meta">
+                <span id="ov-generated-at" class="mono muted">Updated: —</span>
+                <span id="ov-staging-pressure-badge" class="badge badge-ok">Staging Disk: Healthy</span>
+                <span id="ov-library-summary" class="badge badge-neutral mono">Videos: —</span>
+              </div>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <span class="kpi-label">Queued</span>
+                <strong id="kpi-queued" class="kpi-val mono">0</strong>
+                <span class="kpi-sub">Pending worker claim</span>
+              </div>
+              <div class="kpi-card kpi-info">
+                <span class="kpi-label">Running</span>
+                <strong id="kpi-running" class="kpi-val mono">0</strong>
+                <span class="kpi-sub">Active transcodes</span>
+              </div>
+              <div class="kpi-card kpi-danger">
+                <span class="kpi-label">Failed</span>
+                <strong id="kpi-failed" class="kpi-val mono">0</strong>
+                <span class="kpi-sub">Dead / retryable</span>
+              </div>
+              <div class="kpi-card kpi-ok">
+                <span class="kpi-label">Completed</span>
+                <strong id="kpi-completed" class="kpi-val mono">0</strong>
+                <span class="kpi-sub">Ready assets</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Active Leases</span>
+                <strong id="kpi-active-leases" class="kpi-val mono">0</strong>
+                <span class="kpi-sub">Leased worker locks</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Oldest Queued Age</span>
+                <strong id="kpi-oldest-queued" class="kpi-val mono">—</strong>
+                <span class="kpi-sub">Queue wait latency</span>
+              </div>
+              <div class="kpi-card kpi-warn">
+                <span class="kpi-label">Expired Uploads</span>
+                <strong id="kpi-expired-uploads" class="kpi-val mono">0</strong>
+                <span class="kpi-sub" id="kpi-active-uploads">Active sessions: 0</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Cancelled Jobs</span>
+                <strong id="kpi-cancelled" class="kpi-val mono">0</strong>
+                <span class="kpi-sub" id="kpi-videos-ready">Library ready: 0</span>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h3>Cost &amp; Capacity Optimization Hints <span id="cost-hints-count" class="badge badge-neutral mono">0</span></h3>
+              </div>
+              <div id="cost-hints-list" class="hints-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h3>Live Transcode Jobs</h3>
+                <div class="panel-controls">
+                  <label class="inline-select">
+                    <span>Status</span>
+                    <select id="jobs-status-filter">
+                      <option value="">All statuses</option>
+                      <option value="queued">queued</option>
+                      <option value="running">running</option>
+                      <option value="failed">failed</option>
+                      <option value="completed">completed</option>
+                      <option value="cancelled">cancelled</option>
+                    </select>
+                  </label>
+                  <label class="inline-select">
+                    <span>Limit</span>
+                    <select id="jobs-limit-select">
+                      <option value="25">25</option>
+                      <option value="50" selected>50</option>
+                      <option value="100">100</option>
+                      <option value="200">200</option>
+                    </select>
+                  </label>
+                  <button id="jobs-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh Jobs</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="ops-table">
+                  <thead>
+                    <tr>
+                      <th>Job ID</th>
+                      <th>Video ID</th>
+                      <th>Status</th>
+                      <th>Attempt</th>
+                      <th>Progress / Stage</th>
+                      <th>Worker / Lease</th>
+                      <th>Last Error</th>
+                      <th>Updated</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="jobs-table-body"></tbody>
+                </table>
+                <div id="jobs-empty-state" class="empty-state hidden">No transcode jobs match the current filter.</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== SECTION 2: INTERACTIVE ARCHITECTURE TOPOLOGY ========== -->
+          <section id="section-topology" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Control-Plane Architecture Topology</h2>
+                <p class="muted">Live hydrated dependency graph. Click any node to jump directly to its configuration or operational panel.</p>
+              </div>
+              <button id="topology-refresh-btn" type="button" class="btn btn-secondary btn-sm">Sync Topology</button>
+            </div>
+
+            <div class="panel topology-panel">
+              <svg id="topology-svg" class="topology-svg" viewBox="0 0 1120 310" role="img" aria-label="Stream Studio Control Plane Topology">
+                <defs>
+                  <marker id="topo-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"></path>
+                  </marker>
+                </defs>
+
+                <!-- Connectors -->
+                <line x1="205" y1="150" x2="245" y2="150" class="topo-edge" marker-end="url(#topo-arrow)"></line>
+                <line x1="425" y1="150" x2="465" y2="150" class="topo-edge" marker-end="url(#topo-arrow)"></line>
+                <line x1="645" y1="150" x2="685" y2="150" class="topo-edge" marker-end="url(#topo-arrow)"></line>
+                <line x1="865" y1="150" x2="905" y2="150" class="topo-edge" marker-end="url(#topo-arrow)"></line>
+
+                <!-- Node 1: Auth IdP / Ingress -->
+                <g id="topo-node-auth" class="topo-node" data-target-section="policy" tabindex="0" role="button" aria-label="Open Auth IdP and Policy Configurator">
+                  <rect x="20" y="65" width="185" height="170" rx="12" class="topo-box"></rect>
+                  <rect x="20" y="65" width="185" height="6" rx="3" class="topo-accent topo-accent-info"></rect>
+                  <text x="36" y="96" class="topo-title">Auth IdP / Ingress</text>
+                  <text id="topo-auth-sub" x="36" y="120" class="topo-sub">mode: —</text>
+                  <text id="topo-auth-detail" x="36" y="144" class="topo-detail">issuer: —</text>
+                  <rect x="36" y="182" width="108" height="26" rx="6" class="topo-pill-bg"></rect>
+                  <text id="topo-auth-badge" x="46" y="199" class="topo-badge-text">checking…</text>
+                </g>
+
+                <!-- Node 2: Control Plane API -->
+                <g id="topo-node-api" class="topo-node" data-target-section="overview" tabindex="0" role="button" aria-label="Open Overview and Live Monitoring">
+                  <rect x="245" y="65" width="180" height="170" rx="12" class="topo-box"></rect>
+                  <rect x="245" y="65" width="180" height="6" rx="3" class="topo-accent topo-accent-ok"></rect>
+                  <text x="261" y="96" class="topo-title">Control Plane API</text>
+                  <text id="topo-api-sub" x="261" y="120" class="topo-sub">mode: —</text>
+                  <text id="topo-api-detail" x="261" y="144" class="topo-detail">policy v—</text>
+                  <rect x="261" y="182" width="118" height="26" rx="6" class="topo-pill-bg"></rect>
+                  <text id="topo-api-badge" x="271" y="199" class="topo-badge-text">checking…</text>
+                </g>
+
+                <!-- Node 3: Metadata & Queue -->
+                <g id="topo-node-queue" class="topo-node" data-target-section="overview" tabindex="0" role="button" aria-label="Open Metadata and Job Queue">
+                  <rect x="465" y="65" width="180" height="170" rx="12" class="topo-box"></rect>
+                  <rect x="465" y="65" width="180" height="6" rx="3" class="topo-accent topo-accent-info"></rect>
+                  <text x="481" y="96" class="topo-title">Metadata &amp; Queue</text>
+                  <text id="topo-queue-sub" x="481" y="120" class="topo-sub">db: —</text>
+                  <text id="topo-queue-detail" x="481" y="144" class="topo-detail">q:0 / r:0 / f:0</text>
+                  <rect x="481" y="182" width="124" height="26" rx="6" class="topo-pill-bg"></rect>
+                  <text id="topo-queue-badge" x="491" y="199" class="topo-badge-text">checking…</text>
+                </g>
+
+                <!-- Node 4: Compute Dispatch / Workers -->
+                <g id="topo-node-compute" class="topo-node" data-target-section="policy" tabindex="0" role="button" aria-label="Open Compute Dispatch Configurator">
+                  <rect x="685" y="65" width="180" height="170" rx="12" class="topo-box"></rect>
+                  <rect x="685" y="65" width="180" height="6" rx="3" class="topo-accent topo-accent-ok"></rect>
+                  <text x="701" y="96" class="topo-title">Compute / Workers</text>
+                  <text id="topo-compute-sub" x="701" y="120" class="topo-sub">exec: —</text>
+                  <text id="topo-compute-detail" x="701" y="144" class="topo-detail">accel: — · jobs: —</text>
+                  <rect x="701" y="182" width="128" height="26" rx="6" class="topo-pill-bg"></rect>
+                  <text id="topo-compute-badge" x="711" y="199" class="topo-badge-text">checking…</text>
+                </g>
+
+                <!-- Node 5: Storage Backends -->
+                <g id="topo-node-storage" class="topo-node" data-target-section="storage" tabindex="0" role="button" aria-label="Open Multi-Cloud Storage Studio">
+                  <rect x="905" y="65" width="195" height="170" rx="12" class="topo-box"></rect>
+                  <rect x="905" y="65" width="195" height="6" rx="3" class="topo-accent topo-accent-info"></rect>
+                  <text x="921" y="96" class="topo-title">Storage Backends</text>
+                  <text id="topo-storage-sub" x="921" y="120" class="topo-sub">default: —</text>
+                  <text id="topo-storage-detail" x="921" y="144" class="topo-detail">profiles: 0</text>
+                  <rect x="921" y="182" width="136" height="26" rx="6" class="topo-pill-bg"></rect>
+                  <text id="topo-storage-badge" x="931" y="199" class="topo-badge-text">checking…</text>
+                </g>
+              </svg>
+            </div>
+
+            <div id="topology-summary-grid" class="topo-cards-grid"></div>
+          </section>
+
+          <!-- ========== SECTION 3: MULTI-CLOUD STORAGE & CORS STUDIO ========== -->
+          <section id="section-storage" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Multi-Cloud Storage &amp; CORS Studio</h2>
+                <p class="muted">Configure Cloudflare R2, AWS S3, Azure Blob, GCS, and LocalFS targets. Existing secrets stay encrypted via <code>secret://profile/&lt;id&gt;</code> when editing settings.</p>
+              </div>
+              <div class="section-head-meta">
+                <span id="storage-default-backend" class="badge badge-neutral mono">primary: —</span>
+                <span id="storage-active-target" class="badge badge-info mono">active upload: —</span>
+                <span id="storage-presigned-targets" class="badge badge-neutral mono">presigned: —</span>
+                <button id="storage-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh Storage</button>
+              </div>
+            </div>
+
+            <div class="split-grid">
+              <div class="stack-col">
+                <div class="panel">
+                  <div class="panel-head">
+                    <h3>Storage Targets &amp; BYOS Profiles</h3>
+                  </div>
+                  <div id="storage-profiles-list" class="profile-list"></div>
+                </div>
+
+                <div id="playback-probe-card" class="panel">
+                  <div class="panel-head">
+                    <h3>Browser Playback &amp; CORS Diagnostics</h3>
+                    <label class="inline-select">
+                      <span>Origin</span>
+                      <input id="playback-probe-origin" type="url" spellcheck="false" placeholder="https://player.example.com">
+                    </label>
+                  </div>
+                  <div id="playback-probe-result" class="probe-result muted">
+                    Select "Verify Playback" on any storage profile to test presigned/edge URL generation, CORS preflight (OPTIONS), and HTTP Range bytes=0-15 delivery.
+                  </div>
+                  <div id="playback-cors-json-wrap" class="hidden">
+                    <div class="code-head">
+                      <span>Suggested Bucket CORS JSON</span>
+                      <button id="copy-cors-json-btn" type="button" class="btn btn-secondary btn-sm">Copy CORS JSON</button>
+                    </div>
+                    <pre id="playback-cors-json" class="code-block mono"></pre>
+                  </div>
+                  <div id="playback-proxy-fallback-note" class="alert alert-info hidden">
+                    <strong>Direct Proxy Fallback:</strong> If object-store CORS cannot be updated immediately, set
+                    <code>STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL=false</code> on the API server so segments stream cleanly through <code>/streams/{id}/*</code> without browser-to-bucket CORS.
+                  </div>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <h3 id="sp-form-title">Create Storage Profile</h3>
+                  <button id="sp-reset-btn" type="button" class="btn btn-secondary btn-sm">Reset / New</button>
+                </div>
+
+                <form id="storage-profile-form" class="ops-form" novalidate>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Profile ID</span>
+                      <input id="sp-id" type="text" required pattern="[a-z0-9_-]+" placeholder="e.g. r2_prod">
+                      <small class="field-hint">Lowercase alphanumeric, <code>-</code> or <code>_</code>.</small>
+                    </label>
+                    <label class="field">
+                      <span>Provider</span>
+                      <select id="sp-provider">
+                        <option value="r2">Cloudflare R2 (r2)</option>
+                        <option value="s3">AWS S3 / S3-Compatible (s3)</option>
+                        <option value="azblob">Azure Blob Storage (azblob)</option>
+                        <option value="gcs">Google Cloud Storage (gcs)</option>
+                        <option value="local">LocalFS (local)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div id="sp-local-note" class="alert alert-info hidden">
+                    <strong>LocalFS Target:</strong> Built-in server disk backend configured via <code>storage.local_root</code>. No cloud credentials needed — use Set Default or Save to activate <code>local</code> as the default upload target.
+                  </div>
+
+                  <div id="sp-account-id-group" class="field">
+                    <span>Cloudflare Account ID</span>
+                    <input id="sp-account-id" type="text" spellcheck="false" placeholder="e.g. 9f3c... (optional if Endpoint URL is set)">
+                    <small id="sp-account-id-hint" class="field-hint">If Endpoint is blank, R2 derives <code>https://&lt;account_id&gt;.r2.cloudflarestorage.com</code>.</small>
+                  </div>
+
+                  <div id="sp-bucket-group" class="form-row-2">
+                    <label class="field">
+                      <span id="sp-bucket-label">Bucket Name</span>
+                      <input id="sp-bucket" type="text" spellcheck="false" placeholder="media-prod">
+                    </label>
+                    <label class="field" id="sp-region-group">
+                      <span id="sp-region-label">Region</span>
+                      <input id="sp-region" type="text" spellcheck="false" placeholder="auto">
+                    </label>
+                  </div>
+
+                  <div id="sp-endpoint-group" class="field">
+                    <span id="sp-endpoint-label">Endpoint URL</span>
+                    <input id="sp-endpoint" type="url" spellcheck="false" placeholder="https://acct.r2.cloudflarestorage.com">
+                    <small id="sp-endpoint-hint" class="field-hint">Required for custom S3-compatible stores; auto-derived for R2/S3/Azure/GCS when blank.</small>
+                  </div>
+
+                  <div id="sp-creds-group" class="stack-col-sm">
+                    <label class="field">
+                      <span id="sp-access-key-label">Access Key ID</span>
+                      <input id="sp-access-key-id" type="text" autocomplete="off" spellcheck="false" placeholder="Enter access key ID">
+                    </label>
+                    <label class="field">
+                      <span id="sp-secret-key-label">Secret Access Key</span>
+                      <textarea id="sp-secret-access-key" rows="2" spellcheck="false" placeholder="Enter secret key (or leave blank when editing to preserve existing encrypted secret)"></textarea>
+                      <small id="sp-secret-hint" class="field-hint">When editing an existing profile with a blank secret, updates apply via <code>secret://profile/&lt;id&gt;</code> without overwriting stored credentials.</small>
+                    </label>
+                    <div id="sp-gcs-note" class="alert alert-info hidden">
+                      <strong>GCS Credentials:</strong> Paste the full Google Cloud Service Account JSON inside the Secret field above; use Access Key ID as an optional label or service account email.
+                    </div>
+                  </div>
+
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Public / CDN Base URL (Optional)</span>
+                      <input id="sp-public-base-url" type="url" spellcheck="false" placeholder="https://cdn.example.com">
+                    </label>
+                    <label class="field">
+                      <span>Tenant ID (Optional BYOS Scope)</span>
+                      <input id="sp-tenant-id" type="text" spellcheck="false" placeholder="global if empty">
+                    </label>
+                  </div>
+
+                  <div class="checkbox-grid">
+                    <label class="checkbox-row">
+                      <input id="sp-is-default-upload" type="checkbox">
+                      <span>Set as Default Upload Target</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input id="sp-delete-raw" type="checkbox">
+                      <span>Delete Raw Source After Ready</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input id="sp-enabled" type="checkbox" checked>
+                      <span>Profile Enabled</span>
+                    </label>
+                  </div>
+
+                  <div id="sp-form-feedback" class="alert hidden" role="status"></div>
+
+                  <div class="form-actions">
+                    <button id="sp-test-btn" type="button" class="btn btn-secondary">Test CRUD Connection</button>
+                    <button id="sp-save-btn" type="submit" class="btn btn-primary">Save Storage Profile</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== SECTION 4: COMPUTE DISPATCH, AUTH/OIDC & MEDIA POLICY ========== -->
+          <section id="section-policy" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Compute Dispatch, Auth/OIDC &amp; Media Policy</h2>
+                <p class="muted">Hot-reloadable control-plane policy applied declaratively as modular <code>DispatchPolicy</code> and <code>RuntimePolicy</code> resources.</p>
+              </div>
+              <div class="section-head-meta">
+                <span id="policy-version-badge" class="badge badge-info mono">v—</span>
+                <span id="policy-updated-at" class="mono muted">Updated: —</span>
+                <button id="policy-reload-btn" type="button" class="btn btn-secondary btn-sm">Reload Policy</button>
+              </div>
+            </div>
+
+            <form id="runtime-policy-form" class="ops-form" novalidate>
+              <div class="policy-grid">
+                <!-- Compute Dispatch Card -->
+                <div class="panel">
+                  <div class="panel-head">
+                    <h3>Compute Dispatch (<code>DispatchPolicy</code>)</h3>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Topology</span>
+                      <select id="pol-topology">
+                        <option value="embedded">embedded</option>
+                        <option value="ecs">ecs</option>
+                        <option value="eks">eks</option>
+                        <option value="remote_worker">remote_worker</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Worker Executor</span>
+                      <select id="pol-worker-executor">
+                        <option value="embedded">embedded</option>
+                        <option value="kubernetes_job">kubernetes_job</option>
+                        <option value="ecs_task">ecs_task</option>
+                        <option value="external_webhook">external_webhook</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div class="form-row-3">
+                    <label class="field">
+                      <span>Hardware Accel</span>
+                      <select id="pol-accel">
+                        <option value="auto">auto</option>
+                        <option value="cpu">cpu</option>
+                        <option value="nvenc">nvenc</option>
+                        <option value="videotoolbox">videotoolbox</option>
+                        <option value="vaapi">vaapi</option>
+                        <option value="qsv">qsv</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Max Concurrent Jobs</span>
+                      <input id="pol-max-concurrent-jobs" type="number" min="1" max="1024" value="2">
+                    </label>
+                    <label class="field">
+                      <span>Min Free Staging (GB)</span>
+                      <input id="pol-min-free-staging-gb" type="number" min="0" max="100000" value="1">
+                    </label>
+                  </div>
+
+                  <div id="pol-k8s-fields" class="executor-subpanel hidden">
+                    <h4>Kubernetes Job Dispatch</h4>
+                    <div class="form-row-2">
+                      <label class="field">
+                        <span>K8s Namespace</span>
+                        <input id="pol-k8s-namespace" type="text" spellcheck="false" placeholder="default">
+                      </label>
+                      <label class="field">
+                        <span>Worker Image (Required)</span>
+                        <input id="pol-worker-image" type="text" spellcheck="false" placeholder="stream-server:worker">
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span>K8s API Endpoint (Optional)</span>
+                      <input id="pol-k8s-api-endpoint" type="url" spellcheck="false" placeholder="https://kubernetes.default.svc">
+                    </label>
+                  </div>
+
+                  <div id="pol-ecs-fields" class="executor-subpanel hidden">
+                    <h4>AWS ECS RunTask Dispatch</h4>
+                    <div class="form-row-2">
+                      <label class="field">
+                        <span>ECS Cluster (Required)</span>
+                        <input id="pol-ecs-cluster" type="text" spellcheck="false" placeholder="stream-workers">
+                      </label>
+                      <label class="field">
+                        <span>ECS Task Definition (Required)</span>
+                        <input id="pol-ecs-task-definition" type="text" spellcheck="false" placeholder="stream-worker:1">
+                      </label>
+                    </div>
+                  </div>
+
+                  <div id="pol-webhook-fields" class="executor-subpanel hidden">
+                    <h4>External Dispatch Webhook</h4>
+                    <label class="field">
+                      <span>Webhook URL (Required)</span>
+                      <input id="pol-webhook-url" type="url" spellcheck="false" placeholder="https://dispatcher.example.com/jobs">
+                    </label>
+                  </div>
+                </div>
+
+                <!-- Auth / OIDC + Media Defaults -->
+                <div class="stack-col">
+                  <div class="panel">
+                    <div class="panel-head">
+                      <h3>Auth &amp; Identity Provider (<code>auth_idp</code>)</h3>
+                    </div>
+                    <div class="form-row-2">
+                      <label class="field">
+                        <span>Auth Mode</span>
+                        <select id="pol-auth-mode">
+                          <option value="disabled">disabled</option>
+                          <option value="api_key">api_key</option>
+                          <option value="jwt">jwt</option>
+                          <option value="oidc">oidc</option>
+                        </select>
+                      </label>
+                      <label class="field">
+                        <span>Tenant Claim</span>
+                        <input id="pol-auth-tenant-claim" type="text" spellcheck="false" placeholder="tenant_id">
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span>Issuer URL</span>
+                      <input id="pol-auth-issuer" type="url" spellcheck="false" placeholder="https://auth.example.com/">
+                    </label>
+                    <div class="form-row-2">
+                      <label class="field">
+                        <span>OIDC JWKS URI</span>
+                        <input id="pol-auth-jwks-uri" type="url" spellcheck="false" placeholder="https://auth.example.com/.well-known/jwks.json">
+                      </label>
+                      <label class="field">
+                        <span>Expected Audience</span>
+                        <input id="pol-auth-audience" type="text" spellcheck="false" placeholder="stream-api">
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="panel">
+                    <div class="panel-head">
+                      <h3>Media Transcoding Defaults (<code>media_defaults</code>)</h3>
+                    </div>
+                    <div class="field">
+                      <span>Default ABR Profiles</span>
+                      <div id="pol-media-profile-checks" class="chip-checks">
+                        <label class="chip-check"><input type="checkbox" value="360p"><span>360p</span></label>
+                        <label class="chip-check"><input type="checkbox" value="480p"><span>480p</span></label>
+                        <label class="chip-check"><input type="checkbox" value="720p"><span>720p</span></label>
+                        <label class="chip-check"><input type="checkbox" value="1080p"><span>1080p</span></label>
+                        <label class="chip-check"><input type="checkbox" value="1440p"><span>1440p</span></label>
+                        <label class="chip-check"><input type="checkbox" value="2160p"><span>2160p</span></label>
+                      </div>
+                      <input id="pol-media-profiles-csv" type="text" spellcheck="false" placeholder="360p, 480p, 720p, 1080p">
+                    </div>
+
+                    <div class="form-row-2">
+                      <label class="field">
+                        <span>Segment Encryption Mode</span>
+                        <select id="pol-encryption-mode">
+                          <option value="none">none (Unencrypted CMAF)</option>
+                          <option value="aes128">aes128 (HLS AES-128)</option>
+                          <option value="cenc_clear_key">cenc_clear_key</option>
+                        </select>
+                      </label>
+                      <label class="checkbox-row checkbox-align">
+                        <input id="pol-remux-if-compatible" type="checkbox">
+                        <span>Remux If Source Compatible</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button id="pol-dry-run-btn" type="button" class="btn btn-secondary">Preview Diff (Dry-Run)</button>
+                <button id="pol-apply-btn" type="submit" class="btn btn-primary">Apply Dispatch &amp; Runtime Policy</button>
+              </div>
+            </form>
+
+            <div id="pol-preview-card" class="panel hidden">
+              <div class="panel-head">
+                <h3>Policy Dry-Run / Apply Result</h3>
+              </div>
+              <div id="pol-diff-list" class="diff-box"></div>
+              <div id="pol-warnings-list" class="warnings-box hidden"></div>
+              <pre id="pol-yaml-preview" class="code-block mono"></pre>
+            </div>
+          </section>
+
+          <!-- ========== SECTION 5: DECLARATIVE MANIFESTS, DIFF & ROLLBACK ========== -->
+          <section id="section-manifests" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Declarative Manifests, Diff &amp; Rollback</h2>
+                <p class="muted">Supports single <code>DeploymentManifest</code> or multi-document (<code>---</code>) resource streams. Always dry-run diff before applying.</p>
+              </div>
+              <div class="section-head-meta">
+                <button id="man-load-active-btn" type="button" class="btn btn-secondary btn-sm">Load Active YAML</button>
+                <label class="btn btn-secondary btn-sm file-btn">
+                  <span>Upload YAML</span>
+                  <input id="man-upload-file" type="file" accept=".yaml,.yml,.json">
+                </label>
+              </div>
+            </div>
+
+            <div class="split-grid">
+              <div class="panel">
+                <div class="panel-head">
+                  <h3>Manifest Stream Editor (YAML / JSON)</h3>
+                  <div class="panel-controls">
+                    <label class="toggle-inline" title="Prune unmanaged global storage profiles not present in this stream">
+                      <input id="man-prune-check" type="checkbox">
+                      <span>Prune</span>
+                    </label>
+                    <label class="toggle-inline" title="Force prune even if active videos reference the profile">
+                      <input id="man-force-prune-check" type="checkbox">
+                      <span>Force Prune</span>
+                    </label>
+                  </div>
+                </div>
+                <textarea id="manifest-yaml-editor" class="manifest-editor mono" rows="20" spellcheck="false" placeholder="Click 'Load Active YAML' or paste a DeploymentManifest / multi-doc --- stream..."></textarea>
+                <div class="form-actions">
+                  <button id="man-dry-run-btn" type="button" class="btn btn-secondary">Dry-Run Diff</button>
+                  <button id="man-apply-btn" type="button" class="btn btn-primary">Apply Manifest</button>
+                </div>
+              </div>
+
+              <div class="stack-col">
+                <div id="man-diff-panel" class="panel">
+                  <div class="panel-head">
+                    <h3>Diff &amp; Validation Output</h3>
+                    <span id="man-diff-status" class="badge badge-neutral">Idle</span>
+                  </div>
+                  <div id="man-warnings-list" class="warnings-box hidden"></div>
+                  <div id="man-diff-lines" class="diff-box muted">Run Dry-Run Diff to inspect changes before applying.</div>
+                  <details class="details-block">
+                    <summary>Redacted Manifest Preview</summary>
+                    <pre id="man-redacted-preview" class="code-block mono"></pre>
+                  </details>
+                </div>
+
+                <div id="man-rollback-preview" class="panel panel-highlight hidden">
+                  <div class="panel-head">
+                    <h3 id="man-rollback-target-label">Preview Rollback</h3>
+                    <button id="man-rollback-cancel-btn" type="button" class="btn btn-secondary btn-sm">Dismiss</button>
+                  </div>
+                  <div id="man-rollback-details" class="probe-result"></div>
+                  <div class="form-actions">
+                    <button id="man-rollback-confirm-btn" type="button" class="btn btn-danger">Confirm Rollback</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h3>Immutable Revision History</h3>
+                <button id="man-revisions-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh Revisions</button>
+              </div>
+              <div class="table-wrap">
+                <table class="ops-table">
+                  <thead>
+                    <tr>
+                      <th>Version</th>
+                      <th>Status</th>
+                      <th>Checksum (SHA-256)</th>
+                      <th>Applied By</th>
+                      <th>Applied At</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="man-revisions-body"></tbody>
+                </table>
+                <div id="man-revisions-empty" class="empty-state hidden">No manifest revisions recorded yet.</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== SECTION 6: SECURITY AUDIT TRAIL ========== -->
+          <section id="section-audit" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Control-Plane Security Audit Trail</h2>
+                <p class="muted">Immutable audit log of sensitive administrative, storage, job, and manifest operations.</p>
+              </div>
+              <div class="section-head-meta">
+                <span id="audit-count-label" class="badge badge-neutral mono">0 events</span>
+                <button id="audit-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh Audit</button>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head wrap-controls">
+                <input id="audit-search-input" type="search" class="filter-input" placeholder="Search action, target, subject, IP, metadata...">
+                <select id="audit-action-filter" class="filter-select">
+                  <option value="">All actions</option>
+                </select>
+                <select id="audit-role-filter" class="filter-select">
+                  <option value="">All actor roles</option>
+                </select>
+                <select id="audit-outcome-filter" class="filter-select">
+                  <option value="">All outcomes</option>
+                  <option value="ok">ok</option>
+                  <option value="error">error</option>
+                  <option value="failed">failed</option>
+                </select>
+                <select id="audit-limit-select" class="filter-select">
+                  <option value="50">50</option>
+                  <option value="100" selected>100</option>
+                  <option value="250">250</option>
+                  <option value="500">500</option>
+                </select>
+              </div>
+              <div class="table-wrap">
+                <table class="ops-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Action</th>
+                      <th>Actor / Role</th>
+                      <th>Target</th>
+                      <th>Outcome</th>
+                      <th>Source IP</th>
+                      <th>Metadata</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-table-body"></tbody>
+                </table>
+                <div id="audit-empty-state" class="empty-state hidden">No audit events match the active filters.</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== SECTION 7: SETUP ASSISTANT / BLUEPRINT EXPORTER ========== -->
+          <section id="section-blueprints" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Setup Assistant &amp; Blueprint Exporter</h2>
+                <p class="muted">Generate zero-secret deployment manifests reflecting your live storage profiles, database mode, and runtime policy.</p>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="blueprint-controls">
+                <label class="field">
+                  <span>Platform Target</span>
+                  <select id="bp-target">
+                    <option value="env">.env (Environment Files)</option>
+                    <option value="docker-compose">docker-compose.yml</option>
+                    <option value="k8s-scaledjob">Kubernetes + KEDA ScaledJob</option>
+                    <option value="ecs-fargate">AWS ECS Fargate Task Definitions</option>
+                    <option value="systemd">systemd Unit Files</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Database Backend</span>
+                  <select id="bp-db">
+                    <option value="postgres">postgres</option>
+                    <option value="sqlite">sqlite</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Topology</span>
+                  <select id="bp-topology">
+                    <option value="split">split (Control Plane + Workers)</option>
+                    <option value="all">all (Single-Node All-in-One)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Worker Mode</span>
+                  <select id="bp-worker-mode">
+                    <option value="worker-once">worker-once (Scale-to-Zero)</option>
+                    <option value="worker">worker (Long-Running Daemon)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>API Image Override (Optional)</span>
+                  <input id="bp-api-image" type="text" spellcheck="false" placeholder="stream-server:control-plane">
+                </label>
+                <label class="field">
+                  <span>Worker Image Override (Optional)</span>
+                  <input id="bp-worker-image" type="text" spellcheck="false" placeholder="stream-server:worker">
+                </label>
+              </div>
+              <div class="form-actions">
+                <button id="bp-generate-btn" type="button" class="btn btn-primary">Generate Blueprint</button>
+              </div>
+            </div>
+
+            <div class="split-grid">
+              <div class="panel">
+                <div class="panel-head">
+                  <h3>Generated Blueprint</h3>
+                  <div class="panel-controls">
+                    <button id="bp-copy-btn" type="button" class="btn btn-secondary btn-sm">Copy</button>
+                    <button id="bp-download-btn" type="button" class="btn btn-primary btn-sm">Download File</button>
+                  </div>
+                </div>
+                <div id="bp-meta-bar" class="bp-meta-bar mono muted">Click "Generate Blueprint" to fetch live template.</div>
+                <pre id="bp-output-code" class="code-block mono"></pre>
+              </div>
+
+              <div class="stack-col">
+                <div class="panel">
+                  <div class="panel-head">
+                    <h3>Deployment Instructions</h3>
+                  </div>
+                  <ul id="bp-instructions-list" class="instructions-list"></ul>
+                </div>
+
+                <div class="panel">
+                  <div class="panel-head">
+                    <h3>Matching <code>streamctl</code> CLI Commands</h3>
+                    <button id="bp-copy-cli-btn" type="button" class="btn btn-secondary btn-sm">Copy CLI</button>
+                  </div>
+                  <pre id="bp-cli-commands" class="code-block mono"></pre>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <!-- ==================== CONFIRMATION MODAL ==================== -->
+    <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div class="modal-card">
+        <h3 id="confirm-modal-title">Confirm Action</h3>
+        <p id="confirm-modal-body" class="muted"></p>
+        <div class="form-actions">
+          <button id="confirm-modal-cancel" type="button" class="btn btn-secondary">Cancel</button>
+          <button id="confirm-modal-ok" type="button" class="btn btn-danger">Confirm</button>
+        </div>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

@@ -14,7 +14,8 @@ use stream_core::{
     JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata, MediaDefaultsSpec,
     MetadataStoreAttachmentSpec, PlatformManifestSpec, PlatformManifestV1,
     SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec,
-    StorageProfileRegistry, TenantScope, MANIFEST_API_VERSION, MANIFEST_KIND,
+    StorageProfileRegistry, StorageProfileSettingsPatch, TenantScope, MANIFEST_API_VERSION,
+    MANIFEST_KIND,
 };
 
 use crate::error::ApiError;
@@ -271,6 +272,33 @@ pub async fn rollback_manifest(
     require_admin_access(&state, &headers, &scope, "rollback platform manifest")?;
 
     let current = build_effective_redacted_manifest(&state).await?;
+    let target = state
+        .metadata
+        .get_deployment_manifest(version)
+        .await?
+        .ok_or_else(|| {
+            ApiError(CoreError::NotFound(format!(
+                "deployment manifest version {version}"
+            )))
+        })?;
+    let target_manifest = PlatformManifestV1::parse_yaml_or_json(&target.manifest_yaml)?;
+    reconcile_manifest_profiles(&state, &target_manifest).await?;
+    let has_global_default = target_manifest
+        .spec
+        .storage_profiles
+        .iter()
+        .any(|p| p.tenant_id.is_none() && p.enabled && p.is_default_upload);
+    if !has_global_default {
+        let default_backend = state.storage_resolver.status().default_backend;
+        if state.storage_resolver.default_upload_location() != default_backend {
+            state
+                .storage_resolver
+                .set_active_upload_target(&default_backend)
+                .await?;
+        }
+    }
+    state.storage_resolver.sync_from_store().await?;
+
     let actor = scope.subject.clone().or_else(|| Some("admin".to_string()));
     let saved = state
         .metadata
@@ -428,29 +456,69 @@ async fn reconcile_manifest_profiles(
     let registry_dyn: &dyn StorageProfileRegistry = registry;
 
     for prof in &manifest.spec.storage_profiles {
-        let Some(ref secret) = prof.secret_access_key else {
-            continue;
-        };
-        if secret.trim().is_empty() {
+        let secret_opt = prof
+            .secret_access_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(secret) = secret_opt {
+            let access_key = prof.access_key_id.clone().unwrap_or_default();
+            let input = StorageProfileInput {
+                id: prof.id.clone(),
+                tenant_id: prof.tenant_id.clone(),
+                provider: prof.provider.clone(),
+                account_id: prof.account_id.clone(),
+                endpoint: prof.endpoint.clone().unwrap_or_default(),
+                bucket: prof.bucket.clone().unwrap_or_default(),
+                region: prof.region.clone().unwrap_or_default(),
+                access_key_id: access_key,
+                secret_access_key: secret.to_string(),
+                public_base_url: prof.public_base_url.clone(),
+                delete_raw_after_ready: prof.delete_raw_after_ready,
+                is_default_upload: prof.is_default_upload,
+                enabled: prof.enabled,
+            };
+            registry_dyn.upsert_profile(input, None).await?;
             continue;
         }
-        let access_key = prof.access_key_id.clone().unwrap_or_default();
-        let input = StorageProfileInput {
-            id: prof.id.clone(),
-            tenant_id: prof.tenant_id.clone(),
-            provider: prof.provider.clone(),
+
+        if prof.id.trim().eq_ignore_ascii_case("local")
+            && prof.provider.trim().eq_ignore_ascii_case("local")
+        {
+            if prof.is_default_upload {
+                state
+                    .storage_resolver
+                    .set_active_upload_target("local")
+                    .await?;
+            }
+            continue;
+        }
+
+        let patch = StorageProfileSettingsPatch {
+            provider: Some(prof.provider.clone()),
             account_id: prof.account_id.clone(),
-            endpoint: prof.endpoint.clone().unwrap_or_default(),
-            bucket: prof.bucket.clone().unwrap_or_default(),
-            region: prof.region.clone().unwrap_or_default(),
-            access_key_id: access_key,
-            secret_access_key: secret.trim().to_string(),
+            endpoint: prof.endpoint.clone(),
+            bucket: prof.bucket.clone(),
+            region: prof.region.clone(),
             public_base_url: prof.public_base_url.clone(),
-            delete_raw_after_ready: prof.delete_raw_after_ready,
-            is_default_upload: prof.is_default_upload,
-            enabled: prof.enabled,
+            delete_raw_after_ready: Some(prof.delete_raw_after_ready),
+            is_default_upload: Some(prof.is_default_upload),
+            enabled: Some(prof.enabled),
         };
-        registry_dyn.upsert_profile(input, None).await?;
+        match registry_dyn
+            .update_profile_settings(&prof.id, patch, None)
+            .await
+        {
+            Ok(_) => {}
+            Err(CoreError::NotFound(_)) => {
+                return Err(ApiError(CoreError::Validation(format!(
+                    "storage profile '{}' does not exist and requires secret_access_key on initial apply",
+                    prof.id
+                ))));
+            }
+            Err(err) => return Err(ApiError(err)),
+        }
     }
     Ok(())
 }

@@ -15,8 +15,8 @@ use stream_core::{
     mask_secret, new_id, validate_webhook_target_url, ClusterControlBus, ClusterEvent, CoreError,
     CoreResult, EncryptedSecret, MetadataStore, R2StatusSummary, RuntimeR2Config, SecretCipher,
     StorageBackend, StorageBackendKind, StorageProfileInput, StorageProfileRecord,
-    StorageProfileRegistry, StorageProfileSummary, StorageResolver, StorageRuntimeStatus,
-    TenantScope,
+    StorageProfileRegistry, StorageProfileSettingsPatch, StorageProfileSummary, StorageResolver,
+    StorageRuntimeStatus, TenantScope,
 };
 use tracing::{info, warn};
 
@@ -35,6 +35,20 @@ struct ProfileConfigJson {
     #[serde(default)]
     pub delete_raw_after_ready: bool,
     pub access_key_id: String,
+}
+
+impl ProfileConfigJson {
+    fn from_normalized(normalized: &RuntimeR2Config) -> Self {
+        Self {
+            account_id: normalized.account_id.clone(),
+            endpoint: normalized.endpoint.clone(),
+            bucket: normalized.bucket.clone(),
+            region: normalized.region.clone(),
+            public_base_url: normalized.public_base_url.clone(),
+            delete_raw_after_ready: normalized.delete_raw_after_ready,
+            access_key_id: normalized.access_key_id.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -209,15 +223,7 @@ impl ClusterStorageResolver {
         }
 
         let normalized = normalize_profile_credentials(&input, self.allow_private_endpoints)?;
-        let cfg_json = ProfileConfigJson {
-            account_id: normalized.account_id.clone(),
-            endpoint: normalized.endpoint.clone(),
-            bucket: normalized.bucket.clone(),
-            region: normalized.region.clone(),
-            public_base_url: normalized.public_base_url.clone(),
-            delete_raw_after_ready: normalized.delete_raw_after_ready,
-            access_key_id: normalized.access_key_id.clone(),
-        };
+        let cfg_json = ProfileConfigJson::from_normalized(&normalized);
         let cfg_str = serde_json::to_string(&cfg_json).map_err(|err| {
             CoreError::External(format!("failed to serialize storage profile config: {err}"))
         })?;
@@ -246,9 +252,17 @@ impl ClusterStorageResolver {
             created_at: now,
             updated_at: now,
         };
+        self.save_and_sync_profile(&record, expected_version).await
+    }
+
+    async fn save_and_sync_profile(
+        &self,
+        record: &StorageProfileRecord,
+        expected_version: Option<i64>,
+    ) -> CoreResult<StorageProfileRecord> {
         let saved = self
             .metadata
-            .upsert_storage_profile(&record, expected_version)
+            .upsert_storage_profile(record, expected_version)
             .await?;
         self.sync_from_store().await?;
         if let Some(ref bus) = self.control_bus {
@@ -260,6 +274,38 @@ impl ClusterStorageResolver {
                 .await;
         }
         Ok(saved)
+    }
+
+    fn cached_summary(&self, id: &str) -> CoreResult<StorageProfileSummary> {
+        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .profiles
+            .get(id)
+            .map(|l| l.summary.clone())
+            .ok_or_else(|| CoreError::External("profile disappeared after persistence".into()))
+    }
+
+    async fn decrypt_profile_secret(&self, record: &StorageProfileRecord) -> CoreResult<String> {
+        let secrets_raw = record.encrypted_secrets_json.as_deref().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "storage profile '{}' has missing encrypted_secrets_json",
+                record.id
+            ))
+        })?;
+        let blob: EncryptedSecret = serde_json::from_str(secrets_raw).map_err(|err| {
+            CoreError::Validation(format!(
+                "invalid encrypted_secrets_json on storage profile '{}': {err}",
+                record.id
+            ))
+        })?;
+        let aad_ctx = profile_aad_context(&record.id);
+        let secret_bytes = self.cipher.decrypt(&aad_ctx, &blob).await?;
+        String::from_utf8(secret_bytes).map_err(|err| {
+            CoreError::Validation(format!(
+                "decrypted secret for '{}' is not UTF-8: {err}",
+                record.id
+            ))
+        })
     }
 }
 
@@ -343,31 +389,13 @@ impl StorageResolver for ClusterStorageResolver {
                     ))
                 })?;
 
-            let Some(ref secrets_raw) = record.encrypted_secrets_json else {
-                warn!(profile_id = %record.id, "skipping storage profile with missing encrypted_secrets_json");
-                continue;
-            };
-            let blob: EncryptedSecret = match serde_json::from_str(secrets_raw) {
-                Ok(b) => b,
+            let secret_str = match self.decrypt_profile_secret(&record).await {
+                Ok(s) => s,
                 Err(err) => {
-                    warn!(profile_id = %record.id, error = %err, "invalid encrypted_secrets_json on storage profile");
+                    warn!(profile_id = %record.id, error = %err, "failed to load storage profile secret");
                     continue;
                 }
             };
-            let aad_ctx = profile_aad_context(&record.id);
-            let secret_bytes = match self.cipher.decrypt(&aad_ctx, &blob).await {
-                Ok(b) => b,
-                Err(err) => {
-                    warn!(profile_id = %record.id, error = %err, "failed to decrypt storage profile secret");
-                    continue;
-                }
-            };
-            let secret_str = String::from_utf8(secret_bytes).map_err(|err| {
-                CoreError::Validation(format!(
-                    "decrypted secret for '{}' is not UTF-8: {err}",
-                    record.id
-                ))
-            })?;
 
             let storage = match StorageProviderFactory::build_profile_backend(
                 &record.provider,
@@ -613,12 +641,131 @@ impl StorageProfileRegistry for ClusterStorageResolver {
         let saved = self
             .persist_profile_record(input, expected_version, Some(Utc::now()))
             .await?;
-        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
-        guard
-            .profiles
-            .get(&saved.id)
-            .map(|l| l.summary.clone())
-            .ok_or_else(|| CoreError::External("profile disappeared after persistence".into()))
+        self.cached_summary(&saved.id)
+    }
+
+    async fn update_profile_settings(
+        &self,
+        id: &str,
+        patch: StorageProfileSettingsPatch,
+        actor_tenant: Option<&str>,
+    ) -> CoreResult<StorageProfileSummary> {
+        let id_norm = normalize_profile_id(id)?;
+        let Some(existing) = self.metadata.get_storage_profile(&id_norm).await? else {
+            return Err(CoreError::NotFound(format!("storage profile '{id_norm}'")));
+        };
+        if let Some(caller_tid) = normalize_opt_tenant(actor_tenant) {
+            if existing.tenant_id.as_deref() != Some(caller_tid.as_str()) {
+                return Err(CoreError::Forbidden(format!(
+                    "cannot update storage profile '{id_norm}' outside your tenant scope"
+                )));
+            }
+        }
+
+        let cfg: ProfileConfigJson =
+            serde_json::from_str(&existing.config_json).map_err(|err| {
+                CoreError::Validation(format!(
+                    "invalid config_json on storage profile '{id_norm}': {err}"
+                ))
+            })?;
+        let secret_access_key = self.decrypt_profile_secret(&existing).await?;
+
+        let provider = match patch
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => normalize_provider(p)?,
+            None => existing.provider.clone(),
+        };
+        let account_id = match patch.account_id {
+            Some(acct) => normalize_opt_tenant(Some(&acct)),
+            None => cfg.account_id.clone(),
+        };
+        let endpoint = patch
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(cfg.endpoint);
+        let bucket = patch
+            .bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(cfg.bucket);
+        let region = patch
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(cfg.region);
+        let public_base_url = match patch.public_base_url {
+            Some(url) => normalize_opt_tenant(Some(&url)),
+            None => cfg.public_base_url,
+        };
+        let delete_raw_after_ready = patch
+            .delete_raw_after_ready
+            .unwrap_or(cfg.delete_raw_after_ready);
+        let is_default_upload = patch
+            .is_default_upload
+            .unwrap_or(existing.is_default_upload);
+        let enabled = patch.enabled.unwrap_or(existing.enabled);
+
+        let merged_input = StorageProfileInput {
+            id: id_norm.clone(),
+            tenant_id: existing.tenant_id.clone(),
+            provider: provider.clone(),
+            account_id,
+            endpoint,
+            bucket,
+            region,
+            access_key_id: cfg.access_key_id.clone(),
+            secret_access_key,
+            public_base_url,
+            delete_raw_after_ready,
+            is_default_upload,
+            enabled,
+        };
+        let normalized =
+            normalize_profile_credentials(&merged_input, self.allow_private_endpoints)?;
+        // Validate and ensure the runtime StorageBackend builds cleanly before persisting.
+        let _rebuilt_backend = StorageProviderFactory::build_profile_backend(
+            &provider,
+            &normalized.bucket,
+            &normalized.region,
+            &normalized.endpoint,
+            &normalized.access_key_id,
+            &normalized.secret_access_key,
+            normalized.public_base_url.as_deref(),
+            self.allow_private_endpoints,
+        )?;
+
+        let updated_cfg = ProfileConfigJson::from_normalized(&normalized);
+        let cfg_str = serde_json::to_string(&updated_cfg).map_err(|err| {
+            CoreError::External(format!("failed to serialize storage profile config: {err}"))
+        })?;
+        let record = StorageProfileRecord {
+            id: id_norm,
+            tenant_id: existing.tenant_id,
+            provider,
+            config_json: cfg_str,
+            encrypted_secrets_json: existing.encrypted_secrets_json,
+            is_default_upload,
+            enabled,
+            version: existing.version,
+            last_verified_at: existing.last_verified_at,
+            created_at: existing.created_at,
+            updated_at: Utc::now(),
+        };
+        let saved = self
+            .save_and_sync_profile(&record, Some(existing.version))
+            .await?;
+        self.cached_summary(&saved.id)
     }
 
     async fn delete_profile(

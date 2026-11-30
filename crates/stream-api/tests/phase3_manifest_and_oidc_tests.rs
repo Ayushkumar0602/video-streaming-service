@@ -17,9 +17,9 @@ use stream_api::{
     IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
 };
 use stream_core::{
-    ApiKeyEntry, AppConfig, AuthConfig, AuthContext, AuthMode, InProcessControlBus, ManifestMode,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, SourceType, StorageBackendKind,
-    StorageResolver, UploadSession, VideoAsset, VideoStatus,
+    ApiKeyEntry, AppConfig, AuthConfig, AuthContext, AuthMode, ClusterEvent, InProcessControlBus,
+    ManifestMode, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, SourceType,
+    StorageBackendKind, StorageResolver, UploadSession, VideoAsset, VideoStatus,
 };
 use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
@@ -632,4 +632,339 @@ async fn aes128_encryption_key_endpoint_enforces_auth_and_matches_worker_key() {
         .unwrap()
         .derive_raw_key("vid_aes_1");
     assert_eq!(&body[..], &expected_key[..]);
+}
+
+#[tokio::test]
+async fn apply_manifest_preserves_secret_ref_when_updating_flags() {
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let resolver = Arc::clone(&state.storage_resolver);
+    let app = build_router(state, None);
+
+    // 1. Initial apply creates 'r2' profile with plaintext credentials and delete_raw_after_ready: false
+    let v1_yaml = format!(
+        r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: prod-cluster
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+  storage_profiles:
+    - id: r2
+      provider: r2
+      endpoint: {s3_ep}
+      bucket: r2-media-prod
+      region: auto
+      public_base_url: https://cdn.example.com
+      delete_raw_after_ready: false
+      is_default_upload: true
+      enabled: true
+      access_key_id: AKIA_R2_INITIAL
+      secret_access_key: SECRET_R2_INITIAL_VALUE
+  auth_idp:
+    mode: api_key
+"#
+    );
+    let apply1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v1_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply1.status(), StatusCode::OK);
+    let initial_record = metadata.get_storage_profile("r2").await.unwrap().unwrap();
+    assert_eq!(resolver.delete_raw_after_ready("r2"), Some(false));
+
+    // 2. Apply non-secret update omitting access_key_id & secret_access_key, using secret://profile/r2
+    let v2_yaml = format!(
+        r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: prod-cluster
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+  storage_profiles:
+    - id: r2
+      provider: r2
+      endpoint: {s3_ep}
+      bucket: r2-media-prod
+      region: auto
+      public_base_url: https://cdn.example.com
+      delete_raw_after_ready: true
+      is_default_upload: true
+      enabled: true
+      secret_ref: secret://profile/r2
+  auth_idp:
+    mode: api_key
+"#
+    );
+    let apply2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply2.status(), StatusCode::OK);
+
+    // 3. Verify DB & resolver reflect delete_raw_after_ready = true while preserving encrypted secret ciphertext
+    let updated_record = metadata.get_storage_profile("r2").await.unwrap().unwrap();
+    assert_eq!(
+        updated_record.encrypted_secrets_json,
+        initial_record.encrypted_secrets_json
+    );
+    assert_eq!(updated_record.version, initial_record.version + 1);
+    assert_eq!(resolver.delete_raw_after_ready("r2"), Some(true));
+    assert!(resolver.status().r2.delete_raw_after_ready);
+
+    // 4. Verify R2 backend credentials still function end-to-end
+    let r2_backend = resolver.resolve("r2").unwrap();
+    r2_backend
+        .put_bytes("probe/check.txt", bytes::Bytes::from_static(b"ok"))
+        .await
+        .unwrap();
+    let meta = r2_backend.stat("probe/check.txt").await.unwrap();
+    assert_eq!(meta.size, 2);
+
+    // 5. Brand-new non-local profile omitting secret_access_key must still fail cleanly with 400
+    let invalid_new_yaml = format!(
+        r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: prod-cluster
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+  storage_profiles:
+    - id: brand_new_s3
+      provider: s3
+      endpoint: {s3_ep}
+      bucket: new-bucket
+      region: us-east-1
+      secret_ref: secret://profile/brand_new_s3
+  auth_idp:
+    mode: api_key
+"#
+    );
+    let bad_apply = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(invalid_new_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_apply.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn rollback_manifest_resyncs_storage_profiles_and_broadcasts_control_bus() {
+    let s3_ep = spawn_mock_s3_endpoint().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let resolver = Arc::clone(&state.storage_resolver);
+    let control_bus = Arc::clone(&state.control_bus);
+    let app = build_router(state, None);
+
+    // 1. Apply v1: r2 is default (delete_raw_after_ready: false), s3_backup is secondary
+    let v1_yaml = format!(
+        r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: prod-cluster
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+  storage_profiles:
+    - id: r2
+      provider: r2
+      endpoint: {s3_ep}
+      bucket: r2-bucket
+      region: auto
+      delete_raw_after_ready: false
+      is_default_upload: true
+      enabled: true
+      access_key_id: AKIA_R2
+      secret_access_key: SECRET_R2
+    - id: s3_backup
+      provider: s3
+      endpoint: {s3_ep}
+      bucket: s3-bucket
+      region: us-east-1
+      delete_raw_after_ready: false
+      is_default_upload: false
+      enabled: true
+      access_key_id: AKIA_S3
+      secret_access_key: SECRET_S3
+  auth_idp:
+    mode: api_key
+"#
+    );
+    let apply1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v1_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply1.status(), StatusCode::OK);
+    assert_eq!(resolver.default_upload_location(), "r2");
+
+    // 2. Apply v2: flip is_default_upload to s3_backup and toggle delete_raw_after_ready: true (using secret_ref)
+    let v2_yaml = format!(
+        r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: prod-cluster
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+  storage_profiles:
+    - id: r2
+      provider: r2
+      endpoint: {s3_ep}
+      bucket: r2-bucket
+      region: auto
+      delete_raw_after_ready: true
+      is_default_upload: false
+      enabled: true
+      secret_ref: secret://profile/r2
+    - id: s3_backup
+      provider: s3
+      endpoint: {s3_ep}
+      bucket: s3-bucket
+      region: us-east-1
+      delete_raw_after_ready: true
+      is_default_upload: true
+      enabled: true
+      secret_ref: secret://profile/s3_backup
+  auth_idp:
+    mode: api_key
+"#
+    );
+    let apply2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply2.status(), StatusCode::OK);
+    assert_eq!(resolver.default_upload_location(), "s3_backup");
+    assert_eq!(resolver.delete_raw_after_ready("r2"), Some(true));
+
+    // 3. Subscribe to ClusterControlBus, then rollback to v1
+    let mut rx = control_bus.subscribe();
+    let rb = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/rollback/1")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb.status(), StatusCode::OK);
+
+    // 4. Verify live StorageResolver & DB revert to v1 default & flags
+    assert_eq!(resolver.default_upload_location(), "r2");
+    assert_eq!(resolver.delete_raw_after_ready("r2"), Some(false));
+    assert_eq!(resolver.delete_raw_after_ready("s3_backup"), Some(false));
+    assert!(
+        metadata
+            .get_storage_profile("r2")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_default_upload
+    );
+    assert!(
+        !metadata
+            .get_storage_profile("s3_backup")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_default_upload
+    );
+
+    // 5. Verify ClusterControlBus received StorageProfileChanged events during rollback
+    let mut changed_profiles = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        if let ClusterEvent::StorageProfileChanged { profile_id, .. } = evt {
+            changed_profiles.push(profile_id);
+        }
+    }
+    assert!(
+        changed_profiles.contains(&"r2".to_string()),
+        "expected StorageProfileChanged for 'r2', got {changed_profiles:?}"
+    );
+    assert!(
+        changed_profiles.contains(&"s3_backup".to_string()),
+        "expected StorageProfileChanged for 's3_backup', got {changed_profiles:?}"
+    );
 }

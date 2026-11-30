@@ -18,8 +18,9 @@ use crate::{
     AbrProfile, AccelMode, AudioCodec, AuditEvent, Codec, ComputeDispatchReceipt,
     ComputeDispatchRequest, CoreError, CoreResult, DeploymentManifestRecord, IdempotencyRecord,
     ManifestMode, MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
-    StorageProfileInput, StorageProfileRecord, StorageProfileSummary, TranscodeJob,
-    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
+    StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch, StorageProfileSummary,
+    TranscodeJob, UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus,
+    WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -1104,6 +1105,12 @@ pub trait StorageProfileRegistry: Send + Sync {
         &self,
         input: StorageProfileInput,
         expected_version: Option<i64>,
+    ) -> CoreResult<StorageProfileSummary>;
+    async fn update_profile_settings(
+        &self,
+        id: &str,
+        patch: StorageProfileSettingsPatch,
+        actor_tenant: Option<&str>,
     ) -> CoreResult<StorageProfileSummary>;
     async fn delete_profile(
         &self,

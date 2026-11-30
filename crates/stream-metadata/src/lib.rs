@@ -16,10 +16,12 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    new_id, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, DatabaseBackendKind,
-    DatabaseConfig, DeploymentManifestRecord, IdempotencyRecord, ManifestMode, MetadataStore,
-    Rendition, SourceType, StorageKeys, StorageProfileRecord, UploadPartRecord, UploadSession,
-    VideoAsset, VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    new_id, AudioCodec, AuditEvent, AuthIdpAttachmentSpec, Codec, CoreError, CoreResult,
+    DatabaseBackendKind, DatabaseConfig, DeploymentManifestRecord, DispatchPolicySpec,
+    IdempotencyRecord, ManifestMode, MediaDefaultsSpec, MetadataStore, Rendition,
+    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, UploadPartRecord,
+    UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry,
+    WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -1907,6 +1909,123 @@ impl MetadataStore for SqliteMetadataStore {
         tx.commit().await?;
         row_to_deployment_manifest(&inserted)
     }
+
+    async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
+        let row = sqlx::query(
+            "SELECT media_json, auth_json, dispatch_json, version, updated_at
+             FROM runtime_policies
+             WHERE id = 'active'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(row_to_runtime_policy).transpose()
+    }
+
+    async fn upsert_runtime_policy(
+        &self,
+        policy: &RuntimePolicySnapshot,
+    ) -> CoreResult<RuntimePolicySnapshot> {
+        let (media_json, auth_json, dispatch_json) = serialize_runtime_policy_parts(policy)?;
+        let now_ts = to_sqlite_ts(Utc::now());
+        let row = sqlx::query(
+            "INSERT INTO runtime_policies (
+                id, media_json, auth_json, dispatch_json, version, updated_at
+            ) VALUES ('active', ?1, ?2, ?3, 1, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                media_json = excluded.media_json,
+                auth_json = excluded.auth_json,
+                dispatch_json = excluded.dispatch_json,
+                version = runtime_policies.version + 1,
+                updated_at = excluded.updated_at
+            RETURNING media_json, auth_json, dispatch_json, version, updated_at",
+        )
+        .bind(&media_json)
+        .bind(&auth_json)
+        .bind(&dispatch_json)
+        .bind(&now_ts)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row_to_runtime_policy(&row)
+    }
+
+    async fn count_active_videos_by_storage(&self, storage_location: &str) -> CoreResult<u64> {
+        let normalized = storage_location.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM videos
+             WHERE LOWER(storage_location) = ?1 AND status != 'deleted'",
+        )
+        .bind(&normalized)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        i64_to_u64(count, "active_video_count")
+    }
+}
+
+pub(crate) fn serialize_runtime_policy_parts(
+    policy: &RuntimePolicySnapshot,
+) -> CoreResult<(String, String, String)> {
+    let redacted = policy.redacted();
+    let media_json = serde_json::to_string(&redacted.media).map_err(|err| {
+        CoreError::External(format!("failed to serialize runtime media policy: {err}"))
+    })?;
+    let auth_json = serde_json::to_string(&redacted.auth).map_err(|err| {
+        CoreError::External(format!("failed to serialize runtime auth policy: {err}"))
+    })?;
+    let dispatch_json = serde_json::to_string(&redacted.dispatch).map_err(|err| {
+        CoreError::External(format!(
+            "failed to serialize runtime dispatch policy: {err}"
+        ))
+    })?;
+    Ok((media_json, auth_json, dispatch_json))
+}
+
+pub(crate) fn deserialize_runtime_policy_parts(
+    media_json: &str,
+    auth_json: &str,
+    dispatch_json: &str,
+    version: i64,
+    updated_at: DateTime<Utc>,
+) -> CoreResult<RuntimePolicySnapshot> {
+    let media: MediaDefaultsSpec = serde_json::from_str(media_json).map_err(|err| {
+        CoreError::Database(format!("invalid runtime_policies.media_json: {err}"))
+    })?;
+    let auth: AuthIdpAttachmentSpec = serde_json::from_str(auth_json)
+        .map_err(|err| CoreError::Database(format!("invalid runtime_policies.auth_json: {err}")))?;
+    let dispatch: DispatchPolicySpec = serde_json::from_str(dispatch_json).map_err(|err| {
+        CoreError::Database(format!("invalid runtime_policies.dispatch_json: {err}"))
+    })?;
+    Ok(RuntimePolicySnapshot {
+        media,
+        auth,
+        dispatch,
+        version,
+        updated_at,
+    })
+}
+
+fn row_to_runtime_policy(row: &SqliteRow) -> CoreResult<RuntimePolicySnapshot> {
+    let media_json: String = row.try_get("media_json").map_err(map_sqlx_err)?;
+    let auth_json: String = row.try_get("auth_json").map_err(map_sqlx_err)?;
+    let dispatch_json: String = row.try_get("dispatch_json").map_err(map_sqlx_err)?;
+    let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
+    let updated_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+    deserialize_runtime_policy_parts(
+        &media_json,
+        &auth_json,
+        &dispatch_json,
+        version,
+        from_sqlite_ts(&updated_raw, "updated_at")?,
+    )
 }
 
 fn row_to_deployment_manifest(row: &SqliteRow) -> CoreResult<DeploymentManifestRecord> {

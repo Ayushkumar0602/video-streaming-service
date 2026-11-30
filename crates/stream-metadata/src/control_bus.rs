@@ -126,3 +126,25 @@ pub fn connect_control_bus(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_event_runtime_policy_changed_roundtrips_pg_notify_json() {
+        let event = ClusterEvent::RuntimePolicyChanged { version: 7 };
+        let payload = serde_json::to_string(&event).unwrap();
+        assert_eq!(payload, r#"{"type":"runtime_policy_changed","version":7}"#);
+        let decoded: ClusterEvent = serde_json::from_str(&payload).unwrap();
+        assert_eq!(decoded, event);
+
+        let profile_event = ClusterEvent::StorageProfileChanged {
+            profile_id: "r2".into(),
+            version: 3,
+        };
+        let profile_payload = serde_json::to_string(&profile_event).unwrap();
+        let profile_decoded: ClusterEvent = serde_json::from_str(&profile_payload).unwrap();
+        assert_eq!(profile_decoded, profile_event);
+    }
+}

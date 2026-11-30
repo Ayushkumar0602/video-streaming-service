@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use stream_core::{
     new_id, AppConfig, AuditEvent, AuthConfig, AuthContext, AuthPolicy, ClusterControlBus,
     ClusterEvent, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue,
-    ManifestCache, MetadataStore, MetricsRecorder, ReadyStatusCache, StorageBackend,
-    StorageResolver, TenantScope,
+    ManifestCache, MetadataStore, MetricsRecorder, ReadyStatusCache, RuntimePolicySnapshot,
+    StorageBackend, StorageResolver, TenantScope,
 };
 use stream_media::MediaCapabilities;
 use stream_worker::CancellationRegistry;
@@ -59,6 +59,50 @@ impl IdempotencyLockPool {
     }
 }
 
+/// Live in-memory cache of the active [`RuntimePolicySnapshot`] synchronized across pods.
+#[derive(Clone, Debug)]
+pub struct RuntimePolicyCache {
+    inner: Arc<tokio::sync::RwLock<RuntimePolicySnapshot>>,
+}
+
+impl Default for RuntimePolicyCache {
+    fn default() -> Self {
+        Self::new(RuntimePolicySnapshot::default())
+    }
+}
+
+impl RuntimePolicyCache {
+    /// Creates a cache seeded with `snapshot`.
+    pub fn new(snapshot: RuntimePolicySnapshot) -> Self {
+        Self {
+            inner: Arc::new(tokio::sync::RwLock::new(snapshot)),
+        }
+    }
+
+    /// Creates a cache seeded from static startup [`AppConfig`].
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self::new(RuntimePolicySnapshot::from_config(cfg))
+    }
+
+    /// Returns a cloned snapshot of the currently cached runtime policy.
+    pub async fn get(&self) -> RuntimePolicySnapshot {
+        self.inner.read().await.clone()
+    }
+
+    /// Replaces the cached runtime policy snapshot atomically.
+    pub async fn set(&self, snapshot: RuntimePolicySnapshot) {
+        *self.inner.write().await = snapshot;
+    }
+
+    /// Refreshes the cached snapshot from `metadata` when a persisted row exists.
+    pub async fn sync_from_store(&self, metadata: &dyn MetadataStore) -> CoreResult<()> {
+        if let Some(snapshot) = metadata.get_runtime_policy().await? {
+            self.set(snapshot).await;
+        }
+        Ok(())
+    }
+}
+
 /// Shared dependencies injected into Axum HTTP API and stream delivery handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -70,6 +114,7 @@ pub struct AppState {
     pub auth: Arc<dyn AuthPolicy>,
     pub cancellations: Arc<CancellationRegistry>,
     pub control_bus: Arc<dyn ClusterControlBus>,
+    pub runtime_policy: RuntimePolicyCache,
     pub capabilities: MediaCapabilities,
     pub diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
     pub manifest_cache: Arc<dyn ManifestCache>,
@@ -296,6 +341,8 @@ pub fn spawn_api_control_bus_listener(
     let ready_cache = Arc::clone(&state.ready_cache);
     let manifest_cache = Arc::clone(&state.manifest_cache);
     let storage_resolver = Arc::clone(&state.storage_resolver);
+    let metadata = Arc::clone(&state.metadata);
+    let runtime_policy = state.runtime_policy.clone();
     let cancellations = Arc::clone(&state.cancellations);
 
     tokio::spawn(async move {
@@ -306,6 +353,9 @@ pub fn spawn_api_control_bus_listener(
                 res = rx.recv() => match res {
                     Ok(ClusterEvent::StorageProfileChanged { .. }) => {
                         let _ = storage_resolver.sync_from_store().await;
+                    }
+                    Ok(ClusterEvent::RuntimePolicyChanged { .. }) => {
+                        let _ = runtime_policy.sync_from_store(&*metadata).await;
                     }
                     Ok(ClusterEvent::VideoInvalidated { video_id }) => {
                         ready_cache.invalidate(&video_id);
@@ -318,6 +368,7 @@ pub fn spawn_api_control_bus_listener(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let _ = storage_resolver.sync_from_store().await;
+                        let _ = runtime_policy.sync_from_store(&*metadata).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

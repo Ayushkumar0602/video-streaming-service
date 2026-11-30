@@ -15,14 +15,14 @@ pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{
     build_auth_policy, build_router, spawn_api_control_bus_listener, AppState,
     BoundedManifestCache, BoundedReadyStatusCache, IdempotencyLockPool, PrometheusMetricsRecorder,
-    TokenBucketRateLimiter,
+    RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use stream_core::{
     is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, ClusterControlBus, CoreError,
     CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue, ManifestCache, MediaInspector,
-    MetadataStore, MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache, SecretCipher,
-    ServerMode, StorageBackend, StorageBackendKind, StorageResolver, TranscodeEngine,
-    WebhookNotifier,
+    MetadataStore, MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache,
+    RuntimePolicySnapshot, SecretCipher, ServerMode, StorageBackend, StorageBackendKind,
+    StorageResolver, TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
@@ -142,7 +142,7 @@ pub async fn build_runtime_with_logs(
     let (state, router) = match cfg.server.mode {
         ServerMode::Worker | ServerMode::WorkerOnce => (None, None),
         ServerMode::Api | ServerMode::All => {
-            let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs)?;
+            let state = build_api_state(&cfg, &core, &capabilities, diagnostics_logs).await?;
             let router = build_router(state.clone(), web_dir);
             (Some(state), Some(router))
         }
@@ -315,7 +315,7 @@ pub fn resolve_aes128_derivation_secret(cfg: &AppConfig) -> Option<String> {
         })
 }
 
-fn build_api_state(
+async fn build_api_state(
     cfg: &AppConfig,
     core: &CoreRuntimeDeps,
     capabilities: &MediaCapabilities,
@@ -326,6 +326,11 @@ fn build_api_state(
     let url_signer: Arc<dyn EdgeUrlSigner> = build_edge_url_signer(&cfg.storage)?;
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&cfg.server));
     let playback_signer = AppState::build_playback_signer(&cfg.auth);
+    let initial_policy = match core.metadata.get_runtime_policy().await {
+        Ok(Some(policy)) => policy,
+        _ => RuntimePolicySnapshot::from_config(cfg),
+    };
+    let runtime_policy = RuntimePolicyCache::new(initial_policy);
 
     Ok(AppState {
         config: cfg.clone(),
@@ -336,6 +341,7 @@ fn build_api_state(
         auth: Arc::clone(&core.auth),
         cancellations: Arc::clone(&core.cancellations),
         control_bus: Arc::clone(&core.control_bus),
+        runtime_policy,
         capabilities: capabilities.clone(),
         diagnostics_logs,
         manifest_cache,

@@ -10,13 +10,15 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use stream_core::{
     new_id, AudioCodec, AuditEvent, Codec, CoreError, CoreResult, DatabaseConfig,
     DeploymentManifestRecord, IdempotencyRecord, ManifestMode, MetadataStore, Rendition,
-    SourceType, StorageKeys, StorageProfileRecord, UploadPartRecord, UploadSession, VideoAsset,
-    VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, UploadPartRecord,
+    UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookEvent, WebhookOutboxEntry,
+    WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
 use crate::{
-    i64_to_u64, map_sqlx_err, u64_to_i64, validate_create_video_inputs, OUTBOX_LEASE_SECS,
+    deserialize_runtime_policy_parts, i64_to_u64, map_sqlx_err, serialize_runtime_policy_parts,
+    u64_to_i64, validate_create_video_inputs, OUTBOX_LEASE_SECS,
 };
 
 static PG_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations_postgres");
@@ -1736,6 +1738,74 @@ impl MetadataStore for PostgresMetadataStore {
         tx.commit().await.map_err(map_sqlx_err)?;
         pg_row_to_deployment_manifest(&inserted)
     }
+
+    async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
+        let row = sqlx::query(
+            "SELECT media_json, auth_json, dispatch_json, version, updated_at
+             FROM runtime_policies
+             WHERE id = 'active'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(pg_row_to_runtime_policy).transpose()
+    }
+
+    async fn upsert_runtime_policy(
+        &self,
+        policy: &RuntimePolicySnapshot,
+    ) -> CoreResult<RuntimePolicySnapshot> {
+        let (media_json, auth_json, dispatch_json) = serialize_runtime_policy_parts(policy)?;
+        let row = sqlx::query(
+            "INSERT INTO runtime_policies (
+                id, media_json, auth_json, dispatch_json, version, updated_at
+            ) VALUES ('active', $1, $2, $3, 1, $4)
+            ON CONFLICT(id) DO UPDATE SET
+                media_json = EXCLUDED.media_json,
+                auth_json = EXCLUDED.auth_json,
+                dispatch_json = EXCLUDED.dispatch_json,
+                version = runtime_policies.version + 1,
+                updated_at = EXCLUDED.updated_at
+            RETURNING media_json, auth_json, dispatch_json, version, updated_at",
+        )
+        .bind(&media_json)
+        .bind(&auth_json)
+        .bind(&dispatch_json)
+        .bind(Utc::now())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        pg_row_to_runtime_policy(&row)
+    }
+
+    async fn count_active_videos_by_storage(&self, storage_location: &str) -> CoreResult<u64> {
+        let normalized = storage_location.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM videos
+             WHERE LOWER(storage_location) = $1 AND status != 'deleted'",
+        )
+        .bind(&normalized)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        i64_to_u64(count, "active_video_count")
+    }
+}
+
+fn pg_row_to_runtime_policy(row: &PgRow) -> CoreResult<RuntimePolicySnapshot> {
+    let media_json: String = row.try_get("media_json").map_err(map_sqlx_err)?;
+    let auth_json: String = row.try_get("auth_json").map_err(map_sqlx_err)?;
+    let dispatch_json: String = row.try_get("dispatch_json").map_err(map_sqlx_err)?;
+    let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_sqlx_err)?;
+    deserialize_runtime_policy_parts(&media_json, &auth_json, &dispatch_json, version, updated_at)
 }
 
 fn pg_row_to_deployment_manifest(row: &PgRow) -> CoreResult<DeploymentManifestRecord> {

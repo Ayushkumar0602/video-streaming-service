@@ -18,9 +18,9 @@ use crate::{
     AbrProfile, AccelMode, AudioCodec, AuditEvent, Codec, ComputeDispatchReceipt,
     ComputeDispatchRequest, CoreError, CoreResult, DeploymentManifestRecord, IdempotencyRecord,
     ManifestMode, MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
-    StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch, StorageProfileSummary,
-    TranscodeJob, UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus,
-    WebhookOutboxEntry,
+    RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
+    StorageProfileSummary, TranscodeJob, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
+    VideoStatus, WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -622,6 +622,26 @@ pub trait MetadataStore: Send + Sync {
             "deployment_manifests rollback is not supported on this metadata store".into(),
         ))
     }
+
+    /// Loads the active hot-reloadable [`RuntimePolicySnapshot`] if one has been persisted.
+    async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
+        Ok(None)
+    }
+
+    /// Atomically persists the active [`RuntimePolicySnapshot`], incrementing its monotonic `version`.
+    async fn upsert_runtime_policy(
+        &self,
+        _policy: &RuntimePolicySnapshot,
+    ) -> CoreResult<RuntimePolicySnapshot> {
+        Err(CoreError::Validation(
+            "runtime_policies registry is not supported on this metadata store".into(),
+        ))
+    }
+
+    /// Counts live non-deleted videos referencing `storage_location`.
+    async fn count_active_videos_by_storage(&self, _storage_location: &str) -> CoreResult<u64> {
+        Ok(0)
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -1131,6 +1151,7 @@ pub trait StorageProfileRegistry: Send + Sync {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClusterEvent {
     StorageProfileChanged { profile_id: String, version: i64 },
+    RuntimePolicyChanged { version: i64 },
     VideoInvalidated { video_id: String },
     VideoCancelled { video_id: String },
 }

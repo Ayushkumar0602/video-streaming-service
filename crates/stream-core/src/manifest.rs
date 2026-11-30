@@ -10,6 +10,9 @@ use crate::{validate_webhook_target_url, CoreError, CoreResult};
 
 pub const MANIFEST_API_VERSION: &str = "streamstudio.io/v1alpha1";
 pub const MANIFEST_KIND: &str = "DeploymentManifest";
+pub const STORAGE_PROFILE_KIND: &str = "StorageProfile";
+pub const RUNTIME_POLICY_KIND: &str = "RuntimePolicy";
+pub const DISPATCH_POLICY_KIND: &str = "DispatchPolicy";
 
 /// Versioned declarative platform topology & attachment contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +258,622 @@ impl Default for MediaDefaultsSpec {
     }
 }
 
+/// Independent declarative `StorageProfile` manifest resource (`kind: "StorageProfile"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageProfileResource {
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: ManifestMetadata,
+    pub spec: StorageProfileManifestSpec,
+}
+
+impl Default for StorageProfileResource {
+    fn default() -> Self {
+        Self {
+            api_version: MANIFEST_API_VERSION.to_string(),
+            kind: STORAGE_PROFILE_KIND.to_string(),
+            metadata: ManifestMetadata::default(),
+            spec: StorageProfileManifestSpec::default(),
+        }
+    }
+}
+
+/// Specification payload for an independent `RuntimePolicy` resource.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimePolicySpec {
+    pub auth_idp: AuthIdpAttachmentSpec,
+    pub media_defaults: MediaDefaultsSpec,
+}
+
+/// Independent declarative `RuntimePolicy` manifest resource (`kind: "RuntimePolicy"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimePolicyResource {
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: ManifestMetadata,
+    pub spec: RuntimePolicySpec,
+}
+
+impl Default for RuntimePolicyResource {
+    fn default() -> Self {
+        Self {
+            api_version: MANIFEST_API_VERSION.to_string(),
+            kind: RUNTIME_POLICY_KIND.to_string(),
+            metadata: ManifestMetadata::default(),
+            spec: RuntimePolicySpec::default(),
+        }
+    }
+}
+
+/// Independent declarative `DispatchPolicy` manifest resource (`kind: "DispatchPolicy"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DispatchPolicyResource {
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: ManifestMetadata,
+    pub spec: ComputeAttachmentSpec,
+}
+
+impl Default for DispatchPolicyResource {
+    fn default() -> Self {
+        Self {
+            api_version: MANIFEST_API_VERSION.to_string(),
+            kind: DISPATCH_POLICY_KIND.to_string(),
+            metadata: ManifestMetadata::default(),
+            spec: ComputeAttachmentSpec::default(),
+        }
+    }
+}
+
+/// Polymorphic resource parsed from a single or multi-document (`---`) manifest stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestResource {
+    Deployment(Box<PlatformManifestV1>),
+    StorageProfile(Box<StorageProfileResource>),
+    RuntimePolicy(Box<RuntimePolicyResource>),
+    DispatchPolicy(Box<DispatchPolicyResource>),
+}
+
+impl Serialize for ManifestResource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Deployment(manifest) => manifest.serialize(serializer),
+            Self::StorageProfile(resource) => resource.serialize(serializer),
+            Self::RuntimePolicy(resource) => resource.serialize(serializer),
+            Self::DispatchPolicy(resource) => resource.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ManifestResource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        parse_manifest_resource_value(value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn redact_storage_profile(profile: &mut StorageProfileManifestSpec) {
+    if profile
+        .secret_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        && !profile.id.trim().is_empty()
+    {
+        profile.secret_ref = Some(format!("secret://profile/{}", profile.id.trim()));
+    }
+    profile.access_key_id = None;
+    profile.secret_access_key = None;
+}
+
+fn to_yaml_value<T: Serialize>(value: &T, label: &str) -> CoreResult<String> {
+    serde_yaml::to_string(value)
+        .map_err(|err| CoreError::External(format!("failed to serialize {label} YAML: {err}")))
+}
+
+fn canonical_sha256_value<T: Serialize>(value: &T) -> CoreResult<String> {
+    let canonical = serde_json::to_vec(value).map_err(|err| {
+        CoreError::External(format!("failed computing manifest canonical JSON: {err}"))
+    })?;
+    Ok(hex::encode(Sha256::digest(&canonical)))
+}
+
+/// Validates that `api_version` matches the supported manifest schema version.
+pub fn validate_api_version(api_version: &str) -> CoreResult<()> {
+    if api_version.trim() != MANIFEST_API_VERSION {
+        return Err(CoreError::Validation(format!(
+            "unsupported manifest api_version '{}' (expected '{MANIFEST_API_VERSION}')",
+            api_version
+        )));
+    }
+    Ok(())
+}
+
+fn validate_expected_kind(kind: &str, expected: &str) -> CoreResult<()> {
+    if kind.trim() != expected {
+        return Err(CoreError::Validation(format!(
+            "unsupported manifest kind '{}' (expected '{expected}')",
+            kind
+        )));
+    }
+    Ok(())
+}
+
+fn validate_non_empty_metadata_name(metadata: &ManifestMetadata, kind: &str) -> CoreResult<()> {
+    if metadata.name.trim().is_empty() {
+        return Err(CoreError::Validation(format!(
+            "{kind} metadata.name must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates compute / dispatch attachment configuration and endpoint SSRF safety.
+pub fn validate_compute_attachment(
+    compute: &ComputeAttachmentSpec,
+    allow_private_endpoints: bool,
+) -> CoreResult<()> {
+    if compute.max_concurrent_jobs == 0 {
+        return Err(CoreError::Validation(
+            "spec.compute.max_concurrent_jobs must be greater than 0".into(),
+        ));
+    }
+
+    match compute.worker_executor.trim().to_ascii_lowercase().as_str() {
+        "embedded" => Ok(()),
+        "kubernetes_job" => {
+            if compute
+                .worker_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(CoreError::Validation(
+                    "spec.compute.worker_image is required for worker_executor = 'kubernetes_job'"
+                        .into(),
+                ));
+            }
+            if let Some(ref ep) = compute.k8s_api_endpoint {
+                validate_webhook_target_url(
+                    "spec.compute.k8s_api_endpoint",
+                    ep,
+                    allow_private_endpoints,
+                )?;
+            }
+            Ok(())
+        }
+        "ecs_task" => {
+            if compute
+                .ecs_cluster
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                || compute
+                    .ecs_task_definition
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Err(CoreError::Validation(
+                    "spec.compute.ecs_cluster and ecs_task_definition are required for worker_executor = 'ecs_task'"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        "external_webhook" => {
+            let url = compute
+                .webhook_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "spec.compute.webhook_url is required for worker_executor = 'external_webhook'"
+                            .into(),
+                    )
+                })?;
+            validate_webhook_target_url("spec.compute.webhook_url", url, allow_private_endpoints)?;
+            Ok(())
+        }
+        other => Err(CoreError::Validation(format!(
+            "unsupported spec.compute.worker_executor '{other}'"
+        ))),
+    }
+}
+
+/// Validates authentication / IdP attachment configuration and OIDC JWKS SSRF safety.
+pub fn validate_auth_idp_attachment(
+    auth_idp: &AuthIdpAttachmentSpec,
+    allow_private_endpoints: bool,
+) -> CoreResult<()> {
+    match auth_idp.mode.trim().to_ascii_lowercase().as_str() {
+        "disabled" | "api_key" | "jwt" => Ok(()),
+        "oidc" => {
+            let jwks = auth_idp
+                .jwks_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "spec.auth_idp.jwks_uri is required when auth_idp.mode = 'oidc'".into(),
+                    )
+                })?;
+            validate_webhook_target_url("spec.auth_idp.jwks_uri", jwks, allow_private_endpoints)?;
+            Ok(())
+        }
+        other => Err(CoreError::Validation(format!(
+            "unsupported spec.auth_idp.mode '{other}'"
+        ))),
+    }
+}
+
+/// Validates media transcoding/packaging default policy settings.
+pub fn validate_media_defaults(media: &MediaDefaultsSpec) -> CoreResult<()> {
+    match media.encryption_mode.trim().to_ascii_lowercase().as_str() {
+        "none" | "aes128" | "cenc_clear_key" => Ok(()),
+        other => Err(CoreError::Validation(format!(
+            "unsupported spec.media_defaults.encryption_mode '{other}'"
+        ))),
+    }
+}
+
+/// Validates a single declarative storage profile specification and its endpoint URLs.
+pub fn validate_storage_profile(
+    profile: &StorageProfileManifestSpec,
+    allow_private_endpoints: bool,
+    known_profile_ids: &[&str],
+) -> CoreResult<Vec<String>> {
+    let mut warnings = Vec::new();
+    let id = profile.id.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return Err(CoreError::Validation(
+            "storage profile id must not be empty".into(),
+        ));
+    }
+    let provider = profile.provider.trim().to_ascii_lowercase();
+    if !matches!(provider.as_str(), "local" | "s3" | "r2" | "azblob" | "gcs") {
+        return Err(CoreError::Validation(format!(
+            "unsupported storage profile provider '{provider}' on '{id}'"
+        )));
+    }
+    if let Some(ref sref) = profile.secret_ref {
+        let trimmed_ref = sref.trim();
+        if !trimmed_ref.starts_with("secret://") || trimmed_ref == "secret://" {
+            return Err(CoreError::Validation(format!(
+                "invalid secret_ref '{trimmed_ref}' on storage profile '{id}' (must start with 'secret://')"
+            )));
+        }
+        if trimmed_ref.contains(&format!("secret://profile/{id}/self"))
+            || trimmed_ref
+                .strip_prefix("secret://profile/")
+                .is_some_and(|target| target != id && !known_profile_ids.contains(&target))
+        {
+            warnings.push(format!(
+                "storage profile '{id}' references external secret_ref '{trimmed_ref}' (resolved from existing DB/KMS store)"
+            ));
+        }
+    }
+    if let Some(ref ep) = profile.endpoint {
+        let ep_t = ep.trim();
+        if !ep_t.is_empty() {
+            validate_webhook_target_url(
+                &format!("storage_profiles[{id}].endpoint"),
+                ep_t,
+                allow_private_endpoints,
+            )?;
+        }
+    }
+    if let Some(ref public_base_url) = profile.public_base_url {
+        let pub_t = public_base_url.trim();
+        if !pub_t.is_empty() {
+            validate_webhook_target_url(
+                &format!("storage_profiles[{id}].public_base_url"),
+                pub_t,
+                allow_private_endpoints,
+            )?;
+        }
+    }
+    Ok(warnings)
+}
+
+fn validate_storage_profiles_batch<'a>(
+    profiles: impl Iterator<Item = &'a StorageProfileManifestSpec> + Clone,
+    allow_private_endpoints: bool,
+) -> CoreResult<Vec<String>> {
+    let known_ids: Vec<&str> = profiles.clone().map(|p| p.id.as_str()).collect();
+    let mut warnings = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut default_scopes: HashSet<Option<String>> = HashSet::new();
+
+    for profile in profiles {
+        let id = profile.id.trim().to_ascii_lowercase();
+        let mut profile_warnings =
+            validate_storage_profile(profile, allow_private_endpoints, &known_ids)?;
+        warnings.append(&mut profile_warnings);
+
+        if !seen_ids.insert(id.clone()) {
+            return Err(CoreError::Validation(format!(
+                "duplicate storage profile id '{id}' in manifest"
+            )));
+        }
+        if profile.enabled && profile.is_default_upload {
+            let scope_key = profile
+                .tenant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if !default_scopes.insert(scope_key.clone()) {
+                return Err(CoreError::Validation(format!(
+                    "conflicting is_default_upload = true storage profiles in scope {:?}",
+                    scope_key
+                )));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+impl StorageProfileResource {
+    /// Returns a copy with plaintext credentials scrubbed and canonical `secret://profile/<id>` set.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        redact_storage_profile(&mut copy.spec);
+        copy
+    }
+
+    /// Serializes this resource cleanly as YAML.
+    pub fn to_yaml(&self) -> CoreResult<String> {
+        to_yaml_value(self, "storage profile resource")
+    }
+
+    /// Validates schema version, kind, `metadata.name`, storage profile fields, and SSRF URL safety.
+    pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        validate_api_version(&self.api_version)?;
+        validate_expected_kind(&self.kind, STORAGE_PROFILE_KIND)?;
+        validate_non_empty_metadata_name(&self.metadata, STORAGE_PROFILE_KIND)?;
+        let known_ids = [self.spec.id.as_str()];
+        validate_storage_profile(&self.spec, allow_private_endpoints, &known_ids)
+    }
+}
+
+impl RuntimePolicyResource {
+    /// Returns a redacted copy of this resource.
+    pub fn redacted(&self) -> Self {
+        self.clone()
+    }
+
+    /// Serializes this resource cleanly as YAML.
+    pub fn to_yaml(&self) -> CoreResult<String> {
+        to_yaml_value(self, "runtime policy resource")
+    }
+
+    /// Validates schema version, kind, `metadata.name`, IdP config, and media defaults.
+    pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        validate_api_version(&self.api_version)?;
+        validate_expected_kind(&self.kind, RUNTIME_POLICY_KIND)?;
+        validate_non_empty_metadata_name(&self.metadata, RUNTIME_POLICY_KIND)?;
+        validate_auth_idp_attachment(&self.spec.auth_idp, allow_private_endpoints)?;
+        validate_media_defaults(&self.spec.media_defaults)?;
+        Ok(Vec::new())
+    }
+}
+
+impl DispatchPolicyResource {
+    /// Returns a redacted copy of this resource.
+    pub fn redacted(&self) -> Self {
+        self.clone()
+    }
+
+    /// Serializes this resource cleanly as YAML.
+    pub fn to_yaml(&self) -> CoreResult<String> {
+        to_yaml_value(self, "dispatch policy resource")
+    }
+
+    /// Validates schema version, kind, `metadata.name`, compute executor config, and SSRF URL safety.
+    pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        validate_api_version(&self.api_version)?;
+        validate_expected_kind(&self.kind, DISPATCH_POLICY_KIND)?;
+        validate_non_empty_metadata_name(&self.metadata, DISPATCH_POLICY_KIND)?;
+        validate_compute_attachment(&self.spec, allow_private_endpoints)?;
+        Ok(Vec::new())
+    }
+}
+
+impl ManifestResource {
+    /// Returns the `api_version` of this resource.
+    pub fn api_version(&self) -> &str {
+        match self {
+            Self::Deployment(m) => &m.api_version,
+            Self::StorageProfile(r) => &r.api_version,
+            Self::RuntimePolicy(r) => &r.api_version,
+            Self::DispatchPolicy(r) => &r.api_version,
+        }
+    }
+
+    /// Returns the `kind` discriminator of this resource.
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::Deployment(m) => &m.kind,
+            Self::StorageProfile(r) => &r.kind,
+            Self::RuntimePolicy(r) => &r.kind,
+            Self::DispatchPolicy(r) => &r.kind,
+        }
+    }
+
+    /// Returns the `metadata` block of this resource.
+    pub fn metadata(&self) -> &ManifestMetadata {
+        match self {
+            Self::Deployment(m) => &m.metadata,
+            Self::StorageProfile(r) => &r.metadata,
+            Self::RuntimePolicy(r) => &r.metadata,
+            Self::DispatchPolicy(r) => &r.metadata,
+        }
+    }
+
+    /// Returns a redacted copy with plaintext secrets stripped and canonical secret refs preserved/set.
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::Deployment(m) => Self::Deployment(Box::new(m.redacted())),
+            Self::StorageProfile(r) => Self::StorageProfile(Box::new(r.redacted())),
+            Self::RuntimePolicy(r) => Self::RuntimePolicy(Box::new(r.redacted())),
+            Self::DispatchPolicy(r) => Self::DispatchPolicy(Box::new(r.redacted())),
+        }
+    }
+
+    /// Serializes this resource cleanly as YAML.
+    pub fn to_yaml(&self) -> CoreResult<String> {
+        to_yaml_value(self, "manifest resource")
+    }
+
+    /// Computes a deterministic SHA-256 checksum over the canonical redacted resource JSON.
+    pub fn canonical_sha256(&self) -> CoreResult<String> {
+        canonical_sha256_value(&self.redacted())
+    }
+
+    /// Validates this resource against schema, field constraints, and SSRF URL safety.
+    pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        match self {
+            Self::Deployment(m) => m.validate(allow_private_endpoints),
+            Self::StorageProfile(r) => r.validate(allow_private_endpoints),
+            Self::RuntimePolicy(r) => r.validate(allow_private_endpoints),
+            Self::DispatchPolicy(r) => r.validate(allow_private_endpoints),
+        }
+    }
+}
+
+fn parse_manifest_resource_value(value: serde_yaml::Value) -> CoreResult<ManifestResource> {
+    let mapping = value.as_mapping().ok_or_else(|| {
+        CoreError::Validation("manifest resource document must be a YAML/JSON mapping".into())
+    })?;
+
+    let api_version = mapping
+        .get(serde_yaml::Value::String("api_version".into()))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("manifest document missing required 'api_version' field".into())
+        })?;
+    validate_api_version(api_version)?;
+
+    let kind = mapping
+        .get(serde_yaml::Value::String("kind".into()))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("manifest document missing required 'kind' field".into())
+        })?;
+
+    match kind {
+        MANIFEST_KIND => {
+            let doc: PlatformManifestV1 = serde_yaml::from_value(value).map_err(|err| {
+                CoreError::Validation(format!(
+                    "failed to parse {MANIFEST_KIND} manifest resource: {err}"
+                ))
+            })?;
+            Ok(ManifestResource::Deployment(Box::new(doc)))
+        }
+        STORAGE_PROFILE_KIND => {
+            let doc: StorageProfileResource = serde_yaml::from_value(value).map_err(|err| {
+                CoreError::Validation(format!(
+                    "failed to parse {STORAGE_PROFILE_KIND} manifest resource: {err}"
+                ))
+            })?;
+            Ok(ManifestResource::StorageProfile(Box::new(doc)))
+        }
+        RUNTIME_POLICY_KIND => {
+            let doc: RuntimePolicyResource = serde_yaml::from_value(value).map_err(|err| {
+                CoreError::Validation(format!(
+                    "failed to parse {RUNTIME_POLICY_KIND} manifest resource: {err}"
+                ))
+            })?;
+            Ok(ManifestResource::RuntimePolicy(Box::new(doc)))
+        }
+        DISPATCH_POLICY_KIND => {
+            let doc: DispatchPolicyResource = serde_yaml::from_value(value).map_err(|err| {
+                CoreError::Validation(format!(
+                    "failed to parse {DISPATCH_POLICY_KIND} manifest resource: {err}"
+                ))
+            })?;
+            Ok(ManifestResource::DispatchPolicy(Box::new(doc)))
+        }
+        other => Err(CoreError::Validation(format!(
+            "unsupported manifest kind '{other}'"
+        ))),
+    }
+}
+
+/// Parses a single-document YAML/JSON, multi-document (`---`) YAML stream, or JSON array of
+/// modular manifest resources (`DeploymentManifest`, `StorageProfile`, `RuntimePolicy`, `DispatchPolicy`).
+pub fn parse_manifest_stream(raw: &str) -> CoreResult<Vec<ManifestResource>> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(
+            "manifest stream must not be empty".into(),
+        ));
+    }
+
+    let mut resources = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(trimmed) {
+        let value = serde_yaml::Value::deserialize(doc).map_err(|err| {
+            CoreError::Validation(format!("failed to parse manifest YAML/JSON stream: {err}"))
+        })?;
+        match value {
+            serde_yaml::Value::Null => continue,
+            serde_yaml::Value::Sequence(items) => {
+                for item in items {
+                    if !item.is_null() {
+                        resources.push(parse_manifest_resource_value(item)?);
+                    }
+                }
+            }
+            other => resources.push(parse_manifest_resource_value(other)?),
+        }
+    }
+
+    if resources.is_empty() {
+        return Err(CoreError::Validation(
+            "manifest stream must contain at least one resource document".into(),
+        ));
+    }
+
+    Ok(resources)
+}
+
+/// Validates every resource in a parsed stream as well as cross-document storage profile uniqueness.
+pub fn validate_manifest_stream(
+    resources: &[ManifestResource],
+    allow_private_endpoints: bool,
+) -> CoreResult<Vec<String>> {
+    let mut warnings = Vec::new();
+    for resource in resources {
+        warnings.extend(resource.validate(allow_private_endpoints)?);
+    }
+
+    let standalone_profiles = resources.iter().filter_map(|res| match res {
+        ManifestResource::StorageProfile(sp) => Some(&sp.spec),
+        _ => None,
+    });
+    warnings.extend(validate_storage_profiles_batch(
+        standalone_profiles,
+        allow_private_endpoints,
+    )?);
+
+    Ok(warnings)
+}
+
 impl PlatformManifestV1 {
     /// Parses a manifest document encoded in either YAML or JSON.
     pub fn parse_yaml_or_json(raw: &str) -> CoreResult<Self> {
@@ -273,138 +892,28 @@ impl PlatformManifestV1 {
 
     /// Serializes this manifest cleanly as YAML.
     pub fn to_yaml(&self) -> CoreResult<String> {
-        serde_yaml::to_string(self).map_err(|err| {
-            CoreError::External(format!(
-                "failed to serialize deployment manifest YAML: {err}"
-            ))
-        })
+        to_yaml_value(self, "deployment manifest")
     }
 
     /// Returns a copy with all raw secret fields scrubbed and canonical `secret://profile/<id>` refs set.
     pub fn redacted(&self) -> Self {
         let mut copy = self.clone();
         for profile in &mut copy.spec.storage_profiles {
-            if profile.secret_ref.is_none() && !profile.id.trim().is_empty() {
-                profile.secret_ref = Some(format!("secret://profile/{}", profile.id.trim()));
-            }
-            profile.access_key_id = None;
-            profile.secret_access_key = None;
+            redact_storage_profile(profile);
         }
         copy
     }
 
     /// Computes a deterministic SHA-256 checksum over the canonical redacted manifest JSON.
     pub fn canonical_sha256(&self) -> CoreResult<String> {
-        let canonical = serde_json::to_vec(&self.redacted()).map_err(|err| {
-            CoreError::External(format!("failed computing manifest canonical JSON: {err}"))
-        })?;
-        Ok(hex::encode(Sha256::digest(&canonical)))
+        canonical_sha256_value(&self.redacted())
     }
 
     /// Validates schema version, compute/storage attachments, secret references, and SSRF URL safety.
     pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
-        let mut warnings = Vec::new();
-        if self.api_version.trim() != MANIFEST_API_VERSION {
-            return Err(CoreError::Validation(format!(
-                "unsupported manifest api_version '{}' (expected '{MANIFEST_API_VERSION}')",
-                self.api_version
-            )));
-        }
-        if self.kind.trim() != MANIFEST_KIND {
-            return Err(CoreError::Validation(format!(
-                "unsupported manifest kind '{}' (expected '{MANIFEST_KIND}')",
-                self.kind
-            )));
-        }
-
-        if self.spec.compute.max_concurrent_jobs == 0 {
-            return Err(CoreError::Validation(
-                "spec.compute.max_concurrent_jobs must be greater than 0".into(),
-            ));
-        }
-
-        match self
-            .spec
-            .compute
-            .worker_executor
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "embedded" => {}
-            "kubernetes_job" => {
-                if self
-                    .spec
-                    .compute
-                    .worker_image
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                {
-                    return Err(CoreError::Validation(
-                        "spec.compute.worker_image is required for worker_executor = 'kubernetes_job'"
-                            .into(),
-                    ));
-                }
-                if let Some(ref ep) = self.spec.compute.k8s_api_endpoint {
-                    validate_webhook_target_url(
-                        "spec.compute.k8s_api_endpoint",
-                        ep,
-                        allow_private_endpoints,
-                    )?;
-                }
-            }
-            "ecs_task" => {
-                if self
-                    .spec
-                    .compute
-                    .ecs_cluster
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                    || self
-                        .spec
-                        .compute
-                        .ecs_task_definition
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_none()
-                {
-                    return Err(CoreError::Validation(
-                        "spec.compute.ecs_cluster and ecs_task_definition are required for worker_executor = 'ecs_task'"
-                            .into(),
-                    ));
-                }
-            }
-            "external_webhook" => {
-                let url = self
-                    .spec
-                    .compute
-                    .webhook_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(
-                            "spec.compute.webhook_url is required for worker_executor = 'external_webhook'"
-                                .into(),
-                        )
-                    })?;
-                validate_webhook_target_url(
-                    "spec.compute.webhook_url",
-                    url,
-                    allow_private_endpoints,
-                )?;
-            }
-            other => {
-                return Err(CoreError::Validation(format!(
-                    "unsupported spec.compute.worker_executor '{other}'"
-                )));
-            }
-        }
+        validate_api_version(&self.api_version)?;
+        validate_expected_kind(&self.kind, MANIFEST_KIND)?;
+        validate_compute_attachment(&self.spec.compute, allow_private_endpoints)?;
 
         match self
             .spec
@@ -422,117 +931,10 @@ impl PlatformManifestV1 {
             }
         }
 
-        match self.spec.auth_idp.mode.trim().to_ascii_lowercase().as_str() {
-            "disabled" | "api_key" | "jwt" => {}
-            "oidc" => {
-                let jwks = self
-                    .spec
-                    .auth_idp
-                    .jwks_uri
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(
-                            "spec.auth_idp.jwks_uri is required when auth_idp.mode = 'oidc'".into(),
-                        )
-                    })?;
-                validate_webhook_target_url(
-                    "spec.auth_idp.jwks_uri",
-                    jwks,
-                    allow_private_endpoints,
-                )?;
-            }
-            other => {
-                return Err(CoreError::Validation(format!(
-                    "unsupported spec.auth_idp.mode '{other}'"
-                )));
-            }
-        }
+        validate_auth_idp_attachment(&self.spec.auth_idp, allow_private_endpoints)?;
+        validate_media_defaults(&self.spec.media_defaults)?;
 
-        match self
-            .spec
-            .media_defaults
-            .encryption_mode
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "none" | "aes128" | "cenc_clear_key" => {}
-            other => {
-                return Err(CoreError::Validation(format!(
-                    "unsupported spec.media_defaults.encryption_mode '{other}'"
-                )));
-            }
-        }
-
-        let mut seen_ids = HashSet::new();
-        let mut default_scopes: HashSet<Option<String>> = HashSet::new();
-        for profile in &self.spec.storage_profiles {
-            let id = profile.id.trim().to_ascii_lowercase();
-            if id.is_empty() {
-                return Err(CoreError::Validation(
-                    "storage profile id must not be empty".into(),
-                ));
-            }
-            if !seen_ids.insert(id.clone()) {
-                return Err(CoreError::Validation(format!(
-                    "duplicate storage profile id '{id}' in manifest"
-                )));
-            }
-            let provider = profile.provider.trim().to_ascii_lowercase();
-            if !matches!(provider.as_str(), "local" | "s3" | "r2" | "azblob" | "gcs") {
-                return Err(CoreError::Validation(format!(
-                    "unsupported storage profile provider '{provider}' on '{id}'"
-                )));
-            }
-            if let Some(ref sref) = profile.secret_ref {
-                let trimmed_ref = sref.trim();
-                if !trimmed_ref.starts_with("secret://") || trimmed_ref == "secret://" {
-                    return Err(CoreError::Validation(format!(
-                        "invalid secret_ref '{trimmed_ref}' on storage profile '{id}' (must start with 'secret://')"
-                    )));
-                }
-                if trimmed_ref.contains(&format!("secret://profile/{id}/self"))
-                    || trimmed_ref
-                        .strip_prefix("secret://profile/")
-                        .is_some_and(|target| {
-                            target != id
-                                && !self.spec.storage_profiles.iter().any(|p| p.id == target)
-                        })
-                {
-                    warnings.push(format!(
-                        "storage profile '{id}' references external secret_ref '{trimmed_ref}' (resolved from existing DB/KMS store)"
-                    ));
-                }
-            }
-            if let Some(ref ep) = profile.endpoint {
-                let ep_t = ep.trim();
-                if !ep_t.is_empty() {
-                    validate_webhook_target_url(
-                        &format!("storage_profiles[{id}].endpoint"),
-                        ep_t,
-                        allow_private_endpoints,
-                    )?;
-                }
-            }
-            if profile.enabled && profile.is_default_upload {
-                let scope_key = profile
-                    .tenant_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                if !default_scopes.insert(scope_key.clone()) {
-                    return Err(CoreError::Validation(format!(
-                        "conflicting is_default_upload = true storage profiles in scope {:?}",
-                        scope_key
-                    )));
-                }
-            }
-        }
-
-        Ok(warnings)
+        validate_storage_profiles_batch(self.spec.storage_profiles.iter(), allow_private_endpoints)
     }
 }
 
@@ -600,5 +1002,292 @@ spec:
         ssrf_manifest.spec.compute.webhook_url =
             Some("http://169.254.169.254/latest/meta-data".into());
         assert!(ssrf_manifest.validate(false).is_err());
+    }
+
+    #[test]
+    fn parse_manifest_stream_parses_single_and_multi_doc_streams_skipping_empty_docs() {
+        let storage_yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-prod
+spec:
+  id: r2_prod
+  provider: r2
+  bucket: media-prod
+  endpoint: https://acct.r2.cloudflarestorage.com
+  is_default_upload: true
+  enabled: true
+"#;
+        let single = parse_manifest_stream(storage_yaml).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(matches!(single[0], ManifestResource::StorageProfile(_)));
+        assert!(single[0].validate(false).is_ok());
+
+        let multi_yaml = "\u{feff}---\n# leading empty document\n---\napi_version: streamstudio.io/v1alpha1\nkind: DeploymentManifest\nmetadata:\n  name: core-box\nspec:\n  compute:\n    topology: embedded\n    worker_executor: embedded\n    max_concurrent_jobs: 2\n---\n\n---\napi_version: streamstudio.io/v1alpha1\nkind: StorageProfile\nmetadata:\n  name: s3-archive\nspec:\n  id: s3_archive\n  provider: s3\n  bucket: archive-bucket\n  endpoint: https://s3.us-east-1.amazonaws.com\n  enabled: true\n  access_key_id: AKIA_TEST\n  secret_access_key: SECRET_TEST\n---\napi_version: streamstudio.io/v1alpha1\nkind: RuntimePolicy\nmetadata:\n  name: default-runtime\nspec:\n  auth_idp:\n    mode: oidc\n    jwks_uri: https://auth.example.com/.well-known/jwks.json\n  media_defaults:\n    profiles: [\"720p\", \"1080p\"]\n    remux_if_compatible: true\n    encryption_mode: aes128\n---\napi_version: streamstudio.io/v1alpha1\nkind: DispatchPolicy\nmetadata:\n  name: k8s-workers\nspec:\n  topology: eks\n  worker_executor: kubernetes_job\n  worker_image: ghcr.io/example/stream-worker:v1\n  max_concurrent_jobs: 4\n---\n";
+
+        let resources = parse_manifest_stream(multi_yaml).unwrap();
+        assert_eq!(resources.len(), 4);
+        assert!(matches!(resources[0], ManifestResource::Deployment(_)));
+        assert!(matches!(resources[1], ManifestResource::StorageProfile(_)));
+        assert!(matches!(resources[2], ManifestResource::RuntimePolicy(_)));
+        assert!(matches!(resources[3], ManifestResource::DispatchPolicy(_)));
+
+        let warnings = validate_manifest_stream(&resources, false).unwrap();
+        assert!(warnings.is_empty());
+
+        if let ManifestResource::RuntimePolicy(rp) = &resources[2] {
+            assert_eq!(rp.spec.auth_idp.mode, "oidc");
+            assert!(rp.spec.media_defaults.remux_if_compatible);
+            assert_eq!(rp.spec.media_defaults.encryption_mode, "aes128");
+        } else {
+            panic!("expected RuntimePolicy variant");
+        }
+    }
+
+    #[test]
+    fn parse_manifest_stream_rejects_unknown_kind_unsupported_api_version_and_empty_stream() {
+        let unknown_kind = r#"
+api_version: streamstudio.io/v1alpha1
+kind: UnknownResource
+metadata:
+  name: nope
+"#;
+        assert!(parse_manifest_stream(unknown_kind).is_err());
+
+        let bad_version = r#"
+api_version: streamstudio.io/v99alpha1
+kind: StorageProfile
+metadata:
+  name: r2
+spec:
+  id: r2
+"#;
+        assert!(parse_manifest_stream(bad_version).is_err());
+
+        let missing_kind = r#"
+api_version: streamstudio.io/v1alpha1
+metadata:
+  name: missing-kind
+"#;
+        assert!(parse_manifest_stream(missing_kind).is_err());
+
+        assert!(parse_manifest_stream("").is_err());
+        assert!(parse_manifest_stream("---\n# only comments\n---\n").is_err());
+    }
+
+    #[test]
+    fn manifest_resources_reject_missing_name_or_id() {
+        let missing_profile_name = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: ""
+spec:
+  id: r2_prod
+  provider: r2
+"#;
+        let parsed = parse_manifest_stream(missing_profile_name).unwrap();
+        assert!(parsed[0].validate(false).is_err());
+
+        let missing_profile_id = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-prod
+spec:
+  id: ""
+  provider: r2
+"#;
+        let parsed = parse_manifest_stream(missing_profile_id).unwrap();
+        assert!(parsed[0].validate(false).is_err());
+
+        let missing_runtime_name = r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+spec:
+  auth_idp:
+    mode: api_key
+"#;
+        let parsed = parse_manifest_stream(missing_runtime_name).unwrap();
+        assert!(parsed[0].validate(false).is_err());
+
+        let missing_dispatch_name = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+spec:
+  worker_executor: embedded
+  max_concurrent_jobs: 1
+"#;
+        let parsed = parse_manifest_stream(missing_dispatch_name).unwrap();
+        assert!(parsed[0].validate(false).is_err());
+    }
+
+    #[test]
+    fn manifest_resources_reject_ssrf_and_private_endpoints() {
+        let ssrf_storage = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: local-minio
+spec:
+  id: minio
+  provider: s3
+  endpoint: http://169.254.169.254/latest/meta-data
+"#;
+        let storage_res = parse_manifest_stream(ssrf_storage).unwrap();
+        assert!(storage_res[0].validate(false).is_err());
+        assert!(storage_res[0].validate(true).is_ok());
+
+        let ssrf_dispatch = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: webhook-dispatch
+spec:
+  topology: remote_worker
+  worker_executor: external_webhook
+  webhook_url: http://127.0.0.1:9000/dispatch
+  max_concurrent_jobs: 2
+"#;
+        let dispatch_res = parse_manifest_stream(ssrf_dispatch).unwrap();
+        assert!(dispatch_res[0].validate(false).is_err());
+        assert!(dispatch_res[0].validate(true).is_ok());
+
+        let ssrf_runtime = r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: oidc-private
+spec:
+  auth_idp:
+    mode: oidc
+    jwks_uri: http://10.0.0.8:8080/jwks.json
+"#;
+        let runtime_res = parse_manifest_stream(ssrf_runtime).unwrap();
+        assert!(runtime_res[0].validate(false).is_err());
+        assert!(runtime_res[0].validate(true).is_ok());
+    }
+
+    #[test]
+    fn storage_profile_redacted_strips_secrets_and_preserves_or_sets_secret_ref() {
+        let yaml_without_ref = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-prod
+spec:
+  id: r2_prod
+  provider: r2
+  bucket: media-prod
+  endpoint: https://acct.r2.cloudflarestorage.com
+  access_key_id: AKIA_SECRET_KEY_ID
+  secret_access_key: SUPER_SECRET_ACCESS_KEY
+"#;
+        let parsed = parse_manifest_stream(yaml_without_ref).unwrap();
+        let redacted = parsed[0].redacted();
+        match &redacted {
+            ManifestResource::StorageProfile(sp) => {
+                assert_eq!(sp.spec.access_key_id, None);
+                assert_eq!(sp.spec.secret_access_key, None);
+                assert_eq!(
+                    sp.spec.secret_ref.as_deref(),
+                    Some("secret://profile/r2_prod")
+                );
+            }
+            _ => panic!("expected StorageProfile"),
+        }
+        let redacted_yaml = redacted.to_yaml().unwrap();
+        assert!(!redacted_yaml.contains("AKIA_SECRET_KEY_ID"));
+        assert!(!redacted_yaml.contains("SUPER_SECRET_ACCESS_KEY"));
+        assert!(redacted_yaml.contains("secret://profile/r2_prod"));
+
+        let yaml_with_custom_ref = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-custom
+spec:
+  id: r2_custom
+  provider: r2
+  secret_ref: secret://profile/shared-r2-creds
+  access_key_id: AKIA_TEMP
+  secret_access_key: SECRET_TEMP
+"#;
+        let custom_parsed = parse_manifest_stream(yaml_with_custom_ref).unwrap();
+        let custom_redacted = custom_parsed[0].redacted();
+        match &custom_redacted {
+            ManifestResource::StorageProfile(sp) => {
+                assert_eq!(sp.spec.access_key_id, None);
+                assert_eq!(sp.spec.secret_access_key, None);
+                assert_eq!(
+                    sp.spec.secret_ref.as_deref(),
+                    Some("secret://profile/shared-r2-creds")
+                );
+            }
+            _ => panic!("expected StorageProfile"),
+        }
+    }
+
+    #[test]
+    fn manifest_stream_supports_json_arrays_serde_and_cross_doc_profile_checks() {
+        let json_array = r#"[
+          {
+            "api_version": "streamstudio.io/v1alpha1",
+            "kind": "StorageProfile",
+            "metadata": { "name": "r2-a" },
+            "spec": {
+              "id": "r2_a",
+              "provider": "r2",
+              "endpoint": "https://acct.r2.cloudflarestorage.com",
+              "is_default_upload": true,
+              "enabled": true,
+              "secret_access_key": "RAW_A"
+            }
+          },
+          {
+            "api_version": "streamstudio.io/v1alpha1",
+            "kind": "RuntimePolicy",
+            "metadata": { "name": "rt-a" },
+            "spec": {
+              "media_defaults": { "encryption_mode": "none" }
+            }
+          }
+        ]"#;
+        let parsed_stream = parse_manifest_stream(json_array).unwrap();
+        assert_eq!(parsed_stream.len(), 2);
+        assert!(validate_manifest_stream(&parsed_stream, false).is_ok());
+
+        let parsed_serde: Vec<ManifestResource> = serde_json::from_str(json_array).unwrap();
+        assert_eq!(parsed_serde, parsed_stream);
+
+        let serialized_json = serde_json::to_string(&parsed_stream[0].redacted()).unwrap();
+        assert!(!serialized_json.contains("RAW_A"));
+        assert!(serialized_json.contains("secret://profile/r2_a"));
+
+        // Duplicate default upload across two standalone StorageProfile docs must fail stream validation.
+        let conflicting_stream = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-1
+spec:
+  id: r2_1
+  provider: r2
+  is_default_upload: true
+  enabled: true
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: s3-2
+spec:
+  id: s3_2
+  provider: s3
+  is_default_upload: true
+  enabled: true
+"#;
+        let parsed_conflict = parse_manifest_stream(conflicting_stream).unwrap();
+        assert!(validate_manifest_stream(&parsed_conflict, false).is_err());
     }
 }

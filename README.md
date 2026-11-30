@@ -34,6 +34,22 @@ docker compose up --build
 - **Health & Capabilities:** `http://localhost:8080/healthz`
 - Persistent storage and SQLite database are stored in the named Docker volume `stream_data` (mounted at `/data` inside the container).
 
+#### Split Container Targets (`Dockerfile`)
+
+The multi-stage [`Dockerfile`](./Dockerfile) defaults to `all-in-one` on bare `docker build .`, and also provides slim split images sharing `runtime-base`:
+
+```bash
+# Control plane only (HTTP API + web/ UI; no ffmpeg, ffprobe, or shaka-packager)
+docker build --target control-plane -t stream-control-plane .
+
+# Worker only (ffmpeg + ffprobe + shaka-packager; no web/ UI or exposed HTTP port)
+docker build --target worker -t stream-worker .
+
+# Run a one-shot worker that claims the next queued job and exits cleanly
+docker run --rm -e STREAM_DATABASE__URL=... -e STREAM_STORAGE__BACKEND=s3 ... \
+  stream-worker --config /etc/stream/stream.toml --mode worker-once --claim-next
+```
+
 ### Option 2: Native macOS / Linux
 
 **Prerequisites:**
@@ -60,7 +76,9 @@ Open **`http://localhost:8080`** to access the Reference Web Studio (resumable `
 ```text
 stream-server [OPTIONS]
   --config <PATH>    Path to TOML config file (falls back to ./stream.toml if present)
-  --mode <MODE>      Override server execution mode: all | api | worker
+  --mode <MODE>      Override server execution mode: all | api | worker | worker-once
+  --job-id <ID>      Explicit transcode job ID to run and exit (--mode worker-once)
+  --claim-next       Claim and execute the next pending job and exit (--mode worker-once)
   --web-dir <PATH>   Directory containing static web UI assets [default: ./web]
 ```
 

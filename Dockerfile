@@ -13,10 +13,9 @@ COPY crates ./crates
 
 RUN cargo build --release -p stream-server
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS runtime-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
     ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/*
@@ -29,15 +28,41 @@ RUN groupadd --system stream \
 
 WORKDIR /app
 
-COPY --from=shaka /usr/bin/packager /usr/local/bin/packager
-RUN ffmpeg -version && ffprobe -version && packager --version
+VOLUME ["/data"]
+
+FROM runtime-base AS control-plane
+
 COPY --from=builder /build/target/release/stream-server /usr/local/bin/stream-server
 COPY stream.example.toml /etc/stream/stream.toml
 COPY web/ /app/web/
 
 USER stream
 
-VOLUME ["/data"]
+EXPOSE 8080
+
+ENTRYPOINT ["stream-server"]
+CMD ["--config", "/etc/stream/stream.toml", "--mode", "api"]
+
+FROM runtime-base AS worker
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=shaka /usr/bin/packager /usr/local/bin/packager
+RUN ffmpeg -version && ffprobe -version && packager --version
+COPY --from=builder /build/target/release/stream-server /usr/local/bin/stream-server
+COPY stream.example.toml /etc/stream/stream.toml
+
+USER stream
+
+ENTRYPOINT ["stream-server"]
+CMD ["--config", "/etc/stream/stream.toml", "--mode", "worker"]
+
+FROM worker AS all-in-one
+
+COPY web/ /app/web/
+
 EXPOSE 8080
 
 ENTRYPOINT ["stream-server"]

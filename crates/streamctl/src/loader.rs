@@ -1,0 +1,1182 @@
+//! Recursive declarative manifest loader, `${ENV_VAR}` interpolation,
+//! cross-file validation, topological sorting, and secret redaction guard.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use stream_core::{parse_manifest_stream, validate_manifest_stream, ManifestResource};
+
+use crate::error::{CliError, CliResult};
+
+const MAX_DIR_DEPTH: usize = 32;
+
+/// Loaded, validated, and topologically sorted manifest bundle ready for `diff` or `apply`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoadedManifestBundle {
+    pub source_files: Vec<String>,
+    pub resources: Vec<ManifestResource>,
+    pub warnings: Vec<String>,
+}
+
+impl fmt::Debug for LoadedManifestBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted: Vec<ManifestResource> = self
+            .resources
+            .iter()
+            .map(ManifestResource::redacted)
+            .collect();
+        f.debug_struct("LoadedManifestBundle")
+            .field("source_files", &self.source_files)
+            .field("resources", &redacted)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
+impl LoadedManifestBundle {
+    /// Serializes resolved resources into a multi-document (`---`) YAML stream for API upload.
+    ///
+    /// Never print the output of this method to logs, stdout, or stderr.
+    pub fn to_batch_yaml(&self) -> CliResult<String> {
+        serialize_manifest_stream(self.resources.iter())
+    }
+
+    /// Serializes redacted resources into a multi-document (`---`) YAML stream for previews,
+    /// `diff`, and `--verbose` diagnostics. Never contains plaintext secret values.
+    pub fn to_redacted_batch_yaml(&self) -> CliResult<String> {
+        let redacted: Vec<ManifestResource> = self
+            .resources
+            .iter()
+            .map(ManifestResource::redacted)
+            .collect();
+        serialize_manifest_stream(redacted.iter())
+    }
+}
+
+fn serialize_manifest_stream<'a>(
+    resources: impl Iterator<Item = &'a ManifestResource>,
+) -> CliResult<String> {
+    let mut out = String::new();
+    for resource in resources {
+        let yaml = resource
+            .to_yaml()
+            .map_err(|err| CliError::Validation(format!("YAML serialization failed: {err}")))?;
+        let body = yaml.strip_prefix("---\n").unwrap_or(&yaml);
+        out.push_str("---\n");
+        out.push_str(body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// Expands `${VAR_NAME}` placeholders and `$${LITERAL}` escapes in raw manifest text.
+///
+/// - `${VAR_NAME}` (`[A-Za-z_][A-Za-z0-9_]*`) is replaced in a single pass via `lookup`.
+/// - `$${LITERAL}` emits `${LITERAL}` without consulting `lookup`.
+/// - Missing or empty/whitespace-only values fail strictly with [`CliError::Validation`].
+/// - Unclosed `${` or invalid placeholder names fail loudly as syntax errors.
+/// - Non-placeholder `$` (e.g. `$foo`, `$$`, trailing `$`) is left untouched.
+pub fn expand_env_vars<F>(raw: &str, mut lookup: F) -> CliResult<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+
+    while let Some(rel_dollar) = raw[cursor..].find('$') {
+        let dollar_pos = cursor + rel_dollar;
+        out.push_str(&raw[cursor..dollar_pos]);
+        let rest = &raw[dollar_pos..];
+
+        if rest.starts_with("$${") {
+            out.push_str("${");
+            cursor = dollar_pos + 3;
+            continue;
+        }
+
+        if let Some(after_open) = rest.strip_prefix("${") {
+            let Some(close_rel) = after_open.find('}') else {
+                return Err(CliError::Validation(format!(
+                    "unclosed environment variable placeholder near '${{{}'",
+                    placeholder_snippet(after_open)
+                )));
+            };
+
+            let name = &after_open[..close_rel];
+            if name.is_empty() {
+                return Err(CliError::Validation(
+                    "empty environment variable placeholder '${}'".to_string(),
+                ));
+            }
+            if !is_valid_env_var_name(name) {
+                if name.contains('\n') || name.contains('\r') || name.contains("${") {
+                    return Err(CliError::Validation(format!(
+                        "unclosed or malformed environment variable placeholder near '${{{}'",
+                        placeholder_snippet(name)
+                    )));
+                }
+                return Err(CliError::Validation(format!(
+                    "invalid environment variable name '${{{name}}}' (expected [A-Za-z_][A-Za-z0-9_]*)"
+                )));
+            }
+
+            let val = lookup(name).ok_or_else(|| {
+                CliError::Validation(format!(
+                    "missing required environment variable '{name}' referenced in manifest"
+                ))
+            })?;
+            if val.trim().is_empty() {
+                return Err(CliError::Validation(format!(
+                    "environment variable '{name}' referenced in manifest is empty"
+                )));
+            }
+
+            out.push_str(&val);
+            cursor = dollar_pos + 2 + close_rel + 1;
+            continue;
+        }
+
+        out.push('$');
+        cursor = dollar_pos + 1;
+    }
+
+    out.push_str(&raw[cursor..]);
+    Ok(out)
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn placeholder_snippet(s: &str) -> String {
+    let line = s.lines().next().unwrap_or("");
+    let mut snippet: String = line.chars().take(24).collect();
+    if line.chars().count() > 24 || s.contains('\n') {
+        snippet.push_str("...");
+    }
+    snippet
+}
+
+/// Loads, interpolates (from process environment), validates, and topologically sorts
+/// manifest files, directories, and/or stdin (`-`).
+pub fn load_manifest_inputs(
+    inputs: &[PathBuf],
+    recursive: bool,
+    stdin_content: Option<&str>,
+    allow_private_urls: bool,
+) -> CliResult<LoadedManifestBundle> {
+    load_manifest_inputs_with_env(
+        inputs,
+        recursive,
+        stdin_content,
+        allow_private_urls,
+        |key| std::env::var(key).ok(),
+    )
+}
+
+#[derive(Debug, Clone)]
+enum ManifestSource {
+    Stdin,
+    File(PathBuf),
+}
+
+struct SourceParseRecord {
+    label: String,
+    expanded: String,
+    resource_count: usize,
+}
+
+/// Deterministic variant of [`load_manifest_inputs`] accepting an explicit env lookup closure.
+pub fn load_manifest_inputs_with_env<F>(
+    inputs: &[PathBuf],
+    recursive: bool,
+    stdin_content: Option<&str>,
+    allow_private_urls: bool,
+    mut lookup: F,
+) -> CliResult<LoadedManifestBundle>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let sources = collect_sources(inputs, recursive)?;
+
+    let mut source_files = Vec::with_capacity(sources.len());
+    let mut resources = Vec::new();
+    let mut parse_records = Vec::with_capacity(sources.len());
+
+    for source in sources {
+        let (label, raw) = match source {
+            ManifestSource::Stdin => {
+                let content = stdin_content.ok_or_else(|| {
+                    CliError::Validation(
+                        "stdin input '-' was specified, but no stdin content was provided"
+                            .to_string(),
+                    )
+                })?;
+                if content.trim().is_empty() {
+                    return Err(CliError::Validation(
+                        "<stdin>: manifest stream must not be empty".to_string(),
+                    ));
+                }
+                ("<stdin>".to_string(), content.to_string())
+            }
+            ManifestSource::File(path) => {
+                let label = path.display().to_string();
+                let content = fs::read_to_string(&path).map_err(|err| {
+                    CliError::Validation(format!("failed to read manifest '{label}': {err}"))
+                })?;
+                (label, content)
+            }
+        };
+
+        let expanded = expand_env_vars(&raw, &mut lookup).map_err(|err| {
+            CliError::Validation(format!("{label}: {}", strip_validation_prefix(&err)))
+        })?;
+
+        let parsed = parse_manifest_stream(&expanded)
+            .map_err(|err| attribute_parse_error(&label, &expanded, &err.to_string()))?;
+
+        let count = parsed.len();
+        source_files.push(label.clone());
+        parse_records.push(SourceParseRecord {
+            label,
+            expanded,
+            resource_count: count,
+        });
+        resources.extend(parsed);
+    }
+
+    let warnings = validate_manifest_stream(&resources, allow_private_urls).map_err(|err| {
+        attribute_validation_error(
+            &resources,
+            &parse_records,
+            allow_private_urls,
+            &err.to_string(),
+        )
+    })?;
+
+    resources.sort_by_key(resource_apply_rank);
+
+    Ok(LoadedManifestBundle {
+        source_files,
+        resources,
+        warnings,
+    })
+}
+
+fn strip_validation_prefix(err: &CliError) -> String {
+    let msg = err.to_string();
+    msg.strip_prefix("validation error: ")
+        .unwrap_or(&msg)
+        .to_string()
+}
+
+fn collect_sources(inputs: &[PathBuf], recursive: bool) -> CliResult<Vec<ManifestSource>> {
+    if inputs.is_empty() {
+        return Err(CliError::Validation(
+            "at least one manifest input (`-f <path|dir|->`) is required".to_string(),
+        ));
+    }
+
+    let mut sources = Vec::new();
+    let mut seen_stdin = false;
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+    for input in inputs {
+        if input == Path::new("-") {
+            if seen_stdin {
+                return Err(CliError::Validation(
+                    "stdin input '-' may only be specified once".to_string(),
+                ));
+            }
+            seen_stdin = true;
+            sources.push(ManifestSource::Stdin);
+            continue;
+        }
+
+        let meta = fs::metadata(input).map_err(|err| {
+            CliError::Validation(format!(
+                "failed to access manifest path '{}': {err}",
+                input.display()
+            ))
+        })?;
+
+        if meta.is_dir() {
+            let mut ancestors = HashSet::new();
+            let mut dir_files = Vec::new();
+            walk_directory(input, recursive, 0, &mut ancestors, &mut dir_files)?;
+            if dir_files.is_empty() {
+                return Err(CliError::Validation(format!(
+                    "no manifest files (.yaml, .yml, .json) found in directory '{}'",
+                    input.display()
+                )));
+            }
+            for file in dir_files {
+                let canonical = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                if seen_files.insert(canonical) {
+                    sources.push(ManifestSource::File(file));
+                }
+            }
+        } else if meta.is_file() {
+            let canonical = fs::canonicalize(input).unwrap_or_else(|_| input.clone());
+            if seen_files.insert(canonical) {
+                sources.push(ManifestSource::File(input.clone()));
+            }
+        } else {
+            return Err(CliError::Validation(format!(
+                "manifest path '{}' is neither a regular file nor a directory",
+                input.display()
+            )));
+        }
+    }
+
+    if sources.is_empty() {
+        return Err(CliError::Validation(
+            "no manifest files found in provided inputs".to_string(),
+        ));
+    }
+
+    Ok(sources)
+}
+
+fn walk_directory(
+    dir: &Path,
+    recursive: bool,
+    depth: usize,
+    ancestors: &mut HashSet<PathBuf>,
+    out_files: &mut Vec<PathBuf>,
+) -> CliResult<()> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(CliError::Validation(format!(
+            "manifest directory recursion exceeded max depth ({MAX_DIR_DEPTH}) at '{}'",
+            dir.display()
+        )));
+    }
+
+    let canonical = fs::canonicalize(dir).map_err(|err| {
+        CliError::Validation(format!(
+            "failed to resolve directory '{}': {err}",
+            dir.display()
+        ))
+    })?;
+    if !ancestors.insert(canonical.clone()) {
+        return Err(CliError::Validation(format!(
+            "cyclic directory symlink detected at '{}'",
+            dir.display()
+        )));
+    }
+
+    let mut entries = Vec::new();
+    let read_dir = fs::read_dir(dir).map_err(|err| {
+        CliError::Validation(format!(
+            "failed to read directory '{}': {err}",
+            dir.display()
+        ))
+    })?;
+    for entry in read_dir {
+        let entry = entry.map_err(|err| {
+            CliError::Validation(format!(
+                "failed to iterate directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        entries.push(entry.path());
+    }
+    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    for entry_path in entries {
+        let meta = fs::metadata(&entry_path).map_err(|err| {
+            CliError::Validation(format!(
+                "failed to inspect path '{}' (broken or cyclic symlink?): {err}",
+                entry_path.display()
+            ))
+        })?;
+
+        if meta.is_dir() {
+            if recursive {
+                walk_directory(&entry_path, recursive, depth + 1, ancestors, out_files)?;
+            }
+        } else if meta.is_file() && is_manifest_extension(&entry_path) {
+            out_files.push(entry_path);
+        }
+    }
+
+    ancestors.remove(&canonical);
+    Ok(())
+}
+
+fn is_manifest_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml" | "json"))
+}
+
+fn attribute_parse_error(label: &str, expanded: &str, primary_err: &str) -> CliError {
+    let trimmed = expanded.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return CliError::Validation(format!("{label}: {primary_err}"));
+    }
+
+    for (doc_idx, doc) in serde_yaml::Deserializer::from_str(trimmed).enumerate() {
+        let value = match serde_yaml::Value::deserialize(doc) {
+            Ok(v) => v,
+            Err(err) => {
+                return CliError::Validation(format!(
+                    "{label} (document index {doc_idx}): failed to parse manifest YAML/JSON: {err}"
+                ));
+            }
+        };
+
+        match value {
+            serde_yaml::Value::Null => continue,
+            serde_yaml::Value::Sequence(items) => {
+                for item in items {
+                    if item.is_null() {
+                        continue;
+                    }
+                    if let Err(err) = parse_single_value(&item) {
+                        return CliError::Validation(format!(
+                            "{label} (document index {doc_idx}): {err}"
+                        ));
+                    }
+                }
+            }
+            other => {
+                if let Err(err) = parse_single_value(&other) {
+                    return CliError::Validation(format!(
+                        "{label} (document index {doc_idx}): {err}"
+                    ));
+                }
+            }
+        }
+    }
+
+    CliError::Validation(format!("{label}: {primary_err}"))
+}
+
+fn parse_single_value(value: &serde_yaml::Value) -> Result<(), String> {
+    let yaml = serde_yaml::to_string(value).map_err(|err| err.to_string())?;
+    parse_manifest_stream(&yaml)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+fn attribute_validation_error(
+    resources: &[ManifestResource],
+    records: &[SourceParseRecord],
+    allow_private_urls: bool,
+    primary_err: &str,
+) -> CliError {
+    let mut offset = 0;
+    for record in records {
+        let end = offset + record.resource_count;
+        for (local_idx, resource) in resources[offset..end].iter().enumerate() {
+            if let Err(err) =
+                validate_manifest_stream(std::slice::from_ref(resource), allow_private_urls)
+            {
+                let doc_idx =
+                    find_doc_index_for_resource(&record.expanded, local_idx).unwrap_or(local_idx);
+                return CliError::Validation(format!(
+                    "{} (document index {doc_idx}): {err}",
+                    record.label
+                ));
+            }
+        }
+        offset = end;
+    }
+
+    CliError::Validation(primary_err.to_string())
+}
+
+fn find_doc_index_for_resource(expanded: &str, target_resource_idx: usize) -> Option<usize> {
+    let trimmed = expanded.trim_start_matches('\u{feff}').trim();
+    let mut resource_counter = 0usize;
+    for (doc_idx, doc) in serde_yaml::Deserializer::from_str(trimmed).enumerate() {
+        let value = serde_yaml::Value::deserialize(doc).ok()?;
+        match value {
+            serde_yaml::Value::Null => continue,
+            serde_yaml::Value::Sequence(items) => {
+                for item in items {
+                    if item.is_null() {
+                        continue;
+                    }
+                    if resource_counter == target_resource_idx {
+                        return Some(doc_idx);
+                    }
+                    resource_counter += 1;
+                }
+            }
+            _ => {
+                if resource_counter == target_resource_idx {
+                    return Some(doc_idx);
+                }
+                resource_counter += 1;
+            }
+        }
+    }
+    None
+}
+
+fn resource_apply_rank(resource: &ManifestResource) -> u8 {
+    match resource {
+        ManifestResource::StorageProfile(_) => 0,
+        ManifestResource::RuntimePolicy(_) => 1,
+        ManifestResource::DispatchPolicy(_) => 2,
+        ManifestResource::Deployment(_) => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn env_lookup(vars: &[(&str, &str)]) -> impl FnMut(&str) -> Option<String> {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(path, content).expect("write test file");
+    }
+
+    #[test]
+    fn expand_env_vars_interpolates_escapes_and_rejects_missing_empty_or_unclosed() {
+        let raw =
+            "key: ${R2_KEY}\nlit: $${LITERAL_DO_NOT_LOOKUP}\nplain: $foo\ntail: pa$$word\nend: $";
+        let expanded = expand_env_vars(raw, env_lookup(&[("R2_KEY", "ak_test_123")])).unwrap();
+        assert_eq!(
+            expanded,
+            "key: ak_test_123\nlit: ${LITERAL_DO_NOT_LOOKUP}\nplain: $foo\ntail: pa$$word\nend: $"
+        );
+
+        // Single-pass: env value containing `${OTHER}` must NOT be re-expanded.
+        let single_pass = expand_env_vars(
+            "val: ${A}",
+            env_lookup(&[
+                ("A", "${SHOULD_STAY_LITERAL}"),
+                ("SHOULD_STAY_LITERAL", "boom"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(single_pass, "val: ${SHOULD_STAY_LITERAL}");
+
+        // Missing env var fails strictly and names the variable.
+        let err = expand_env_vars("secret: ${UNDEFINED_SECRET}", env_lookup(&[])).unwrap_err();
+        assert!(
+            err.to_string().contains("UNDEFINED_SECRET"),
+            "missing env error should name variable: {err}"
+        );
+
+        // Empty or whitespace-only env var fails strictly.
+        let err_empty = expand_env_vars(
+            "secret: ${EMPTY_SECRET}",
+            env_lookup(&[("EMPTY_SECRET", "   ")]),
+        )
+        .unwrap_err();
+        assert!(
+            err_empty.to_string().contains("EMPTY_SECRET"),
+            "empty env error should name variable: {err_empty}"
+        );
+
+        // Unclosed `${` fails loudly as syntax error.
+        assert!(expand_env_vars("secret: ${R2_SECRET", env_lookup(&[])).is_err());
+
+        // Unclosed `${` spanning newline before another `${...}` fails loudly.
+        assert!(expand_env_vars("a: ${R2_SECRET\nb: ${OK}", env_lookup(&[("OK", "1")])).is_err());
+
+        // Invalid identifier / empty `${}` fails loudly.
+        assert!(expand_env_vars("a: ${}", env_lookup(&[])).is_err());
+        assert!(expand_env_vars("a: ${123_BAD}", env_lookup(&[])).is_err());
+        assert!(expand_env_vars("a: ${BAD-NAME}", env_lookup(&[])).is_err());
+    }
+
+    #[test]
+    fn load_manifest_inputs_supports_single_yaml_multidoc_and_json() {
+        let dir = TempDir::new().expect("tempdir");
+
+        let single_path = dir.path().join("storage.yaml");
+        write_file(
+            &single_path,
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-main
+spec:
+  id: r2_main
+  provider: r2
+  bucket: media-main
+  endpoint: https://acct.r2.cloudflarestorage.com
+  is_default_upload: true
+  enabled: true
+"#,
+        );
+        let single = load_manifest_inputs_with_env(
+            std::slice::from_ref(&single_path),
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap();
+        assert_eq!(single.resources.len(), 1);
+        assert!(matches!(
+            single.resources[0],
+            ManifestResource::StorageProfile(_)
+        ));
+
+        let multi_path = dir.path().join("multi.yml");
+        write_file(
+            &multi_path,
+            r#"---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: runtime-default
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["720p"]
+    encryption_mode: none
+---
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: dispatch-default
+spec:
+  topology: embedded
+  worker_executor: embedded
+  max_concurrent_jobs: 4
+"#,
+        );
+        let multi = load_manifest_inputs_with_env(
+            std::slice::from_ref(&multi_path),
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap();
+        assert_eq!(multi.resources.len(), 2);
+
+        let json_path = dir.path().join("deployment.json");
+        write_file(
+            &json_path,
+            r#"{
+  "api_version": "streamstudio.io/v1alpha1",
+  "kind": "DeploymentManifest",
+  "metadata": { "name": "core-box" },
+  "spec": {
+    "compute": {
+      "topology": "embedded",
+      "worker_executor": "embedded",
+      "max_concurrent_jobs": 2
+    }
+  }
+}"#,
+        );
+        let json_bundle = load_manifest_inputs_with_env(
+            std::slice::from_ref(&json_path),
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap();
+        assert_eq!(json_bundle.resources.len(), 1);
+        assert!(matches!(
+            json_bundle.resources[0],
+            ManifestResource::Deployment(_)
+        ));
+    }
+
+    #[test]
+    fn load_manifest_inputs_directory_walk_respects_recursive_and_skips_non_manifests() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(&dir.path().join("README.md"), "# ignore me");
+        write_file(&dir.path().join("notes.txt"), "ignore me too");
+        write_file(
+            &dir.path().join("01-storage.yaml"),
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-root
+spec:
+  id: r2_root
+  provider: r2
+  bucket: root-media
+  endpoint: https://acct.r2.cloudflarestorage.com
+  enabled: true
+"#,
+        );
+        write_file(
+            &dir.path().join("sub/02-runtime.yml"),
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: rt-sub
+spec:
+  auth_idp:
+    mode: disabled
+"#,
+        );
+        write_file(
+            &dir.path().join("sub/nested/03-dispatch.json"),
+            r#"{
+  "api_version": "streamstudio.io/v1alpha1",
+  "kind": "DispatchPolicy",
+  "metadata": { "name": "dp-nested" },
+  "spec": {
+    "topology": "embedded",
+    "worker_executor": "embedded",
+    "max_concurrent_jobs": 2
+  }
+}"#,
+        );
+
+        let non_rec = load_manifest_inputs_with_env(
+            &[dir.path().to_path_buf()],
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap();
+        assert_eq!(non_rec.source_files.len(), 1);
+        assert_eq!(non_rec.resources.len(), 1);
+        assert!(non_rec.source_files[0].ends_with("01-storage.yaml"));
+
+        let rec = load_manifest_inputs_with_env(
+            &[dir.path().to_path_buf()],
+            true,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap();
+        assert_eq!(rec.source_files.len(), 3);
+        assert_eq!(rec.resources.len(), 3);
+        assert!(rec.source_files[0].ends_with("01-storage.yaml"));
+        assert!(rec.source_files[1].ends_with("02-runtime.yml"));
+        assert!(rec.source_files[2].ends_with("03-dispatch.json"));
+
+        // Empty directory / zero manifest files fails cleanly.
+        let empty_dir = TempDir::new().expect("empty tempdir");
+        write_file(&empty_dir.path().join("README.md"), "not a manifest");
+        assert!(load_manifest_inputs_with_env(
+            &[empty_dir.path().to_path_buf()],
+            true,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .is_err());
+
+        // Empty `-f` input slice fails cleanly.
+        assert!(load_manifest_inputs_with_env(&[], false, None, false, env_lookup(&[])).is_err());
+    }
+
+    #[test]
+    fn load_manifest_inputs_supports_stdin_and_rejects_empty_or_duplicate_stdin() {
+        let yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: from-stdin
+spec:
+  auth_idp:
+    mode: api_key
+"#;
+        let bundle = load_manifest_inputs_with_env(
+            &[PathBuf::from("-")],
+            false,
+            Some(yaml),
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap();
+        assert_eq!(bundle.resources.len(), 1);
+        assert_eq!(bundle.resources[0].metadata().name, "from-stdin");
+
+        // Empty stdin fails cleanly.
+        assert!(load_manifest_inputs_with_env(
+            &[PathBuf::from("-")],
+            false,
+            Some("   \n  "),
+            false,
+            env_lookup(&[]),
+        )
+        .is_err());
+
+        // Missing stdin content fails cleanly.
+        assert!(load_manifest_inputs_with_env(
+            &[PathBuf::from("-")],
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .is_err());
+
+        // Duplicate `-` fails cleanly.
+        assert!(load_manifest_inputs_with_env(
+            &[PathBuf::from("-"), PathBuf::from("-")],
+            false,
+            Some(yaml),
+            false,
+            env_lookup(&[]),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn load_manifest_inputs_topologically_sorts_resources_stably() {
+        let dir = TempDir::new().expect("tempdir");
+        let f1 = dir.path().join("01-first.yaml");
+        let f2 = dir.path().join("02-second.yaml");
+
+        write_file(
+            &f1,
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: core-box
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: sp-first
+spec:
+  id: sp_first
+  provider: local
+  enabled: true
+"#,
+        );
+        write_file(
+            &f2,
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: dp-policy
+spec:
+  topology: embedded
+  worker_executor: embedded
+  max_concurrent_jobs: 4
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: rt-policy
+spec:
+  auth_idp:
+    mode: disabled
+---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: sp-second
+spec:
+  id: sp_second
+  provider: r2
+  bucket: b2
+  endpoint: https://acct.r2.cloudflarestorage.com
+  enabled: true
+"#,
+        );
+
+        let bundle =
+            load_manifest_inputs_with_env(&[f1, f2], false, None, false, env_lookup(&[])).unwrap();
+        let kinds_and_names: Vec<(&str, &str)> = bundle
+            .resources
+            .iter()
+            .map(|r| (r.kind(), r.metadata().name.as_str()))
+            .collect();
+        assert_eq!(
+            kinds_and_names,
+            vec![
+                ("StorageProfile", "sp-first"),
+                ("StorageProfile", "sp-second"),
+                ("RuntimePolicy", "rt-policy"),
+                ("DispatchPolicy", "dp-policy"),
+                ("DeploymentManifest", "core-box"),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_manifest_inputs_reports_exact_file_path_and_document_index_on_error() {
+        let dir = TempDir::new().expect("tempdir");
+        let bad_file = dir.path().join("broken-stream.yaml");
+        write_file(
+            &bad_file,
+            r#"---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: valid-doc-0
+spec:
+  auth_idp:
+    mode: disabled
+---
+api_version: streamstudio.io/v1alpha1
+kind: UnsupportedKind
+metadata:
+  name: bad-doc-1
+"#,
+        );
+
+        let err = load_manifest_inputs_with_env(
+            std::slice::from_ref(&bad_file),
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("broken-stream.yaml"),
+            "error must include exact file path: {msg}"
+        );
+        assert!(
+            msg.contains("document index 1"),
+            "error must include failing document index 1: {msg}"
+        );
+
+        // Validation failure in doc index 1 (with leading empty doc at index 0 -> doc index 2).
+        let bad_validation_file = dir.path().join("bad-validation.yaml");
+        write_file(
+            &bad_validation_file,
+            r#"---
+# empty doc 0
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: valid-doc-1
+spec:
+  auth_idp:
+    mode: disabled
+---
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: bad-doc-2
+spec:
+  worker_executor: bogus_executor
+  max_concurrent_jobs: 2
+"#,
+        );
+        let val_err = load_manifest_inputs_with_env(
+            std::slice::from_ref(&bad_validation_file),
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(val_err.contains("bad-validation.yaml"), "{val_err}");
+        assert!(val_err.contains("document index 2"), "{val_err}");
+
+        // Cross-file validation error (duplicate storage profile ID) fails loudly.
+        let dup1 = dir.path().join("dup1.yaml");
+        let dup2 = dir.path().join("dup2.yaml");
+        let sp_yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: dup
+spec:
+  id: same_id
+  provider: local
+  enabled: true
+"#;
+        write_file(&dup1, sp_yaml);
+        write_file(&dup2, sp_yaml);
+        assert!(
+            load_manifest_inputs_with_env(&[dup1, dup2], false, None, false, env_lookup(&[]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn to_redacted_batch_yaml_scrubs_secrets_and_sets_canonical_secret_refs() {
+        let dir = TempDir::new().expect("tempdir");
+        let file = dir.path().join("secrets.yaml");
+        write_file(
+            &file,
+            r#"---
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-prod
+spec:
+  id: r2_prod
+  provider: r2
+  bucket: prod-media
+  endpoint: https://acct.r2.cloudflarestorage.com
+  is_default_upload: true
+  enabled: true
+  access_key_id: ${R2_ACCESS_KEY}
+  secret_access_key: ${R2_SECRET_KEY}
+---
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: core-box
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+  storage_profiles:
+    - id: s3_backup
+      provider: s3
+      bucket: backup-media
+      endpoint: https://s3.us-east-1.amazonaws.com
+      enabled: true
+      access_key_id: ${S3_ACCESS_KEY}
+      secret_access_key: ${S3_SECRET_KEY}
+"#,
+        );
+
+        let bundle = load_manifest_inputs_with_env(
+            &[file],
+            false,
+            None,
+            false,
+            env_lookup(&[
+                ("R2_ACCESS_KEY", "AKIA_TOP_SECRET_KEY_VALUE"),
+                ("R2_SECRET_KEY", "SUPER_SECRET_R2_CREDENTIAL_999"),
+                ("S3_ACCESS_KEY", "AKIA_S3_BACKUP_KEY_888"),
+                ("S3_SECRET_KEY", "S3_BACKUP_SECRET_PASSWORD_777"),
+            ]),
+        )
+        .unwrap();
+
+        let batch = bundle.to_batch_yaml().unwrap();
+        assert!(batch.contains("AKIA_TOP_SECRET_KEY_VALUE"));
+        assert!(batch.contains("SUPER_SECRET_R2_CREDENTIAL_999"));
+        assert!(batch.contains("AKIA_S3_BACKUP_KEY_888"));
+        assert!(batch.contains("S3_BACKUP_SECRET_PASSWORD_777"));
+        let round_trip = parse_manifest_stream(&batch).unwrap();
+        assert_eq!(round_trip.len(), 2);
+
+        let redacted = bundle.to_redacted_batch_yaml().unwrap();
+        assert!(
+            redacted.contains("secret://profile/r2_prod"),
+            "redacted YAML must contain canonical secret://profile/<id>: {redacted}"
+        );
+        assert!(
+            redacted.contains("secret://profile/s3_backup"),
+            "redacted YAML must contain canonical secret://profile/<id> for embedded profile: {redacted}"
+        );
+        assert!(!redacted.contains("AKIA_TOP_SECRET_KEY_VALUE"));
+        assert!(!redacted.contains("SUPER_SECRET_R2_CREDENTIAL_999"));
+        assert!(!redacted.contains("AKIA_S3_BACKUP_KEY_888"));
+        assert!(!redacted.contains("S3_BACKUP_SECRET_PASSWORD_777"));
+
+        let dbg = format!("{bundle:?}");
+        assert!(!dbg.contains("AKIA_TOP_SECRET_KEY_VALUE"));
+        assert!(!dbg.contains("SUPER_SECRET_R2_CREDENTIAL_999"));
+        assert!(!dbg.contains("AKIA_S3_BACKUP_KEY_888"));
+        assert!(!dbg.contains("S3_BACKUP_SECRET_PASSWORD_777"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_inputs_guards_against_cyclic_symlinks_and_max_depth() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            &dir.path().join("01.yaml"),
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: base
+spec:
+  auth_idp:
+    mode: disabled
+"#,
+        );
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        symlink(dir.path(), sub.join("loop")).expect("create cyclic symlink");
+
+        let err = load_manifest_inputs_with_env(
+            &[dir.path().to_path_buf()],
+            true,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("cyclic")
+                || err.to_string().to_lowercase().contains("symlink"),
+            "expected cyclic symlink error, got: {err}"
+        );
+
+        // Excessive nesting (> 32 levels) fails cleanly.
+        let deep_root = TempDir::new().expect("deep tempdir");
+        let mut cursor = deep_root.path().to_path_buf();
+        for i in 0..35 {
+            cursor = cursor.join(format!("d{i}"));
+        }
+        write_file(
+            &cursor.join("deep.yaml"),
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: too-deep
+spec:
+  auth_idp:
+    mode: disabled
+"#,
+        );
+        let depth_err = load_manifest_inputs_with_env(
+            &[deep_root.path().to_path_buf()],
+            true,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap_err();
+        assert!(
+            depth_err.to_string().to_lowercase().contains("depth"),
+            "expected max depth error, got: {depth_err}"
+        );
+    }
+}

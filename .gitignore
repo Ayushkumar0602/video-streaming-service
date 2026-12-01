@@ -7,3 +7,4 @@
 *.db-wal
 .DS_Store
 stream.toml
+/temp/

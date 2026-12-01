@@ -13,6 +13,7 @@ chrono = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
+rand = "0.8"
 reqwest = { workspace = true }
 rsa = { workspace = true }
 serde = { workspace = true }

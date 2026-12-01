@@ -16,7 +16,7 @@ use stream_worker::OsStagingDiskProbe;
 
 use crate::error::ApiError;
 use crate::state::{
-    authorize_request, record_control_audit_event, require_admin_access, AuditRecordInput,
+    authorize_request, record_control_audit_event, require_operator_access, AuditRecordInput,
 };
 use crate::AppState;
 
@@ -55,7 +55,7 @@ pub async fn get_admin_overview(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
-    require_admin_access(&state, &headers, &scope, "inspect admin cluster overview")?;
+    require_operator_access(&state, &headers, &scope, "inspect admin cluster overview")?;
 
     let now = Utc::now();
     let mut snapshot = state.metadata.get_admin_overview(now).await?;
@@ -100,7 +100,7 @@ pub async fn list_admin_jobs(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
-    require_admin_access(&state, &headers, &scope, "list admin transcode jobs")?;
+    require_operator_access(&state, &headers, &scope, "list admin transcode jobs")?;
 
     let limit = query
         .limit
@@ -129,7 +129,7 @@ pub async fn retry_admin_job(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
-    require_admin_access(&state, &headers, &scope, "retry transcode job")?;
+    require_operator_access(&state, &headers, &scope, "retry transcode job")?;
 
     match state.metadata.retry_admin_job(&id, Utc::now()).await {
         Ok(updated) => {
@@ -202,7 +202,7 @@ pub async fn cancel_admin_job(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
-    require_admin_access(&state, &headers, &scope, "cancel transcode job")?;
+    require_operator_access(&state, &headers, &scope, "cancel transcode job")?;
 
     match state.metadata.cancel_admin_job(&id, Utc::now()).await {
         Ok(updated) => {

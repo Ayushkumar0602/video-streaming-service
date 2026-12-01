@@ -1,14 +1,16 @@
 //! Config-driven authentication policies (API keys, HS256 JWT) and HMAC playback token signing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use rand::RngCore;
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 use rsa::sha2::Sha256 as RsaSha256;
 use rsa::signature::Verifier as _;
@@ -16,8 +18,9 @@ use rsa::{BigUint, RsaPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use stream_core::{
-    validate_webhook_target_url, AllowAllAuthPolicy, ApiKeyEntry, AuthConfig, AuthContext,
-    AuthMode, AuthPolicy, CoreError, CoreResult, TenantScope, MIN_HMAC_SECRET_BYTES,
+    validate_webhook_target_url, AllowAllAuthPolicy, ApiKeyEntry, ApiKeyRecord, AuthConfig,
+    AuthContext, AuthMode, AuthPolicy, AuthPolicySecrets, AuthPolicyState, CoreError, CoreResult,
+    MetadataStore, SecretCipher, TenantScope, MIN_HMAC_SECRET_BYTES,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, RwLock};
@@ -715,6 +718,457 @@ pub fn verify_playback_token_with_exp(
 
 fn decode_b64_url(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
     URL_SAFE_NO_PAD.decode(raw)
+}
+
+/// Allowed RBAC roles assignable to dynamic API keys and UI permissions.
+pub const ALLOWED_RBAC_ROLES: &[&str] = &["admin", "operator", "uploader", "writer", "viewer"];
+
+/// Generates a CSPRNG API key secret (`sk_live_<43-char-base64url>`), its display prefix,
+/// and its lowercase hex SHA-256 digest (for persistence).
+pub fn generate_api_key_material() -> (String, String, String) {
+    let mut raw_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw_bytes);
+    let secret = format!("sk_live_{}", URL_SAFE_NO_PAD.encode(raw_bytes));
+    let prefix = secret.chars().take(16).collect::<String>();
+    let hash_hex = hex::encode(Sha256::digest(secret.as_bytes()));
+    (secret, prefix, hash_hex)
+}
+
+/// Normalizes and validates requested RBAC role names.
+pub fn normalize_and_validate_roles(roles: &[String]) -> CoreResult<Vec<String>> {
+    if roles.is_empty() {
+        return Err(CoreError::Validation(
+            "at least one RBAC role is required (admin, operator, uploader, viewer)".into(),
+        ));
+    }
+    let mut normalized = Vec::with_capacity(roles.len());
+    for raw in roles {
+        let role = raw.trim().to_ascii_lowercase();
+        if !ALLOWED_RBAC_ROLES.contains(&role.as_str()) {
+            return Err(CoreError::Validation(format!(
+                "unsupported role '{raw}'; allowed roles: admin, operator, uploader, viewer"
+            )));
+        }
+        if !normalized.contains(&role) {
+            normalized.push(role);
+        }
+    }
+    Ok(normalized)
+}
+
+#[derive(Debug, Clone)]
+struct DynamicHashedKey {
+    id: Option<String>,
+    digest: [u8; 32],
+    tenant_id: Option<String>,
+    roles: Vec<String>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+/// [`AuthPolicy`] checking both static TOML keys and database-managed dynamic API keys.
+pub struct CombinedApiKeyAuthPolicy {
+    entries: Vec<DynamicHashedKey>,
+    metadata: Arc<dyn MetadataStore>,
+}
+
+impl std::fmt::Debug for CombinedApiKeyAuthPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CombinedApiKeyAuthPolicy")
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
+}
+
+impl CombinedApiKeyAuthPolicy {
+    fn build(
+        static_keys: &[ApiKeyEntry],
+        db_keys: &[ApiKeyRecord],
+        metadata: Arc<dyn MetadataStore>,
+    ) -> CoreResult<Self> {
+        let now = Utc::now();
+        let mut entries = Vec::with_capacity(static_keys.len() + db_keys.len());
+        for entry in static_keys {
+            let trimmed = entry.key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            entries.push(DynamicHashedKey {
+                id: None,
+                digest: Sha256::digest(trimmed.as_bytes()).into(),
+                tenant_id: entry
+                    .tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                roles: entry.roles.clone(),
+                expires_at: None,
+            });
+        }
+        for rec in db_keys {
+            if !rec.is_active_at(now) {
+                continue;
+            }
+            if let Ok(raw_digest) = hex::decode(rec.key_hash_hex.trim()) {
+                if let Ok(digest) = <[u8; 32]>::try_from(raw_digest.as_slice()) {
+                    entries.push(DynamicHashedKey {
+                        id: Some(rec.id.clone()),
+                        digest,
+                        tenant_id: rec
+                            .tenant_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        roles: rec.roles.clone(),
+                        expires_at: rec.expires_at,
+                    });
+                }
+            }
+        }
+        Ok(Self { entries, metadata })
+    }
+}
+
+#[async_trait]
+impl AuthPolicy for CombinedApiKeyAuthPolicy {
+    async fn authorize(&self, ctx: AuthContext) -> CoreResult<TenantScope> {
+        let candidate = ctx
+            .api_key
+            .as_deref()
+            .or(ctx.bearer_token.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Unauthorized("missing API key".to_string()))?;
+
+        let candidate_digest: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        let mut matched: Option<&DynamicHashedKey> = None;
+        for entry in &self.entries {
+            if bool::from(candidate_digest.ct_eq(&entry.digest)) {
+                matched = Some(entry);
+            }
+        }
+        let Some(entry) = matched else {
+            return Err(CoreError::Unauthorized("invalid API key".to_string()));
+        };
+        if let Some(exp) = entry.expires_at {
+            if exp <= Utc::now() {
+                return Err(CoreError::Unauthorized("API key expired".to_string()));
+            }
+        }
+        if let Some(key_id) = entry.id.clone() {
+            let metadata = Arc::clone(&self.metadata);
+            tokio::spawn(async move {
+                let _ = metadata.touch_api_key_last_used(&key_id, Utc::now()).await;
+            });
+        }
+        Ok(TenantScope {
+            tenant_id: entry.tenant_id.clone(),
+            subject: entry.id.clone().map(|id| format!("key:{id}")),
+            roles: entry.roles.clone(),
+        })
+    }
+}
+
+/// Active immutable snapshot of hot-reloaded authentication and playback security policy.
+#[derive(Clone)]
+pub struct DynamicAuthRuntime {
+    pub version: i64,
+    pub mode: AuthMode,
+    pub policy: Arc<dyn AuthPolicy>,
+    pub allow_public_streams: bool,
+    pub playback_token_ttl_secs: u64,
+    pub playback_signing_secret: Option<String>,
+    pub playback_signer: Option<PlaybackTokenSigner>,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    pub jwks_uri: Option<String>,
+    pub tenant_claim: Option<String>,
+    pub has_jwt_hs256_secret: bool,
+    pub has_playback_signing_secret: bool,
+    pub active_db_key_count: usize,
+    pub static_key_count: usize,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Hot-reloadable [`AuthPolicy`] backed by `MetadataStore` (`auth_policy_state` + `api_keys`)
+/// and startup [`AuthConfig`] fallback, synchronized across replicas via [`stream_core::ClusterControlBus`].
+pub struct HotReloadableAuthPolicy {
+    base_config: AuthConfig,
+    metadata: Arc<dyn MetadataStore>,
+    cipher: Arc<dyn SecretCipher>,
+    enforced: AtomicBool,
+    allow_public_streams: AtomicBool,
+    mode_code: std::sync::atomic::AtomicU8,
+    runtime: RwLock<Arc<DynamicAuthRuntime>>,
+}
+
+impl std::fmt::Debug for HotReloadableAuthPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotReloadableAuthPolicy")
+            .field("enforced", &self.enforced.load(Ordering::Acquire))
+            .field(
+                "allow_public_streams",
+                &self.allow_public_streams.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+fn encode_auth_mode(mode: AuthMode) -> u8 {
+    match mode {
+        AuthMode::Disabled => 0,
+        AuthMode::ApiKey => 1,
+        AuthMode::Jwt => 2,
+        AuthMode::Oidc => 3,
+    }
+}
+
+fn decode_auth_mode(code: u8) -> AuthMode {
+    match code {
+        1 => AuthMode::ApiKey,
+        2 => AuthMode::Jwt,
+        3 => AuthMode::Oidc,
+        _ => AuthMode::Disabled,
+    }
+}
+
+impl HotReloadableAuthPolicy {
+    /// Constructs a [`HotReloadableAuthPolicy`] from startup config and syncs DB state immediately.
+    pub async fn new(
+        base_config: AuthConfig,
+        metadata: Arc<dyn MetadataStore>,
+        cipher: Arc<dyn SecretCipher>,
+    ) -> CoreResult<Self> {
+        let initial_policy = Self::build_runtime_from_parts(
+            &base_config,
+            None,
+            &[],
+            &metadata,
+            &cipher,
+        )
+        .await?;
+        let enforced = initial_policy.mode != AuthMode::Disabled;
+        let allow_public = initial_policy.allow_public_streams;
+        let mode_code = encode_auth_mode(initial_policy.mode);
+        let holder = Self {
+            base_config,
+            metadata,
+            cipher,
+            enforced: AtomicBool::new(enforced),
+            allow_public_streams: AtomicBool::new(allow_public),
+            mode_code: std::sync::atomic::AtomicU8::new(mode_code),
+            runtime: RwLock::new(Arc::new(initial_policy)),
+        };
+        holder.sync_from_store().await?;
+        Ok(holder)
+    }
+
+    /// Reloads dynamic `auth_policy_state` and `api_keys` from `MetadataStore` atomically.
+    pub async fn sync_from_store(&self) -> CoreResult<()> {
+        let persisted = self.metadata.get_auth_policy_state().await?;
+        let db_keys = self.metadata.list_api_keys().await?;
+        let next = Self::build_runtime_from_parts(
+            &self.base_config,
+            persisted.as_ref(),
+            &db_keys,
+            &self.metadata,
+            &self.cipher,
+        )
+        .await?;
+        self.enforced
+            .store(next.mode != AuthMode::Disabled, Ordering::Release);
+        self.allow_public_streams
+            .store(next.allow_public_streams, Ordering::Release);
+        self.mode_code
+            .store(encode_auth_mode(next.mode), Ordering::Release);
+        *self.runtime.write().await = Arc::new(next);
+        Ok(())
+    }
+
+    /// Returns a cloned Arc to the current live [`DynamicAuthRuntime`] snapshot.
+    pub async fn snapshot(&self) -> Arc<DynamicAuthRuntime> {
+        Arc::clone(&*self.runtime.read().await)
+    }
+
+    /// Lock-free O(1) read of effective `allow_public_streams`.
+    pub fn allow_public_streams(&self) -> bool {
+        self.allow_public_streams.load(Ordering::Acquire)
+    }
+
+    /// Lock-free O(1) read of effective [`AuthMode`].
+    pub fn effective_mode(&self) -> AuthMode {
+        decode_auth_mode(self.mode_code.load(Ordering::Acquire))
+    }
+
+    /// Decrypts persisted [`AuthPolicySecrets`] if present.
+    pub async fn decrypt_secrets(
+        cipher: &dyn SecretCipher,
+        state: &AuthPolicyState,
+    ) -> CoreResult<AuthPolicySecrets> {
+        let Some(raw) = state.encrypted_secrets_json.as_deref() else {
+            return Ok(AuthPolicySecrets::default());
+        };
+        let blob: stream_core::EncryptedSecret = serde_json::from_str(raw).map_err(|err| {
+            CoreError::Database(format!("invalid auth_policy_state encrypted_secrets: {err}"))
+        })?;
+        let plaintext = cipher.decrypt("auth_policy_state:active", &blob).await?;
+        serde_json::from_slice(&plaintext).map_err(|err| {
+            CoreError::Database(format!("invalid decrypted auth policy secrets JSON: {err}"))
+        })
+    }
+
+    /// Encrypts [`AuthPolicySecrets`] using `SecretCipher`.
+    pub async fn encrypt_secrets(
+        cipher: &dyn SecretCipher,
+        secrets: &AuthPolicySecrets,
+    ) -> CoreResult<String> {
+        let plaintext = serde_json::to_vec(secrets).map_err(|err| {
+            CoreError::External(format!("failed to serialize auth policy secrets: {err}"))
+        })?;
+        let blob = cipher.encrypt("auth_policy_state:active", &plaintext).await?;
+        serde_json::to_string(&blob).map_err(|err| {
+            CoreError::External(format!("failed to encode encrypted auth secrets: {err}"))
+        })
+    }
+
+    async fn build_runtime_from_parts(
+        base: &AuthConfig,
+        persisted: Option<&AuthPolicyState>,
+        db_keys: &[ApiKeyRecord],
+        metadata: &Arc<dyn MetadataStore>,
+        cipher: &Arc<dyn SecretCipher>,
+    ) -> CoreResult<DynamicAuthRuntime> {
+        let secrets = match persisted {
+            Some(p) => Self::decrypt_secrets(cipher.as_ref(), p).await?,
+            None => AuthPolicySecrets::default(),
+        };
+
+        let mode = match persisted {
+            Some(p) => parse_auth_mode_str(&p.mode)?,
+            None => base.mode,
+        };
+        let allow_public_streams = persisted
+            .map(|p| p.allow_public_streams)
+            .unwrap_or(base.allow_public_streams);
+        let playback_token_ttl_secs = persisted
+            .map(|p| p.playback_token_ttl_secs.max(1))
+            .unwrap_or(base.playback_token_ttl_secs.max(1));
+
+        let jwt_issuer = persisted
+            .and_then(|p| p.jwt_issuer.clone())
+            .or_else(|| base.jwt_issuer.clone());
+        let jwt_audience = persisted
+            .and_then(|p| p.jwt_audience.clone())
+            .or_else(|| base.jwt_audience.clone());
+        let oidc_jwks_uri = persisted
+            .and_then(|p| p.oidc_jwks_uri.clone())
+            .or_else(|| base.oidc_jwks_uri.clone());
+        let oidc_tenant_claim = persisted
+            .and_then(|p| p.oidc_tenant_claim.clone())
+            .or_else(|| base.oidc_tenant_claim.clone());
+
+        let jwt_hs256_secret = secrets
+            .jwt_hs256_secret
+            .clone()
+            .or_else(|| base.jwt_hs256_secret.clone());
+        let playback_signing_secret = secrets
+            .playback_signing_secret
+            .clone()
+            .or_else(|| base.playback_signing_secret.clone());
+
+        let playback_signer = playback_signing_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sec| PlaybackTokenSigner::new(sec, playback_token_ttl_secs).ok());
+
+        let policy: Arc<dyn AuthPolicy> = match mode {
+            AuthMode::Disabled => Arc::new(AllowAllAuthPolicy),
+            AuthMode::ApiKey => Arc::new(CombinedApiKeyAuthPolicy::build(
+                &base.api_keys,
+                db_keys,
+                Arc::clone(metadata),
+            )?),
+            AuthMode::Jwt => Arc::new(JwtAuthPolicy::with_claims(
+                jwt_hs256_secret.as_deref().unwrap_or_default(),
+                jwt_issuer.clone(),
+                jwt_audience.clone(),
+            )?),
+            AuthMode::Oidc => {
+                let jwks = oidc_jwks_uri.as_deref().unwrap_or_default();
+                let allow_private = reqwest::Url::parse(jwks.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(stream_core::is_loopback_host))
+                    .unwrap_or(false);
+                Arc::new(OidcJwksAuthPolicy::new(
+                    jwks,
+                    jwt_issuer.clone(),
+                    jwt_audience.clone(),
+                    oidc_tenant_claim
+                        .clone()
+                        .unwrap_or_else(|| "tenant_id".to_string()),
+                    allow_private,
+                )?)
+            }
+        };
+
+        let now = Utc::now();
+        let active_db_key_count = db_keys.iter().filter(|k| k.is_active_at(now)).count();
+
+        Ok(DynamicAuthRuntime {
+            version: persisted.map(|p| p.version).unwrap_or(0),
+            mode,
+            policy,
+            allow_public_streams,
+            playback_token_ttl_secs,
+            has_jwt_hs256_secret: jwt_hs256_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_playback_signing_secret: playback_signing_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            playback_signing_secret,
+            playback_signer,
+            issuer: jwt_issuer,
+            audience: jwt_audience,
+            jwks_uri: oidc_jwks_uri,
+            tenant_claim: oidc_tenant_claim,
+            active_db_key_count,
+            static_key_count: base.api_keys.len(),
+            updated_at: persisted
+                .map(|p| p.updated_at)
+                .unwrap_or(DateTime::UNIX_EPOCH),
+        })
+    }
+}
+
+fn parse_auth_mode_str(raw: &str) -> CoreResult<AuthMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "disabled" => Ok(AuthMode::Disabled),
+        "api_key" | "apikey" => Ok(AuthMode::ApiKey),
+        "jwt" => Ok(AuthMode::Jwt),
+        "oidc" => Ok(AuthMode::Oidc),
+        other => Err(CoreError::Validation(format!(
+            "unsupported auth mode '{other}'; expected disabled, api_key, jwt, or oidc"
+        ))),
+    }
+}
+
+#[async_trait]
+impl AuthPolicy for HotReloadableAuthPolicy {
+    async fn authorize(&self, ctx: AuthContext) -> CoreResult<TenantScope> {
+        let policy = Arc::clone(&self.runtime.read().await.policy);
+        policy.authorize(ctx).await
+    }
+
+    fn is_enforced(&self) -> bool {
+        self.enforced.load(Ordering::Acquire)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 #[cfg(test)]

@@ -8,20 +8,22 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use stream_core::{
-    new_id, AdminJobRecord, AdminOverviewSnapshot, AudioCodec, AuditEvent, Codec, CoreError,
-    CoreResult, DatabaseConfig, DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary,
-    ManifestMode, MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys,
-    StorageProfileRecord, UploadBacklogSummary, UploadPartRecord, UploadSession, VideoAsset,
-    VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent, WebhookOutboxEntry,
-    WebhookOutboxStatus,
+    new_id, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec, AuditEvent,
+    AuthPolicyState, Codec, CoreError, CoreResult, DatabaseConfig, DeploymentManifestRecord,
+    IdempotencyRecord, JobQueueSummary, ManifestMode, MetadataStore, Rendition,
+    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, UploadBacklogSummary,
+    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
+    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
 use crate::{
-    compute_oldest_queued_age_secs, deserialize_runtime_policy_parts, i64_to_u64, map_sqlx_err,
-    normalize_admin_job_status, parse_admin_job_status_filter, serialize_runtime_policy_parts,
-    u64_to_i64, upload_expiry_cutoff, validate_admin_job_cancel_preconditions,
-    validate_admin_job_retry_preconditions, validate_create_video_inputs, OUTBOX_LEASE_SECS,
+    compute_oldest_queued_age_secs, deserialize_auth_policy_json, deserialize_roles_json,
+    deserialize_runtime_policy_parts, i64_to_u64, map_sqlx_err, normalize_admin_job_status,
+    parse_admin_job_status_filter, serialize_auth_policy_json, serialize_roles_json,
+    serialize_runtime_policy_parts, u64_to_i64, upload_expiry_cutoff,
+    validate_admin_job_cancel_preconditions, validate_admin_job_retry_preconditions,
+    validate_create_video_inputs, OUTBOX_LEASE_SECS,
 };
 
 static PG_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations_postgres");
@@ -2172,6 +2174,104 @@ impl MetadataStore for PostgresMetadataStore {
             updated_at: now,
         })
     }
+
+    async fn list_api_keys(&self) -> CoreResult<Vec<ApiKeyRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, name, key_prefix, key_hash, roles_json, tenant_id, created_by,
+                    created_at, expires_at, revoked_at, last_used_at
+             FROM api_keys
+             ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(pg_row_to_api_key).collect()
+    }
+
+    async fn create_api_key(&self, record: &ApiKeyRecord) -> CoreResult<()> {
+        let roles_json = serialize_roles_json(&record.roles)?;
+        sqlx::query(
+            "INSERT INTO api_keys (
+                id, name, key_prefix, key_hash, roles_json, tenant_id, created_by,
+                created_at, expires_at, revoked_at, last_used_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&record.id)
+        .bind(&record.name)
+        .bind(&record.key_prefix)
+        .bind(&record.key_hash_hex)
+        .bind(&roles_json)
+        .bind(&record.tenant_id)
+        .bind(&record.created_by)
+        .bind(record.created_at)
+        .bind(record.expires_at)
+        .bind(record.revoked_at)
+        .bind(record.last_used_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn revoke_api_key(&self, id: &str, now: DateTime<Utc>) -> CoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn touch_api_key_last_used(&self, id: &str, now: DateTime<Utc>) -> CoreResult<()> {
+        sqlx::query("UPDATE api_keys SET last_used_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn get_auth_policy_state(&self) -> CoreResult<Option<AuthPolicyState>> {
+        let row = sqlx::query(
+            "SELECT policy_json, encrypted_secrets_json, version, updated_at
+             FROM auth_policy_state
+             WHERE id = 'active'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(pg_row_to_auth_policy_state).transpose()
+    }
+
+    async fn upsert_auth_policy_state(
+        &self,
+        policy: &AuthPolicyState,
+    ) -> CoreResult<AuthPolicyState> {
+        let policy_json = serialize_auth_policy_json(policy)?;
+        let row = sqlx::query(
+            "INSERT INTO auth_policy_state (
+                id, policy_json, encrypted_secrets_json, version, updated_at
+            ) VALUES ('active', $1, $2, 1, $3)
+            ON CONFLICT(id) DO UPDATE SET
+                policy_json = EXCLUDED.policy_json,
+                encrypted_secrets_json = COALESCE(EXCLUDED.encrypted_secrets_json, auth_policy_state.encrypted_secrets_json),
+                version = auth_policy_state.version + 1,
+                updated_at = EXCLUDED.updated_at
+            RETURNING policy_json, encrypted_secrets_json, version, updated_at",
+        )
+        .bind(&policy_json)
+        .bind(&policy.encrypted_secrets_json)
+        .bind(Utc::now())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        pg_row_to_auth_policy_state(&row)
+    }
 }
 
 fn pg_row_to_admin_job_record(row: &PgRow) -> CoreResult<AdminJobRecord> {
@@ -2214,6 +2314,32 @@ fn pg_row_to_deployment_manifest(row: &PgRow) -> CoreResult<DeploymentManifestRe
         applied_at: row.try_get("applied_at").map_err(map_sqlx_err)?,
         status: row.try_get("status").map_err(map_sqlx_err)?,
     })
+}
+
+fn pg_row_to_api_key(row: &PgRow) -> CoreResult<ApiKeyRecord> {
+    let roles_raw: String = row.try_get("roles_json").map_err(map_sqlx_err)?;
+    Ok(ApiKeyRecord {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        name: row.try_get("name").map_err(map_sqlx_err)?,
+        key_prefix: row.try_get("key_prefix").map_err(map_sqlx_err)?,
+        key_hash_hex: row.try_get("key_hash").map_err(map_sqlx_err)?,
+        roles: deserialize_roles_json(&roles_raw)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        created_by: row.try_get("created_by").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_sqlx_err)?,
+        revoked_at: row.try_get("revoked_at").map_err(map_sqlx_err)?,
+        last_used_at: row.try_get("last_used_at").map_err(map_sqlx_err)?,
+    })
+}
+
+fn pg_row_to_auth_policy_state(row: &PgRow) -> CoreResult<AuthPolicyState> {
+    let policy_json: String = row.try_get("policy_json").map_err(map_sqlx_err)?;
+    let encrypted_secrets_json: Option<String> =
+        row.try_get("encrypted_secrets_json").map_err(map_sqlx_err)?;
+    let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_sqlx_err)?;
+    deserialize_auth_policy_json(&policy_json, encrypted_secrets_json, version, updated_at)
 }
 
 async fn clear_pg_default_for_tenant(

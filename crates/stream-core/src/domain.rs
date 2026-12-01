@@ -797,6 +797,8 @@ impl RuntimePolicySnapshot {
                 profiles: cfg.transcoder.profiles.clone(),
                 remux_if_compatible: cfg.transcoder.remux_if_compatible,
                 encryption_mode: cfg.transcoder.encryption_mode.clone(),
+                encode_preset: cfg.transcoder.encode_preset.clone(),
+                ffmpeg_threads: cfg.transcoder.ffmpeg_threads,
             },
             auth: AuthIdpAttachmentSpec {
                 mode: cfg.auth.mode.as_str().to_string(),
@@ -913,6 +915,106 @@ pub struct PlaybackProbeReport {
     pub cors_expose_headers: Option<String>,
     pub remediation: Option<String>,
     pub suggested_cors_json: Option<serde_json::Value>,
+}
+
+/// Persisted dynamic API key record (`api_keys` table). Never stores or serializes raw secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    #[serde(skip_serializing, default)]
+    pub key_hash_hex: String,
+    pub roles: Vec<String>,
+    pub tenant_id: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl ApiKeyRecord {
+    /// Returns `true` when the key has not been revoked and is not expired at `now`.
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        if self.revoked_at.is_some() {
+            return false;
+        }
+        match self.expires_at {
+            Some(exp) => exp > now,
+            None => true,
+        }
+    }
+}
+
+/// Sensitive auth/signing secrets encrypted at rest in `auth_policy_state.encrypted_secrets_json`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthPolicySecrets {
+    pub jwt_hs256_secret: Option<String>,
+    pub playback_signing_secret: Option<String>,
+}
+
+impl fmt::Debug for AuthPolicySecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthPolicySecrets")
+            .field(
+                "jwt_hs256_secret",
+                &self.jwt_hs256_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "playback_signing_secret",
+                &self.playback_signing_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// Persisted runtime access-control and playback-security policy (`auth_policy_state` table).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthPolicyState {
+    pub version: i64,
+    pub mode: String,
+    pub allow_public_streams: bool,
+    pub playback_token_ttl_secs: u64,
+    pub jwt_issuer: Option<String>,
+    pub jwt_audience: Option<String>,
+    pub oidc_jwks_uri: Option<String>,
+    pub oidc_tenant_claim: Option<String>,
+    #[serde(skip_serializing)]
+    pub encrypted_secrets_json: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for AuthPolicyState {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            mode: "disabled".to_string(),
+            allow_public_streams: true,
+            playback_token_ttl_secs: 3600,
+            jwt_issuer: None,
+            jwt_audience: None,
+            oidc_jwks_uri: None,
+            oidc_tenant_claim: Some("tenant_id".to_string()),
+            encrypted_secrets_json: None,
+            updated_at: DateTime::UNIX_EPOCH,
+        }
+    }
+}
+
+impl fmt::Debug for AuthPolicyState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthPolicyState")
+            .field("version", &self.version)
+            .field("mode", &self.mode)
+            .field("allow_public_streams", &self.allow_public_streams)
+            .field("playback_token_ttl_secs", &self.playback_token_ttl_secs)
+            .field("has_encrypted_secrets", &self.encrypted_secrets_json.is_some())
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 #[cfg(test)]

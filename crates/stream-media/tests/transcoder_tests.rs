@@ -294,6 +294,8 @@ async fn transcoder_returns_cancelled_when_token_pre_cancelled() {
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
 
@@ -335,6 +337,8 @@ async fn transcoder_reports_media_error_with_stderr_for_missing_input() {
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
 
@@ -404,6 +408,8 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
 
@@ -503,6 +509,8 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         chunk_segment_secs: 20,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
 
@@ -581,6 +589,8 @@ async fn live_ffmpeg_chunked_transcode_splits_encodes_and_concats_within_toleran
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
 
@@ -710,6 +720,8 @@ async fn live_ffmpeg_chunked_transcode_handles_relative_output_dir_with_spaces()
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
 
@@ -789,6 +801,8 @@ async fn live_ffmpeg_chunked_falls_back_to_single_pass_when_single_gop_chunk() {
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
 
@@ -870,6 +884,8 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         chunk_segment_secs: 2,
         chunk_max_parallel: 1,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
     let cancel_res = FfmpegTranscoder::new()
@@ -902,6 +918,8 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         chunk_segment_secs: 2,
         chunk_max_parallel: 1,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
     let drop_transcoder = FfmpegTranscoder::new();
@@ -930,6 +948,8 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         chunk_segment_secs: 2,
         chunk_max_parallel: 2,
         remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
         encryption: None,
     };
     let fail_res = FfmpegTranscoder::new()
@@ -937,4 +957,25 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         .await;
     assert!(matches!(fail_res, Err(CoreError::Media(msg)) if !msg.is_empty()));
     assert!(!has_leaked_chunks_dir(&fail_dir));
+}
+
+#[test]
+fn build_ffmpeg_args_with_options_honors_custom_preset_and_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = test_plan_single_rung_with_audio();
+
+    let args = stream_media::build_ffmpeg_args_with_options(
+        &dir.path().join("in.mp4"),
+        dir.path(),
+        &plan,
+        DetectedEncoder::Libx264,
+        "superfast",
+        4,
+    );
+    assert!(args.windows(2).any(|w| w == ["-threads", "4"]));
+    assert!(args.windows(2).any(|w| w == ["-preset", "superfast"]));
+    assert!(!args.windows(2).any(|w| w == ["-preset", "veryfast"]));
+
+    assert_eq!(stream_media::resolve_per_chunk_threads(3, 4), 3);
+    assert!(stream_media::resolve_per_chunk_threads(0, 2) >= 1);
 }

@@ -475,6 +475,21 @@ fn default_encryption_mode() -> String {
     "none".to_string()
 }
 
+fn default_encode_preset() -> String {
+    "veryfast".to_string()
+}
+
+/// Validates and normalizes an x264/QSV encoding speed preset name.
+pub fn validate_encode_preset(raw: &str) -> CoreResult<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium" => Ok(normalized),
+        other => Err(CoreError::Validation(format!(
+            "unsupported encode_preset '{other}'; expected ultrafast, superfast, veryfast, faster, fast, or medium"
+        ))),
+    }
+}
+
 /// Transcoder and packager pipeline configuration (`[transcoder]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -503,6 +518,12 @@ pub struct TranscoderConfig {
     /// Media encryption mode: `"none"`, `"aes128"`, or `"cenc_clear_key"`.
     #[serde(default = "default_encryption_mode")]
     pub encryption_mode: String,
+    /// Software/QSV encoder speed preset (`ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`).
+    #[serde(default = "default_encode_preset")]
+    pub encode_preset: String,
+    /// Thread cap per ffmpeg transcode process (`0` = auto-balanced across parallel chunks).
+    #[serde(default)]
+    pub ffmpeg_threads: usize,
     pub custom_profiles: BTreeMap<String, CustomProfileConfig>,
 }
 
@@ -528,6 +549,8 @@ impl Default for TranscoderConfig {
             min_free_staging_bytes: default_min_free_staging_bytes(),
             remux_if_compatible: false,
             encryption_mode: default_encryption_mode(),
+            encode_preset: default_encode_preset(),
+            ffmpeg_threads: 0,
             custom_profiles: BTreeMap::new(),
         }
     }
@@ -963,6 +986,7 @@ impl AppConfig {
                 "transcoder.chunk_max_parallel must be greater than 0".to_string(),
             ));
         }
+        validate_encode_preset(&self.transcoder.encode_preset)?;
         if self.transcoder.chunk_split_min_duration_secs > 0
             && self.transcoder.chunk_split_min_duration_secs < self.transcoder.chunk_segment_secs
         {

@@ -17,7 +17,7 @@ use stream_worker::{CancellationRegistry, ComputeDispatchBridge};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::PlaybackTokenSigner;
+use crate::auth::{HotReloadableAuthPolicy, PlaybackTokenSigner};
 use crate::rate_limit::TokenBucketRateLimiter;
 
 const IDEMPOTENCY_LOCK_SHARDS: usize = 128;
@@ -137,6 +137,70 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .and_then(|secret| PlaybackTokenSigner::new(secret, auth.playback_token_ttl_secs).ok())
     }
+
+    /// Returns the live [`HotReloadableAuthPolicy`] handle if mounted on `AppState`.
+    pub fn dynamic_auth(&self) -> Option<&HotReloadableAuthPolicy> {
+        self.auth
+            .as_any()
+            .and_then(|any| any.downcast_ref::<HotReloadableAuthPolicy>())
+    }
+
+    /// Returns effective `allow_public_streams` flag (dynamic policy overrides static startup config).
+    pub fn effective_allow_public_streams(&self) -> bool {
+        self.dynamic_auth()
+            .map(HotReloadableAuthPolicy::allow_public_streams)
+            .unwrap_or(self.config.auth.allow_public_streams)
+    }
+
+    /// Returns effective [`stream_core::AuthMode`].
+    pub fn effective_auth_mode(&self) -> stream_core::AuthMode {
+        self.dynamic_auth()
+            .map(HotReloadableAuthPolicy::effective_mode)
+            .unwrap_or(self.config.auth.mode)
+    }
+
+    /// Returns the effective [`PlaybackTokenSigner`] (dynamic runtime override or static startup).
+    pub async fn effective_playback_signer(&self) -> Option<PlaybackTokenSigner> {
+        if let Some(dyn_auth) = self.dynamic_auth() {
+            return dyn_auth.snapshot().await.playback_signer.clone();
+        }
+        self.playback_signer.clone()
+    }
+
+    /// Verifies a signed playback query token against the active runtime or static signing secret.
+    pub async fn verify_playback_query_token(
+        &self,
+        video_id: &str,
+        raw_token: &str,
+    ) -> CoreResult<i64> {
+        if let Some(dyn_auth) = self.dynamic_auth() {
+            let snap = dyn_auth.snapshot().await;
+            let Some(secret) = snap
+                .playback_signing_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(CoreError::Unauthorized(
+                    "playback token authentication is not configured".into(),
+                ));
+            };
+            return crate::auth::verify_playback_token_with_exp(secret, video_id, raw_token);
+        }
+        let Some(secret) = self
+            .config
+            .auth
+            .playback_signing_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(CoreError::Unauthorized(
+                "playback token authentication is not configured".into(),
+            ));
+        };
+        crate::auth::verify_playback_token_with_exp(secret, video_id, raw_token)
+    }
 }
 
 /// Resolves the caller's [`TenantScope`], reusing any scope cached by `rate_limit_middleware`
@@ -191,22 +255,22 @@ pub fn auth_context_from_headers(headers: &HeaderMap) -> AuthContext {
     }
 }
 
-/// Validates admin privileges against either [`AuthPolicy`] or `[security].admin_bootstrap_token`.
-pub fn require_admin_access(
+fn require_role_or_bootstrap(
     state: &AppState,
     headers: &HeaderMap,
-    scope: &TenantScope,
+    has_role: bool,
+    required_role_msg: &str,
     action_desc: &str,
 ) -> CoreResult<()> {
     if bootstrap_token_matches(state, headers)? {
         return Ok(());
     }
     if state.auth.is_enforced() {
-        if scope.is_admin() {
+        if has_role {
             return Ok(());
         }
         return Err(CoreError::Forbidden(format!(
-            "admin role is required to {action_desc}"
+            "{required_role_msg} to {action_desc}"
         )));
     }
     if state.config.security.protect_admin_routes
@@ -219,6 +283,57 @@ pub fn require_admin_access(
     {
         return Err(CoreError::Unauthorized(format!(
             "admin token is required to {action_desc}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates admin privileges against either [`AuthPolicy`] or `[security].admin_bootstrap_token`.
+pub fn require_admin_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &TenantScope,
+    action_desc: &str,
+) -> CoreResult<()> {
+    require_role_or_bootstrap(
+        state,
+        headers,
+        scope.is_admin(),
+        "admin role is required",
+        action_desc,
+    )
+}
+
+/// Validates operator-or-admin privileges for monitoring and job intervention actions.
+pub fn require_operator_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &TenantScope,
+    action_desc: &str,
+) -> CoreResult<()> {
+    require_role_or_bootstrap(
+        state,
+        headers,
+        scope.is_operator(),
+        "operator or admin role is required",
+        action_desc,
+    )
+}
+
+/// Returns `true` when the request carries a valid `[security].admin_bootstrap_token`.
+pub fn is_bootstrap_admin_request(state: &AppState, headers: &HeaderMap) -> bool {
+    bootstrap_token_matches(state, headers).unwrap_or(false)
+}
+
+/// Enforces write/upload RBAC when authentication is enforced and explicit roles are attached.
+pub fn require_write_access(
+    state: &AppState,
+    scope: &TenantScope,
+    action_desc: &str,
+) -> CoreResult<()> {
+    if state.auth.is_enforced() && !scope.roles.is_empty() && !scope.can_write() {
+        return Err(CoreError::Forbidden(format!(
+            "write role (admin, operator, uploader) is required to {action_desc}"
         )));
     }
     Ok(())
@@ -345,6 +460,7 @@ pub fn spawn_api_control_bus_listener(
     let metadata = Arc::clone(&state.metadata);
     let runtime_policy = state.runtime_policy.clone();
     let cancellations = Arc::clone(&state.cancellations);
+    let auth = Arc::clone(&state.auth);
 
     tokio::spawn(async move {
         loop {
@@ -358,6 +474,14 @@ pub fn spawn_api_control_bus_listener(
                     Ok(ClusterEvent::RuntimePolicyChanged { .. }) => {
                         let _ = runtime_policy.sync_from_store(&*metadata).await;
                     }
+                    Ok(ClusterEvent::AuthPolicyChanged { .. }) => {
+                        if let Some(dyn_auth) = auth
+                            .as_any()
+                            .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
+                        {
+                            let _ = dyn_auth.sync_from_store().await;
+                        }
+                    }
                     Ok(ClusterEvent::VideoInvalidated { video_id }) => {
                         ready_cache.invalidate(&video_id);
                         manifest_cache.invalidate_video(&video_id);
@@ -370,6 +494,12 @@ pub fn spawn_api_control_bus_listener(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let _ = storage_resolver.sync_from_store().await;
                         let _ = runtime_policy.sync_from_store(&*metadata).await;
+                        if let Some(dyn_auth) = auth
+                            .as_any()
+                            .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
+                        {
+                            let _ = dyn_auth.sync_from_store().await;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

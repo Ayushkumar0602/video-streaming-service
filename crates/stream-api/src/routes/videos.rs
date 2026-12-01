@@ -13,9 +13,11 @@ use stream_core::{
     StorageKeys, TenantScope, VideoAsset, VideoCursor, VideoStatus,
 };
 
+use crate::auth::PlaybackTokenSigner;
 use crate::error::ApiError;
 use crate::state::{
-    authorize_request, record_control_audit_event, resolve_storage_with_sync, AuditRecordInput,
+    authorize_request, record_control_audit_event, require_write_access, resolve_storage_with_sync,
+    AuditRecordInput,
 };
 use crate::AppState;
 
@@ -77,6 +79,7 @@ impl VideoResponse {
         state: &AppState,
         video: VideoAsset,
         renditions: Option<Vec<Rendition>>,
+        playback_signer: Option<&PlaybackTokenSigner>,
     ) -> Result<Self, ApiError> {
         let resolved_storage = state.storage_resolver.resolve(&video.storage_location).ok();
         let hls_key = StorageKeys::cmaf_master_hls(&video.id)?;
@@ -108,11 +111,8 @@ impl VideoResponse {
 
         let hls_url = format!("/streams/{}/master.m3u8", video.id);
         let watch_url = format!("/watch/{}", video.id);
-        let playback_token = if !state.config.auth.allow_public_streams {
-            state
-                .playback_signer
-                .as_ref()
-                .and_then(|signer| signer.sign(&video.id, None).ok())
+        let playback_token = if !state.effective_allow_public_streams() {
+            playback_signer.and_then(|signer| signer.sign(&video.id, None).ok())
         } else {
             None
         };
@@ -211,12 +211,23 @@ pub async fn list_videos(
         None
     };
 
+    let playback_signer = if !state.effective_allow_public_streams() {
+        state.effective_playback_signer().await
+    } else {
+        None
+    };
+
     let mut videos = Vec::with_capacity(assets.len());
     for asset in assets {
         if asset.status == VideoStatus::Deleted {
             continue;
         }
-        videos.push(VideoResponse::from_asset(&state, asset, None)?);
+        videos.push(VideoResponse::from_asset(
+            &state,
+            asset,
+            None,
+            playback_signer.as_ref(),
+        )?);
     }
 
     Ok(Json(ListVideosResponse {
@@ -252,10 +263,16 @@ pub async fn get_video(
     )?;
 
     let renditions = state.metadata.get_renditions(&id).await?;
+    let playback_signer = if !state.effective_allow_public_streams() {
+        state.effective_playback_signer().await
+    } else {
+        None
+    };
     Ok(Json(VideoResponse::from_asset(
         &state,
         asset,
         Some(renditions),
+        playback_signer.as_ref(),
     )?))
 }
 
@@ -272,6 +289,7 @@ pub async fn delete_video(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
+    require_write_access(&state, &scope, "delete video")?;
 
     let root_prefix = StorageKeys::video_root(&id)?;
     let asset = state.metadata.get_video(&id).await?;

@@ -93,7 +93,29 @@ pub fn build_chunk_video_args(
     plan: &AbrPlan,
     encoder: DetectedEncoder,
 ) -> Vec<String> {
-    build_video_ladder_args(chunk_path, chunk_out_dir, plan, encoder, false, true, false)
+    build_chunk_video_args_with_options(chunk_path, chunk_out_dir, plan, encoder, "veryfast", 0)
+}
+
+/// Builds video-only (`-an`) ABR filtergraph arguments for a GOP chunk with explicit preset and thread cap.
+pub fn build_chunk_video_args_with_options(
+    chunk_path: &Path,
+    chunk_out_dir: &Path,
+    plan: &AbrPlan,
+    encoder: DetectedEncoder,
+    preset: &str,
+    threads: usize,
+) -> Vec<String> {
+    build_video_ladder_args(
+        chunk_path,
+        chunk_out_dir,
+        plan,
+        encoder,
+        false,
+        true,
+        false,
+        preset,
+        threads,
+    )
 }
 
 /// Formats an `ffconcat` file list (`file '<path>'`) with safe single-quote escaping.

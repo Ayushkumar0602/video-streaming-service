@@ -1,0 +1,218 @@
+const SESSION_KEY = 'stream_admin_console_session_v2';
+
+export function el(id) {
+  return document.getElementById(id);
+}
+
+export function escapeHtml(raw) {
+  if (raw === null || raw === undefined) return '';
+  return String(raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function normalizeBaseUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return window.location.origin;
+  return trimmed.replace(/\/+$/, '');
+}
+
+export function looksLikeJwt(token) {
+  const parts = String(token || '').trim().split('.');
+  return parts.length === 3 && parts.every((p) => p.length > 0);
+}
+
+export function buildAuthHeaders(token) {
+  const t = String(token || '').trim();
+  if (!t) return {};
+  if (looksLikeJwt(t)) {
+    return { Authorization: `Bearer ${t}` };
+  }
+  return {
+    Authorization: `Bearer ${t}`,
+    'X-Admin-Token': t,
+  };
+}
+
+export function fmtDate(iso) {
+  if (!iso || iso.startsWith('1970-01-01')) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
+export async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  return false;
+}
+
+export function loadStoredSession() {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      apiBase: normalizeBaseUrl(parsed.apiBase),
+      token: String(parsed.token || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredSession(remember, apiBase, token) {
+  if (!remember) {
+    clearStoredSession();
+    return;
+  }
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ apiBase, token }));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+export function clearStoredSession() {
+  try {
+    sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    // Ignore.
+  }
+}
+
+export class AdminApiClient {
+  constructor(getSession) {
+    this.getSession = getSession;
+  }
+
+  async request(method, path, body = null, { rawText = false } = {}) {
+    const { apiBase, token } = this.getSession();
+    const url = `${normalizeBaseUrl(apiBase)}${path}`;
+    const headers = { ...buildAuthHeaders(token) };
+    let payload;
+    if (body !== null && body !== undefined) {
+      if (typeof body === 'string') {
+        headers['Content-Type'] = 'application/yaml';
+        payload = body;
+      } else {
+        headers['Content-Type'] = 'application/json';
+        payload = JSON.stringify(body);
+      }
+    }
+    const res = await fetch(url, { method, headers, body: payload });
+    const text = await res.text();
+    let parsed = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok) {
+      const msg =
+        (parsed && (parsed.message || parsed.error)) ||
+        text.trim() ||
+        `HTTP ${res.status} ${res.statusText}`;
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return rawText ? text : parsed;
+  }
+
+  whoami() {
+    return this.request('GET', '/v1/admin/auth/whoami');
+  }
+  getAuthPolicy() {
+    return this.request('GET', '/v1/admin/auth/policy');
+  }
+  updateAuthPolicy(payload) {
+    return this.request('PUT', '/v1/admin/auth/policy', payload);
+  }
+  listApiKeys() {
+    return this.request('GET', '/v1/admin/auth/keys');
+  }
+  createApiKey(payload) {
+    return this.request('POST', '/v1/admin/auth/keys', payload);
+  }
+  revokeApiKey(id) {
+    return this.request('DELETE', `/v1/admin/auth/keys/${encodeURIComponent(id)}`);
+  }
+
+  getOverview() {
+    return this.request('GET', '/v1/admin/overview');
+  }
+  listJobs(status = '', limit = 100) {
+    const q = new URLSearchParams();
+    if (status) q.set('status', status);
+    q.set('limit', String(limit));
+    return this.request('GET', `/v1/admin/jobs?${q.toString()}`);
+  }
+  retryJob(id) {
+    return this.request('POST', `/v1/admin/jobs/${encodeURIComponent(id)}/retry`, {});
+  }
+  cancelJob(id) {
+    return this.request('POST', `/v1/admin/jobs/${encodeURIComponent(id)}/cancel`, {});
+  }
+
+  getStorageStatus() {
+    return this.request('GET', '/v1/storage/status');
+  }
+  listStorageProfiles() {
+    return this.request('GET', '/v1/storage/profiles');
+  }
+  upsertStorageProfile(id, payload) {
+    return this.request('PUT', `/v1/storage/profiles/${encodeURIComponent(id)}`, payload);
+  }
+  patchStorageSettings(id, payload) {
+    return this.request('PATCH', `/v1/storage/profiles/${encodeURIComponent(id)}/settings`, payload);
+  }
+  testStorageProfile(id) {
+    return this.request('POST', `/v1/storage/profiles/${encodeURIComponent(id)}/test`, {});
+  }
+  verifyPlayback(id, origin) {
+    return this.request(
+      'POST',
+      `/v1/storage/profiles/${encodeURIComponent(id)}/verify-playback`,
+      { origin }
+    );
+  }
+  setDefaultStorage(id) {
+    return this.request('POST', `/v1/storage/profiles/${encodeURIComponent(id)}/default`, {});
+  }
+  deleteStorageProfile(id) {
+    return this.request('DELETE', `/v1/storage/profiles/${encodeURIComponent(id)}`);
+  }
+
+  getRuntimePolicy() {
+    return this.request('GET', '/v1/admin/runtime-policy');
+  }
+  batchManifests(payload, query = '') {
+    const suffix = query ? `?${query}` : '';
+    return this.request('POST', `/v1/admin/manifests/batch${suffix}`, payload);
+  }
+  getManifestYaml() {
+    return this.request('GET', '/v1/admin/manifest', null, { rawText: true });
+  }
+  getBlueprint(target, query = '') {
+    const suffix = query ? `?${query}` : '';
+    return this.request('GET', `/v1/admin/blueprints/${encodeURIComponent(target)}${suffix}`);
+  }
+  listRevisions() {
+    return this.request('GET', '/v1/admin/manifest/revisions');
+  }
+  rollbackManifest(version) {
+    return this.request('POST', `/v1/admin/manifest/rollback/${encodeURIComponent(version)}`, {});
+  }
+  listAuditEvents(limit = 100) {
+    return this.request('GET', `/v1/audit/events?limit=${limit}`);
+  }
+}

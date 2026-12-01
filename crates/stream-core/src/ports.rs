@@ -15,13 +15,13 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, AudioCodec, AuditEvent, Codec,
-    ComputeDispatchReceipt, ComputeDispatchRequest, CoreError, CoreResult,
-    DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaEncryptionKey,
-    MediaProbe, PackagerMode, PackagingLayout, Rendition, RuntimePolicySnapshot,
-    StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch, StorageProfileSummary,
-    TranscodeJob, UploadBacklogSummary, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
-    VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
+    AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec,
+    AuditEvent, AuthPolicyState, Codec, ComputeDispatchReceipt, ComputeDispatchRequest, CoreError,
+    CoreResult, DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary, ManifestMode,
+    MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
+    RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
+    StorageProfileSummary, TranscodeJob, UploadBacklogSummary, UploadPartRecord, UploadSession,
+    VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -113,6 +113,12 @@ pub struct TranscodeRequest {
     pub chunk_max_parallel: usize,
     #[serde(default)]
     pub remux_if_compatible: bool,
+    /// Optional encoder speed preset (`ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`).
+    #[serde(default)]
+    pub encode_preset: Option<String>,
+    /// Optional ffmpeg `-threads` cap (`0` = auto-balanced).
+    #[serde(default)]
+    pub ffmpeg_threads: usize,
     /// Reserved seam for future DRM encryption during transcoding.
     pub encryption: Option<EncryptionSpec>,
 }
@@ -209,9 +215,26 @@ pub struct TenantScope {
 }
 
 impl TenantScope {
+    /// Returns `true` if any assigned role matches `allowed` (case-insensitive).
+    pub fn has_any_role(&self, allowed: &[&str]) -> bool {
+        self.roles
+            .iter()
+            .any(|role| allowed.iter().any(|target| role.eq_ignore_ascii_case(target)))
+    }
+
     /// Returns `true` when the caller holds the `"admin"` role (case-insensitive).
     pub fn is_admin(&self) -> bool {
-        self.roles.iter().any(|r| r.eq_ignore_ascii_case("admin"))
+        self.has_any_role(&["admin"])
+    }
+
+    /// Returns `true` when the caller holds `"admin"` or `"operator"`.
+    pub fn is_operator(&self) -> bool {
+        self.has_any_role(&["admin", "operator"])
+    }
+
+    /// Returns `true` when the caller can upload/mutate media in their tenant scope.
+    pub fn can_write(&self) -> bool {
+        self.has_any_role(&["admin", "operator", "uploader", "writer", "editor"])
     }
 }
 
@@ -686,6 +709,43 @@ pub trait MetadataStore: Send + Sync {
     ) -> CoreResult<AdminJobRecord> {
         Err(CoreError::NotFound(format!("job '{job_id}'")))
     }
+
+    /// Lists all persisted dynamic API keys newest-first (never returns plaintext keys).
+    async fn list_api_keys(&self) -> CoreResult<Vec<ApiKeyRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Persists a newly generated dynamic API key record.
+    async fn create_api_key(&self, _record: &ApiKeyRecord) -> CoreResult<()> {
+        Err(CoreError::Validation(
+            "api_keys registry is not supported on this metadata store".into(),
+        ))
+    }
+
+    /// Marks an API key `revoked_at = now` if not already revoked; returns `true` if updated.
+    async fn revoke_api_key(&self, _id: &str, _now: DateTime<Utc>) -> CoreResult<bool> {
+        Ok(false)
+    }
+
+    /// Updates `last_used_at` timestamp for an authenticated API key.
+    async fn touch_api_key_last_used(&self, _id: &str, _now: DateTime<Utc>) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Loads persisted access-control policy (`auth_policy_state`), if configured dynamically.
+    async fn get_auth_policy_state(&self) -> CoreResult<Option<AuthPolicyState>> {
+        Ok(None)
+    }
+
+    /// Atomically persists dynamic access-control policy and increments its `version`.
+    async fn upsert_auth_policy_state(
+        &self,
+        _policy: &AuthPolicyState,
+    ) -> CoreResult<AuthPolicyState> {
+        Err(CoreError::Validation(
+            "auth_policy_state is not supported on this metadata store".into(),
+        ))
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -779,6 +839,10 @@ pub trait AuthPolicy: Send + Sync {
     /// bypassed when `config.auth.mode == AuthMode::Disabled`.
     fn is_enforced(&self) -> bool {
         true
+    }
+    /// Returns an optional `Any` handle for concrete policy downcasting (ISP).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
     }
 }
 
@@ -1116,6 +1180,10 @@ pub trait StorageResolver: Send + Sync {
     fn as_profile_registry(&self) -> Option<&dyn StorageProfileRegistry> {
         None
     }
+    /// Returns optional shared secret cipher for encrypting control-plane credentials.
+    fn secret_cipher(&self) -> Option<Arc<dyn SecretCipher>> {
+        None
+    }
     fn status(&self) -> StorageRuntimeStatus;
     fn delete_raw_after_ready(&self, _location: &str) -> Option<bool> {
         None
@@ -1209,6 +1277,7 @@ pub trait StorageProfileRegistry: Send + Sync {
 pub enum ClusterEvent {
     StorageProfileChanged { profile_id: String, version: i64 },
     RuntimePolicyChanged { version: i64 },
+    AuthPolicyChanged { version: i64 },
     VideoInvalidated { video_id: String },
     VideoCancelled { video_id: String },
 }

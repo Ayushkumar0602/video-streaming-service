@@ -3,6 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -127,6 +128,108 @@ struct ApiErrorPayload {
     error: String,
     #[serde(default)]
     message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectivePermissions {
+    pub manage_security: bool,
+    pub manage_storage: bool,
+    pub manage_manifests: bool,
+    pub manage_jobs: bool,
+    pub upload_media: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhoAmIResponse {
+    pub authenticated: bool,
+    pub mode: String,
+    pub is_bootstrap_admin: bool,
+    pub principal: String,
+    pub roles: Vec<String>,
+    pub tenant_id: Option<String>,
+    pub allow_public_streams: bool,
+    pub public_expose_admin: bool,
+    pub permissions: EffectivePermissions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthPolicyView {
+    pub version: i64,
+    pub mode: String,
+    pub allow_public_streams: bool,
+    pub playback_token_ttl_secs: u64,
+    pub jwt_issuer: Option<String>,
+    pub jwt_audience: Option<String>,
+    pub oidc_jwks_uri: Option<String>,
+    pub oidc_tenant_claim: Option<String>,
+    pub has_jwt_hs256_secret: bool,
+    pub has_playback_signing_secret: bool,
+    pub active_db_key_count: usize,
+    pub static_key_count: usize,
+    pub public_expose_admin: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateAuthPolicyPayload {
+    pub mode: String,
+    pub allow_public_streams: bool,
+    pub playback_token_ttl_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_audience: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc_jwks_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc_tenant_claim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_hs256_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_signing_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyView {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub roles: Vec<String>,
+    pub tenant_id: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListApiKeysResponse {
+    pub keys: Vec<ApiKeyView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateApiKeyPayload {
+    pub name: String,
+    pub roles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateApiKeyResponse {
+    pub key: String,
+    pub api_key: ApiKeyView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeApiKeyResponse {
+    pub ok: bool,
+    pub id: String,
+    pub revoked_at: DateTime<Utc>,
 }
 
 /// Async HTTP client targeting the `stream-api` control plane.
@@ -256,6 +359,27 @@ impl ControlPlaneClient {
 
     async fn post_empty<T: DeserializeOwned>(&self, path: &str, action: &str) -> CliResult<T> {
         let resp = self.send_authed(Method::POST, path, action, |r| r).await?;
+        resp.json::<T>()
+            .await
+            .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))
+    }
+
+    async fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        action: &str,
+    ) -> CliResult<T> {
+        let resp = self
+            .send_authed(Method::PUT, path, action, |r| r.json(body))
+            .await?;
+        resp.json::<T>()
+            .await
+            .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))
+    }
+
+    async fn delete_json<T: DeserializeOwned>(&self, path: &str, action: &str) -> CliResult<T> {
+        let resp = self.send_authed(Method::DELETE, path, action, |r| r).await?;
         resp.json::<T>()
             .await
             .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))
@@ -516,6 +640,47 @@ impl ControlPlaneClient {
         }
         let path = Self::build_path_with_query(&base_path, &params)?;
         self.get_json(&path, "blueprint").await
+    }
+
+    /// `GET /v1/admin/auth/whoami`
+    pub async fn whoami(&self) -> CliResult<WhoAmIResponse> {
+        self.get_json("/v1/admin/auth/whoami", "whoami").await
+    }
+
+    /// `GET /v1/admin/auth/policy`
+    pub async fn get_auth_policy(&self) -> CliResult<AuthPolicyView> {
+        self.get_json("/v1/admin/auth/policy", "get auth policy")
+            .await
+    }
+
+    /// `PUT /v1/admin/auth/policy`
+    pub async fn update_auth_policy(
+        &self,
+        payload: &UpdateAuthPolicyPayload,
+    ) -> CliResult<AuthPolicyView> {
+        self.put_json("/v1/admin/auth/policy", payload, "update auth policy")
+            .await
+    }
+
+    /// `GET /v1/admin/auth/keys`
+    pub async fn list_api_keys(&self) -> CliResult<ListApiKeysResponse> {
+        self.get_json("/v1/admin/auth/keys", "list API keys").await
+    }
+
+    /// `POST /v1/admin/auth/keys`
+    pub async fn create_api_key(
+        &self,
+        payload: &CreateApiKeyPayload,
+    ) -> CliResult<CreateApiKeyResponse> {
+        self.post_json("/v1/admin/auth/keys", payload, "create API key")
+            .await
+    }
+
+    /// `DELETE /v1/admin/auth/keys/{id}`
+    pub async fn revoke_api_key(&self, id: &str) -> CliResult<RevokeApiKeyResponse> {
+        let clean = sanitize_path_segment("API key id", id)?;
+        self.delete_json(&format!("/v1/admin/auth/keys/{clean}"), "revoke API key")
+            .await
     }
 }
 

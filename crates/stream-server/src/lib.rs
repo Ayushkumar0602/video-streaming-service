@@ -13,9 +13,9 @@ use std::time::Duration;
 use axum::Router;
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{
-    build_admin_router, build_auth_policy, build_router, spawn_api_control_bus_listener, AppState,
-    BoundedManifestCache, BoundedReadyStatusCache, IdempotencyLockPool, PrometheusMetricsRecorder,
-    RuntimePolicyCache, TokenBucketRateLimiter,
+    build_admin_router, build_router, spawn_api_control_bus_listener, AppState,
+    BoundedManifestCache, BoundedReadyStatusCache, HotReloadableAuthPolicy, IdempotencyLockPool,
+    PrometheusMetricsRecorder, RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use stream_core::{
     is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, ClusterControlBus, CoreError,
@@ -257,7 +257,7 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
             cfg.storage.backend,
             Arc::clone(&storage),
             Arc::clone(&metadata),
-            cipher,
+            Arc::clone(&cipher),
             Some(Arc::clone(&control_bus)),
             Some(r2_config_path),
             cfg.webhooks.allow_private_urls,
@@ -266,7 +266,9 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
         .await?,
     );
 
-    let auth = build_auth_policy(&cfg.auth)?;
+    let auth: Arc<dyn AuthPolicy> = Arc::new(
+        HotReloadableAuthPolicy::new(cfg.auth.clone(), Arc::clone(&metadata), cipher).await?,
+    );
     let cancellations = Arc::new(CancellationRegistry::new());
     let metrics: Arc<dyn MetricsRecorder> = if cfg.observability.metrics_enabled {
         Arc::new(PrometheusMetricsRecorder::new())

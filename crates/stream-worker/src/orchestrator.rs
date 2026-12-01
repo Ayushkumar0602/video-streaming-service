@@ -521,7 +521,8 @@ impl PipelineOrchestrator {
                             Ok(ClusterEvent::StorageProfileChanged { .. }) => {
                                 let _ = resolver.sync_from_store().await;
                             }
-                            Ok(ClusterEvent::RuntimePolicyChanged { .. }) => {}
+                            Ok(ClusterEvent::RuntimePolicyChanged { .. })
+                            | Ok(ClusterEvent::AuthPolicyChanged { .. }) => {}
                             Ok(ClusterEvent::VideoInvalidated { .. }) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 let _ = resolver.sync_from_store().await;
@@ -750,6 +751,10 @@ impl PipelineOrchestrator {
                 if !policy.media.encryption_mode.trim().is_empty() {
                     transcoder.encryption_mode = policy.media.encryption_mode;
                 }
+                if !policy.media.encode_preset.trim().is_empty() {
+                    transcoder.encode_preset = policy.media.encode_preset;
+                }
+                transcoder.ffmpeg_threads = policy.media.ffmpeg_threads;
             }
             Ok(None) => {}
             Err(err) => {
@@ -882,6 +887,8 @@ impl PipelineOrchestrator {
                     chunk_segment_secs: effective_transcoder.chunk_segment_secs,
                     chunk_max_parallel: effective_transcoder.chunk_max_parallel,
                     remux_if_compatible: effective_transcoder.remux_if_compatible,
+                    encode_preset: Some(effective_transcoder.encode_preset.clone()),
+                    ffmpeg_threads: effective_transcoder.ffmpeg_threads,
                     encryption: None,
                 },
                 cancel,
@@ -1099,6 +1106,11 @@ impl PipelineOrchestrator {
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = storage.stat(source_key) => res.ok().map(|m| m.size),
         };
+        if expected_size == Some(0) {
+            return Err(CoreError::Validation(format!(
+                "source object '{source_key}' is empty (0 bytes)"
+            )));
+        }
         let byte_stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
@@ -1120,7 +1132,7 @@ impl PipelineOrchestrator {
         let mut reader = StreamReader::new(
             byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
         );
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 1024 * 1024];
         let mut copied: u64 = 0;
         let mut last_reported_pct: u8 = 1;
         loop {

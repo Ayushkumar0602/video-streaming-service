@@ -16,9 +16,9 @@ use serde::Serialize;
 
 use crate::client::ControlPlaneClient;
 use crate::commands::{
-    handle_apply, handle_audit, handle_blueprint, handle_diff, handle_get, handle_jobs,
-    handle_rollback, handle_storage, ApplyArgs, AuditArgs, BlueprintArgs, DiffArgs, GetArgs,
-    JobsArgs, RollbackArgs, StorageArgs,
+    handle_apply, handle_audit, handle_auth, handle_blueprint, handle_diff, handle_get,
+    handle_jobs, handle_rollback, handle_storage, ApplyArgs, AuditArgs, AuthArgs, BlueprintArgs,
+    DiffArgs, GetArgs, JobsArgs, RollbackArgs, StorageArgs,
 };
 use crate::config::{
     load_config, normalize_server_url, resolve_config_path, save_config, AuthHeaderMode,
@@ -95,6 +95,8 @@ pub enum Commands {
     Audit(AuditArgs),
     /// Render zero-secret deployment blueprints from live control-plane state.
     Blueprint(BlueprintArgs),
+    /// Manage access control, auth policy, and RBAC API keys.
+    Auth(AuthArgs),
 }
 
 /// Arguments for `streamctl login`.
@@ -227,6 +229,7 @@ async fn dispatch_command(
         Commands::Jobs(args) => handle_jobs(cli, args, stdout, stderr).await,
         Commands::Audit(args) => handle_audit(cli, args, stdout, stderr).await,
         Commands::Blueprint(args) => handle_blueprint(cli, args, stdout, stderr).await,
+        Commands::Auth(args) => handle_auth(cli, args, stdout, stderr).await,
     }
 }
 

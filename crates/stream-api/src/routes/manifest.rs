@@ -747,6 +747,8 @@ async fn build_effective_redacted_manifest(
                 profiles: state.config.transcoder.profiles.clone(),
                 remux_if_compatible: state.config.transcoder.remux_if_compatible,
                 encryption_mode: state.config.transcoder.encryption_mode.clone(),
+                encode_preset: state.config.transcoder.encode_preset.clone(),
+                ffmpeg_threads: state.config.transcoder.ffmpeg_threads,
             },
         },
     };

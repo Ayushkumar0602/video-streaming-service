@@ -28,7 +28,9 @@ use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{json_error_response, ApiError};
-use crate::state::{auth_context_from_headers, authorize_request, resolve_storage_with_sync};
+use crate::state::{
+    auth_context_from_headers, authorize_request, require_write_access, resolve_storage_with_sync,
+};
 use crate::AppState;
 
 const TUS_VERSION: &str = "1.0.0";
@@ -125,6 +127,7 @@ async fn create_video_inner(
     scope: TenantScope,
     is_tus: bool,
 ) -> Result<Response, ApiError> {
+    require_write_access(state, &scope, "create upload or video")?;
     let json_req = if body.iter().any(|b| !b.is_ascii_whitespace()) {
         serde_json::from_slice::<CreateVideoRequest>(&body)
             .map_err(|err| ApiError(CoreError::Validation(format!("invalid JSON body: {err}"))))?

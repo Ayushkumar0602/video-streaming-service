@@ -18,7 +18,6 @@ use stream_core::{
     ObjectMeta, ReadyVideoSummary, StorageKeys, TenantScope, VideoStatus,
 };
 
-use crate::auth::verify_playback_token_with_exp;
 use crate::error::{json_error_response, ApiError};
 use crate::manifest::{
     filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
@@ -511,8 +510,8 @@ async fn authorize_stream_access(
 ) -> Result<StreamAuth, ApiError> {
     StorageKeys::video_root(video_id)?;
 
-    if state.config.auth.allow_public_streams {
-        if state.config.auth.mode == AuthMode::Disabled && state.auth.is_enforced() {
+    if state.effective_allow_public_streams() {
+        if state.effective_auth_mode() == AuthMode::Disabled && state.auth.is_enforced() {
             let _ = state
                 .auth
                 .authorize(auth_context_from_headers(headers))
@@ -525,19 +524,9 @@ async fn authorize_stream_access(
     }
 
     if let Some(raw_token) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(secret) = state
-            .config
-            .auth
-            .playback_signing_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(ApiError(CoreError::Unauthorized(
-                "playback token authentication is not configured".into(),
-            )));
-        };
-        let exp_unix = verify_playback_token_with_exp(secret, video_id, raw_token)?;
+        let exp_unix = state
+            .verify_playback_query_token(video_id, raw_token)
+            .await?;
         return Ok(StreamAuth {
             scope: None,
             via_token_exp: Some(exp_unix),
@@ -748,7 +737,7 @@ fn manifest_cache_policy(
     mode: ManifestMode,
     stream_auth: &StreamAuth,
 ) -> StreamCachePolicy {
-    if state.config.auth.allow_public_streams {
+    if state.effective_allow_public_streams() {
         let cc = match mode {
             ManifestMode::Vod => "public, max-age=300",
             ManifestMode::LiveSlidingWindow => "no-cache",
@@ -782,7 +771,7 @@ fn artifact_cache_policy(
     path: &str,
     stream_auth: &StreamAuth,
 ) -> StreamCachePolicy {
-    if state.config.auth.allow_public_streams {
+    if state.effective_allow_public_streams() {
         return StreamCachePolicy {
             cache_control: cache_control_for_path(path).map(ToOwned::to_owned),
             vary: "Origin",
@@ -808,7 +797,7 @@ fn artifact_cache_policy(
 }
 
 fn redirect_cache_policy(state: &AppState, stream_auth: &StreamAuth) -> StreamCachePolicy {
-    if state.config.auth.allow_public_streams {
+    if state.effective_allow_public_streams() {
         return StreamCachePolicy {
             cache_control: Some(redirect_cache_control_str(
                 state.config.storage.signed_url_ttl_secs,

@@ -16,12 +16,13 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    new_id, AdminJobRecord, AdminOverviewSnapshot, AudioCodec, AuditEvent, AuthIdpAttachmentSpec,
-    Codec, CoreError, CoreResult, DatabaseBackendKind, DatabaseConfig, DeploymentManifestRecord,
-    DispatchPolicySpec, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaDefaultsSpec,
-    MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord,
-    UploadBacklogSummary, UploadPartRecord, UploadSession, VideoAsset, VideoCursor,
-    VideoLibrarySummary, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    new_id, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec, AuditEvent,
+    AuthIdpAttachmentSpec, AuthPolicyState, Codec, CoreError, CoreResult, DatabaseBackendKind,
+    DatabaseConfig, DeploymentManifestRecord, DispatchPolicySpec, IdempotencyRecord,
+    JobQueueSummary, ManifestMode, MediaDefaultsSpec, MetadataStore, Rendition,
+    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, UploadBacklogSummary,
+    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
+    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -2368,6 +2369,112 @@ impl MetadataStore for SqliteMetadataStore {
             }
         }
     }
+
+    async fn list_api_keys(&self) -> CoreResult<Vec<ApiKeyRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, name, key_prefix, key_hash, roles_json, tenant_id, created_by,
+                    created_at, expires_at, revoked_at, last_used_at
+             FROM api_keys
+             ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_api_key).collect()
+    }
+
+    async fn create_api_key(&self, record: &ApiKeyRecord) -> CoreResult<()> {
+        let roles_json = serialize_roles_json(&record.roles)?;
+        let created_at = to_sqlite_ts(record.created_at);
+        let expires_at = record.expires_at.map(to_sqlite_ts);
+        let revoked_at = record.revoked_at.map(to_sqlite_ts);
+        let last_used_at = record.last_used_at.map(to_sqlite_ts);
+
+        sqlx::query(
+            "INSERT INTO api_keys (
+                id, name, key_prefix, key_hash, roles_json, tenant_id, created_by,
+                created_at, expires_at, revoked_at, last_used_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .bind(&record.id)
+        .bind(&record.name)
+        .bind(&record.key_prefix)
+        .bind(&record.key_hash_hex)
+        .bind(&roles_json)
+        .bind(&record.tenant_id)
+        .bind(&record.created_by)
+        .bind(&created_at)
+        .bind(&expires_at)
+        .bind(&revoked_at)
+        .bind(&last_used_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn revoke_api_key(&self, id: &str, now: DateTime<Utc>) -> CoreResult<bool> {
+        let now_ts = to_sqlite_ts(now);
+        let res = sqlx::query(
+            "UPDATE api_keys SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now_ts)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn touch_api_key_last_used(&self, id: &str, now: DateTime<Utc>) -> CoreResult<()> {
+        let now_ts = to_sqlite_ts(now);
+        sqlx::query("UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2")
+            .bind(&now_ts)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn get_auth_policy_state(&self) -> CoreResult<Option<AuthPolicyState>> {
+        let row = sqlx::query(
+            "SELECT policy_json, encrypted_secrets_json, version, updated_at
+             FROM auth_policy_state
+             WHERE id = 'active'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_auth_policy_state).transpose()
+    }
+
+    async fn upsert_auth_policy_state(
+        &self,
+        policy: &AuthPolicyState,
+    ) -> CoreResult<AuthPolicyState> {
+        let policy_json = serialize_auth_policy_json(policy)?;
+        let now_ts = to_sqlite_ts(Utc::now());
+        let row = sqlx::query(
+            "INSERT INTO auth_policy_state (
+                id, policy_json, encrypted_secrets_json, version, updated_at
+            ) VALUES ('active', ?1, ?2, 1, ?3)
+            ON CONFLICT(id) DO UPDATE SET
+                policy_json = excluded.policy_json,
+                encrypted_secrets_json = COALESCE(excluded.encrypted_secrets_json, auth_policy_state.encrypted_secrets_json),
+                version = auth_policy_state.version + 1,
+                updated_at = excluded.updated_at
+            RETURNING policy_json, encrypted_secrets_json, version, updated_at",
+        )
+        .bind(&policy_json)
+        .bind(&policy.encrypted_secrets_json)
+        .bind(&now_ts)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row_to_auth_policy_state(&row)
+    }
 }
 
 pub(crate) const DEFAULT_ADMIN_UPLOAD_EXPIRY_SECS: i64 = 86_400;
@@ -2542,6 +2649,80 @@ fn row_to_deployment_manifest(row: &SqliteRow) -> CoreResult<DeploymentManifestR
         applied_at: from_sqlite_ts(&applied_raw, "applied_at")?,
         status: row.try_get("status").map_err(map_sqlx_err)?,
     })
+}
+
+pub(crate) fn serialize_roles_json(roles: &[String]) -> CoreResult<String> {
+    serde_json::to_string(roles)
+        .map_err(|err| CoreError::External(format!("failed to serialize roles_json: {err}")))
+}
+
+pub(crate) fn deserialize_roles_json(raw: &str) -> CoreResult<Vec<String>> {
+    serde_json::from_str(raw)
+        .map_err(|err| CoreError::Database(format!("invalid api_keys.roles_json: {err}")))
+}
+
+pub(crate) fn serialize_auth_policy_json(policy: &AuthPolicyState) -> CoreResult<String> {
+    serde_json::to_string(policy)
+        .map_err(|err| CoreError::External(format!("failed to serialize auth_policy_state: {err}")))
+}
+
+pub(crate) fn deserialize_auth_policy_json(
+    policy_json: &str,
+    encrypted_secrets_json: Option<String>,
+    version: i64,
+    updated_at: DateTime<Utc>,
+) -> CoreResult<AuthPolicyState> {
+    let mut parsed: AuthPolicyState = serde_json::from_str(policy_json)
+        .map_err(|err| CoreError::Database(format!("invalid auth_policy_state.policy_json: {err}")))?;
+    parsed.encrypted_secrets_json = encrypted_secrets_json;
+    parsed.version = version;
+    parsed.updated_at = updated_at;
+    Ok(parsed)
+}
+
+fn row_to_api_key(row: &SqliteRow) -> CoreResult<ApiKeyRecord> {
+    let roles_raw: String = row.try_get("roles_json").map_err(map_sqlx_err)?;
+    let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let expires_raw: Option<String> = row.try_get("expires_at").map_err(map_sqlx_err)?;
+    let revoked_raw: Option<String> = row.try_get("revoked_at").map_err(map_sqlx_err)?;
+    let last_used_raw: Option<String> = row.try_get("last_used_at").map_err(map_sqlx_err)?;
+
+    Ok(ApiKeyRecord {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        name: row.try_get("name").map_err(map_sqlx_err)?,
+        key_prefix: row.try_get("key_prefix").map_err(map_sqlx_err)?,
+        key_hash_hex: row.try_get("key_hash").map_err(map_sqlx_err)?,
+        roles: deserialize_roles_json(&roles_raw)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        created_by: row.try_get("created_by").map_err(map_sqlx_err)?,
+        created_at: from_sqlite_ts(&created_raw, "created_at")?,
+        expires_at: expires_raw
+            .as_deref()
+            .map(|raw| from_sqlite_ts(raw, "expires_at"))
+            .transpose()?,
+        revoked_at: revoked_raw
+            .as_deref()
+            .map(|raw| from_sqlite_ts(raw, "revoked_at"))
+            .transpose()?,
+        last_used_at: last_used_raw
+            .as_deref()
+            .map(|raw| from_sqlite_ts(raw, "last_used_at"))
+            .transpose()?,
+    })
+}
+
+fn row_to_auth_policy_state(row: &SqliteRow) -> CoreResult<AuthPolicyState> {
+    let policy_json: String = row.try_get("policy_json").map_err(map_sqlx_err)?;
+    let encrypted_secrets_json: Option<String> =
+        row.try_get("encrypted_secrets_json").map_err(map_sqlx_err)?;
+    let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
+    let updated_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+    deserialize_auth_policy_json(
+        &policy_json,
+        encrypted_secrets_json,
+        version,
+        from_sqlite_ts(&updated_raw, "updated_at")?,
+    )
 }
 
 async fn clear_sqlite_default_for_tenant(

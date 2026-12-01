@@ -241,6 +241,8 @@ pub struct MediaDefaultsSpec {
     pub profiles: Vec<String>,
     pub remux_if_compatible: bool,
     pub encryption_mode: String,
+    pub encode_preset: String,
+    pub ffmpeg_threads: usize,
 }
 
 impl Default for MediaDefaultsSpec {
@@ -254,6 +256,8 @@ impl Default for MediaDefaultsSpec {
             ],
             remux_if_compatible: false,
             encryption_mode: "none".to_string(),
+            encode_preset: "veryfast".to_string(),
+            ffmpeg_threads: 0,
         }
     }
 }
@@ -551,6 +555,7 @@ pub fn validate_auth_idp_attachment(
 
 /// Validates media transcoding/packaging default policy settings.
 pub fn validate_media_defaults(media: &MediaDefaultsSpec) -> CoreResult<()> {
+    crate::validate_encode_preset(&media.encode_preset)?;
     match media.encryption_mode.trim().to_ascii_lowercase().as_str() {
         "none" | "aes128" | "cenc_clear_key" => Ok(()),
         other => Err(CoreError::Validation(format!(

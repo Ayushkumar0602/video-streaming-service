@@ -1,6 +1,7 @@
 //! HTTP route registration for `/healthz`, `/v1/videos`, `/v1/uploads`, and `/streams`.
 
 pub mod admin_ops;
+pub mod auth_admin;
 pub mod blueprints;
 pub mod health;
 pub mod manifest;
@@ -40,6 +41,7 @@ fn admin_control_plane_routes() -> Router<AppState> {
         .merge(storage::routes())
         .merge(manifest::routes())
         .merge(admin_ops::routes())
+        .merge(auth_admin::router())
 }
 
 async fn not_found_handler() -> StatusCode {

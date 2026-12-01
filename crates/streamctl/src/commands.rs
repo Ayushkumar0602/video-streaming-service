@@ -14,8 +14,10 @@ use stream_core::{
 };
 
 use crate::client::{
-    BlueprintOptions, ControlPlaneClient, ManifestApplyResponse, ManifestBatchOptions,
-    ManifestBatchResponse, ManifestRevisionSummary, StorageTestResponse,
+    ApiKeyView, AuthPolicyView, BlueprintOptions, ControlPlaneClient, CreateApiKeyPayload,
+    CreateApiKeyResponse, ManifestApplyResponse, ManifestBatchOptions, ManifestBatchResponse,
+    ManifestRevisionSummary, RevokeApiKeyResponse, StorageTestResponse, UpdateAuthPolicyPayload,
+    WhoAmIResponse,
 };
 use crate::config::resolve_effective_connection;
 use crate::error::{CliError, CliResult};
@@ -225,6 +227,82 @@ pub struct AuditArgs {
     /// Maximum number of recent audit events to return (1..=500).
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
+}
+
+/// Arguments for `streamctl auth`.
+#[derive(Debug, Args)]
+pub struct AuthArgs {
+    #[command(subcommand)]
+    pub action: AuthCommand,
+}
+
+/// Access-control & RBAC subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Show caller identity, active auth mode, roles, and effective permissions.
+    Whoami,
+    /// Show active authentication and playback security policy.
+    Status,
+    /// Update active authentication mode and playback security policy.
+    SetPolicy(SetAuthPolicyArgs),
+    /// Manage dynamic RBAC API keys.
+    Keys(AuthKeysArgs),
+}
+
+/// Arguments for `streamctl auth set-policy`.
+#[derive(Debug, Args)]
+pub struct SetAuthPolicyArgs {
+    /// Auth mode: `disabled`, `api_key`, `jwt`, or `oidc`.
+    #[arg(long)]
+    pub mode: String,
+    /// Allow public unauthenticated streaming (when false, requires auth or playback token).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub allow_public_streams: bool,
+    /// Default playback token TTL in seconds.
+    #[arg(long, default_value_t = 3600)]
+    pub playback_token_ttl_secs: u64,
+    #[arg(long)]
+    pub jwt_issuer: Option<String>,
+    #[arg(long)]
+    pub jwt_audience: Option<String>,
+    #[arg(long)]
+    pub oidc_jwks_uri: Option<String>,
+    #[arg(long)]
+    pub oidc_tenant_claim: Option<String>,
+    #[arg(long)]
+    pub jwt_hs256_secret: Option<String>,
+    #[arg(long)]
+    pub playback_signing_secret: Option<String>,
+}
+
+/// Arguments for `streamctl auth keys`.
+#[derive(Debug, Args)]
+pub struct AuthKeysArgs {
+    #[command(subcommand)]
+    pub action: AuthKeysCommand,
+}
+
+/// Subcommands under `streamctl auth keys`.
+#[derive(Debug, Subcommand)]
+pub enum AuthKeysCommand {
+    /// List dynamic API keys (never shows secrets or hashes).
+    List,
+    /// Create a new scoped RBAC API key (prints secret once).
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long = "role", value_name = "ROLE", required = true)]
+        roles: Vec<String>,
+        #[arg(long)]
+        tenant: Option<String>,
+        #[arg(long)]
+        ttl_days: Option<u32>,
+    },
+    /// Revoke an active dynamic API key immediately.
+    Revoke {
+        /// API key ID to revoke.
+        id: String,
+    },
 }
 
 /// Supported deployment blueprint targets.
@@ -1445,6 +1523,215 @@ fn render_audit_events(
                     e.metadata_json.as_deref().unwrap_or("-")
                 )?;
             }
+            Ok(())
+        }
+    }
+}
+
+/// Executes `streamctl auth`.
+pub async fn handle_auth(
+    cli: &Cli,
+    args: &AuthArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> CliResult<()> {
+    let client = build_client(cli, err)?;
+    match &args.action {
+        AuthCommand::Whoami => {
+            let resp = client.whoami().await?;
+            render_whoami(cli.output, &resp, out)
+        }
+        AuthCommand::Status => {
+            let view = client.get_auth_policy().await?;
+            render_auth_policy(cli.output, &view, out)
+        }
+        AuthCommand::SetPolicy(p) => {
+            let payload = UpdateAuthPolicyPayload {
+                mode: p.mode.clone(),
+                allow_public_streams: p.allow_public_streams,
+                playback_token_ttl_secs: p.playback_token_ttl_secs,
+                jwt_issuer: p.jwt_issuer.clone(),
+                jwt_audience: p.jwt_audience.clone(),
+                oidc_jwks_uri: p.oidc_jwks_uri.clone(),
+                oidc_tenant_claim: p.oidc_tenant_claim.clone(),
+                jwt_hs256_secret: p.jwt_hs256_secret.clone(),
+                playback_signing_secret: p.playback_signing_secret.clone(),
+            };
+            let view = client.update_auth_policy(&payload).await?;
+            render_auth_policy(cli.output, &view, out)
+        }
+        AuthCommand::Keys(k) => match &k.action {
+            AuthKeysCommand::List => {
+                let list = client.list_api_keys().await?;
+                render_api_keys(cli.output, &list.keys, out)
+            }
+            AuthKeysCommand::Create {
+                name,
+                roles,
+                tenant,
+                ttl_days,
+            } => {
+                let created = client
+                    .create_api_key(&CreateApiKeyPayload {
+                        name: name.clone(),
+                        roles: roles.clone(),
+                        tenant_id: tenant.clone(),
+                        ttl_days: *ttl_days,
+                    })
+                    .await?;
+                render_created_api_key(cli.output, &created, out)
+            }
+            AuthKeysCommand::Revoke { id } => {
+                let revoked = client.revoke_api_key(id).await?;
+                render_revoked_api_key(cli.output, &revoked, out)
+            }
+        },
+    }
+}
+
+fn render_whoami(format: OutputFormat, resp: &WhoAmIResponse, out: &mut dyn Write) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, resp),
+        OutputFormat::Yaml => write_yaml(out, resp),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(out, "Principal:            {}", resp.principal)?;
+            writeln!(out, "Auth Mode:            {}", resp.mode)?;
+            writeln!(out, "Bootstrap Admin:      {}", resp.is_bootstrap_admin)?;
+            writeln!(
+                out,
+                "Roles:                {}",
+                if resp.roles.is_empty() {
+                    "-".to_string()
+                } else {
+                    resp.roles.join(", ")
+                }
+            )?;
+            writeln!(
+                out,
+                "Tenant Scope:         {}",
+                resp.tenant_id.as_deref().unwrap_or("global")
+            )?;
+            writeln!(out, "Public Streams:       {}", resp.allow_public_streams)?;
+            writeln!(out, "Public Expose Admin:  {}", resp.public_expose_admin)?;
+            Ok(())
+        }
+    }
+}
+
+fn render_auth_policy(
+    format: OutputFormat,
+    view: &AuthPolicyView,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, view),
+        OutputFormat::Yaml => write_yaml(out, view),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(out, "Version:                 {}", view.version)?;
+            writeln!(out, "Auth Mode:               {}", view.mode)?;
+            writeln!(out, "Allow Public Streams:    {}", view.allow_public_streams)?;
+            writeln!(
+                out,
+                "Playback Token TTL (s):  {}",
+                view.playback_token_ttl_secs
+            )?;
+            writeln!(
+                out,
+                "JWT HS256 Secret Set:    {}",
+                view.has_jwt_hs256_secret
+            )?;
+            writeln!(
+                out,
+                "Playback Secret Set:     {}",
+                view.has_playback_signing_secret
+            )?;
+            writeln!(
+                out,
+                "OIDC JWKS URI:           {}",
+                view.oidc_jwks_uri.as_deref().unwrap_or("-")
+            )?;
+            writeln!(out, "Active Dynamic Keys:     {}", view.active_db_key_count)?;
+            writeln!(out, "Static Config Keys:      {}", view.static_key_count)?;
+            writeln!(out, "Public Expose Admin:     {}", view.public_expose_admin)?;
+            Ok(())
+        }
+    }
+}
+
+fn render_api_keys(
+    format: OutputFormat,
+    keys: &[ApiKeyView],
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, &keys),
+        OutputFormat::Yaml => write_yaml(out, &keys),
+        OutputFormat::Table | OutputFormat::Wide => {
+            if keys.is_empty() {
+                writeln!(out, "No dynamic API keys configured.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<36} {:<18} {:<16} {:<20} {:<12} STATUS",
+                "ID", "NAME", "PREFIX", "ROLES", "TENANT"
+            )?;
+            for k in keys {
+                let status = if k.active {
+                    "active"
+                } else if k.revoked_at.is_some() {
+                    "revoked"
+                } else {
+                    "expired"
+                };
+                writeln!(
+                    out,
+                    "{:<36} {:<18} {:<16} {:<20} {:<12} {}",
+                    k.id,
+                    k.name,
+                    k.key_prefix,
+                    k.roles.join(","),
+                    k.tenant_id.as_deref().unwrap_or("global"),
+                    status
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_created_api_key(
+    format: OutputFormat,
+    resp: &CreateApiKeyResponse,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, resp),
+        OutputFormat::Yaml => write_yaml(out, resp),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(out, "Created API key '{}' (id={})", resp.api_key.name, resp.api_key.id)?;
+            writeln!(out, "Roles:   {}", resp.api_key.roles.join(", "))?;
+            writeln!(
+                out,
+                "Tenant:  {}",
+                resp.api_key.tenant_id.as_deref().unwrap_or("global")
+            )?;
+            writeln!(out, "Secret (copy now, shown once): {}", resp.key)?;
+            Ok(())
+        }
+    }
+}
+
+fn render_revoked_api_key(
+    format: OutputFormat,
+    resp: &RevokeApiKeyResponse,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match format {
+        OutputFormat::Json => write_json(out, resp),
+        OutputFormat::Yaml => write_yaml(out, resp),
+        OutputFormat::Table | OutputFormat::Wide => {
+            writeln!(out, "Revoked API key {} at {}", resp.id, resp.revoked_at)?;
             Ok(())
         }
     }

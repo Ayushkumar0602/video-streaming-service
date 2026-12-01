@@ -3010,6 +3010,7 @@ async fn orchestrator_reads_runtime_policy_overrides_at_job_claim_time() {
                 profiles: vec!["360p".into(), "720p".into()],
                 remux_if_compatible: true,
                 encryption_mode: "aes128".into(),
+                ..Default::default()
             },
             ..Default::default()
         })

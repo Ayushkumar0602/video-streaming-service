@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hw::{has_encoder, vaapi_device, AUTO_ENCODER_PRIORITY};
 use crate::splitter::{
-    build_audio_extract_args, build_chunk_video_args, build_concat_args, build_concat_list_content,
-    build_gop_split_args, parse_chunk_index, should_split_transcode,
+    build_audio_extract_args, build_chunk_video_args_with_options, build_concat_args,
+    build_concat_list_content, build_gop_split_args, parse_chunk_index, should_split_transcode,
 };
 use crate::{
     can_remux_compatible_rung, probe_encoder_usable, select_encoder, AbrLadderPlanner, AbrPlan,
@@ -221,12 +221,21 @@ impl FfmpegTranscoder {
         }
 
         let max_parallel = req.chunk_max_parallel.max(1);
+        let chunk_threads = resolve_per_chunk_threads(req.ffmpeg_threads, max_parallel);
+        let preset = resolve_effective_preset(req.encode_preset.as_deref());
         let semaphore = Arc::new(Semaphore::new(max_parallel));
         let child_cancel = cancel.child_token();
         let mut tasks = JoinSet::new();
 
         for (chunk_path, chunk_out_dir) in chunk_files.iter().zip(chunk_out_dirs.iter()) {
-            let args = build_chunk_video_args(chunk_path, chunk_out_dir, plan, encoder);
+            let args = build_chunk_video_args_with_options(
+                chunk_path,
+                chunk_out_dir,
+                plan,
+                encoder,
+                preset,
+                chunk_threads,
+            );
             let task_sem = Arc::clone(&semaphore);
             let task_cancel = child_cancel.clone();
             tasks.spawn(async move {
@@ -543,8 +552,15 @@ impl TranscodeEngine for FfmpegTranscoder {
             };
 
             if !used_chunked {
-                let transcode_args =
-                    build_ffmpeg_args(&req.input_path, &req.output_dir, &plan, encoder);
+                let preset = resolve_effective_preset(req.encode_preset.as_deref());
+                let transcode_args = build_ffmpeg_args_with_options(
+                    &req.input_path,
+                    &req.output_dir,
+                    &plan,
+                    encoder,
+                    preset,
+                    req.ffmpeg_threads,
+                );
                 run_ffmpeg_subprocess(
                     &transcode_args,
                     Some((req.probe.duration_secs, &progress)),
@@ -558,18 +574,30 @@ impl TranscodeEngine for FfmpegTranscoder {
             return Err(CoreError::Cancelled);
         }
 
+        // Prefer the smallest already-encoded rung (e.g., 360p) over re-decoding huge raw input
+        // for thumbnail and storyboard extraction, and run both extractions concurrently.
+        let lowest_encoded_path = plan
+            .rungs
+            .iter()
+            .min_by_key(|r| r.target_height)
+            .map(|r| req.output_dir.join(format!("video_{}.mp4", r.profile.name)))
+            .filter(|p| p.is_file());
+        let visual_source = lowest_encoded_path.as_deref().unwrap_or(&req.input_path);
+
         let poster_path = req.output_dir.join("poster.jpg");
         let thumb_args =
-            build_thumbnail_args(&req.input_path, &poster_path, req.probe.duration_secs);
-        run_ffmpeg_subprocess(&thumb_args, None, &cancel).await?;
-
-        let (storyboard_sprite_path, storyboard_vtt_path) = generate_storyboard_nonfatal(
-            &req.input_path,
-            &req.output_dir,
-            req.probe.duration_secs,
-            &cancel,
-        )
-        .await?;
+            build_thumbnail_args(visual_source, &poster_path, req.probe.duration_secs);
+        let (thumb_res, storyboard_res) = tokio::join!(
+            run_ffmpeg_subprocess(&thumb_args, None, &cancel),
+            generate_storyboard_nonfatal(
+                visual_source,
+                &req.output_dir,
+                req.probe.duration_secs,
+                &cancel,
+            ),
+        );
+        thumb_res?;
+        let (storyboard_sprite_path, storyboard_vtt_path) = storyboard_res?;
 
         let audio_kbps = plan_audio_kbps(&plan);
         let mut tracks = Vec::with_capacity(plan.rungs.len());
@@ -644,12 +672,48 @@ pub fn build_remux_copy_args(
     args
 }
 
+fn resolve_effective_preset(raw: Option<&str>) -> &str {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p)
+            if matches!(
+                p.to_ascii_lowercase().as_str(),
+                "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium"
+            ) =>
+        {
+            p
+        }
+        _ => "veryfast",
+    }
+}
+
+pub fn resolve_per_chunk_threads(explicit_threads: usize, max_parallel: usize) -> usize {
+    if explicit_threads > 0 {
+        return explicit_threads;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    (cores / max_parallel.max(1)).max(1)
+}
+
 /// Builds the single-decode `ffmpeg` argument list for all ABR rungs and optional AAC audio.
 pub fn build_ffmpeg_args(
     input_path: &Path,
     output_dir: &Path,
     plan: &AbrPlan,
     encoder: DetectedEncoder,
+) -> Vec<String> {
+    build_ffmpeg_args_with_options(input_path, output_dir, plan, encoder, "veryfast", 0)
+}
+
+/// Builds single-decode `ffmpeg` arguments with configurable speed preset and `-threads` cap.
+pub fn build_ffmpeg_args_with_options(
+    input_path: &Path,
+    output_dir: &Path,
+    plan: &AbrPlan,
+    encoder: DetectedEncoder,
+    preset: &str,
+    threads: usize,
 ) -> Vec<String> {
     build_video_ladder_args(
         input_path,
@@ -659,9 +723,12 @@ pub fn build_ffmpeg_args(
         plan.include_audio,
         false,
         true,
+        preset,
+        threads,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_video_ladder_args(
     input_path: &Path,
     output_dir: &Path,
@@ -670,6 +737,8 @@ pub(crate) fn build_video_ladder_args(
     include_audio: bool,
     explicit_no_audio: bool,
     emit_progress: bool,
+    preset: &str,
+    threads: usize,
 ) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -680,6 +749,9 @@ pub(crate) fn build_video_ladder_args(
         args.extend(["-progress".to_string(), "pipe:1".to_string()]);
     }
     args.extend(["-nostats".to_string(), "-y".to_string()]);
+    if threads > 0 {
+        args.extend(["-threads".to_string(), threads.to_string()]);
+    }
 
     if encoder == DetectedEncoder::Vaapi {
         args.extend(["-vaapi_device".to_string(), vaapi_device()]);
@@ -705,7 +777,7 @@ pub(crate) fn build_video_ladder_args(
             "-c:v".to_string(),
             encoder.as_str().to_string(),
         ]);
-        append_encoder_rate_control(&mut args, encoder, &rung.profile);
+        append_encoder_rate_control(&mut args, encoder, &rung.profile, preset);
         args.extend([
             "-fps_mode".to_string(),
             "cfr".to_string(),
@@ -1007,9 +1079,11 @@ fn append_encoder_rate_control(
     args: &mut Vec<String>,
     encoder: DetectedEncoder,
     profile: &AbrProfile,
+    preset: &str,
 ) {
     let maxrate = format!("{}k", profile.maxrate_kbps);
     let bufsize = format!("{}k", profile.bufsize_kbps);
+    let normalized_preset = resolve_effective_preset(Some(preset)).to_ascii_lowercase();
     match encoder {
         DetectedEncoder::VideoToolbox => {
             let avg_kbps = ((profile.maxrate_kbps as f64) * 0.8).round().max(1.0) as u32;
@@ -1043,7 +1117,7 @@ fn append_encoder_rate_control(
         DetectedEncoder::Qsv => {
             args.extend([
                 "-preset".to_string(),
-                "veryfast".to_string(),
+                normalized_preset,
                 "-global_quality".to_string(),
                 profile.crf.to_string(),
                 "-maxrate".to_string(),
@@ -1065,7 +1139,7 @@ fn append_encoder_rate_control(
         DetectedEncoder::Libx264 => {
             args.extend([
                 "-preset".to_string(),
-                "veryfast".to_string(),
+                normalized_preset,
                 "-crf".to_string(),
                 profile.crf.to_string(),
                 "-maxrate".to_string(),

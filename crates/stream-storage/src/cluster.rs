@@ -603,6 +603,10 @@ impl StorageResolver for ClusterStorageResolver {
         Some(self)
     }
 
+    fn secret_cipher(&self) -> Option<Arc<dyn SecretCipher>> {
+        Some(Arc::clone(&self.cipher))
+    }
+
     fn status(&self) -> StorageRuntimeStatus {
         let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
         let default_str = self.default_backend.as_str().to_string();

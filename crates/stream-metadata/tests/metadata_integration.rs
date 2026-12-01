@@ -1187,6 +1187,7 @@ async fn metadata_runtime_policy_upsert_get_and_active_video_count() {
             profiles: vec!["360p".into(), "720p".into()],
             remux_if_compatible: true,
             encryption_mode: "aes128".into(),
+            ..Default::default()
         },
         auth: AuthIdpAttachmentSpec {
             mode: "api_key".into(),

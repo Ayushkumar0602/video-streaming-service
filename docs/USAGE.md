@@ -286,9 +286,9 @@ curl -i -X PATCH "https://api.example.com${UPLOAD_PATH}" \
 
 ### Option C: 48-Hour Resumable Upload & Multipart Direct-to-Object-Store (`multipart_presigned`)
 
-To resume interrupted uploads seamlessly across reloads or network drops, send an optional `sha256_fingerprint` (e.g., head+tail SHA-256 + file size) on `POST /v1/videos`.
+To resume interrupted uploads seamlessly across reloads or network drops, send `upload_fingerprint` (e.g., head+tail SHA-256 + file size) on `POST /v1/videos`.
 
-- If a non-expired upload session exists for the same `(tenant_id, sha256_fingerprint)` within the **48-hour** retention window (`upload_expiry_secs = 172800`), `POST /v1/videos` returns **`200 OK`** with `{ "resumed": true, "video_id": "...", "upload_id": "...", "upload_offset": <bytes>, "uploaded_parts": [...] }` and resets the sliding 48h TTL.
+- If a non-expired upload session exists for the same `(tenant_id, upload_fingerprint)` within the **48-hour** retention window (`upload_expiry_secs = 172800`), `POST /v1/videos` returns **`200 OK`** with `{ "resumed": true, "video_id": "...", "upload_id": "...", "upload_offset": <bytes>, "uploaded_parts": [...] }` and resets the sliding 48h TTL.
 - For multi-GB S3/R2/Azure uploads with zero control-plane bandwidth, use `"upload_strategy": "multipart_presigned"`, request signed part URLs via `POST /v1/uploads/{upload_id}/parts` (`{ "part_number": 1 }`), `PUT` parts directly to object storage (recording the returned `ETag`), and pass `"parts": [{ "part_number": 1, "etag": "..." }]` to `POST /v1/uploads/{upload_id}/complete`.
 - On `local` storage, `"upload_strategy": "multipart_presigned"` falls back automatically to TUS `PATCH /v1/uploads/{id}` resumption.
 - Unfinished uploads exceeding 48 hours are automatically reaped by background workers (aborting orphan S3 multipart uploads and deleting temporary prefixes).

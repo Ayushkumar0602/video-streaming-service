@@ -2390,6 +2390,7 @@ async fn public_vs_admin_ui_route_isolation() {
         .unwrap();
     assert!(
         admin_bare_resp.status() == StatusCode::TEMPORARY_REDIRECT
+            || admin_bare_resp.status() == StatusCode::PERMANENT_REDIRECT
             || admin_bare_resp.status() == StatusCode::OK,
         "expected /admin to redirect or serve cleanly when exposed, got {}",
         admin_bare_resp.status()

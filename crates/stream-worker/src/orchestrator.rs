@@ -545,7 +545,8 @@ impl PipelineOrchestrator {
                                 let _ = resolver.sync_from_store().await;
                             }
                             Ok(ClusterEvent::RuntimePolicyChanged { .. })
-                            | Ok(ClusterEvent::AuthPolicyChanged { .. }) => {}
+                            | Ok(ClusterEvent::AuthPolicyChanged { .. })
+                            | Ok(ClusterEvent::ApiKeyRevoked { .. }) => {}
                             Ok(ClusterEvent::VideoInvalidated { .. }) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 let _ = resolver.sync_from_store().await;

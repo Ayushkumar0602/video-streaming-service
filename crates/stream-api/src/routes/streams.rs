@@ -18,6 +18,7 @@ use stream_core::{
     ObjectMeta, ReadyVideoSummary, StorageKeys, TenantScope, VideoStatus,
 };
 
+use crate::cache::{BoundedManifestCache, ManifestInflightSlot};
 use crate::error::{json_error_response, ApiError};
 use crate::manifest::{
     filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
@@ -83,7 +84,12 @@ pub async fn get_master_m3u8(
     let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
 
     let (profiles_filter, variant_key) = parse_profiles_query(query.profiles.as_deref())?;
-    let rewrite_base = manifest_rewrite_base_url(&state, &video.storage_location);
+    let abr_policy = state.runtime_policy.get().await.abr_player;
+    let rewrite_base = manifest_rewrite_base_url_with_policy(
+        &state,
+        &video.storage_location,
+        abr_policy.direct_segment_uris,
+    );
     let key = StorageKeys::cmaf_master_hls(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -149,7 +155,12 @@ pub async fn get_manifest_mpd(
         ));
     }
 
-    let rewrite_base = manifest_rewrite_base_url(&state, &video.storage_location);
+    let abr_policy = state.runtime_policy.get().await.abr_player;
+    let rewrite_base = manifest_rewrite_base_url_with_policy(
+        &state,
+        &video.storage_location,
+        abr_policy.direct_segment_uris,
+    );
     let key = StorageKeys::cmaf_manifest_dash(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -262,7 +273,12 @@ pub async fn get_stream_artifact(
         StorageKeys::cmaf_file(&id, &path)?
     };
 
-    let rewrite_base = manifest_rewrite_base_url(&state, &video.storage_location);
+    let abr_policy = state.runtime_policy.get().await.abr_player;
+    let rewrite_base = manifest_rewrite_base_url_with_policy(
+        &state,
+        &video.storage_location,
+        abr_policy.direct_segment_uris,
+    );
 
     if is_m3u8_path(&path) {
         let rel_dir = Path::new(&path)
@@ -330,7 +346,7 @@ pub async fn get_stream_artifact(
             == stream_core::EdgeSigningMode::PresignedGet
         {
             storage
-                .presign_get(&storage_key, ttl)
+                .presign_get_for_edge(&storage_key, ttl)
                 .await?
                 .map(|url| (url, true))
         } else if let Some(raw_url) = storage.public_url(&storage_key) {
@@ -338,7 +354,7 @@ pub async fn get_stream_artifact(
             Some((signed_url, state.url_signer.is_per_request_signed()))
         } else {
             storage
-                .presign_get(&storage_key, ttl)
+                .presign_get_for_edge(&storage_key, ttl)
                 .await?
                 .map(|url| (url, true))
         };
@@ -926,6 +942,7 @@ where
     F: FnOnce(&str) -> Result<String, ApiError>,
 {
     let use_cache = manifest_mode == ManifestMode::Vod;
+    let mut inflight_leader = None;
 
     if use_cache {
         if let Some(cached) = state.manifest_cache.get(&cache_key) {
@@ -934,12 +951,65 @@ where
                 cached_manifest_response(req_headers, &cached, policy)?;
             return Ok((resp, status, bytes_served, true));
         }
+
+        if let Some(bounded) = state
+            .manifest_cache
+            .as_any()
+            .and_then(|a| a.downcast_ref::<BoundedManifestCache>())
+        {
+            match bounded.try_begin_or_subscribe(&cache_key) {
+                ManifestInflightSlot::Follower(mut rx) => loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        match res {
+                            Ok(cached) => {
+                                state.metrics.record_cache_lookup("manifest", true);
+                                state.metrics.record_manifest_singleflight_coalesced();
+                                let (resp, status, bytes_served) =
+                                    cached_manifest_response(req_headers, &cached, policy)?;
+                                return Ok((resp, status, bytes_served, true));
+                            }
+                            Err(msg) => return Err(ApiError(CoreError::Storage(msg))),
+                        }
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                },
+                ManifestInflightSlot::Leader(guard) => {
+                    // Re-check cache once after winning leadership to eliminate TOCTOU race.
+                    if let Some(cached) = state.manifest_cache.get(&cache_key) {
+                        state.metrics.record_cache_lookup("manifest", true);
+                        guard.finish(Ok(cached.clone()));
+                        let (resp, status, bytes_served) =
+                            cached_manifest_response(req_headers, &cached, policy)?;
+                        return Ok((resp, status, bytes_served, true));
+                    }
+                    inflight_leader = Some(guard);
+                }
+            }
+        }
         state.metrics.record_cache_lookup("manifest", false);
     }
 
     let manifest_epoch = state.manifest_cache.generation(&cache_key.video_id);
-    let raw = read_storage_utf8(state, storage, storage_key).await?;
-    let body = render(&raw)?;
+    let raw = match read_storage_utf8(state, storage, storage_key).await {
+        Ok(raw) => raw,
+        Err(err) => {
+            if let Some(guard) = inflight_leader {
+                guard.finish(Err(err.0.to_string()));
+            }
+            return Err(err);
+        }
+    };
+    let body = match render(&raw) {
+        Ok(body) => body,
+        Err(err) => {
+            if let Some(guard) = inflight_leader {
+                guard.finish(Err(err.0.to_string()));
+            }
+            return Err(err);
+        }
+    };
     let etag = fnv1a_64_etag(body.as_bytes());
     let cached = CachedManifest {
         body: Arc::from(body),
@@ -952,6 +1022,9 @@ where
         state
             .manifest_cache
             .put_if_unchanged(cache_key, cached.clone(), manifest_epoch);
+    }
+    if let Some(guard) = inflight_leader {
+        guard.finish(Ok(cached.clone()));
     }
 
     let (resp, status, bytes_served) = cached_manifest_response(req_headers, &cached, policy)?;
@@ -1035,14 +1108,81 @@ fn normalized_public_base_url(state: &AppState) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn manifest_rewrite_base_url<'a>(state: &'a AppState, storage_location: &str) -> Option<&'a str> {
-    if state.config.storage.redirect_segments_to_public_url
+/// `GET /v1/videos/{id}/abr-config` returns the active YouTube-grade ABR player policy
+/// and rendition ladder metadata for `id` (respecting stream auth & tenant isolation).
+pub async fn get_video_abr_config(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<StreamAuthQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let stream_auth =
+        authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
+    StorageKeys::video_root(&id)?;
+    let video = state.metadata.get_video(&id).await?;
+    if matches!(video.status, VideoStatus::Deleted | VideoStatus::Deleting) {
+        return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
+    }
+    if let Some(caller) = stream_auth.scope.as_ref() {
+        authorize_tenant_access(caller, video.tenant_id.as_deref(), &format!("video '{id}'"))?;
+    }
+    let abr = state.runtime_policy.get().await.abr_player;
+    let renditions = state
+        .metadata
+        .get_renditions(&id)
+        .await
+        .unwrap_or_default();
+    let mut ladder: Vec<serde_json::Value> = renditions
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "profile_name": r.profile_name,
+                "width": r.width,
+                "height": r.height,
+                "bitrate_kbps": r.bitrate_kbps,
+            })
+        })
+        .collect();
+    ladder.sort_by_key(|v| v["bitrate_kbps"].as_u64().unwrap_or(0));
+
+    let payload = serde_json::json!({
+        "video_id": id,
+        "strategy": abr.strategy,
+        "default_bandwidth_bps": abr.default_bandwidth_bps,
+        "min_payload_sample_bytes": abr.min_payload_sample_bytes,
+        "min_buffer_secs": abr.min_buffer_secs,
+        "max_buffer_secs": abr.max_buffer_secs,
+        "direct_segment_uris": abr.direct_segment_uris,
+        "renditions": ladder,
+    });
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "private, max-age=30")],
+        axum::Json(payload),
+    )
+        .into_response())
+}
+
+fn manifest_rewrite_base_url_with_policy<'a>(
+    state: &'a AppState,
+    storage_location: &str,
+    direct_segment_uris: bool,
+) -> Option<&'a str> {
+    let can_direct_override = direct_segment_uris
+        && !state.url_signer.is_per_request_signed()
+        && state.config.storage.edge_signing_mode != stream_core::EdgeSigningMode::PresignedGet;
+    if (state.config.storage.redirect_segments_to_public_url && !can_direct_override)
         || !storage_location.eq_ignore_ascii_case(state.config.storage.backend.as_str())
     {
         None
     } else {
         normalized_public_base_url(state)
     }
+}
+
+#[allow(dead_code)]
+fn manifest_rewrite_base_url<'a>(state: &'a AppState, storage_location: &str) -> Option<&'a str> {
+    manifest_rewrite_base_url_with_policy(state, storage_location, false)
 }
 
 fn path_extension(path: &str) -> Option<&str> {

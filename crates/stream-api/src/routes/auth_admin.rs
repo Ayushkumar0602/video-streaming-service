@@ -487,7 +487,15 @@ pub async fn revoke_key(
         ))));
     }
 
-    sync_dynamic_auth_if_present(&state).await?;
+    if let Some(dyn_auth) = state.dynamic_auth() {
+        dyn_auth.evict_api_key(trimmed_id).await;
+    }
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::ApiKeyRevoked {
+            key_id: trimmed_id.to_string(),
+        })
+        .await;
     let _ = state
         .control_bus
         .publish(ClusterEvent::AuthPolicyChanged { version: 0 })

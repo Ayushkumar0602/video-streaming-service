@@ -18,7 +18,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, MatchedPath, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{Redirect, Response as AxumResponse};
+use axum::response::{IntoResponse, Redirect, Response as AxumResponse};
 use axum::routing::{any, get, options, post};
 use axum::Router;
 use tower_http::compression::{CompressionLayer, Predicate};
@@ -53,6 +53,10 @@ fn apply_router_layers(router: Router, state: &AppState) -> Router {
     let cors = build_cors_layer(&state.config.server.cors_allowed_origins);
     router
         .layer(middleware::from_fn(web_no_cache_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
         .layer(CompressionLayer::new().compress_when(CompressTextAndManifests))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
@@ -105,7 +109,12 @@ pub fn base_api_router(state: AppState) -> Router {
         rate_limit_middleware,
     ));
 
-    let mut router = health_routes().route("/watch/{id}", get(videos::watch_video));
+    let mut router = health_routes()
+        .route("/watch/{id}", get(videos::watch_video))
+        .route(
+            "/v1/videos/{id}/abr-config",
+            get(streams::get_video_abr_config),
+        );
     if expose_admin {
         router = router.route("/v1/diagnostics/logs", get(health::diagnostics_logs));
     }
@@ -158,7 +167,9 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         if state.config.security.public_expose_admin {
             let admin_dir = dir.join("admin");
             if admin_dir.is_dir() {
-                router = router.nest_service("/admin", ServeDir::new(admin_dir));
+                router = router
+                    .nest_service("/admin", ServeDir::new(admin_dir))
+                    .layer(middleware::from_fn(redirect_bare_admin_middleware));
             }
         }
         if dir.exists() {
@@ -191,11 +202,174 @@ pub fn build_admin_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         if admin_dir.is_dir() {
             router = router
                 .route("/", get(|| async { Redirect::temporary("/admin/") }))
-                .nest_service("/admin", ServeDir::new(admin_dir));
+                .nest_service("/admin", ServeDir::new(admin_dir))
+                .layer(middleware::from_fn(redirect_bare_admin_middleware));
         }
     }
 
     apply_router_layers(router, &state)
+}
+
+async fn redirect_bare_admin_middleware(req: Request<Body>, next: Next) -> AxumResponse {
+    if req.uri().path() == "/admin" && matches!(*req.method(), Method::GET | Method::HEAD) {
+        return Redirect::permanent("/admin/").into_response();
+    }
+    next.run(req).await
+}
+
+fn sanitize_csp_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    })
+}
+
+fn is_https_request(headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> bool {
+    if uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .next()
+                .map(str::trim)
+                .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
+        })
+    {
+        return true;
+    }
+    headers
+        .get("forwarded")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("proto=https"))
+}
+
+async fn security_headers_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> AxumResponse {
+    let path = req.uri().path().to_string();
+    let is_https = is_https_request(req.headers(), req.uri());
+    let policy_sec = state.runtime_policy.get().await.security;
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+
+    if path.starts_with("/streams/") && !headers.contains_key("timing-allow-origin") {
+        headers.insert(
+            HeaderName::from_static("timing-allow-origin"),
+            HeaderValue::from_static("*"),
+        );
+    }
+
+    if !headers.contains_key(header::X_CONTENT_TYPE_OPTIONS) {
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
+    if !headers.contains_key("referrer-policy") {
+        headers.insert(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
+    }
+
+    let ancestors = if !policy_sec.embed_frame_ancestors.is_empty() {
+        &policy_sec.embed_frame_ancestors
+    } else {
+        &state.config.security.embed_frame_ancestors
+    };
+    let clean_ancestors: Vec<String> = ancestors
+        .iter()
+        .filter_map(|a| {
+            let t = a.trim();
+            if t.is_empty() || t.contains(';') || t.contains('\r') || t.contains('\n') {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+        .collect();
+    let frame_ancestors_val = if clean_ancestors.is_empty() {
+        "'self'".to_string()
+    } else {
+        clean_ancestors.join(" ")
+    };
+
+    if !headers.contains_key(header::X_FRAME_OPTIONS) {
+        if path.starts_with("/admin") || clean_ancestors.is_empty() {
+            headers.insert(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("SAMEORIGIN"),
+            );
+        }
+    }
+
+    let enable_hsts = state.config.security.enable_hsts
+        && policy_sec.enable_hsts
+        && state.config.security.hsts_max_age_secs > 0
+        && is_https;
+    if enable_hsts && !headers.contains_key(header::STRICT_TRANSPORT_SECURITY) {
+        let hsts_val = format!(
+            "max-age={}; includeSubDomains",
+            state.config.security.hsts_max_age_secs
+        );
+        if let Ok(val) = HeaderValue::from_str(&hsts_val) {
+            headers.insert(header::STRICT_TRANSPORT_SECURITY, val);
+        }
+    }
+
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        let mut origins: Vec<String> = Vec::new();
+        let mut push_origin = |raw: &str| {
+            if let Some(origin) = sanitize_csp_origin(raw) {
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+        };
+        if let Some(ref pub_url) = state.config.storage.public_base_url {
+            push_origin(pub_url);
+        }
+        if let Some(ref s3_ep) = state.config.storage.s3_endpoint {
+            push_origin(s3_ep);
+        }
+        for origin in state.storage_resolver.active_storage_origins() {
+            push_origin(&origin);
+        }
+        for extra in &state.config.security.csp_extra_media_origins {
+            push_origin(extra);
+        }
+        for extra in &policy_sec.csp_extra_media_origins {
+            push_origin(extra);
+        }
+
+        let origin_suffix = if origins.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", origins.join(" "))
+        };
+        let csp = format!(
+            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{origin_suffix}; media-src 'self' blob:{origin_suffix}; connect-src 'self'{origin_suffix}; object-src 'none'; frame-ancestors {frame_ancestors_val}"
+        );
+        if let Ok(val) = HeaderValue::from_str(&csp) {
+            headers.insert(header::CONTENT_SECURITY_POLICY, val);
+        }
+    }
+
+    response
 }
 
 async fn web_no_cache_middleware(req: Request<Body>, next: Next) -> AxumResponse {

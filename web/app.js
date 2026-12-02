@@ -1700,18 +1700,51 @@
     if (window.Hls && window.Hls.isSupported()) {
       const initialBandwidthBps = getInitialBandwidthBps();
       const sendAuth = Boolean(state.authToken && isApiOriginUrl(streamUrl));
+      let abrPolicy = {
+        default_bandwidth_bps: initialBandwidthBps,
+        min_payload_sample_bytes: 65536,
+        min_buffer_secs: 4,
+        max_buffer_secs: 18,
+      };
+      if (state.selectedVideo && state.selectedVideo.id) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 500);
+          const abrRes = await apiFetch(
+            `/v1/videos/${encodeURIComponent(state.selectedVideo.id)}/abr-config`,
+            { signal: ctrl.signal }
+          );
+          clearTimeout(timer);
+          if (abrRes && abrRes.ok) {
+            abrPolicy = await abrRes.json();
+          }
+        } catch {
+          // Non-fatal: proceed immediately with local default ABR policy.
+        }
+      }
+      const engineCfg =
+        window.StreamAbrEngine && typeof window.StreamAbrEngine.createAbrHlsConfig === 'function'
+          ? window.StreamAbrEngine.createAbrHlsConfig(
+              abrPolicy,
+              window.Hls,
+              window.sessionStorage,
+              window.performance
+            )
+          : {};
+      const { _abrEstimator: _unusedEst, ...hlsAbrOverrides } = engineCfg;
+
       const hls = new window.Hls({
         enableWorker: true,
         autoStartLoad: false,
         startLevel: -1,
         testBandwidth: false,
         abrEwmaDefaultEstimate: initialBandwidthBps,
-        abrEwmaFastVoD: 1.5,
-        abrEwmaSlowVoD: 4.0,
-        abrEwmaFastLive: 1.5,
-        abrEwmaSlowLive: 4.0,
-        abrBandWidthFactor: 0.85,
-        abrBandWidthUpFactor: 0.78,
+        abrEwmaFastVoD: 2.0,
+        abrEwmaSlowVoD: 6.0,
+        abrEwmaFastLive: 2.0,
+        abrEwmaSlowLive: 6.0,
+        abrBandWidthFactor: 0.90,
+        abrBandWidthUpFactor: 0.85,
         abrMaxWithRealBitrate: true,
         capLevelToPlayerSize: false,
         maxBufferLength: 18,
@@ -1719,6 +1752,7 @@
         backBufferLength: 30,
         maxBufferSize: 40 * 1000 * 1000,
         startFragPrefetch: false,
+        ...hlsAbrOverrides,
         xhrSetup: (xhr, url) => {
           if (sendAuth && (!url || isApiOriginUrl(url))) {
             xhr.setRequestHeader('Authorization', `Bearer ${state.authToken}`);

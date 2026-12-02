@@ -639,6 +639,29 @@ impl StorageBackend for OpenDalStorage {
         Ok(Some(req.uri().to_string()))
     }
 
+    async fn presign_get_for_edge(
+        &self,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> CoreResult<Option<String>> {
+        if expires_in_secs == 0 {
+            return Err(CoreError::Validation(
+                "presigned download expiration must be greater than 0 seconds".to_string(),
+            ));
+        }
+        let clean = normalize_key(key)?;
+        if self.backend == StorageBackendKind::S3 {
+            if let (Some(ref signer), Some(ref pub_base)) =
+                (&self.s3_multipart, &self.public_base_url)
+            {
+                return signer
+                    .presign_get_at(Some(pub_base), clean, expires_in_secs, Utc::now())
+                    .map(Some);
+            }
+        }
+        self.presign_get(clean, expires_in_secs).await
+    }
+
     fn local_file_path(&self, key: &str) -> Option<PathBuf> {
         if self.backend != StorageBackendKind::Local {
             return None;

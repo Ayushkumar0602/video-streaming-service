@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use stream_core::{CoreError, DatabaseBackendKind, StorageBackendKind, TenantScope};
 
 use crate::error::ApiError;
-use crate::state::{authorize_request, require_admin_access};
+use crate::state::{authorize_admin_or_request, require_admin_access};
 use crate::AppState;
 
 const DEFAULT_API_IMAGE: &str = "stream-server:control-plane";
@@ -167,7 +167,7 @@ pub async fn get_blueprint(
     cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<BlueprintQuery>,
 ) -> Result<Response, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),

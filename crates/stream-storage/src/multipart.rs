@@ -329,6 +329,71 @@ impl S3MultipartSigner {
         })
     }
 
+    /// Generates an S3 SigV4 presigned GET URL, optionally overriding scheme/host/path from `public_base_url`
+    /// so reverse-proxied object stores sign the browser-visible `Host` header.
+    pub fn presign_get_at(
+        &self,
+        endpoint_override: Option<&str>,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> CoreResult<String> {
+        let ttl = expires_in_secs.clamp(1, 604_800);
+        let encoded_key = key
+            .trim_start_matches('/')
+            .split('/')
+            .map(|seg| pct_encode(seg, false))
+            .collect::<Vec<_>>()
+            .join("/");
+        let (host, canonical_uri, full_base) = if let Some(base_raw) = endpoint_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean_base = base_raw.trim_end_matches('/');
+            let parsed = reqwest::Url::parse(clean_base).map_err(|err| {
+                CoreError::Validation(format!("invalid S3 public_base_url '{clean_base}': {err}"))
+            })?;
+            let host_header = match parsed.port() {
+                Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("s3.amazonaws.com")),
+                None => parsed.host_str().unwrap_or("s3.amazonaws.com").to_string(),
+            };
+            let base_path = parsed.path().trim_end_matches('/');
+            let canonical_uri = format!("{base_path}/{encoded_key}");
+            let full_base = format!("{clean_base}/{encoded_key}");
+            (host_header, canonical_uri, full_base)
+        } else {
+            self.parse_host_and_uri(key)?
+        };
+
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let datestamp = now.format("%Y%m%d").to_string();
+        let scope = format!("{datestamp}/{}/s3/aws4_request", self.region);
+        let credential = format!("{}/{scope}", self.access_key_id);
+        let ttl_str = ttl.to_string();
+
+        let mut params: BTreeMap<&str, &str> = BTreeMap::new();
+        params.insert("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+        params.insert("X-Amz-Credential", &credential);
+        params.insert("X-Amz-Date", &amz_date);
+        params.insert("X-Amz-Expires", &ttl_str);
+        params.insert("X-Amz-SignedHeaders", "host");
+
+        let canonical_query = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", pct_encode(k, true), pct_encode(v, true)))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let canonical_request = format!(
+            "GET\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+        let k_signing = self.signing_key(&datestamp)?;
+        let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+        Ok(format!("{full_base}?{canonical_query}&X-Amz-Signature={sig}"))
+    }
+
     pub async fn init_multipart_upload(
         &self,
         key: &str,
@@ -635,5 +700,33 @@ mod tests {
         assert!(recorded[1].2.contains("<ETag>\"abc123\"</ETag>"));
         assert_eq!(recorded[2].0, "DELETE");
         assert!(recorded[2].1.contains("uploadId=up-s3-42"));
+    }
+
+    #[test]
+    fn presign_get_at_signs_public_proxy_host_when_configured() {
+        let signer = S3MultipartSigner::new(
+            "http://minio:9000",
+            "media-bucket",
+            "us-east-1",
+            "AKIA",
+            "SECRET",
+            true,
+        )
+        .unwrap();
+        let fixed_now = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let pub_signed = signer
+            .presign_get_at(
+                Some("https://cdn.example.com/media-bucket"),
+                "videos/v1/cmaf/seg.m4s",
+                300,
+                fixed_now,
+            )
+            .unwrap();
+        assert!(pub_signed.starts_with("https://cdn.example.com/media-bucket/videos/v1/cmaf/seg.m4s?"));
+        let internal_signed = signer
+            .presign_get_at(None, "videos/v1/cmaf/seg.m4s", 300, fixed_now)
+            .unwrap();
+        assert!(internal_signed.starts_with("http://minio:9000/media-bucket/videos/v1/cmaf/seg.m4s?"));
+        assert_ne!(pub_signed, internal_signed);
     }
 }

@@ -366,6 +366,15 @@ pub trait StorageBackend: Send + Sync {
     async fn presign_get(&self, _key: &str, _expires_in_secs: u64) -> CoreResult<Option<String>> {
         Ok(None)
     }
+    /// Generates a presigned GET URL targeting the public edge/proxy host when configured
+    /// (preventing internal-endpoint `Host` header SigV4 mismatches behind reverse proxies).
+    async fn presign_get_for_edge(
+        &self,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> CoreResult<Option<String>> {
+        self.presign_get(key, expires_in_secs).await
+    }
     /// Returns the local filesystem path for `key` when backed by local disk storage,
     /// enabling zero-copy hardlink staging. Returns `None` for remote object stores.
     fn local_file_path(&self, _key: &str) -> Option<PathBuf> {
@@ -1092,6 +1101,9 @@ pub trait ManifestCache: Send + Sync {
         }
     }
     fn invalidate_video(&self, video_id: &str);
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// No-op [`ManifestCache`] used when manifest caching is disabled or in unit tests.
@@ -1369,6 +1381,11 @@ pub trait StorageResolver: Send + Sync {
             "runtime R2 storage configuration is not enabled".to_string(),
         ))
     }
+    /// Returns in-memory public/endpoint origins from active storage backends & profiles
+    /// for dynamic `Content-Security-Policy` header synthesis without DB roundtrips.
+    fn active_storage_origins(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Interface-segregated control-plane port for managing named global and tenant BYOS storage profiles.
@@ -1423,6 +1440,7 @@ pub enum ClusterEvent {
     StorageProfileChanged { profile_id: String, version: i64 },
     RuntimePolicyChanged { version: i64 },
     AuthPolicyChanged { version: i64 },
+    ApiKeyRevoked { key_id: String },
     VideoInvalidated { video_id: String },
     VideoCancelled { video_id: String },
 }

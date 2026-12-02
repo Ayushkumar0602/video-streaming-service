@@ -23,7 +23,7 @@ use stream_core::{
 
 use crate::error::ApiError;
 use crate::state::{
-    authorize_request, record_control_audit_event, require_admin_access, AuditRecordInput,
+    authorize_admin_or_request, record_control_audit_event, require_admin_access, AuditRecordInput,
 };
 use crate::AppState;
 
@@ -118,7 +118,7 @@ pub async fn get_active_manifest(
     cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<ManifestExportQuery>,
 ) -> Result<Response, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -154,7 +154,7 @@ pub async fn list_revisions(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<Vec<ManifestRevisionSummary>>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -173,7 +173,7 @@ pub async fn dry_run_manifest(
     cached_scope: Option<Extension<TenantScope>>,
     body: String,
 ) -> Result<Json<ManifestDryRunReport>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -234,7 +234,7 @@ pub async fn get_runtime_policy(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<RuntimePolicySnapshot>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -253,7 +253,7 @@ pub async fn apply_manifest(
     cached_scope: Option<Extension<TenantScope>>,
     body: String,
 ) -> Result<Json<ManifestApplyResponse>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -319,7 +319,7 @@ pub async fn batch_manifests(
     Query(query): Query<ManifestBatchQuery>,
     body: String,
 ) -> Result<Json<ManifestBatchResponse>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -563,7 +563,7 @@ pub async fn rollback_manifest(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<ManifestApplyResponse>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),

@@ -27,8 +27,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd --system stream \
-    && useradd --system --gid stream --create-home --home-dir /home/stream stream \
+RUN groupadd --system --gid 10001 stream \
+    && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/stream stream \
     && mkdir -p /data/storage /data/tmp /etc/stream /app \
     && ln -s /data /app/data \
     && chown -R stream:stream /data /app /etc/stream
@@ -45,7 +45,7 @@ COPY stream.example.toml /etc/stream/stream.toml
 COPY web/ /app/web/
 
 # hadolint ignore=DL3066
-USER stream
+USER 10001:10001
 
 EXPOSE 8080
 
@@ -69,7 +69,7 @@ COPY --from=builder /build/target/release/stream-server /usr/local/bin/stream-se
 COPY stream.example.toml /etc/stream/stream.toml
 
 # hadolint ignore=DL3066
-USER stream
+USER 10001:10001
 
 ENTRYPOINT ["stream-server"]
 CMD ["--config", "/etc/stream/stream.toml", "--mode", "worker"]

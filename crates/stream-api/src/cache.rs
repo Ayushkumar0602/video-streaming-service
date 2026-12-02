@@ -155,6 +155,43 @@ struct CacheInner {
     total_bytes: usize,
 }
 
+type SingleflightResult = Result<CachedManifest, String>;
+type SingleflightMap =
+    HashMap<ManifestCacheKey, tokio::sync::watch::Sender<Option<SingleflightResult>>>;
+
+/// Coordinated singleflight slot for cold-cache manifest renders.
+pub enum ManifestInflightSlot {
+    Leader(ManifestInflightGuard),
+    Follower(tokio::sync::watch::Receiver<Option<SingleflightResult>>),
+}
+
+/// RAII singleflight guard notifying waiting followers even if the leader aborts or drops.
+pub struct ManifestInflightGuard {
+    key: ManifestCacheKey,
+    map: Arc<Mutex<SingleflightMap>>,
+    tx: Option<tokio::sync::watch::Sender<Option<SingleflightResult>>>,
+}
+
+impl ManifestInflightGuard {
+    pub fn finish(mut self, result: SingleflightResult) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+impl Drop for ManifestInflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Err("manifest leader aborted".to_string())));
+        }
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
 /// Thread-safe bounded LRU cache implementing [`ManifestCache`].
 ///
 /// Enforces both an entry count limit (`max_entries`) and a total body byte limit (`max_bytes`).
@@ -163,6 +200,7 @@ pub struct BoundedManifestCache {
     max_entries: usize,
     max_bytes: usize,
     inner: Mutex<CacheInner>,
+    inflight: Arc<Mutex<SingleflightMap>>,
 }
 
 impl Default for BoundedManifestCache {
@@ -178,7 +216,23 @@ impl BoundedManifestCache {
             max_entries,
             max_bytes,
             inner: Mutex::new(CacheInner::default()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Acquires the leader role for `key` or subscribes as a follower when an identical fetch is in progress.
+    pub fn try_begin_or_subscribe(&self, key: &ManifestCacheKey) -> ManifestInflightSlot {
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing_tx) = guard.get(key) {
+            return ManifestInflightSlot::Follower(existing_tx.subscribe());
+        }
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        guard.insert(key.clone(), tx.clone());
+        ManifestInflightSlot::Leader(ManifestInflightGuard {
+            key: key.clone(),
+            map: Arc::clone(&self.inflight),
+            tx: Some(tx),
+        })
     }
 
     /// Returns the number of cached manifest entries currently stored.
@@ -349,6 +403,10 @@ impl ManifestCache for BoundedManifestCache {
                 inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
             }
         }
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 

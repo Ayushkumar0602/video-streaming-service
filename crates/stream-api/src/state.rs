@@ -219,6 +219,24 @@ pub async fn authorize_request(
         .await
 }
 
+/// Authorizes an admin control-plane request, honoring `[security].admin_bootstrap_token`
+/// BEFORE delegating to [`authorize_request`] so `:9090` operator access never locks out under
+/// `api_key`, `jwt`, or `oidc` authentication modes.
+pub async fn authorize_admin_or_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    cached_scope: Option<&TenantScope>,
+) -> CoreResult<TenantScope> {
+    if is_bootstrap_admin_request(state, headers) {
+        return Ok(TenantScope {
+            tenant_id: None,
+            subject: Some("bootstrap-admin".to_string()),
+            roles: vec!["admin".to_string()],
+        });
+    }
+    authorize_request(state, headers, cached_scope).await
+}
+
 /// Extracts caller authentication credentials and tenant hints from HTTP headers.
 pub fn auth_context_from_headers(headers: &HeaderMap) -> AuthContext {
     let bearer_token = headers
@@ -480,6 +498,14 @@ pub fn spawn_api_control_bus_listener(
                             .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
                         {
                             let _ = dyn_auth.sync_from_store().await;
+                        }
+                    }
+                    Ok(ClusterEvent::ApiKeyRevoked { key_id }) => {
+                        if let Some(dyn_auth) = auth
+                            .as_any()
+                            .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
+                        {
+                            dyn_auth.evict_api_key(&key_id).await;
                         }
                     }
                     Ok(ClusterEvent::VideoInvalidated { video_id }) => {

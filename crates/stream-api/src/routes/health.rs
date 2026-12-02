@@ -13,7 +13,7 @@ use stream_core::{ServerMode, TenantScope};
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
-use crate::state::{auth_context_from_headers, authorize_request, require_admin_access};
+use crate::state::{auth_context_from_headers, authorize_admin_or_request, require_admin_access};
 use crate::AppState;
 
 const DEFAULT_DIAGNOSTICS_LOGS_LIMIT: usize = 100;
@@ -171,7 +171,7 @@ pub async fn diagnostics_logs(
     cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<DiagnosticsLogsQuery>,
 ) -> Result<Json<DiagnosticsLogsResponse>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),

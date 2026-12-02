@@ -18,7 +18,7 @@ use stream_storage::{probe_storage_playback_cors, probe_storage_roundtrip};
 
 use crate::error::ApiError;
 use crate::state::{
-    authorize_request, record_control_audit_event, require_admin_access, AuditRecordInput,
+    authorize_admin_or_request, record_control_audit_event, require_admin_access, AuditRecordInput,
 };
 use crate::AppState;
 
@@ -257,7 +257,7 @@ pub async fn list_storage_profiles(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<Vec<StorageProfileSummary>>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -280,7 +280,7 @@ pub async fn test_storage_profile(
     cached_scope: Option<Extension<TenantScope>>,
     Json(req): Json<StorageProfileRequest>,
 ) -> Result<Json<TestR2Response>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -330,7 +330,7 @@ pub async fn upsert_storage_profile(
     cached_scope: Option<Extension<TenantScope>>,
     Json(req): Json<StorageProfileRequest>,
 ) -> Result<Json<StorageProfileSummary>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -389,7 +389,7 @@ pub async fn delete_storage_profile(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<StatusCode, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -423,7 +423,7 @@ pub async fn set_default_storage_profile(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<StorageProfileSummary>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -623,7 +623,7 @@ pub async fn test_saved_storage_profile(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<TestR2Response>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -713,7 +713,7 @@ pub async fn verify_storage_profile_playback(
     cached_scope: Option<Extension<TenantScope>>,
     body: Bytes,
 ) -> Result<Json<PlaybackProbeReport>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -810,7 +810,7 @@ pub async fn list_audit_events(
     cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<ListAuditEventsQuery>,
 ) -> Result<Json<Vec<AuditEvent>>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -837,7 +837,7 @@ pub async fn get_storage_status(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<StorageRuntimeStatus>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -864,7 +864,7 @@ pub async fn test_r2_connection(
     cached_scope: Option<Extension<TenantScope>>,
     Json(req): Json<R2ConfigRequest>,
 ) -> Result<Json<TestR2Response>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -957,7 +957,7 @@ pub async fn configure_r2(
     cached_scope: Option<Extension<TenantScope>>,
     Json(req): Json<R2ConfigRequest>,
 ) -> Result<Json<StorageRuntimeStatus>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -1044,7 +1044,7 @@ pub async fn disconnect_r2(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<StorageRuntimeStatus>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -1100,7 +1100,7 @@ pub async fn set_upload_target(
     cached_scope: Option<Extension<TenantScope>>,
     Json(req): Json<SetUploadTargetRequest>,
 ) -> Result<Json<StorageRuntimeStatus>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),

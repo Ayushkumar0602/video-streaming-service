@@ -16,7 +16,8 @@ use stream_worker::OsStagingDiskProbe;
 
 use crate::error::ApiError;
 use crate::state::{
-    authorize_request, record_control_audit_event, require_operator_access, AuditRecordInput,
+    authorize_admin_or_request, record_control_audit_event, require_operator_access,
+    AuditRecordInput,
 };
 use crate::AppState;
 
@@ -49,7 +50,7 @@ pub async fn get_admin_overview(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<AdminOverviewSnapshot>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -94,7 +95,7 @@ pub async fn list_admin_jobs(
     cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<ListAdminJobsQuery>,
 ) -> Result<Json<Vec<AdminJobRecord>>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -123,7 +124,7 @@ pub async fn retry_admin_job(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<AdminJobRecord>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),
@@ -196,7 +197,7 @@ pub async fn cancel_admin_job(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<AdminJobRecord>, ApiError> {
-    let scope = authorize_request(
+    let scope = authorize_admin_or_request(
         &state,
         &headers,
         cached_scope.as_ref().map(|Extension(s)| s),

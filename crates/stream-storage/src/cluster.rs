@@ -479,6 +479,23 @@ impl StorageResolver for ClusterStorageResolver {
         self.resolve_for_tenant(location, None)
     }
 
+    fn active_storage_origins(&self) -> Vec<String> {
+        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::new();
+        for loaded in guard.profiles.values() {
+            if !loaded.record.enabled {
+                continue;
+            }
+            if let Some(ref pub_url) = loaded.cfg.public_base_url {
+                out.push(pub_url.clone());
+            }
+            if !loaded.cfg.endpoint.trim().is_empty() {
+                out.push(loaded.cfg.endpoint.clone());
+            }
+        }
+        out
+    }
+
     fn resolve_for_tenant(
         &self,
         location: &str,

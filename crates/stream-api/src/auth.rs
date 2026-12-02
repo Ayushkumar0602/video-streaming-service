@@ -1,8 +1,8 @@
 //! Config-driven authentication policies (API keys, HS256 JWT) and HMAC playback token signing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -901,6 +901,7 @@ pub struct HotReloadableAuthPolicy {
     allow_public_streams: AtomicBool,
     mode_code: std::sync::atomic::AtomicU8,
     runtime: RwLock<Arc<DynamicAuthRuntime>>,
+    revoked_key_ids: Arc<StdRwLock<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for HotReloadableAuthPolicy {
@@ -959,6 +960,7 @@ impl HotReloadableAuthPolicy {
             allow_public_streams: AtomicBool::new(allow_public),
             mode_code: std::sync::atomic::AtomicU8::new(mode_code),
             runtime: RwLock::new(Arc::new(initial_policy)),
+            revoked_key_ids: Arc::new(StdRwLock::new(HashSet::new())),
         };
         holder.sync_from_store().await?;
         Ok(holder)
@@ -984,6 +986,18 @@ impl HotReloadableAuthPolicy {
             .store(encode_auth_mode(next.mode), Ordering::Release);
         *self.runtime.write().await = Arc::new(next);
         Ok(())
+    }
+
+    /// Immediately evicts a revoked dynamic API key from live verification without waiting
+    /// for periodic sync, and refreshes active keys from storage.
+    pub async fn evict_api_key(&self, key_id: &str) {
+        let trimmed = key_id.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut guard) = self.revoked_key_ids.write() {
+                guard.insert(trimmed.to_string());
+            }
+        }
+        let _ = self.sync_from_store().await;
     }
 
     /// Returns a cloned Arc to the current live [`DynamicAuthRuntime`] snapshot.
@@ -1159,7 +1173,20 @@ fn parse_auth_mode_str(raw: &str) -> CoreResult<AuthMode> {
 impl AuthPolicy for HotReloadableAuthPolicy {
     async fn authorize(&self, ctx: AuthContext) -> CoreResult<TenantScope> {
         let policy = Arc::clone(&self.runtime.read().await.policy);
-        policy.authorize(ctx).await
+        let scope = policy.authorize(ctx).await?;
+        if let Some(sub) = scope.subject.as_deref() {
+            if let Some(key_id) = sub.strip_prefix("key:") {
+                let is_revoked = self
+                    .revoked_key_ids
+                    .read()
+                    .map(|set| set.contains(key_id))
+                    .unwrap_or(false);
+                if is_revoked {
+                    return Err(CoreError::Unauthorized("API key revoked".to_string()));
+                }
+            }
+        }
+        Ok(scope)
     }
 
     fn is_enforced(&self) -> bool {

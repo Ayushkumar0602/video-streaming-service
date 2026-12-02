@@ -202,7 +202,10 @@ async fn dynamic_api_keys_and_rbac_hot_reload_without_restart() {
         .await
         .unwrap();
     assert_eq!(viewer_res.status(), StatusCode::OK);
-    let viewer_key = read_json(viewer_res).await["key"].as_str().unwrap().to_string();
+    let viewer_key = read_json(viewer_res).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let operator_res = admin_app
         .clone()
@@ -224,7 +227,10 @@ async fn dynamic_api_keys_and_rbac_hot_reload_without_restart() {
         .await
         .unwrap();
     assert_eq!(operator_res.status(), StatusCode::OK);
-    let operator_key = read_json(operator_res).await["key"].as_str().unwrap().to_string();
+    let operator_key = read_json(operator_res).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // 3. Hot-reload auth mode -> api_key and disable public streams with encrypted signing secret.
     let update_res = admin_app
@@ -263,7 +269,9 @@ async fn dynamic_api_keys_and_rbac_hot_reload_without_restart() {
                 .method("POST")
                 .uri("/v1/videos")
                 .header("Content-Type", "application/json")
-                .body(Body::from(json!({"title": "no-auth", "filename": "a.mp4"}).to_string()))
+                .body(Body::from(
+                    json!({"title": "no-auth", "filename": "a.mp4"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -279,7 +287,9 @@ async fn dynamic_api_keys_and_rbac_hot_reload_without_restart() {
                 .uri("/v1/videos")
                 .header("X-API-Key", &viewer_key)
                 .header("Content-Type", "application/json")
-                .body(Body::from(json!({"title": "ro", "filename": "a.mp4"}).to_string()))
+                .body(Body::from(
+                    json!({"title": "ro", "filename": "a.mp4"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -309,7 +319,9 @@ async fn dynamic_api_keys_and_rbac_hot_reload_without_restart() {
                 .header("X-API-Key", &uploader_key)
                 .header("Content-Type", "application/json")
                 .header("Upload-Length", "1024")
-                .body(Body::from(json!({"title": "ok", "filename": "clip.mp4"}).to_string()))
+                .body(Body::from(
+                    json!({"title": "ok", "filename": "clip.mp4"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -380,7 +392,9 @@ async fn dynamic_api_keys_and_rbac_hot_reload_without_restart() {
                 .header("X-API-Key", &uploader_key)
                 .header("Content-Type", "application/json")
                 .header("Upload-Length", "1024")
-                .body(Body::from(json!({"title": "revoked", "filename": "clip.mp4"}).to_string()))
+                .body(Body::from(
+                    json!({"title": "revoked", "filename": "clip.mp4"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await

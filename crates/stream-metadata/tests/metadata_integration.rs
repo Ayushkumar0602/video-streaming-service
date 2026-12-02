@@ -1520,7 +1520,10 @@ async fn db_startup_retry_bounds_wait_and_stops_on_cancel() {
     )
     .await
     .expect("should succeed on retry #3");
-    assert!(matches!(backend, stream_metadata::MetadataBackend::Sqlite(_)));
+    assert!(matches!(
+        backend,
+        stream_metadata::MetadataBackend::Sqlite(_)
+    ));
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
 
     // Stops immediately when shutdown token cancels during backoff.
@@ -1783,4 +1786,180 @@ async fn deletion_outbox_tombstones_video_cancels_jobs_and_retries_until_complet
         .unwrap();
     let final_video = store.get_video("vid_del_outbox").await.unwrap();
     assert_eq!(final_video.status, stream_core::VideoStatus::Deleted);
+}
+
+#[tokio::test]
+async fn metadata_persists_encryption_mode_extras_json_and_unclaimed_job_retry() {
+    use stream_core::{
+        AbrPlayerPolicySpec, EdgeDeliveryPolicySpec, ObservabilitySpec, RetentionPolicySpec,
+        RuntimePolicySnapshot, SecurityPolicySpec,
+    };
+
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+
+    // 1. Per-video encryption_mode persistence
+    let v = VideoAsset::new_vod("vid_enc_1", None, Some("enc.mp4".into()), None);
+    assert!(v.encryption_mode.is_none());
+    store
+        .create_video(&v, &test_upload("up_enc_1", "vid_enc_1", 1024))
+        .await
+        .unwrap();
+    store
+        .set_video_encryption_mode("vid_enc_1", "aes128")
+        .await
+        .unwrap();
+    let loaded_v = store.get_video("vid_enc_1").await.unwrap();
+    assert_eq!(loaded_v.encryption_mode.as_deref(), Some("aes128"));
+
+    store
+        .set_video_encryption_mode("vid_enc_1", "none")
+        .await
+        .unwrap();
+    let updated_v = store.get_video("vid_enc_1").await.unwrap();
+    assert_eq!(updated_v.encryption_mode.as_deref(), Some("none"));
+
+    // 2. RuntimePolicy extras_json round-trip
+    let snapshot = RuntimePolicySnapshot {
+        abr_player: AbrPlayerPolicySpec {
+            direct_segment_uris: false,
+            default_bandwidth_bps: 5_000_000,
+            ..Default::default()
+        },
+        retention: RetentionPolicySpec {
+            upload_retention_secs: 86_400,
+            deletion_batch_size: 25,
+            ..Default::default()
+        },
+        security: SecurityPolicySpec {
+            enable_hsts: true,
+            csp_extra_media_origins: vec!["https://cdn.example.com".into()],
+            ..Default::default()
+        },
+        observability: ObservabilitySpec {
+            prometheus_enabled: true,
+            scrape_interval: "15s".into(),
+            ..Default::default()
+        },
+        edge_delivery: EdgeDeliveryPolicySpec {
+            edge_signing_mode: Some("cloudfront_prefix".into()),
+            signed_url_ttl_secs: 45,
+            cloudfront_prefix_bucket_secs: 30,
+            redirect_segments_to_public_url: Some(true),
+        },
+        version: 0,
+        updated_at: now,
+        ..Default::default()
+    };
+    let saved_policy = store.upsert_runtime_policy(&snapshot).await.unwrap();
+    assert_eq!(saved_policy.abr_player, snapshot.abr_player);
+    assert_eq!(saved_policy.retention, snapshot.retention);
+    assert_eq!(saved_policy.security, snapshot.security);
+    assert_eq!(saved_policy.observability, snapshot.observability);
+    assert_eq!(saved_policy.edge_delivery, snapshot.edge_delivery);
+
+    let reloaded_policy = store.get_runtime_policy().await.unwrap().unwrap();
+    assert_eq!(reloaded_policy.abr_player, snapshot.abr_player);
+    assert_eq!(reloaded_policy.retention, snapshot.retention);
+    assert_eq!(reloaded_policy.security, snapshot.security);
+    assert_eq!(reloaded_policy.observability, snapshot.observability);
+    assert_eq!(reloaded_policy.edge_delivery, snapshot.edge_delivery);
+
+    // 3. retry_admin_job allows unclaimed 'pending' jobs (even delayed next_run_at) and rejects leased 'running' jobs
+    sqlx::query("UPDATE upload_sessions SET completed = 1 WHERE id = 'up_enc_1'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_enc_1", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    let future_ts =
+        (now + chrono::Duration::seconds(600)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let now_ts = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    sqlx::query(
+        "INSERT INTO jobs (id, video_id, source_key, status, attempts, max_attempts, claimed_by, lease_expires_at, next_run_at, last_error, created_at, updated_at)
+         VALUES ('job_unclaimed_delayed', 'vid_enc_1', 'videos/vid_enc_1/raw.mp4', 'pending', 1, 3, NULL, NULL, ?1, 'transient error', ?2, ?2)"
+    )
+    .bind(&future_ts)
+    .bind(&now_ts)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let retried_pending = store
+        .retry_admin_job("job_unclaimed_delayed", now)
+        .await
+        .unwrap();
+    assert_eq!(retried_pending.status, "queued");
+    assert_eq!(retried_pending.attempt, 0);
+    assert!(retried_pending.claimed_by.is_none());
+    assert!(retried_pending.last_error.is_none());
+
+    // Simulate a claimed lease -> retry_admin_job must reject with Conflict
+    sqlx::query("UPDATE jobs SET status = 'leased', claimed_by = 'worker-x' WHERE id = 'job_unclaimed_delayed'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.retry_admin_job("job_unclaimed_delayed", now).await,
+        Err(CoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn commit_upload_chunk_upserts_duplicate_part_number() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let v = VideoAsset::new_vod("vid_part_upsert", None, Some("part.mp4".into()), None);
+    let up = UploadSession {
+        id: "up_part_upsert".into(),
+        video_id: "vid_part_upsert".into(),
+        target_key: "videos/vid_part_upsert/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 1024,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_video(&v, &up).await.unwrap();
+    store
+        .acquire_upload_writer("up_part_upsert", 0, "tok_1", 60)
+        .await
+        .unwrap();
+
+    let part1 = stream_core::UploadPartRecord {
+        upload_id: "up_part_upsert".into(),
+        part_number: 1,
+        storage_key: "uploads/up_part_upsert/parts/00001".into(),
+        offset_start: 0,
+        size_bytes: 512,
+    };
+    store
+        .record_upload_chunk("up_part_upsert", "tok_1", 0, 512, Some(&part1))
+        .await
+        .unwrap();
+
+    // Retry with same part_number(1) and updated storage_key/size must upsert cleanly instead of failing UNIQUE constraint.
+    let part1_retry = stream_core::UploadPartRecord {
+        storage_key: "uploads/up_part_upsert/parts/00001_v2".into(),
+        size_bytes: 600,
+        ..part1
+    };
+    store
+        .record_upload_chunk("up_part_upsert", "tok_1", 512, 600, Some(&part1_retry))
+        .await
+        .unwrap();
+    let parts = store.list_upload_parts("up_part_upsert").await.unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].size_bytes, 600);
+    assert_eq!(
+        parts[0].storage_key,
+        "uploads/up_part_upsert/parts/00001_v2"
+    );
 }

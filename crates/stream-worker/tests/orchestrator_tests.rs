@@ -31,6 +31,7 @@ struct InMemoryStorage {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     delete_prefix_calls: Mutex<Vec<String>>,
     abort_upload_calls: Mutex<Vec<String>>,
+    stale_excluded_calls: Mutex<Vec<Vec<String>>>,
     fail_delete_prefix: Mutex<Option<String>>,
     fail_put_stream_after: Mutex<Option<usize>>,
     fail_put_stream_key_suffix: Mutex<Option<String>>,
@@ -243,6 +244,18 @@ impl StorageBackend for InMemoryStorage {
             .unwrap()
             .push(handle.upload_id.clone());
         Ok(())
+    }
+
+    async fn cleanup_stale_staging_excluding(
+        &self,
+        _older_than_secs: u64,
+        protected_prefixes: &[String],
+    ) -> CoreResult<u64> {
+        self.stale_excluded_calls
+            .lock()
+            .unwrap()
+            .push(protected_prefixes.to_vec());
+        Ok(0)
     }
 
     fn public_url(&self, _key: &str) -> Option<String> {
@@ -804,6 +817,7 @@ struct InMemoryQueue {
     pending: Mutex<VecDeque<TranscodeJob>>,
     completed: Mutex<Vec<(String, String)>>,
     failed: Mutex<Vec<(String, String, String, i64)>>,
+    released_after: Mutex<Vec<(String, String, Duration)>>,
     heartbeats: Mutex<Vec<(String, String, i64)>>,
     claimed_count: AtomicUsize,
     cancel_on_heartbeat: AtomicBool,
@@ -925,6 +939,20 @@ impl JobQueue for InMemoryQueue {
         job.attempts = 0;
         self.pending.lock().unwrap().push_back(job);
         Ok(())
+    }
+
+    async fn release_lease_after(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: Duration,
+    ) -> CoreResult<()> {
+        self.released_after.lock().unwrap().push((
+            job_id.to_string(),
+            worker_id.to_string(),
+            delay,
+        ));
+        self.release_lease(job_id, worker_id).await
     }
 }
 
@@ -2848,6 +2876,7 @@ async fn worker_loop_skips_claim_under_low_staging_disk_and_sets_pressure_metric
                 webhook_url: None,
                 error_message: None,
                 storage_location: "local".into(),
+                encryption_mode: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -3048,6 +3077,7 @@ async fn orchestrator_reads_runtime_policy_overrides_at_job_claim_time() {
                 webhook_url: None,
                 error_message: None,
                 storage_location: "local".into(),
+                encryption_mode: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -3171,6 +3201,7 @@ async fn execute_next_job_claims_one_pending_job_and_returns_none_when_empty() {
                 webhook_url: None,
                 error_message: None,
                 storage_location: "local".into(),
+                encryption_mode: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -3264,6 +3295,7 @@ async fn worker_fails_job_if_runtime_policy_enables_aes128_without_key_provider(
                 webhook_url: None,
                 error_message: None,
                 storage_location: "local".into(),
+                encryption_mode: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -3373,14 +3405,20 @@ async fn deletion_subservice_retries_transient_s3_failure_until_clean_purge() {
 
     let svc = stream_worker::deletion::VideoDeletionSubService::new(
         meta.clone(),
-        Arc::new(stream_core::DefaultStorageResolver::new(storage.clone(), "local")),
+        Arc::new(stream_core::DefaultStorageResolver::new(
+            storage.clone(),
+            "local",
+        )),
         Arc::new(stream_core::NoopMetricsRecorder),
     );
 
     // Attempt 1 hits transient storage failure -> stays Deleting and backoff prevents immediate reclaim.
     let first = svc.process_next_job(now).await.unwrap();
     assert!(first.is_some());
-    assert_eq!(meta.get_video("vid_purge").await.unwrap().status, VideoStatus::Deleting);
+    assert_eq!(
+        meta.get_video("vid_purge").await.unwrap().status,
+        VideoStatus::Deleting
+    );
     assert!(svc
         .process_next_job(now + chrono::Duration::seconds(1))
         .await
@@ -3394,7 +3432,10 @@ async fn deletion_subservice_retries_transient_s3_failure_until_clean_purge() {
         .await
         .unwrap();
     assert!(second.is_some());
-    assert_eq!(meta.get_video("vid_purge").await.unwrap().status, VideoStatus::Deleted);
+    assert_eq!(
+        meta.get_video("vid_purge").await.unwrap().status,
+        VideoStatus::Deleted
+    );
     assert!(matches!(
         storage.stat("videos/vid_purge/cmaf/master.m3u8").await,
         Err(CoreError::NotFound(_))
@@ -3403,4 +3444,486 @@ async fn deletion_subservice_retries_transient_s3_failure_until_clean_purge() {
         storage.stat("uploads/up_purge/part_0001").await,
         Err(CoreError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn runtime_policy_segment_duration_secs_propagates_to_packager_with_gop_alignment() {
+    struct CapturingPackager {
+        captured_seg_secs: Mutex<Vec<u32>>,
+    }
+    #[async_trait]
+    impl Packager for CapturingPackager {
+        async fn package(
+            &self,
+            req: PackageRequest,
+            cancel: CancellationToken,
+        ) -> CoreResult<PackageArtifacts> {
+            self.captured_seg_secs
+                .lock()
+                .unwrap()
+                .push(req.segment_duration_secs);
+            MockPackager { has_dash: false }.package(req, cancel).await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_seg/raw/source.mp4", b"raw");
+
+    let metadata_store = Arc::new(InMemoryMetadata::new());
+    let now = Utc::now();
+    metadata_store
+        .create_video(
+            &VideoAsset {
+                id: "vid_seg".into(),
+                tenant_id: None,
+                title: None,
+                original_filename: Some("clip.mp4".into()),
+                source_type: stream_core::SourceType::VodUpload,
+                manifest_mode: stream_core::ManifestMode::Vod,
+                status: VideoStatus::Queued,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_seg/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                encryption_mode: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_seg".into(),
+                video_id: "vid_seg".into(),
+                target_key: "videos/vid_seg/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 3,
+                received_bytes: 3,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut policy = stream_core::RuntimePolicySnapshot::default();
+    policy.media.profiles = vec!["360p".into(), "720p".into()];
+    policy.media.segment_duration_secs = 6;
+    policy.media.gop_size = 96; // 30fps default probe -> 3s kf -> divides 6 cleanly!
+    metadata_store.upsert_runtime_policy(&policy).await.unwrap();
+
+    let job = TranscodeJob {
+        id: "job_seg".into(),
+        video_id: "vid_seg".into(),
+        source_key: "videos/vid_seg/raw/source.mp4".into(),
+        attempts: 1,
+        max_attempts: 3,
+        claimed_by: Some("w-seg".into()),
+        lease_expires_at: Some(now + chrono::Duration::seconds(60)),
+        next_run_at: now,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+    cfg.transcoder.segment_duration_secs = 2; // intentionally different from RuntimePolicy's 6s
+
+    let packager = Arc::new(CapturingPackager {
+        captured_seg_secs: Mutex::new(Vec::new()),
+    });
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        metadata: metadata_store.clone(),
+        queue: Arc::new(InMemoryQueue::new()),
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![50, 100],
+                delay: Duration::ZERO,
+            },
+        }),
+        packager: packager.clone(),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(deps, cfg, WorkerConfig::default());
+    orchestrator.process_job(job).await.unwrap();
+    assert_eq!(packager.captured_seg_secs.lock().unwrap().as_slice(), &[6]);
+}
+
+#[tokio::test]
+async fn worker_preserves_deleting_status_without_reverting_to_queued() {
+    let tmp = TempDir::new().unwrap();
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_deleting/raw/source.mp4", b"raw");
+
+    let metadata_store = Arc::new(InMemoryMetadata::new());
+    let now = Utc::now();
+    metadata_store
+        .create_video(
+            &VideoAsset {
+                id: "vid_deleting".into(),
+                tenant_id: None,
+                title: Some("Deleting Race".into()),
+                original_filename: Some("clip.mp4".into()),
+                source_type: stream_core::SourceType::VodUpload,
+                manifest_mode: stream_core::ManifestMode::Vod,
+                status: VideoStatus::Deleting,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_deleting/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                encryption_mode: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_deleting".into(),
+                video_id: "vid_deleting".into(),
+                target_key: "videos/vid_deleting/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 3,
+                received_bytes: 3,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    let queue = Arc::new(InMemoryQueue::new());
+    let job = test_job("vid_deleting");
+    let job_id = job.id.clone();
+
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        metadata: metadata_store.clone(),
+        queue: queue.clone(),
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![100],
+                delay: Duration::ZERO,
+            },
+        }),
+        packager: Arc::new(MockPackager { has_dash: false }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(deps, cfg, WorkerConfig::default());
+    let err = orchestrator.process_job(job).await.unwrap_err();
+    assert!(matches!(err, CoreError::Cancelled));
+    assert_eq!(
+        metadata_store
+            .get_video("vid_deleting")
+            .await
+            .unwrap()
+            .status,
+        VideoStatus::Deleting
+    );
+    assert_eq!(queue.completed.lock().unwrap().len(), 1);
+    assert_eq!(queue.completed.lock().unwrap()[0].0, job_id);
+}
+
+#[tokio::test]
+async fn worker_defers_job_with_delay_when_staging_headroom_is_insufficient() {
+    struct FixedDiskProbe(u64);
+    impl stream_core::StagingDiskProbe for FixedDiskProbe {
+        fn free_bytes(&self, _path: &Path) -> CoreResult<u64> {
+            Ok(self.0)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_disk/raw/source.mp4", &vec![b'x'; 2_000_000]);
+
+    let metadata_store = Arc::new(InMemoryMetadata::new());
+    let now = Utc::now();
+    metadata_store
+        .create_video(
+            &VideoAsset {
+                id: "vid_disk".into(),
+                tenant_id: None,
+                title: Some("Low Staging Headroom".into()),
+                original_filename: Some("clip.mp4".into()),
+                source_type: stream_core::SourceType::VodUpload,
+                manifest_mode: stream_core::ManifestMode::Vod,
+                status: VideoStatus::Queued,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_disk/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                encryption_mode: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_disk".into(),
+                video_id: "vid_disk".into(),
+                target_key: "videos/vid_disk/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 2_000_000,
+                received_bytes: 2_000_000,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    let queue = Arc::new(InMemoryQueue::new());
+    let job = test_job("vid_disk");
+    let job_id = job.id.clone();
+
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+    cfg.transcoder.min_free_staging_bytes = 500_000;
+
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        metadata: metadata_store.clone(),
+        queue: queue.clone(),
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![100],
+                delay: Duration::ZERO,
+            },
+        }),
+        packager: Arc::new(MockPackager { has_dash: false }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let worker_cfg = WorkerConfig {
+        retry_after_secs: 15,
+        ..WorkerConfig::default()
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(deps, cfg, worker_cfg)
+        .with_disk_probe(Arc::new(FixedDiskProbe(1_000_000)));
+    let err = orchestrator.process_job(job).await.unwrap_err();
+    assert!(matches!(err, CoreError::Cancelled));
+
+    let released = queue.released_after.lock().unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].0, job_id);
+    assert!(released[0].2 >= Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn deletion_subservice_dead_letters_after_max_retries() {
+    let meta = Arc::new(
+        stream_metadata::SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_dlq/cmaf/master.m3u8", b"#EXTM3U");
+    *storage.fail_delete_prefix.lock().unwrap() = Some("videos/vid_dlq/".into());
+
+    let now = Utc::now();
+    let asset = VideoAsset::new_vod("vid_dlq", None, None, None);
+    let upload = UploadSession {
+        id: "up_dlq".into(),
+        video_id: "vid_dlq".into(),
+        target_key: "videos/vid_dlq/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 100,
+        received_bytes: 100,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    meta.create_video(&asset, &upload).await.unwrap();
+    meta.enqueue_video_deletion(&stream_core::DeletionJobRecord {
+        id: "del_dlq_1".into(),
+        video_id: "vid_dlq".into(),
+        tenant_id: None,
+        storage_location: "local".into(),
+        upload_id: Some("up_dlq".into()),
+        multipart_upload_id: None,
+        status: stream_core::DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let svc = stream_worker::deletion::VideoDeletionSubService::new(
+        meta.clone(),
+        Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+        Arc::new(stream_core::NoopMetricsRecorder),
+    )
+    .with_max_retries(2);
+
+    // Attempt 1 -> scheduled retry (`failed`).
+    assert!(svc.process_next_job(now).await.unwrap().is_some());
+    // Attempt 2 -> hits max_retries(2), transitions row to `dead_letter`.
+    assert!(svc
+        .process_next_job(now + chrono::Duration::seconds(10))
+        .await
+        .unwrap()
+        .is_some());
+    // Subsequent sweeps must never claim a dead-lettered deletion job.
+    assert!(svc
+        .process_next_job(now + chrono::Duration::seconds(100_000))
+        .await
+        .unwrap()
+        .is_none());
+
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM deletion_jobs WHERE id = 'del_dlq_1'")
+            .fetch_one(meta.pool())
+            .await
+            .unwrap();
+    assert_eq!(status, "dead_letter");
+    assert_eq!(
+        meta.get_video("vid_dlq").await.unwrap().status,
+        VideoStatus::Deleting
+    );
+}
+
+#[tokio::test]
+async fn cleanup_expired_uploads_uses_runtime_retention_and_protects_active_staging() {
+    let tmp = TempDir::new().unwrap();
+    let storage = Arc::new(InMemoryStorage::new());
+    let meta = Arc::new(
+        stream_metadata::SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+
+    let now = Utc::now();
+    // Static config upload_expiry_secs = 86400s, while RuntimePolicy.retention = 120s.
+    // Expired session updated 300s ago MUST be reaped because RuntimePolicy wins.
+    let exp_video = VideoAsset::new_vod("vid_ret_exp", None, Some("exp.mp4".into()), None);
+    let exp_upload = UploadSession {
+        id: "up_ret_exp".into(),
+        video_id: "vid_ret_exp".into(),
+        target_key: "videos/vid_ret_exp/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 100,
+        received_bytes: 10,
+        completed: false,
+        created_at: now - chrono::Duration::seconds(400),
+        updated_at: now - chrono::Duration::seconds(300),
+    };
+    meta.create_video(&exp_video, &exp_upload).await.unwrap();
+    storage.seed("uploads/up_ret_exp/staging", b"partial-exp");
+
+    // Active upload with future expires_at MUST remain in list_active_upload_ids and keep staging.
+    let act_video = VideoAsset::new_vod("vid_ret_act", None, Some("act.mp4".into()), None);
+    let act_upload = UploadSession {
+        id: "up_ret_act".into(),
+        video_id: "vid_ret_act".into(),
+        target_key: "videos/vid_ret_act/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 100,
+        received_bytes: 10,
+        completed: false,
+        created_at: now - chrono::Duration::seconds(400),
+        updated_at: now - chrono::Duration::seconds(10),
+    };
+    meta.create_video(&act_video, &act_upload).await.unwrap();
+    meta.save_upload_resumption_meta(&stream_core::UploadResumptionMeta {
+        upload_id: "up_ret_act".into(),
+        tenant_id: None,
+        upload_fingerprint: None,
+        upload_strategy: "tus".into(),
+        multipart_upload_id: None,
+        last_activity_at: now,
+        expires_at: now + chrono::Duration::seconds(3600),
+    })
+    .await
+    .unwrap();
+    storage.seed("uploads/up_ret_act/staging", b"partial-act");
+
+    let mut policy = stream_core::RuntimePolicySnapshot::default();
+    policy.retention.upload_retention_secs = 120;
+    meta.upsert_runtime_policy(&policy).await.unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.server.upload_expiry_secs = 86_400;
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+
+    let deps = OrchestratorDeps {
+        storage: storage.clone(),
+        storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
+            storage.clone(),
+            "local",
+        )),
+        metadata: meta.clone(),
+        queue: Arc::new(InMemoryQueue::new()),
+        inspector: Arc::new(MockInspector::ok()),
+        transcoder: Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::EmitProgressAndFiles {
+                progress_steps: vec![100],
+                delay: Duration::ZERO,
+            },
+        }),
+        packager: Arc::new(MockPackager { has_dash: false }),
+        webhook: Arc::new(stream_core::NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(stream_core::NoopMetricsRecorder),
+    };
+    let orchestrator = PipelineOrchestrator::with_worker_config(deps, cfg, WorkerConfig::default());
+    let cleaned = orchestrator.cleanup_expired_uploads().await.unwrap();
+    assert_eq!(cleaned, 1);
+    assert_eq!(
+        meta.get_video("vid_ret_exp").await.unwrap().status,
+        VideoStatus::Failed
+    );
+    assert_eq!(
+        meta.get_video("vid_ret_act").await.unwrap().status,
+        VideoStatus::Uploading
+    );
+    let excluded_calls = storage.stale_excluded_calls.lock().unwrap();
+    assert_eq!(excluded_calls.len(), 1);
+    assert_eq!(excluded_calls[0], vec!["uploads/up_ret_act/".to_string()]);
 }

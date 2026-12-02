@@ -27,8 +27,8 @@ pub use edge::{build_edge_url_signer, CloudFrontSignedUrlSigner, CloudflareHmacS
 pub use factory::{
     AzureBlobSasSigner, CustomObjectPresigner, GcsV4SignedUrlSigner, StorageProviderFactory,
 };
-pub use multipart::S3MultipartSigner;
 use futures_util::StreamExt;
+pub use multipart::S3MultipartSigner;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
 use opendal::{ErrorKind, OperationContext, Operator};
@@ -815,6 +815,15 @@ impl StorageBackend for OpenDalStorage {
     }
 
     async fn cleanup_stale_staging(&self, older_than_secs: u64) -> CoreResult<u64> {
+        self.cleanup_stale_staging_excluding(older_than_secs, &[])
+            .await
+    }
+
+    async fn cleanup_stale_staging_excluding(
+        &self,
+        older_than_secs: u64,
+        protected_prefixes: &[String],
+    ) -> CoreResult<u64> {
         let cutoff = Utc::now() - chrono::Duration::seconds(older_than_secs.max(1) as i64);
         let mut lister = match self.op.lister_with("uploads/").recursive(true).await {
             Ok(l) => l,
@@ -824,6 +833,10 @@ impl StorageBackend for OpenDalStorage {
         let mut cleaned: u64 = 0;
         while let Some(entry_res) = lister.next().await {
             let entry = entry_res.map_err(map_opendal_err)?;
+            let path = entry.path();
+            if protected_prefixes.iter().any(|p| path.starts_with(p)) {
+                continue;
+            }
             let meta = entry.metadata();
             if !meta.is_file() {
                 continue;
@@ -835,7 +848,7 @@ impl StorageBackend for OpenDalStorage {
                 }
                 None => continue,
             };
-            if modified < cutoff && self.op.delete(entry.path()).await.is_ok() {
+            if modified < cutoff && self.op.delete(path).await.is_ok() {
                 cleaned = cleaned.saturating_add(1);
             }
         }
@@ -993,5 +1006,36 @@ mod tests {
             validate_read_range("k", u64::MAX, Some(0..=u64::MAX - 1)).unwrap(),
             Some(0..u64::MAX)
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_staging_excluding_preserves_protected_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = StorageConfig {
+            backend: StorageBackendKind::Local,
+            local_root: tmp.path().to_string_lossy().into_owned(),
+            ..StorageConfig::default()
+        };
+        let storage = OpenDalStorage::from_config(&cfg).await.unwrap();
+        storage
+            .put_bytes("uploads/active_up/staging", Bytes::from_static(b"active"))
+            .await
+            .unwrap();
+        storage
+            .put_bytes("uploads/orphan_up/staging", Bytes::from_static(b"orphan"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+        let cleaned = storage
+            .cleanup_stale_staging_excluding(1, &["uploads/active_up/".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(cleaned, 1);
+        assert!(storage.stat("uploads/active_up/staging").await.is_ok());
+        assert!(matches!(
+            storage.stat("uploads/orphan_up/staging").await,
+            Err(CoreError::NotFound(_))
+        ));
     }
 }

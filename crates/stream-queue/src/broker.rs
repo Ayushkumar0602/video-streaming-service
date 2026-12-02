@@ -47,42 +47,52 @@ impl RedisRespBroker {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpStream;
 
-        let stream = TcpStream::connect(&self.addr).await.map_err(|err| {
-            CoreError::External(format!(
-                "failed to connect Redis broker '{}': {err}",
-                self.addr
-            ))
-        })?;
-        let (read_half, mut write_half) = stream.into_split();
+        let io_timeout = Duration::from_secs(5);
+        let fut = async {
+            let stream = TcpStream::connect(&self.addr).await.map_err(|err| {
+                CoreError::External(format!(
+                    "failed to connect Redis broker '{}': {err}",
+                    self.addr
+                ))
+            })?;
+            let (read_half, mut write_half) = stream.into_split();
 
-        let mut cmd = format!("*{}\r\n", args.len());
-        for a in args {
-            cmd.push_str(&format!("${}\r\n{}\r\n", a.len(), a));
-        }
-        write_half
-            .write_all(cmd.as_bytes())
-            .await
-            .map_err(|err| CoreError::External(format!("failed writing Redis command: {err}")))?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|err| CoreError::External(format!("failed reading Redis response: {err}")))?;
-        if let Some(rest) = line.strip_prefix('$') {
-            let len: isize = rest.trim().parse().unwrap_or(-1);
-            if len < 0 {
-                return Ok(String::new());
+            let mut cmd = format!("*{}\r\n", args.len());
+            for a in args {
+                cmd.push_str(&format!("${}\r\n{}\r\n", a.len(), a));
             }
-            let mut payload = vec![0u8; len as usize];
-            tokio::io::AsyncReadExt::read_exact(&mut reader, &mut payload)
-                .await
-                .map_err(|err| CoreError::External(format!("Redis bulk read error: {err}")))?;
-            Ok(String::from_utf8_lossy(&payload).into_owned())
-        } else {
-            Ok(line)
-        }
+            write_half.write_all(cmd.as_bytes()).await.map_err(|err| {
+                CoreError::External(format!("failed writing Redis command: {err}"))
+            })?;
+
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.map_err(|err| {
+                CoreError::External(format!("failed reading Redis response: {err}"))
+            })?;
+            if let Some(err_msg) = line.strip_prefix('-') {
+                return Err(CoreError::External(format!(
+                    "Redis broker returned error: {}",
+                    err_msg.trim()
+                )));
+            }
+            if let Some(rest) = line.strip_prefix('$') {
+                let len: isize = rest.trim().parse().unwrap_or(-1);
+                if len < 0 {
+                    return Ok(String::new());
+                }
+                let mut payload = vec![0u8; len as usize];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut payload)
+                    .await
+                    .map_err(|err| CoreError::External(format!("Redis bulk read error: {err}")))?;
+                Ok(String::from_utf8_lossy(&payload).into_owned())
+            } else {
+                Ok(line)
+            }
+        };
+        tokio::time::timeout(io_timeout, fut)
+            .await
+            .map_err(|_| CoreError::External(format!("Redis broker '{}' timed out", self.addr)))?
     }
 }
 
@@ -188,13 +198,26 @@ impl JobQueue for BrokerBackedJobQueue {
         worker_id: &str,
         lease_secs: i64,
     ) -> CoreResult<Option<TranscodeJob>> {
-        while let Some(msg) = self.broker.receive_job(Duration::from_millis(0)).await? {
-            if let Some(job) = self
-                .durable
-                .claim_job_by_id(&msg.job_id, worker_id, lease_secs)
-                .await?
-            {
-                return Ok(Some(job));
+        loop {
+            match self.broker.receive_job(Duration::from_millis(0)).await {
+                Ok(Some(msg)) => {
+                    if let Some(job) = self
+                        .durable
+                        .claim_job_by_id(&msg.job_id, worker_id, lease_secs)
+                        .await?
+                    {
+                        return Ok(Some(job));
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(
+                        broker = self.broker.broker_name(),
+                        error = %err,
+                        "external broker receive failed; falling back to durable SQL poll"
+                    );
+                    break;
+                }
             }
         }
         self.durable.claim_next(worker_id, lease_secs).await
@@ -245,6 +268,21 @@ impl JobQueue for BrokerBackedJobQueue {
     async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
         self.durable.release_lease(job_id, worker_id).await?;
         self.wake.notify_one();
+        Ok(())
+    }
+
+    async fn release_lease_after(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: Duration,
+    ) -> CoreResult<()> {
+        self.durable
+            .release_lease_after(job_id, worker_id, delay)
+            .await?;
+        if delay.is_zero() {
+            self.wake.notify_one();
+        }
         Ok(())
     }
 
@@ -325,6 +363,7 @@ mod tests {
                 webhook_url: None,
                 error_message: None,
                 storage_location: "local".into(),
+                encryption_mode: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -357,5 +396,77 @@ mod tests {
         // Worker 2 receives duplicate delivery #2 of same job_id -> SQL CAS blocks double lease!
         let claimed2 = queue.claim_next("worker-2", 60).await.unwrap();
         assert!(claimed2.is_none());
+    }
+
+    struct FailingBroker;
+
+    #[async_trait]
+    impl QueueBrokerTransport for FailingBroker {
+        fn broker_name(&self) -> &'static str {
+            "failing_mock"
+        }
+        async fn publish_job(&self, _msg: &BrokerJobMessage) -> CoreResult<()> {
+            Err(CoreError::External("redis down".into()))
+        }
+        async fn receive_job(&self, _max_wait: Duration) -> CoreResult<Option<BrokerJobMessage>> {
+            Err(CoreError::External("redis down".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_broker_falls_back_to_durable_sql_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("fb.db").display());
+        let meta = SqliteMetadataStore::connect_and_migrate(&db_url)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        meta.create_video(
+            &VideoAsset {
+                id: "vid_fb".into(),
+                tenant_id: None,
+                title: Some("FB".into()),
+                original_filename: Some("a.mp4".into()),
+                source_type: SourceType::VodUpload,
+                manifest_mode: ManifestMode::Vod,
+                status: VideoStatus::Queued,
+                progress_pct: 0,
+                stage_detail: None,
+                source_key: Some("videos/vid_fb/raw/source.mp4".into()),
+                hls_master_key: None,
+                dash_manifest_key: None,
+                poster_key: None,
+                storyboard_key: None,
+                has_dash: false,
+                duration_secs: None,
+                source_width: None,
+                source_height: None,
+                webhook_url: None,
+                error_message: None,
+                storage_location: "local".into(),
+                encryption_mode: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &UploadSession {
+                id: "up_fb".into(),
+                video_id: "vid_fb".into(),
+                target_key: "videos/vid_fb/raw/source.mp4".into(),
+                storage_upload_id: None,
+                total_bytes: 10,
+                received_bytes: 10,
+                completed: true,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+        let durable = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+        let queue = BrokerBackedJobQueue::new(durable, Arc::new(FailingBroker));
+        let job_id = queue.enqueue("vid_fb", 3).await.unwrap();
+        let claimed = queue.claim_next("worker-fb", 60).await.unwrap();
+        assert_eq!(claimed.unwrap().id, job_id);
     }
 }

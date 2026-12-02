@@ -29,12 +29,25 @@ use tower_http::trace::TraceLayer;
 use crate::rate_limit::rate_limit_middleware;
 use crate::AppState;
 
-fn health_routes() -> Router<AppState> {
+fn health_probe_routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(health::healthz))
         .route("/healthz/live", get(health::healthz_live))
         .route("/healthz/ready", get(health::healthz_ready))
-        .route("/metrics", get(health::metrics))
+}
+
+fn health_routes() -> Router<AppState> {
+    health_probe_routes().route("/metrics", get(health::metrics))
+}
+
+fn public_metrics_exposed(state: &AppState) -> bool {
+    state.config.security.public_expose_admin
+        || state
+            .config
+            .observability
+            .metrics_auth_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn admin_control_plane_routes() -> Router<AppState> {
@@ -109,12 +122,16 @@ pub fn base_api_router(state: AppState) -> Router {
         rate_limit_middleware,
     ));
 
-    let mut router = health_routes()
-        .route("/watch/{id}", get(videos::watch_video))
-        .route(
-            "/v1/videos/{id}/abr-config",
-            get(streams::get_video_abr_config),
-        );
+    let mut router = if public_metrics_exposed(&state) {
+        health_routes()
+    } else {
+        health_probe_routes()
+    }
+    .route("/watch/{id}", get(videos::watch_video))
+    .route(
+        "/v1/videos/{id}/abr-config",
+        get(streams::get_video_abr_config),
+    );
     if expose_admin {
         router = router.route("/v1/diagnostics/logs", get(health::diagnostics_logs));
     }
@@ -161,6 +178,9 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
             .route("/v1/storage/{*path}", any(not_found_handler))
             .route("/v1/audit/events", any(not_found_handler))
             .route("/v1/diagnostics/logs", any(not_found_handler));
+        if !public_metrics_exposed(&state) {
+            router = router.route("/metrics", any(not_found_handler));
+        }
     }
 
     if let Some(dir) = web_dir {
@@ -233,9 +253,37 @@ fn sanitize_csp_origin(raw: &str) -> Option<String> {
     })
 }
 
-fn is_https_request(headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> bool {
-    if uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+fn request_peer_is_trusted_proxy(req: &Request<Body>, trusted_proxy_cidrs: &[String]) -> bool {
+    if trusted_proxy_cidrs.is_empty() {
+        return false;
+    }
+    let Some(axum::extract::ConnectInfo(addr)) = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    else {
+        return false;
+    };
+    let ip = stream_core::normalize_ip(addr.ip());
+    trusted_proxy_cidrs.iter().any(|raw| {
+        raw.trim()
+            .parse::<stream_core::IpCidr>()
+            .is_ok_and(|cidr| cidr.contains(ip))
+    })
+}
+
+fn is_https_request(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    trust_proxy_headers: bool,
+) -> bool {
+    if uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
         return true;
+    }
+    if !trust_proxy_headers {
+        return false;
     }
     if headers
         .get("x-forwarded-proto")
@@ -261,8 +309,10 @@ async fn security_headers_middleware(
     next: Next,
 ) -> AxumResponse {
     let path = req.uri().path().to_string();
-    let is_https = is_https_request(req.headers(), req.uri());
-    let policy_sec = state.runtime_policy.get().await.security;
+    let trust_proxy = request_peer_is_trusted_proxy(&req, &state.config.server.trusted_proxies);
+    let is_https = is_https_request(req.headers(), req.uri(), trust_proxy);
+    let policy_snap = state.runtime_policy.get().await;
+    let policy_sec = &policy_snap.security;
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
 
@@ -286,7 +336,7 @@ async fn security_headers_middleware(
         );
     }
 
-    let ancestors = if !policy_sec.embed_frame_ancestors.is_empty() {
+    let ancestors = if policy_snap.version > 0 || !policy_sec.embed_frame_ancestors.is_empty() {
         &policy_sec.embed_frame_ancestors
     } else {
         &state.config.security.embed_frame_ancestors
@@ -308,19 +358,21 @@ async fn security_headers_middleware(
         clean_ancestors.join(" ")
     };
 
-    if !headers.contains_key(header::X_FRAME_OPTIONS) {
-        if path.starts_with("/admin") || clean_ancestors.is_empty() {
-            headers.insert(
-                header::X_FRAME_OPTIONS,
-                HeaderValue::from_static("SAMEORIGIN"),
-            );
-        }
+    if !headers.contains_key(header::X_FRAME_OPTIONS)
+        && (path.starts_with("/admin") || clean_ancestors.is_empty())
+    {
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
     }
 
-    let enable_hsts = state.config.security.enable_hsts
-        && policy_sec.enable_hsts
-        && state.config.security.hsts_max_age_secs > 0
-        && is_https;
+    let effective_hsts = if policy_snap.version > 0 {
+        policy_sec.enable_hsts
+    } else {
+        state.config.security.enable_hsts && policy_sec.enable_hsts
+    };
+    let enable_hsts = effective_hsts && state.config.security.hsts_max_age_secs > 0 && is_https;
     if enable_hsts && !headers.contains_key(header::STRICT_TRANSPORT_SECURITY) {
         let hsts_val = format!(
             "max-age={}; includeSubDomains",
@@ -349,10 +401,13 @@ async fn security_headers_middleware(
         for origin in state.storage_resolver.active_storage_origins() {
             push_origin(&origin);
         }
-        for extra in &state.config.security.csp_extra_media_origins {
-            push_origin(extra);
-        }
-        for extra in &policy_sec.csp_extra_media_origins {
+        let extra_origins =
+            if policy_snap.version > 0 || !policy_sec.csp_extra_media_origins.is_empty() {
+                &policy_sec.csp_extra_media_origins
+            } else {
+                &state.config.security.csp_extra_media_origins
+            };
+        for extra in extra_origins {
             push_origin(extra);
         }
 

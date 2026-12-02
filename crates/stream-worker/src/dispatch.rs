@@ -122,8 +122,8 @@ impl ComputeDispatchBridge {
                     CoreError::Validation("kubernetes_job executor requires worker_image".into())
                 })?;
                 let bearer_token = env_non_empty("STREAM_K8S_BEARER_TOKEN");
-                let service_account = non_empty_opt(spec.k8s_service_account.as_deref())
-                    .or_else(|| {
+                let service_account =
+                    non_empty_opt(spec.k8s_service_account.as_deref()).or_else(|| {
                         spec.autoscaling_hints
                             .get("service_account")
                             .and_then(|s| non_empty_opt(Some(s.as_str())))

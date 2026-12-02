@@ -12,13 +12,13 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    parse_manifest_stream, validate_manifest_stream, validate_storage_profiles,
-    AuthIdpAttachmentSpec, ClusterEvent, ComputeAttachmentSpec, CoreError,
-    DeploymentManifestRecord, JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata,
-    ManifestResource, MediaDefaultsSpec, MetadataStoreAttachmentSpec, PlatformManifestSpec,
-    PlatformManifestV1, RuntimePolicySnapshot, SecretsKmsAttachmentSpec, StorageProfileInput,
-    StorageProfileManifestSpec, StorageProfileRecord, StorageProfileRegistry,
-    StorageProfileSettingsPatch, TenantScope, MANIFEST_API_VERSION, MANIFEST_KIND,
+    manifest::normalize_profile_delivery_options, parse_manifest_stream, validate_manifest_stream,
+    validate_storage_profiles, ClusterEvent, CoreError, DeploymentManifestRecord,
+    JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata, ManifestResource,
+    MetadataStoreAttachmentSpec, PlatformManifestSpec, PlatformManifestV1, RuntimePolicySnapshot,
+    SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec,
+    StorageProfileRecord, StorageProfileRegistry, StorageProfileSettingsPatch, TenantScope,
+    MANIFEST_API_VERSION, MANIFEST_KIND,
 };
 
 use crate::error::ApiError;
@@ -203,6 +203,11 @@ pub async fn dry_run_manifest(
         Ok(mut w) => warnings.append(&mut w),
         Err(err) => errors.push(err.to_string()),
     }
+    collect_edge_signing_config_warnings(
+        &state,
+        parsed.spec.edge_delivery.edge_signing_mode.as_deref(),
+        &mut warnings,
+    );
     if parsed.spec.compute.topology != state.config.server.mode.as_str()
         && parsed.spec.compute.topology != "embedded"
     {
@@ -413,12 +418,27 @@ pub async fn batch_manifests(
         match resource {
             ManifestResource::Deployment(m) => {
                 next_policy = policy_from_deployment_manifest(&next_policy, m);
+                collect_edge_signing_config_warnings(
+                    &state,
+                    m.spec.edge_delivery.edge_signing_mode.as_deref(),
+                    &mut warnings,
+                );
                 policy_changed = true;
                 last_deployment = Some(m.as_ref());
             }
             ManifestResource::RuntimePolicy(rp) => {
                 next_policy.media = rp.spec.media_defaults.clone();
                 next_policy.auth = rp.spec.auth_idp.clone();
+                next_policy.abr_player = rp.spec.abr_player.clone();
+                next_policy.retention = rp.spec.retention.clone();
+                next_policy.security = rp.spec.security.clone();
+                next_policy.observability = rp.spec.observability.clone();
+                next_policy.edge_delivery = rp.spec.edge_delivery.clone();
+                collect_edge_signing_config_warnings(
+                    &state,
+                    rp.spec.edge_delivery.edge_signing_mode.as_deref(),
+                    &mut warnings,
+                );
                 policy_changed = true;
             }
             ManifestResource::DispatchPolicy(dp) => {
@@ -655,24 +675,16 @@ fn parse_manifest_payload(raw_body: &str) -> Result<PlatformManifestV1, ApiError
     Ok(PlatformManifestV1::parse_yaml_or_json(trimmed)?)
 }
 
-async fn build_effective_redacted_manifest(
-    state: &AppState,
-) -> Result<PlatformManifestV1, ApiError> {
-    if let Some(active) = state.metadata.get_active_deployment_manifest().await? {
-        if let Ok(parsed) = PlatformManifestV1::parse_yaml_or_json(&active.manifest_yaml) {
-            return Ok(parsed.redacted());
-        }
-    }
+async fn export_live_storage_profiles(state: &AppState) -> Option<Vec<StorageProfileManifestSpec>> {
+    let reg = state.storage_resolver.as_profile_registry()?;
     let admin_scope = TenantScope {
         tenant_id: None,
         subject: Some("manifest-export".into()),
         roles: vec!["admin".into()],
     };
-    let storage_profiles = match state.storage_resolver.as_profile_registry() {
-        Some(reg) => reg
-            .list_profiles(&admin_scope, false)
-            .await
-            .unwrap_or_default()
+    let profiles = reg.list_profiles(&admin_scope, false).await.ok()?;
+    Some(
+        profiles
             .into_iter()
             .map(|p| StorageProfileManifestSpec {
                 id: p.id.clone(),
@@ -683,18 +695,44 @@ async fn build_effective_redacted_manifest(
                 region: p.region,
                 account_id: None,
                 public_base_url: p.public_base_url,
-                upload_mode: None,
+                upload_mode: p.upload_mode,
+                signed_url_ttl_secs: p.signed_url_ttl_secs,
                 delete_raw_after_ready: p.delete_raw_after_ready,
                 is_default_upload: p.is_default_upload,
                 enabled: p.enabled,
-                edge_delivery: None,
+                edge_delivery: p.edge_delivery,
                 secret_ref: Some(format!("secret://profile/{}", p.id)),
                 access_key_id: None,
                 secret_access_key: None,
             })
             .collect(),
-        None => Vec::new(),
-    };
+    )
+}
+
+async fn build_effective_redacted_manifest(
+    state: &AppState,
+) -> Result<PlatformManifestV1, ApiError> {
+    let policy = load_effective_runtime_policy(state).await?;
+    let live_profiles = export_live_storage_profiles(state).await;
+
+    if let Some(active) = state.metadata.get_active_deployment_manifest().await? {
+        if let Ok(mut parsed) = PlatformManifestV1::parse_yaml_or_json(&active.manifest_yaml) {
+            parsed.spec.compute = policy.dispatch.redacted();
+            parsed.spec.auth_idp = policy.auth.clone();
+            parsed.spec.media_defaults = policy.media.clone();
+            parsed.spec.abr_player = policy.abr_player.clone();
+            parsed.spec.retention = policy.retention.clone();
+            parsed.spec.security = policy.security.clone();
+            parsed.spec.observability = policy.observability.clone();
+            parsed.spec.edge_delivery = policy.edge_delivery.clone();
+            if let Some(profiles) = live_profiles {
+                parsed.spec.storage_profiles = profiles;
+            }
+            return Ok(parsed.redacted());
+        }
+    }
+
+    let storage_profiles = live_profiles.unwrap_or_default();
     let db_provider = if state
         .config
         .database
@@ -707,6 +745,10 @@ async fn build_effective_redacted_manifest(
     } else {
         "sqlite"
     };
+    let mut dispatch = policy.dispatch.redacted();
+    if dispatch.topology.trim().is_empty() {
+        dispatch.topology = state.config.server.mode.as_str().to_string();
+    }
     let manifest = PlatformManifestV1 {
         api_version: MANIFEST_API_VERSION.to_string(),
         kind: MANIFEST_KIND.to_string(),
@@ -716,15 +758,7 @@ async fn build_effective_redacted_manifest(
             ..Default::default()
         },
         spec: PlatformManifestSpec {
-            compute: ComputeAttachmentSpec {
-                topology: state.config.server.mode.as_str().to_string(),
-                worker_executor: "embedded".to_string(),
-                accel: state.config.transcoder.accel.as_str().to_string(),
-                max_concurrent_jobs: state.config.transcoder.max_concurrent_jobs,
-                min_free_staging_gb: state.config.transcoder.min_free_staging_bytes
-                    / (1024 * 1024 * 1024),
-                ..Default::default()
-            },
+            compute: dispatch,
             metadata_store: MetadataStoreAttachmentSpec {
                 provider: db_provider.to_string(),
                 max_connections: state.config.database.max_connections,
@@ -736,22 +770,13 @@ async fn build_effective_redacted_manifest(
             },
             secrets_kms: SecretsKmsAttachmentSpec::default(),
             storage_profiles,
-            auth_idp: AuthIdpAttachmentSpec {
-                mode: state.config.auth.mode.as_str().to_string(),
-                issuer: state.config.auth.jwt_issuer.clone(),
-                jwks_uri: state.config.auth.oidc_jwks_uri.clone(),
-                audience: state.config.auth.jwt_audience.clone(),
-                tenant_claim: state.config.auth.oidc_tenant_claim.clone(),
-            },
-            media_defaults: MediaDefaultsSpec {
-                profiles: state.config.transcoder.profiles.clone(),
-                remux_if_compatible: state.config.transcoder.remux_if_compatible,
-                encryption_mode: state.config.transcoder.encryption_mode.clone(),
-                encode_preset: state.config.transcoder.encode_preset.clone(),
-                ffmpeg_threads: state.config.transcoder.ffmpeg_threads,
-                segment_duration_secs: state.config.transcoder.segment_duration_secs,
-                gop_size: state.config.transcoder.keyframe_interval_secs.saturating_mul(24).max(24),
-            },
+            auth_idp: policy.auth,
+            media_defaults: policy.media,
+            retention: policy.retention,
+            abr_player: policy.abr_player,
+            security: policy.security,
+            observability: policy.observability,
+            edge_delivery: policy.edge_delivery,
         },
     };
     Ok(manifest.redacted())
@@ -775,15 +800,103 @@ fn policy_from_deployment_manifest(
     next.media = manifest.spec.media_defaults.clone();
     next.auth = manifest.spec.auth_idp.clone();
     next.dispatch = manifest.spec.compute.redacted();
+    next.abr_player = manifest.spec.abr_player.clone();
+    next.retention = manifest.spec.retention.clone();
+    next.security = manifest.spec.security.clone();
+    next.observability = manifest.spec.observability.clone();
+    next.edge_delivery = manifest.spec.edge_delivery.clone();
     next
+}
+
+fn collect_edge_signing_config_warnings(
+    state: &AppState,
+    edge_signing_mode_opt: Option<&str>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(raw) = edge_signing_mode_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Ok(mode) = raw.parse::<stream_core::EdgeSigningMode>() else {
+        return;
+    };
+    let st = &state.config.storage;
+    match mode {
+        stream_core::EdgeSigningMode::CloudflareHmac
+            if st
+                .edge_hmac_secret
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+                && !state.url_signer.is_per_request_signed() =>
+        {
+            warnings.push(
+                "edge_signing_mode='cloudflare_hmac' requires storage.edge_hmac_secret at process startup; URLs will stay unsigned until configured and restarted"
+                    .to_string(),
+            );
+        }
+        stream_core::EdgeSigningMode::CloudFrontSignedUrl
+        | stream_core::EdgeSigningMode::CloudFrontPrefix
+            if (st
+                .cloudfront_key_pair_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+                || st
+                    .cloudfront_private_key_pem
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty))
+                && !state.url_signer.is_per_request_signed() =>
+        {
+            warnings.push(format!(
+                "edge_signing_mode='{}' requires cloudfront_key_pair_id and cloudfront_private_key_pem at process startup; URLs will fall back until configured and restarted",
+                mode.as_str()
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn auth_spec_equivalent(
+    a: &stream_core::AuthIdpAttachmentSpec,
+    b: &stream_core::AuthIdpAttachmentSpec,
+) -> bool {
+    let norm_opt = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    a.mode.trim().eq_ignore_ascii_case(b.mode.trim())
+        && norm_opt(&a.issuer) == norm_opt(&b.issuer)
+        && norm_opt(&a.jwks_uri) == norm_opt(&b.jwks_uri)
+        && norm_opt(&a.audience) == norm_opt(&b.audience)
+        && a.tenant_claim
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tenant_id")
+            == b.tenant_claim
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tenant_id")
 }
 
 async fn persist_and_broadcast_runtime_policy(
     state: &AppState,
     policy: &RuntimePolicySnapshot,
 ) -> Result<RuntimePolicySnapshot, ApiError> {
+    let prev_auth = state.runtime_policy.get().await.auth;
+    if state.dynamic_auth().is_some() && !auth_spec_equivalent(&policy.auth, &prev_auth) {
+        super::auth_admin::sync_auth_policy_from_manifest(state, &policy.auth).await?;
+    }
     let saved = state.metadata.upsert_runtime_policy(policy).await?;
     state.runtime_policy.set(saved.clone()).await;
+    state.manifest_cache.invalidate_all();
     let _ = state
         .control_bus
         .publish(ClusterEvent::RuntimePolicyChanged {
@@ -808,6 +921,9 @@ fn manifest_profile_to_input(
         access_key_id: prof.access_key_id.clone().unwrap_or_default(),
         secret_access_key: secret.to_string(),
         public_base_url: prof.public_base_url.clone(),
+        upload_mode: prof.upload_mode.clone(),
+        edge_delivery: prof.edge_delivery.clone(),
+        signed_url_ttl_secs: prof.signed_url_ttl_secs,
         delete_raw_after_ready: prof.delete_raw_after_ready,
         is_default_upload: prof.is_default_upload,
         enabled: prof.enabled,
@@ -822,6 +938,9 @@ fn manifest_profile_to_patch(prof: &StorageProfileManifestSpec) -> StorageProfil
         bucket: prof.bucket.clone(),
         region: prof.region.clone(),
         public_base_url: Some(prof.public_base_url.clone().unwrap_or_default()),
+        upload_mode: Some(prof.upload_mode.clone().unwrap_or_default()),
+        edge_delivery: Some(prof.edge_delivery.clone().unwrap_or_default()),
+        signed_url_ttl_secs: prof.signed_url_ttl_secs,
         delete_raw_after_ready: Some(prof.delete_raw_after_ready),
         is_default_upload: Some(prof.is_default_upload),
         enabled: Some(prof.enabled),
@@ -994,9 +1113,15 @@ async fn compensate_batch_step4(
             if current.media != prev_policy.media
                 || current.auth != prev_policy.auth
                 || current.dispatch != prev_policy.dispatch
+                || current.abr_player != prev_policy.abr_player
+                || current.retention != prev_policy.retention
+                || current.security != prev_policy.security
+                || current.observability != prev_policy.observability
+                || current.edge_delivery != prev_policy.edge_delivery
             {
                 if let Ok(restored) = state.metadata.upsert_runtime_policy(prev_policy).await {
                     state.runtime_policy.set(restored.clone()).await;
+                    state.manifest_cache.invalidate_all();
                     let _ = state
                         .control_bus
                         .publish(ClusterEvent::RuntimePolicyChanged {
@@ -1067,6 +1192,9 @@ async fn reconcile_storage_profiles(
             Err(err) => return Err(ApiError(err)),
         }
     }
+    if !profiles.is_empty() {
+        state.manifest_cache.invalidate_all();
+    }
     Ok(())
 }
 
@@ -1124,6 +1252,23 @@ fn storage_profile_differs(
         .map(|s| s.trim_end_matches('/'));
     if cfg_opt_str("public_base_url").map(|s| s.trim_end_matches('/')) != desired_pub {
         return true;
+    }
+    if let Ok((desired_um, desired_ed, desired_ttl)) = normalize_profile_delivery_options(
+        &norm_id,
+        prof.upload_mode.as_deref(),
+        prof.edge_delivery.as_deref(),
+        prof.signed_url_ttl_secs,
+    ) {
+        if cfg_opt_str("upload_mode") != desired_um.as_deref() {
+            return true;
+        }
+        if cfg_opt_str("edge_delivery") != desired_ed.as_deref() {
+            return true;
+        }
+        let existing_ttl = cfg.get("signed_url_ttl_secs").and_then(|v| v.as_u64());
+        if existing_ttl != desired_ttl {
+            return true;
+        }
     }
     if let Some(ep) = prof
         .endpoint
@@ -1196,6 +1341,21 @@ fn compute_batch_diff_items(
                 next.dispatch.topology,
                 next.dispatch.worker_executor
             ));
+        }
+        if current.abr_player != next.abr_player {
+            diffs.push("runtime_policy.abr_player updated".to_string());
+        }
+        if current.edge_delivery != next.edge_delivery {
+            diffs.push("runtime_policy.edge_delivery updated".to_string());
+        }
+        if current.retention != next.retention {
+            diffs.push("runtime_policy.retention updated".to_string());
+        }
+        if current.security != next.security {
+            diffs.push("runtime_policy.security updated".to_string());
+        }
+        if current.observability != next.observability {
+            diffs.push("runtime_policy.observability updated".to_string());
         }
     }
     diffs

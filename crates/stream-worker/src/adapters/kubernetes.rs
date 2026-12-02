@@ -113,10 +113,8 @@ impl KubernetesJobExecutor {
             &api_server_url,
             allow_private_endpoints,
         )?;
-        let http = build_compute_http_client(
-            allow_private_endpoints,
-            template.ca_cert_pem.as_deref(),
-        )?;
+        let http =
+            build_compute_http_client(allow_private_endpoints, template.ca_cert_pem.as_deref())?;
         Ok(Self {
             api_server_url,
             namespace,
@@ -239,8 +237,8 @@ impl KubernetesJobExecutor {
             }
         }
         if !self.template.node_selector.is_empty() {
-            pod_spec["nodeSelector"] = serde_json::to_value(&self.template.node_selector)
-                .unwrap_or_else(|_| json!({}));
+            pod_spec["nodeSelector"] =
+                serde_json::to_value(&self.template.node_selector).unwrap_or_else(|_| json!({}));
         }
         if self.template.run_as_non_root || self.template.run_as_user.is_some() {
             let mut sc = serde_json::Map::new();
@@ -377,7 +375,8 @@ mod tests {
             ca_cert_pem: None,
         };
 
-        let (url, rx) = spawn_mock_http_server("409 Conflict", r#"{"reason":"AlreadyExists"}"#).await;
+        let (url, rx) =
+            spawn_mock_http_server("409 Conflict", r#"{"reason":"AlreadyExists"}"#).await;
         let exec = KubernetesJobExecutor::with_template(
             url,
             "media-workers",
@@ -398,12 +397,16 @@ mod tests {
             })
             .await
             .expect("409 Conflict must be treated as idempotent success");
-        assert_eq!(receipt.execution_ref, "media-workers/stream-worker-jobabc-123");
+        assert_eq!(
+            receipt.execution_ref,
+            "media-workers/stream-worker-jobabc-123"
+        );
 
         let captured = rx.await.unwrap();
         let body: Value = serde_json::from_str(&captured.body).unwrap();
         assert_eq!(
-            body.pointer("/spec/ttlSecondsAfterFinished").and_then(Value::as_u64),
+            body.pointer("/spec/ttlSecondsAfterFinished")
+                .and_then(Value::as_u64),
             Some(1800)
         );
         assert_eq!(

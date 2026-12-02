@@ -159,7 +159,12 @@ async fn admin_bootstrap_token_never_locks_out_under_api_key_and_admin_redirects
         .unwrap();
     assert_eq!(redir.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(
-        redir.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        redir
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "/admin/"
     );
 
@@ -235,7 +240,9 @@ async fn admin_bootstrap_token_never_locks_out_under_api_key_and_admin_redirects
         "SAMEORIGIN"
     );
 
-    let https_req = public_router
+    // Untrusted peer sending X-Forwarded-Proto: https must NOT trick HSTS header emission.
+    let untrusted_fwd = public_router
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
@@ -246,7 +253,28 @@ async fn admin_bootstrap_token_never_locks_out_under_api_key_and_admin_redirects
         )
         .await
         .unwrap();
-    assert!(https_req
+    assert!(untrusted_fwd
+        .headers()
+        .get(header::STRICT_TRANSPORT_SECURITY)
+        .is_none());
+
+    // Trusted proxy peer with X-Forwarded-Proto: https emits HSTS cleanly.
+    let mut trusted_state = state.clone();
+    trusted_state.config.server.trusted_proxies = vec!["10.0.0.0/8".to_string()];
+    let trusted_public = build_router(trusted_state, None);
+    let mut https_req = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    https_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            "10.1.2.3:45678".parse().unwrap(),
+        ));
+    let https_resp = trusted_public.oneshot(https_req).await.unwrap();
+    assert!(https_resp
         .headers()
         .get(header::STRICT_TRANSPORT_SECURITY)
         .unwrap()
@@ -397,7 +425,11 @@ async fn singleflight_coalesces_cold_manifest_fetches_and_streams_expose_timing_
     let mut base_cfg = AppConfig::default();
     base_cfg.storage.backend = StorageBackendKind::Local;
     base_cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
-    let inner_storage = Arc::new(OpenDalStorage::from_config(&base_cfg.storage).await.unwrap());
+    let inner_storage = Arc::new(
+        OpenDalStorage::from_config(&base_cfg.storage)
+            .await
+            .unwrap(),
+    );
     let read_calls = Arc::new(AtomicUsize::new(0));
     let counting_storage: Arc<dyn StorageBackend> = Arc::new(CountingDelayedManifestStorage {
         inner: inner_storage,
@@ -440,7 +472,9 @@ async fn singleflight_coalesces_cold_manifest_fetches_and_streams_expose_timing_
         .storage
         .put_bytes(
             &StorageKeys::cmaf_master_hls("vid-sf").unwrap(),
-            Bytes::from_static(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nv_720p/playlist.m3u8\n"),
+            Bytes::from_static(
+                b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nv_720p/playlist.m3u8\n",
+            ),
         )
         .await
         .unwrap();

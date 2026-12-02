@@ -96,10 +96,20 @@ impl RuntimePolicyCache {
 
     /// Refreshes the cached snapshot from `metadata` when a persisted row exists.
     pub async fn sync_from_store(&self, metadata: &dyn MetadataStore) -> CoreResult<()> {
-        if let Some(snapshot) = metadata.get_runtime_policy().await? {
-            self.set(snapshot).await;
-        }
+        let _ = self.sync_from_store_changed(metadata).await?;
         Ok(())
+    }
+
+    /// Refreshes the cached snapshot from `metadata`, returning `true` if the snapshot changed.
+    pub async fn sync_from_store_changed(&self, metadata: &dyn MetadataStore) -> CoreResult<bool> {
+        if let Some(snapshot) = metadata.get_runtime_policy().await? {
+            let mut guard = self.inner.write().await;
+            if *guard != snapshot {
+                *guard = snapshot;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -481,16 +491,37 @@ pub fn spawn_api_control_bus_listener(
     let auth = Arc::clone(&state.auth);
 
     tokio::spawn(async move {
+        let fallback_period = std::time::Duration::from_secs(60);
+        let mut fallback_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + fallback_period,
+            fallback_period,
+        );
+        fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
+                _ = fallback_tick.tick() => {
+                    let _ = storage_resolver.sync_from_store().await;
+                    if let Ok(true) = runtime_policy.sync_from_store_changed(&*metadata).await {
+                        manifest_cache.invalidate_all();
+                    }
+                    if let Some(dyn_auth) = auth
+                        .as_any()
+                        .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
+                    {
+                        let _ = dyn_auth.sync_from_store().await;
+                    }
+                }
                 res = rx.recv() => match res {
                     Ok(ClusterEvent::StorageProfileChanged { .. }) => {
                         let _ = storage_resolver.sync_from_store().await;
+                        manifest_cache.invalidate_all();
                     }
                     Ok(ClusterEvent::RuntimePolicyChanged { .. }) => {
                         let _ = runtime_policy.sync_from_store(&*metadata).await;
+                        manifest_cache.invalidate_all();
                     }
                     Ok(ClusterEvent::AuthPolicyChanged { .. }) => {
                         if let Some(dyn_auth) = auth
@@ -520,6 +551,7 @@ pub fn spawn_api_control_bus_listener(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let _ = storage_resolver.sync_from_store().await;
                         let _ = runtime_policy.sync_from_store(&*metadata).await;
+                        manifest_cache.invalidate_all();
                         if let Some(dyn_auth) = auth
                             .as_any()
                             .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())

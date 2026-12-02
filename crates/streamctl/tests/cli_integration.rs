@@ -1089,20 +1089,23 @@ async fn blueprint_observability_and_multi_infra_generate_valid_yaml_and_grafana
     assert_eq!(obs_c_json["target"], "observability");
     assert_eq!(obs_c_json["sub_target"], "compose");
 
-    let prom_yml = fs::read_to_string(obs_compose_dir.join("prometheus.yml")).expect("prometheus.yml");
-    let prom_val: serde_yaml::Value = serde_yaml::from_str(&prom_yml).expect("valid prometheus.yml");
+    let prom_yml =
+        fs::read_to_string(obs_compose_dir.join("prometheus.yml")).expect("prometheus.yml");
+    let prom_val: serde_yaml::Value =
+        serde_yaml::from_str(&prom_yml).expect("valid prometheus.yml");
     assert!(prom_val["scrape_configs"].as_sequence().unwrap().len() >= 2);
 
-    let compose_yml =
-        fs::read_to_string(obs_compose_dir.join("docker-compose.observability.yml"))
-            .expect("compose yml");
+    let compose_yml = fs::read_to_string(obs_compose_dir.join("docker-compose.observability.yml"))
+        .expect("compose yml");
     let compose_val: serde_yaml::Value =
         serde_yaml::from_str(&compose_yml).expect("valid compose yml");
     assert!(compose_val["services"]["prometheus"].is_mapping());
     assert!(compose_val["services"]["grafana"].is_mapping());
 
-    let ds_yml = fs::read_to_string(obs_compose_dir.join("grafana/provisioning/datasources/prometheus.yaml"))
-        .expect("datasource yaml");
+    let ds_yml = fs::read_to_string(
+        obs_compose_dir.join("grafana/provisioning/datasources/prometheus.yaml"),
+    )
+    .expect("datasource yaml");
     let _: serde_yaml::Value = serde_yaml::from_str(&ds_yml).expect("valid datasource yaml");
 
     let dash1_raw = fs::read_to_string(

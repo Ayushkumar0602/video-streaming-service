@@ -239,7 +239,10 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
         let ttl = expires_in_secs.max(1);
         let sas_url = self.sign_sas(key, "cw", Utc::now(), ttl)?;
         let block_id = BASE64_STANDARD.encode(format!("{part_number:06}"));
-        let url = format!("{sas_url}&comp=block&blockid={}", pct_encode(&block_id, true));
+        let url = format!(
+            "{sas_url}&comp=block&blockid={}",
+            pct_encode(&block_id, true)
+        );
         let mut headers = std::collections::BTreeMap::new();
         if let Some(len) = content_length {
             headers.insert("Content-Length".to_string(), len.to_string());

@@ -137,6 +137,14 @@ impl InvalidationEpochs {
 
         generation
     }
+
+    fn bump_all(&mut self) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1);
+        self.floor = self.next_gen;
+        self.entries.clear();
+        self.lru = LruIndex::default();
+        self.floor
+    }
 }
 
 #[derive(Debug)]
@@ -403,6 +411,15 @@ impl ManifestCache for BoundedManifestCache {
                 inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
             }
         }
+    }
+
+    fn invalidate_all(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.epochs.bump_all();
+        inner.entries.clear();
+        inner.lru = LruIndex::default();
+        inner.video_index.clear();
+        inner.total_bytes = 0;
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {

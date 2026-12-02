@@ -49,6 +49,8 @@ pub struct WorkerCompletePayload {
     pub poster_key: Option<String>,
     pub storyboard_vtt_key: Option<String>,
     #[serde(default)]
+    pub encryption_mode: Option<String>,
+    #[serde(default)]
     pub renditions: Vec<Rendition>,
 }
 
@@ -99,7 +101,11 @@ fn verify_worker_bearer(
                 .map(|_| trimmed[7..].trim())
         })
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError(CoreError::Unauthorized("missing worker job bearer token".into())))?;
+        .ok_or_else(|| {
+            ApiError(CoreError::Unauthorized(
+                "missing worker job bearer token".into(),
+            ))
+        })?;
 
     verify_job_token(&secret, token, job_id, Utc::now().timestamp()).map_err(ApiError)
 }
@@ -152,6 +158,15 @@ async fn report_worker_complete(
                 .metadata
                 .set_storyboard_key(&claims.video_id, body.storyboard_vtt_key.as_deref())
                 .await?;
+        }
+        if let Some(ref mode) = body.encryption_mode {
+            let trimmed = mode.trim();
+            if !trimmed.is_empty() {
+                state
+                    .metadata
+                    .set_video_encryption_mode(&claims.video_id, trimmed)
+                    .await?;
+            }
         }
         state
             .metadata
@@ -237,17 +252,19 @@ pub fn build_worker_http_router_with_metrics(
         .route("/healthz/ready", get(|| async { "ready" }))
         .route(
             "/metrics",
-            get(|State(st): State<WorkerHttpState>, headers: HeaderMap| async move {
-                match st.metrics {
-                    Some(ref rec) => crate::routes::health::render_prometheus_response(
-                        rec.as_ref(),
-                        st.metrics_enabled,
-                        st.metrics_auth_token.as_deref(),
-                        &headers,
-                    ),
-                    None => StatusCode::NOT_FOUND.into_response(),
-                }
-            }),
+            get(
+                |State(st): State<WorkerHttpState>, headers: HeaderMap| async move {
+                    match st.metrics {
+                        Some(ref rec) => crate::routes::health::render_prometheus_response(
+                            rec.as_ref(),
+                            st.metrics_enabled,
+                            st.metrics_auth_token.as_deref(),
+                            &headers,
+                        ),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
         )
         .route("/invoke", post(handle_worker_invoke))
         .with_state(state)
@@ -263,29 +280,36 @@ async fn handle_worker_invoke(
         WorkerInvokePayload::Direct { job_id } => (job_id, None),
     };
 
-    if let Some(ref secret) = state.signing_secret {
-        let bearer = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| {
-                let t = raw.trim();
-                t.get(..7)
-                    .filter(|p| p.eq_ignore_ascii_case("bearer "))
-                    .map(|_| t[7..].trim())
-            });
-        let tok_opt = maybe_token.as_deref().or(bearer);
-        let Some(tok) = tok_opt else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "ok": false, "error": "missing signed worker job token" })),
-            );
-        };
-        if let Err(err) = verify_job_token(secret, tok, &job_id, Utc::now().timestamp()) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-            );
-        }
+    let Some(ref secret) = state.signing_secret else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "worker-http signing secret is not configured; refusing unauthenticated execution"
+            })),
+        );
+    };
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let t = raw.trim();
+            t.get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                .map(|_| t[7..].trim())
+        });
+    let tok_opt = maybe_token.as_deref().or(bearer);
+    let Some(tok) = tok_opt else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "missing signed worker job token" })),
+        );
+    };
+    if let Err(err) = verify_job_token(secret, tok, &job_id, Utc::now().timestamp()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        );
     }
 
     match state.handler.execute_job_id(&job_id).await {
@@ -409,5 +433,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn worker_http_fails_closed_without_signing_secret() {
+        let app = build_worker_http_router(Arc::new(StubWorkerHandler), None);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"job_id":"job_1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

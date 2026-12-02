@@ -473,11 +473,41 @@ impl JobQueue for SqliteJobQueue {
     }
 
     async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.release_lease_with_delay(job_id, worker_id, std::time::Duration::ZERO)
+            .await
+    }
+
+    async fn release_lease_after(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: std::time::Duration,
+    ) -> CoreResult<()> {
+        self.release_lease_with_delay(job_id, worker_id, delay)
+            .await
+    }
+}
+
+impl SqliteJobQueue {
+    async fn release_lease_with_delay(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: std::time::Duration,
+    ) -> CoreResult<()> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
-            let now_ts = to_sqlite_ts(Utc::now());
+            let now = Utc::now();
+            let now_ts = to_sqlite_ts(now);
+            let next_run = if delay.is_zero() {
+                now
+            } else {
+                let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(60_000);
+                now + chrono::Duration::milliseconds(delay_ms)
+            };
+            let next_run_ts = to_sqlite_ts(next_run);
             let updated = sqlx::query(
                 "UPDATE jobs
                  SET status = 'pending',
@@ -485,9 +515,10 @@ impl JobQueue for SqliteJobQueue {
                      claimed_by = NULL,
                      lease_expires_at = NULL,
                      next_run_at = ?1,
-                     updated_at = ?1
-                 WHERE id = ?2 AND status = 'leased' AND claimed_by = ?3",
+                     updated_at = ?2
+                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4",
             )
+            .bind(&next_run_ts)
             .bind(&now_ts)
             .bind(job_id)
             .bind(worker_id)

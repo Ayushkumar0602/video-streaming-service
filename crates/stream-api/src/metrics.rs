@@ -234,9 +234,8 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
     fn record_upload_resumed(&self, bytes_saved: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.upload_resumptions = guard.upload_resumptions.saturating_add(1);
-        guard.upload_resumed_bytes_saved = guard
-            .upload_resumed_bytes_saved
-            .saturating_add(bytes_saved);
+        guard.upload_resumed_bytes_saved =
+            guard.upload_resumed_bytes_saved.saturating_add(bytes_saved);
     }
 
     fn record_expired_upload_reaped(&self) {
@@ -479,7 +478,10 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
             "# HELP stream_deletions_completed_total Total video deletions purged from storage cleanly.\n\
              # TYPE stream_deletions_completed_total counter\n",
         );
-        let _ = writeln!(out, "stream_deletions_completed_total {completed_deletions}");
+        let _ = writeln!(
+            out,
+            "stream_deletions_completed_total {completed_deletions}"
+        );
 
         out.push_str(
             "# HELP stream_deletions_failed_total Total video deletion purge attempts scheduled for retry.\n\

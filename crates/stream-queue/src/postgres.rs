@@ -493,10 +493,48 @@ impl JobQueue for PostgresJobQueue {
     }
 
     async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.release_lease_with_delay(job_id, worker_id, Duration::ZERO)
+            .await
+    }
+
+    async fn release_lease_after(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: Duration,
+    ) -> CoreResult<()> {
+        self.release_lease_with_delay(job_id, worker_id, delay)
+            .await
+    }
+
+    async fn wait_until_ready(&self, max_wait: Duration) {
+        let notified = self.signal.wake.notified();
+        tokio::pin!(notified);
+        if self.signal.pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let _ = tokio::time::timeout(max_wait, notified).await;
+        self.signal.pending.store(false, Ordering::Release);
+    }
+}
+
+impl PostgresJobQueue {
+    async fn release_lease_with_delay(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: Duration,
+    ) -> CoreResult<()> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let now = Utc::now();
+        let next_run_at = if delay.is_zero() {
+            now
+        } else {
+            let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(60_000);
+            now + chrono::Duration::milliseconds(delay_ms)
+        };
         let updated = sqlx::query(
             "UPDATE jobs
              SET status = 'pending',
@@ -504,9 +542,10 @@ impl JobQueue for PostgresJobQueue {
                  claimed_by = NULL,
                  lease_expires_at = NULL,
                  next_run_at = $1,
-                 updated_at = $1
-             WHERE id = $2 AND status = 'leased' AND claimed_by = $3",
+                 updated_at = $2
+             WHERE id = $3 AND status = 'leased' AND claimed_by = $4",
         )
+        .bind(next_run_at)
         .bind(now)
         .bind(job_id)
         .bind(worker_id)
@@ -519,24 +558,16 @@ impl JobQueue for PostgresJobQueue {
                 "job '{job_id}' cannot release lease for worker '{worker_id}'"
             )));
         }
-        sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(JOB_ENQUEUED_CHANNEL)
-            .bind(job_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+        if delay.is_zero() {
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(JOB_ENQUEUED_CHANNEL)
+                .bind(job_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        }
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
-    }
-
-    async fn wait_until_ready(&self, max_wait: Duration) {
-        let notified = self.signal.wake.notified();
-        tokio::pin!(notified);
-        if self.signal.pending.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let _ = tokio::time::timeout(max_wait, notified).await;
-        self.signal.pending.store(false, Ordering::Release);
     }
 }
 

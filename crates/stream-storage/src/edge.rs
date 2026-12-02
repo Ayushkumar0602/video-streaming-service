@@ -92,11 +92,12 @@ impl EdgeUrlSigner for CloudflareHmacSigner {
     }
 }
 
-/// AWS CloudFront canned-policy RSA-SHA1 [`EdgeUrlSigner`] (`Expires`, `Signature`, `Key-Pair-Id`).
+/// AWS CloudFront canned-policy or custom-prefix-policy RSA-SHA1 [`EdgeUrlSigner`].
 #[derive(Clone)]
 pub struct CloudFrontSignedUrlSigner {
     key_pair_id: String,
     signing_key: SigningKey<Sha1>,
+    prefix_mode: bool,
 }
 
 impl fmt::Debug for CloudFrontSignedUrlSigner {
@@ -127,12 +128,31 @@ impl CloudFrontSignedUrlSigner {
         Ok(Self {
             key_pair_id: key_pair_id.trim().to_string(),
             signing_key: SigningKey::<Sha1>::new(rsa_key),
+            prefix_mode: false,
         })
+    }
+
+    pub fn with_prefix_mode(mut self, prefix_mode: bool) -> Self {
+        self.prefix_mode = prefix_mode;
+        self
+    }
+
+    /// Computes a deterministic expiry quantized to `bucket_secs` so all viewers in the same
+    /// bucket receive an identical CloudFront Custom Policy query string with at least `expires_in_secs`
+    /// remaining lifetime.
+    pub fn quantized_bucket_expiry(now_unix: i64, expires_in_secs: u64, bucket_secs: u64) -> i64 {
+        let ttl = expires_in_secs.clamp(1, 86_400) as i64;
+        if bucket_secs == 0 {
+            return now_unix.saturating_add(ttl);
+        }
+        let b = bucket_secs as i64;
+        let bucket_end = now_unix.div_euclid(b).saturating_add(1).saturating_mul(b);
+        bucket_end.saturating_add(ttl)
     }
 
     pub fn sign_at(&self, raw_url: &str, expires_at_unix: i64) -> CoreResult<String> {
         let trimmed = raw_url.trim();
-        let policy = canned_policy(trimmed, expires_at_unix);
+        let policy = policy_json(trimmed, expires_at_unix)?;
         let signature = self.signing_key.sign(policy.as_bytes());
         let encoded_sig = cloudfront_base64(signature.to_bytes().as_ref());
         let sep = if trimmed.contains('?') { '&' } else { '?' };
@@ -141,25 +161,66 @@ impl CloudFrontSignedUrlSigner {
             self.key_pair_id
         ))
     }
+
+    /// Signs a CloudFront custom policy for a wildcard resource URL (e.g.
+    /// `https://cdn.example.com/videos/v1/cmaf/*`), returning only the query parameters
+    /// (`Policy=...&Signature=...&Key-Pair-Id=...`).
+    pub fn sign_prefix_at(
+        &self,
+        wildcard_resource_url: &str,
+        expires_at_unix: i64,
+    ) -> CoreResult<String> {
+        let trimmed = wildcard_resource_url.trim();
+        let policy = policy_json(trimmed, expires_at_unix)?;
+        let encoded_policy = cloudfront_base64(policy.as_bytes());
+        let signature = self.signing_key.sign(policy.as_bytes());
+        let encoded_sig = cloudfront_base64(signature.to_bytes().as_ref());
+        Ok(format!(
+            "Policy={encoded_policy}&Signature={encoded_sig}&Key-Pair-Id={}",
+            self.key_pair_id
+        ))
+    }
 }
 
 #[async_trait]
 impl EdgeUrlSigner for CloudFrontSignedUrlSigner {
     async fn sign_url(&self, raw_url: &str, expires_in_secs: u64) -> CoreResult<String> {
-        let ttl = expires_in_secs.max(1) as i64;
+        let ttl = expires_in_secs.clamp(1, 86_400) as i64;
         let exp = Utc::now().timestamp().saturating_add(ttl);
         self.sign_at(raw_url, exp)
     }
 
+    async fn sign_prefix_query(
+        &self,
+        raw_prefix_wildcard_url: &str,
+        expires_in_secs: u64,
+        bucket_secs: u64,
+    ) -> CoreResult<Option<String>> {
+        let exp =
+            Self::quantized_bucket_expiry(Utc::now().timestamp(), expires_in_secs, bucket_secs);
+        let query = self.sign_prefix_at(raw_prefix_wildcard_url, exp)?;
+        Ok(Some(query))
+    }
+
     fn is_per_request_signed(&self) -> bool {
-        true
+        !self.prefix_mode
     }
 }
 
-fn canned_policy(raw_url: &str, expires_at_unix: i64) -> String {
-    format!(
-        "{{\"Statement\":[{{\"Resource\":\"{raw_url}\",\"Condition\":{{\"DateLessThan\":{{\"AWS:EpochTime\":{expires_at_unix}}}}}}}]}}"
-    )
+fn policy_json(resource_url: &str, expires_at_unix: i64) -> CoreResult<String> {
+    let trimmed = resource_url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('"')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CoreError::Validation(
+            "CloudFront policy resource URL contains invalid characters".into(),
+        ));
+    }
+    Ok(format!(
+        "{{\"Statement\":[{{\"Resource\":\"{trimmed}\",\"Condition\":{{\"DateLessThan\":{{\"AWS:EpochTime\":{expires_at_unix}}}}}}}]}}"
+    ))
 }
 
 fn cloudfront_base64(bytes: &[u8]) -> String {
@@ -168,6 +229,40 @@ fn cloudfront_base64(bytes: &[u8]) -> String {
         .replace('+', "-")
         .replace('=', "_")
         .replace('/', "~")
+}
+
+fn build_cloudfront_signer(
+    cfg: &StorageConfig,
+    prefix_mode: bool,
+) -> CoreResult<Arc<dyn EdgeUrlSigner>> {
+    let mode_label = if prefix_mode {
+        "cloudfront_prefix"
+    } else {
+        "cloudfront_signed_url"
+    };
+    let key_id = cfg
+        .cloudfront_key_pair_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "storage.cloudfront_key_pair_id is required for {mode_label} signing"
+            ))
+        })?;
+    let pem = cfg
+        .cloudfront_private_key_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "storage.cloudfront_private_key_pem is required for {mode_label} signing"
+            ))
+        })?;
+    Ok(Arc::new(
+        CloudFrontSignedUrlSigner::from_pem(key_id, pem)?.with_prefix_mode(prefix_mode),
+    ))
 }
 
 /// Builds the configured [`EdgeUrlSigner`] from [`StorageConfig`].
@@ -187,31 +282,8 @@ pub fn build_edge_url_signer(cfg: &StorageConfig) -> CoreResult<Arc<dyn EdgeUrlS
                 })?;
             Ok(Arc::new(CloudflareHmacSigner::new(secret.as_bytes())?))
         }
-        EdgeSigningMode::CloudFrontSignedUrl => {
-            let key_id = cfg
-                .cloudfront_key_pair_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "storage.cloudfront_key_pair_id is required for cloudfront_signed_url signing"
-                            .into(),
-                    )
-                })?;
-            let pem = cfg
-                .cloudfront_private_key_pem
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "storage.cloudfront_private_key_pem is required for cloudfront_signed_url signing"
-                            .into(),
-                    )
-                })?;
-            Ok(Arc::new(CloudFrontSignedUrlSigner::from_pem(key_id, pem)?))
-        }
+        EdgeSigningMode::CloudFrontSignedUrl => build_cloudfront_signer(cfg, false),
+        EdgeSigningMode::CloudFrontPrefix => build_cloudfront_signer(cfg, true),
         EdgeSigningMode::Auto => {
             if let Some(secret) = cfg
                 .edge_hmac_secret
@@ -221,17 +293,18 @@ pub fn build_edge_url_signer(cfg: &StorageConfig) -> CoreResult<Arc<dyn EdgeUrlS
             {
                 return Ok(Arc::new(CloudflareHmacSigner::new(secret.as_bytes())?));
             }
-            if let (Some(key_id), Some(pem)) = (
-                cfg.cloudfront_key_pair_id
+            if cfg
+                .cloudfront_key_pair_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                && cfg
+                    .cloudfront_private_key_pem
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                cfg.cloudfront_private_key_pem
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ) {
-                return Ok(Arc::new(CloudFrontSignedUrlSigner::from_pem(key_id, pem)?));
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return build_cloudfront_signer(cfg, false);
             }
             Ok(Arc::new(NoopEdgeUrlSigner))
         }
@@ -301,10 +374,75 @@ mod tests {
         let sig_std = sig_cf.replace('-', "+").replace('_', "=").replace('~', "/");
         let sig_bytes = BASE64_STANDARD.decode(sig_std).unwrap();
         let verifying = rsa::pkcs1v15::VerifyingKey::<Sha1>::new(private_key.to_public_key());
-        let policy = canned_policy(raw_url, 1_900_000_000);
+        let policy = policy_json(raw_url, 1_900_000_000).unwrap();
         let parsed_json: serde_json::Value = serde_json::from_str(&policy).unwrap();
         assert_eq!(parsed_json["Statement"][0]["Resource"], raw_url);
         let parsed_sig = rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice()).unwrap();
         verifying.verify(policy.as_bytes(), &parsed_sig).unwrap();
+    }
+
+    #[test]
+    fn cloudfront_prefix_signer_generates_custom_policy_and_deterministic_buckets() {
+        let mut rng = rand::thread_rng();
+        let private_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let pem = private_key
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap();
+
+        let signer = CloudFrontSignedUrlSigner::from_pem("KPREFIX123", &pem)
+            .unwrap()
+            .with_prefix_mode(true);
+        assert!(!signer.is_per_request_signed());
+
+        let wildcard = "https://d111111abcdef8.cloudfront.net/videos/v1/cmaf/*";
+        let q1 = signer.sign_prefix_at(wildcard, 1_900_000_060).unwrap();
+        assert!(q1.starts_with("Policy="));
+        assert!(q1.contains("&Signature="));
+        assert!(q1.contains("&Key-Pair-Id=KPREFIX123"));
+
+        let policy_cf = q1
+            .split("Policy=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        let sig_cf = q1
+            .split("Signature=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        let decode_cf = |s: &str| {
+            BASE64_STANDARD
+                .decode(s.replace('-', "+").replace('_', "=").replace('~', "/"))
+                .unwrap()
+        };
+        let policy_bytes = decode_cf(policy_cf);
+        let sig_bytes = decode_cf(sig_cf);
+        let parsed_json: serde_json::Value = serde_json::from_slice(&policy_bytes).unwrap();
+        assert_eq!(parsed_json["Statement"][0]["Resource"], wildcard);
+
+        let verifying = rsa::pkcs1v15::VerifyingKey::<Sha1>::new(private_key.to_public_key());
+        let parsed_sig = rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice()).unwrap();
+        verifying.verify(&policy_bytes, &parsed_sig).unwrap();
+
+        let applied = signer.apply_prefix_query(
+            "https://d111111abcdef8.cloudfront.net/videos/v1/cmaf/720p/seg1.m4s",
+            &q1,
+        );
+        assert!(applied.contains("?Policy="));
+
+        // Deterministic bucket guarantees > ttl remaining lifetime even if ttl < bucket
+        let exp_a = CloudFrontSignedUrlSigner::quantized_bucket_expiry(1000, 10, 60);
+        let exp_b = CloudFrontSignedUrlSigner::quantized_bucket_expiry(1019, 10, 60);
+        assert_eq!(exp_a, exp_b);
+        assert!(exp_b >= 1019 + 10);
+
+        // Rejects JSON-breaking characters in resource URL
+        assert!(signer
+            .sign_prefix_at("https://cdn.example.com/a\",\"evil\":1", 1_900_000_000)
+            .is_err());
     }
 }

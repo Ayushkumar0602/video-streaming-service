@@ -585,8 +585,7 @@ impl TranscodeEngine for FfmpegTranscoder {
         let visual_source = lowest_encoded_path.as_deref().unwrap_or(&req.input_path);
 
         let poster_path = req.output_dir.join("poster.jpg");
-        let thumb_args =
-            build_thumbnail_args(visual_source, &poster_path, req.probe.duration_secs);
+        let thumb_args = build_thumbnail_args(visual_source, &poster_path, req.probe.duration_secs);
         let (thumb_res, storyboard_res) = tokio::join!(
             run_ffmpeg_subprocess(&thumb_args, None, &cancel),
             generate_storyboard_nonfatal(

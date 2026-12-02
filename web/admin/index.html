@@ -357,6 +357,30 @@
                 </div>
                 <small id="sp-creds-hint" class="muted"></small>
                 <div class="form-row-3" style="margin-top:8px;">
+                  <label class="field">
+                    <span>Upload Mode</span>
+                    <select id="sp-upload-mode">
+                      <option value="">Auto (Client Choice)</option>
+                      <option value="direct_presigned">direct_presigned (Single PUT to Bucket)</option>
+                      <option value="multipart_presigned">multipart_presigned (Multipart S3/R2)</option>
+                      <option value="proxy">proxy (TUS via Control Plane)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Edge Delivery Mode</span>
+                    <select id="sp-edge-delivery">
+                      <option value="">Auto (Follow Runtime Policy)</option>
+                      <option value="public_url">public_url (CDN Base URL)</option>
+                      <option value="presigned">presigned (Short-Lived Bucket Signed URL)</option>
+                      <option value="proxy">proxy (Stream via Control Plane)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Signed URL TTL (secs, Optional)</span>
+                    <input id="sp-signed-ttl" type="number" min="15" max="3600" placeholder="Policy default (300)">
+                  </label>
+                </div>
+                <div class="form-row-3" style="margin-top:8px;">
                   <label class="checkbox-row"><input id="sp-delete-raw" type="checkbox" checked><span>Auto-delete raw source after ready (saves storage cost)</span></label>
                   <label class="checkbox-row"><input id="sp-is-default" type="checkbox" checked><span>Set as default upload target</span></label>
                   <label class="checkbox-row"><input id="sp-enabled" type="checkbox" checked><span>Enabled</span></label>
@@ -482,6 +506,8 @@
                     <label class="chip"><input type="checkbox" name="pol-abr-profile" value="480p"><span>480p</span></label>
                     <label class="chip"><input type="checkbox" name="pol-abr-profile" value="720p"><span>720p</span></label>
                     <label class="chip"><input type="checkbox" name="pol-abr-profile" value="1080p"><span>1080p</span></label>
+                    <label class="chip"><input type="checkbox" name="pol-abr-profile" value="1440p"><span>1440p</span></label>
+                    <label class="chip"><input type="checkbox" name="pol-abr-profile" value="2160p"><span>2160p (4K)</span></label>
                   </div>
                 </div>
                 <label class="checkbox-row" style="margin:10px 0;">
@@ -512,6 +538,70 @@
                     <span>FFmpeg Threads (0 = Auto)</span>
                     <input id="pol-ffmpeg-threads" type="number" min="0" max="64" value="0">
                   </label>
+                </div>
+                <div class="form-row-2" style="margin-top:10px;">
+                  <label class="field">
+                    <span>Segment Duration (secs)</span>
+                    <input id="pol-segment-duration" type="number" min="2" max="15" value="4">
+                  </label>
+                  <label class="field">
+                    <span>GOP Size (frames)</span>
+                    <input id="pol-gop-size" type="number" min="24" max="360" value="48">
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-top:16px;">
+              <div class="panel">
+                <div class="panel-head"><h3>Edge Delivery &amp; ABR Playback (<code>EdgeDelivery</code> / <code>AbrPlayer</code>)</h3></div>
+                <label class="checkbox-row" style="margin-bottom:10px;">
+                  <input id="pol-direct-segments" type="checkbox" checked>
+                  <span>Direct Zero-Hop Segment URIs (embed signed CDN/S3 URLs in playlists; uncheck for strict per-chunk 307 gate)</span>
+                </label>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Edge Signing Mode</span>
+                    <select id="pol-edge-signing-mode">
+                      <option value="">Inherit Server Config</option>
+                      <option value="auto">auto</option>
+                      <option value="cloudfront_prefix">cloudfront_prefix (CDN-Cacheable Prefix Policy)</option>
+                      <option value="cloudfront_signed_url">cloudfront_signed_url (Canned RSA)</option>
+                      <option value="cloudflare_hmac">cloudflare_hmac</option>
+                      <option value="presigned_get">presigned_get (Bucket Presigned GET)</option>
+                      <option value="none">none (Unsigned CDN)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Fallback 307 Redirect</span>
+                    <select id="pol-edge-redirect">
+                      <option value="">Inherit Server Config</option>
+                      <option value="true">Enabled (307 Redirect)</option>
+                      <option value="false">Disabled (API Proxy Fallback)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="form-row-2">
+                  <label class="field"><span>Signed URL TTL (secs, 15–3600)</span><input id="pol-edge-ttl" type="number" min="15" max="3600" value="300"></label>
+                  <label class="field"><span>Prefix Bucket Window (secs, 0–600)</span><input id="pol-prefix-bucket" type="number" min="0" max="600" value="60"></label>
+                </div>
+                <div class="form-row-3">
+                  <label class="field"><span>Default ABR Bitrate (bps)</span><input id="pol-abr-bw" type="number" min="50000" max="500000000" value="2500000"></label>
+                  <label class="field"><span>Min Buffer (secs)</span><input id="pol-abr-min-buf" type="number" min="1" max="120" value="8"></label>
+                  <label class="field"><span>Max Buffer (secs)</span><input id="pol-abr-max-buf" type="number" min="1" max="300" value="30"></label>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head"><h3>Security &amp; Retention (<code>Security</code> / <code>Retention</code>)</h3></div>
+                <div class="form-row-2">
+                  <label class="field"><span>Upload Resumption Retention (hours)</span><input id="pol-upload-retention-hours" type="number" min="1" max="720" value="48"></label>
+                  <label class="field"><span>Embed Frame Ancestors</span><input id="pol-frame-ancestors" type="text" placeholder="'self'"></label>
+                </div>
+                <label class="field"><span>CSP Extra Media Origins (comma-separated)</span><input id="pol-csp-media" type="text" placeholder="https://cdn.example.com"></label>
+                <div class="form-row-2" style="margin-top:10px;">
+                  <label class="checkbox-row"><input id="pol-resumption" type="checkbox" checked><span>Enable Upload Resumption</span></label>
+                  <label class="checkbox-row"><input id="pol-enable-hsts" type="checkbox"><span>Enable HSTS Headers</span></label>
                 </div>
               </div>
             </div>

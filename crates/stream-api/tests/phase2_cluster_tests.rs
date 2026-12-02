@@ -324,6 +324,7 @@ spec:
                 webhook_url: None,
                 error_message: None,
                 storage_location: "cluster-r2".into(),
+                encryption_mode: None,
                 created_at: now,
                 updated_at: now,
             },

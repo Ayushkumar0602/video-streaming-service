@@ -2047,6 +2047,7 @@ mod tests {
 
     impl TempFileGuard {
         fn new(contents: &str) -> Self {
+            // nosemgrep: rust.lang.security.temp-dir.temp-dir (unit-test only, unique UUID v7 suffix + TempFileGuard drop cleanup)
             let path =
                 std::env::temp_dir().join(format!("stream-core-config-{}.toml", crate::new_id()));
             fs::write(&path, contents).unwrap();
@@ -2426,6 +2427,7 @@ mod tests {
     #[test]
     fn config_load_errors_on_missing_explicit_file() {
         let _guard = ENV_LOCK.lock().unwrap();
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir (unit-test probing non-existent UUID path; never created or executed)
         let missing = std::env::temp_dir().join(format!("does-not-exist-{}.toml", crate::new_id()));
         let err = AppConfig::load(Some(&missing)).unwrap_err();
         assert_eq!(err.code(), "validation");

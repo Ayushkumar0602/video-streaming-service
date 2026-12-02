@@ -1733,7 +1733,11 @@ pub async fn handle_auth(
     }
 }
 
-fn render_whoami(format: OutputFormat, resp: &WhoAmIResponse, out: &mut dyn Write) -> CliResult<()> {
+fn render_whoami(
+    format: OutputFormat,
+    resp: &WhoAmIResponse,
+    out: &mut dyn Write,
+) -> CliResult<()> {
     match format {
         OutputFormat::Json => write_json(out, resp),
         OutputFormat::Yaml => write_yaml(out, resp),
@@ -1773,7 +1777,11 @@ fn render_auth_policy(
         OutputFormat::Table | OutputFormat::Wide => {
             writeln!(out, "Version:                 {}", view.version)?;
             writeln!(out, "Auth Mode:               {}", view.mode)?;
-            writeln!(out, "Allow Public Streams:    {}", view.allow_public_streams)?;
+            writeln!(
+                out,
+                "Allow Public Streams:    {}",
+                view.allow_public_streams
+            )?;
             writeln!(
                 out,
                 "Playback Token TTL (s):  {}",
@@ -1864,7 +1872,11 @@ fn render_created_api_key(
         OutputFormat::Json => write_json(out, &payload),
         OutputFormat::Yaml => write_yaml(out, &payload),
         OutputFormat::Table | OutputFormat::Wide => {
-            writeln!(out, "Created API key '{}' (id={})", resp.api_key.name, resp.api_key.id)?;
+            writeln!(
+                out,
+                "Created API key '{}' (id={})",
+                resp.api_key.name, resp.api_key.id
+            )?;
             writeln!(out, "Roles:   {}", resp.api_key.roles.join(", "))?;
             writeln!(
                 out,

@@ -21,6 +21,10 @@ export function renderComputePolicy(policy, whoami) {
   el('pol-version-badge').textContent = `v${policy.version}`;
   const d = policy.dispatch || {};
   const m = policy.media || {};
+  const abr = policy.abr_player || {};
+  const ed = policy.edge_delivery || {};
+  const ret = policy.retention || {};
+  const sec = policy.security || {};
 
   el('pol-topology').value = d.topology || 'embedded';
   el('pol-worker-executor').value = d.worker_executor || 'embedded';
@@ -42,6 +46,61 @@ export function renderComputePolicy(policy, whoami) {
   el('pol-encryption').value = m.encryption_mode || 'none';
   el('pol-encode-preset').value = m.encode_preset || 'veryfast';
   el('pol-ffmpeg-threads').value = String(m.ffmpeg_threads ?? 0);
+  if (el('pol-segment-duration')) {
+    el('pol-segment-duration').value = String(m.segment_duration_secs ?? 4);
+  }
+  if (el('pol-gop-size')) {
+    el('pol-gop-size').value = String(m.gop_size ?? 96);
+  }
+
+  if (el('pol-direct-segments')) {
+    el('pol-direct-segments').checked = abr.direct_segment_uris !== false;
+  }
+  if (el('pol-edge-signing-mode')) {
+    el('pol-edge-signing-mode').value = ed.edge_signing_mode || '';
+  }
+  if (el('pol-edge-redirect')) {
+    el('pol-edge-redirect').value =
+      ed.redirect_segments_to_public_url === true
+        ? 'true'
+        : ed.redirect_segments_to_public_url === false
+          ? 'false'
+          : '';
+  }
+  if (el('pol-edge-ttl')) {
+    el('pol-edge-ttl').value = String(ed.signed_url_ttl_secs ?? 300);
+  }
+  if (el('pol-prefix-bucket')) {
+    el('pol-prefix-bucket').value = String(ed.cloudfront_prefix_bucket_secs ?? 60);
+  }
+  if (el('pol-abr-bw')) {
+    el('pol-abr-bw').value = String(abr.default_bandwidth_bps ?? 8000000);
+  }
+  if (el('pol-abr-min-buf')) {
+    el('pol-abr-min-buf').value = String(abr.min_buffer_secs ?? 8);
+  }
+  if (el('pol-abr-max-buf')) {
+    el('pol-abr-max-buf').value = String(abr.max_buffer_secs ?? 30);
+  }
+  if (el('pol-upload-retention-hours')) {
+    el('pol-upload-retention-hours').value = String(
+      Math.max(1, Math.round((ret.upload_retention_secs ?? 172800) / 3600))
+    );
+  }
+  if (el('pol-resumption')) {
+    el('pol-resumption').checked = ret.enable_upload_resumption !== false;
+  }
+  if (el('pol-frame-ancestors')) {
+    el('pol-frame-ancestors').value = Array.isArray(sec.embed_frame_ancestors)
+      ? sec.embed_frame_ancestors.join(', ')
+      : '';
+  }
+  if (el('pol-csp-media')) {
+    el('pol-csp-media').value = (sec.csp_extra_media_origins || []).join(', ');
+  }
+  if (el('pol-enable-hsts')) {
+    el('pol-enable-hsts').checked = Boolean(sec.enable_hsts);
+  }
 
   updateExecutorVisibility();
 }
@@ -65,7 +124,9 @@ async function submitComputePolicy(ctx, dryRun) {
     return;
   }
 
+  const prevDispatch = ctx.state.runtimePolicy?.dispatch || {};
   const dispatchSpec = {
+    ...prevDispatch,
     topology: el('pol-topology').value,
     worker_executor: el('pol-worker-executor').value,
     accel: el('pol-accel').value,
@@ -79,16 +140,61 @@ async function submitComputePolicy(ctx, dryRun) {
     webhook_url: el('pol-webhook-url').value.trim() || null,
   };
 
-  const currentAuth = ctx.state.runtimePolicy?.auth || { mode: 'disabled' };
+  const currentPolicy = ctx.state.runtimePolicy || {};
+  const currentAuth = currentPolicy.auth || { mode: 'disabled' };
+  const prevAbr = currentPolicy.abr_player || {};
+  const prevRet = currentPolicy.retention || {};
+  const prevSec = currentPolicy.security || {};
+  const prevObs = currentPolicy.observability || {};
+  const redirectVal = el('pol-edge-redirect')?.value;
+
   const runtimeSpec = {
     auth_idp: currentAuth,
     media_defaults: {
+      ...(currentPolicy.media || {}),
       profiles,
       remux_if_compatible: Boolean(el('pol-remux').checked),
       encryption_mode: el('pol-encryption').value || 'none',
       encode_preset: el('pol-encode-preset').value || 'veryfast',
       ffmpeg_threads: Math.max(0, Number(el('pol-ffmpeg-threads').value || 0)),
+      segment_duration_secs: Number(el('pol-segment-duration')?.value || 4),
+      gop_size: Number(el('pol-gop-size')?.value || 96),
     },
+    abr_player: {
+      ...prevAbr,
+      direct_segment_uris: el('pol-direct-segments') ? Boolean(el('pol-direct-segments').checked) : true,
+      default_bandwidth_bps: Number(el('pol-abr-bw')?.value || prevAbr.default_bandwidth_bps || 8000000),
+      min_buffer_secs: Number(el('pol-abr-min-buf')?.value || prevAbr.min_buffer_secs || 8),
+      max_buffer_secs: Number(el('pol-abr-max-buf')?.value || prevAbr.max_buffer_secs || 30),
+    },
+    edge_delivery: {
+      edge_signing_mode: el('pol-edge-signing-mode')?.value.trim() || null,
+      signed_url_ttl_secs: Number(el('pol-edge-ttl')?.value || 300),
+      cloudfront_prefix_bucket_secs: Number(el('pol-prefix-bucket')?.value ?? 60),
+      redirect_segments_to_public_url:
+        redirectVal === 'true' ? true : redirectVal === 'false' ? false : null,
+    },
+    retention: {
+      ...prevRet,
+      upload_retention_secs: Math.max(
+        3600,
+        Number(el('pol-upload-retention-hours')?.value || 48) * 3600
+      ),
+      enable_upload_resumption: el('pol-resumption') ? Boolean(el('pol-resumption').checked) : true,
+    },
+    security: {
+      ...prevSec,
+      embed_frame_ancestors: (el('pol-frame-ancestors')?.value || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      csp_extra_media_origins: (el('pol-csp-media')?.value || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      enable_hsts: Boolean(el('pol-enable-hsts')?.checked),
+    },
+    observability: prevObs,
   };
 
   const payload = [

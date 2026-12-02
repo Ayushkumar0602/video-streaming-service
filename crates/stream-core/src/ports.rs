@@ -21,8 +21,8 @@ use crate::{
     ManifestMode, MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
     RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
     StorageProfileSummary, TranscodeJob, UploadBacklogSummary, UploadPartRecord,
-    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary,
-    VideoStatus, WebhookOutboxEntry,
+    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
+    WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -236,9 +236,11 @@ pub struct TenantScope {
 impl TenantScope {
     /// Returns `true` if any assigned role matches `allowed` (case-insensitive).
     pub fn has_any_role(&self, allowed: &[&str]) -> bool {
-        self.roles
-            .iter()
-            .any(|role| allowed.iter().any(|target| role.eq_ignore_ascii_case(target)))
+        self.roles.iter().any(|role| {
+            allowed
+                .iter()
+                .any(|target| role.eq_ignore_ascii_case(target))
+        })
     }
 
     /// Returns `true` when the caller holds the `"admin"` role (case-insensitive).
@@ -423,6 +425,15 @@ pub trait StorageBackend: Send + Sync {
     async fn cleanup_stale_staging(&self, _older_than_secs: u64) -> CoreResult<u64> {
         Ok(0)
     }
+    /// Reaps orphaned upload staging objects older than `older_than_secs`, skipping keys matching
+    /// any prefix in `protected_prefixes` (e.g. active resumable upload prefixes).
+    async fn cleanup_stale_staging_excluding(
+        &self,
+        older_than_secs: u64,
+        _protected_prefixes: &[String],
+    ) -> CoreResult<u64> {
+        self.cleanup_stale_staging(older_than_secs).await
+    }
     /// Deletes all objects matching `prefix` and returns total bytes reclaimed when measurable.
     async fn delete_prefix_reclaimed_bytes(&self, prefix: &str) -> CoreResult<u64> {
         self.delete_prefix(prefix).await?;
@@ -505,6 +516,13 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _video_id: &str,
         _storyboard_key: Option<&str>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn set_video_encryption_mode(
+        &self,
+        _video_id: &str,
+        _encryption_mode: &str,
     ) -> CoreResult<()> {
         Ok(())
     }
@@ -892,6 +910,32 @@ pub trait MetadataStore: Send + Sync {
     ) -> CoreResult<()> {
         Ok(())
     }
+
+    /// Moves a deletion job into permanent `dead_letter` state after exhausting max retries.
+    async fn dead_letter_deletion_job(
+        &self,
+        job_id: &str,
+        error: &str,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        self.fail_deletion_job(
+            job_id,
+            error,
+            updated_at + chrono::Duration::days(3650),
+            updated_at,
+        )
+        .await
+    }
+
+    /// Returns active incomplete upload session IDs whose sessions have not expired yet.
+    async fn list_active_upload_ids(
+        &self,
+        _cutoff: DateTime<Utc>,
+        _now: DateTime<Utc>,
+        _limit: u32,
+    ) -> CoreResult<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -945,6 +989,15 @@ pub trait JobQueue: Send + Sync {
     /// without consuming a retry attempt.
     async fn release_lease(&self, _job_id: &str, _worker_id: &str) -> CoreResult<()> {
         Ok(())
+    }
+    /// Releases a claimed lease cleanly back to `pending`, deferring re-claim by `delay`.
+    async fn release_lease_after(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        _delay: Duration,
+    ) -> CoreResult<()> {
+        self.release_lease(job_id, worker_id).await
     }
     /// Waits up to `max_wait` for a newly enqueued job signal (push wake via `LISTEN/NOTIFY` or fallback sleep).
     async fn wait_until_ready(&self, max_wait: Duration) {
@@ -1101,6 +1154,8 @@ pub trait ManifestCache: Send + Sync {
         }
     }
     fn invalidate_video(&self, video_id: &str);
+    /// Clears all cached manifests and bumps the global epoch to prevent stale concurrent fills.
+    fn invalidate_all(&self) {}
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
@@ -1172,6 +1227,29 @@ impl ReadyStatusCache for NoopReadyStatusCache {
 #[async_trait]
 pub trait EdgeUrlSigner: Send + Sync {
     async fn sign_url(&self, raw_url: &str, expires_in_secs: u64) -> CoreResult<String>;
+    /// Optionally generates a deterministic prefix-scoped signed query string (e.g. CloudFront
+    /// custom policy on `https://cdn.example.com/videos/<id>/cmaf/*`) valid for all files under
+    /// that prefix during the bucket window.
+    async fn sign_prefix_query(
+        &self,
+        _raw_prefix_wildcard_url: &str,
+        _expires_in_secs: u64,
+        _bucket_secs: u64,
+    ) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
+    /// Applies a signed query string returned by [`Self::sign_prefix_query`] onto a target URL.
+    fn apply_prefix_query(&self, raw_url: &str, prefix_query: &str) -> String {
+        let trimmed = raw_url.trim();
+        let q = prefix_query.trim().trim_start_matches(['?', '&']);
+        if q.is_empty() {
+            trimmed.to_string()
+        } else if trimmed.contains('?') {
+            format!("{trimmed}&{q}")
+        } else {
+            format!("{trimmed}?{q}")
+        }
+    }
     /// Returns `true` when returned URLs embed per-request expiring credentials and MUST NOT be
     /// cached publicly (`Cache-Control: private, no-store`).
     fn is_per_request_signed(&self) -> bool {
@@ -1312,8 +1390,15 @@ pub fn mask_secret(raw: &str) -> String {
     format!("{prefix}...{suffix}")
 }
 
-/// Port resolving storage backends per video `storage_location` (`"local"`, `"s3"`, `"r2"`)
-/// and managing optional runtime Cloudflare R2 connectivity.
+/// Per-profile edge delivery & upload mode metadata resolved dynamically by [`StorageResolver`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDeliveryHints {
+    pub upload_mode: Option<String>,
+    pub edge_delivery: Option<String>,
+    pub signed_url_ttl_secs: Option<u64>,
+    pub public_base_url: Option<String>,
+}
+
 /// Port resolving storage backends per video `storage_location` (`"local"`, `"s3"`, `"r2"`,
 /// or named multi-tenant BYOS profile IDs) and managing optional runtime connectivity.
 #[async_trait]
@@ -1346,6 +1431,10 @@ pub trait StorageResolver: Send + Sync {
     }
     fn status(&self) -> StorageRuntimeStatus;
     fn delete_raw_after_ready(&self, _location: &str) -> Option<bool> {
+        None
+    }
+    /// Returns optional per-profile edge delivery / upload mode / TTL settings.
+    fn profile_delivery_hints(&self, _location: &str) -> Option<StorageDeliveryHints> {
         None
     }
     fn supports_presigned(&self, location: &str) -> bool {

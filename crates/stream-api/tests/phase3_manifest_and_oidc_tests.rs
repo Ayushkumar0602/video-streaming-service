@@ -235,6 +235,99 @@ async fn oidc_jwks_verifies_rs256_extracts_tenant_and_refreshes_on_key_rotation(
     assert_eq!(err.code(), "unauthorized");
 }
 
+#[tokio::test]
+async fn oidc_jwks_throttles_unknown_kid_floods_and_blocks_redirects() {
+    let mut rng = rand::thread_rng();
+    let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let fetch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_addr = jwks_listener.local_addr().unwrap();
+    let jwks_body = json!({ "keys": [rsa_to_jwk(&key, "kid-live")] }).to_string();
+    let fetch_counter_srv = Arc::clone(&fetch_count);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = jwks_listener.accept().await {
+            let body = jwks_body.clone();
+            let counter = Arc::clone(&fetch_counter_srv);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let auth_cfg = AuthConfig {
+        mode: AuthMode::Oidc,
+        oidc_jwks_uri: Some(format!("http://{jwks_addr}/.well-known/jwks.json")),
+        jwt_issuer: Some("https://idp.example.com".into()),
+        jwt_audience: Some("stream-api".into()),
+        ..Default::default()
+    };
+    let policy = build_auth_policy(&auth_cfg).unwrap();
+    let exp = Utc::now().timestamp() + 300;
+    for idx in 0..10 {
+        let tok = sign_rs256_jwt(
+            &key,
+            &format!("bogus-{idx}"),
+            &json!({
+                "sub": "attacker",
+                "iss": "https://idp.example.com",
+                "aud": "stream-api",
+                "exp": exp,
+            }),
+        );
+        let err = policy
+            .authorize(AuthContext {
+                bearer_token: Some(tok),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "unauthorized");
+    }
+    assert!(
+        fetch_count.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "unknown-kid flood should be throttled to <= 2 outbound JWKS fetches"
+    );
+
+    // HTTP redirect (302 -> 169.254.169.254) must NOT be followed
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = redir_listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let redir_policy = build_auth_policy(&AuthConfig {
+        mode: AuthMode::Oidc,
+        oidc_jwks_uri: Some(format!("http://{redir_addr}/jwks.json")),
+        ..Default::default()
+    })
+    .unwrap();
+    let redir_tok = sign_rs256_jwt(&key, "kid-live", &json!({ "sub": "a", "exp": exp }));
+    assert!(redir_policy
+        .authorize(AuthContext {
+            bearer_token: Some(redir_tok),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+}
+
 async fn spawn_mock_s3_endpoint() -> String {
     use std::collections::HashMap;
     use std::sync::Mutex;

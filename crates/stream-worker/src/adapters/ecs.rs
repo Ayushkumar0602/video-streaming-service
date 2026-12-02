@@ -241,14 +241,14 @@ fn build_ecs_sigv4_headers(
     headers.push(("x-amz-target", amz_target));
     headers.sort_by(|a, b| a.0.cmp(b.0));
 
-    let canonical_headers: String = headers
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed_headers: String = headers
         .iter()
-        .map(|(k, v)| format!("{k}:{v}\n"))
-        .collect();
-    let signed_headers: String = headers.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(";");
-    let canonical_request = format!(
-        "POST\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-    );
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_request =
+        format!("POST\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
     let scope = format!("{date_stamp}/{}/ecs/aws4_request", sigv4.region.trim());
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
@@ -304,11 +304,10 @@ impl ComputeExecutor for EcsTaskExecutor {
             }
         }
 
-        let resp = builder
-            .body(payload)
-            .send()
-            .await
-            .map_err(|err| CoreError::External(format!("ECS RunTask dispatch failed: {err}")))?;
+        let resp =
+            builder.body(payload).send().await.map_err(|err| {
+                CoreError::External(format!("ECS RunTask dispatch failed: {err}"))
+            })?;
         if !resp.status().is_success() {
             let status = resp.status();
             let txt = resp.text().await.unwrap_or_default();

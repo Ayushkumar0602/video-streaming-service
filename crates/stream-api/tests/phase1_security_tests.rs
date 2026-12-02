@@ -199,6 +199,7 @@ async fn seed_ready_video(
         webhook_url: None,
         error_message: None,
         storage_location: "local".into(),
+        encryption_mode: None,
         created_at: now,
         updated_at: now,
     };

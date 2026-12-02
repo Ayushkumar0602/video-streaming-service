@@ -3,6 +3,7 @@
 pub mod diagnostics;
 pub mod telemetry;
 
+use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use chrono::{DateTime, Utc};
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{
     build_admin_router, build_router, spawn_api_control_bus_listener, AppState,
@@ -18,11 +20,11 @@ use stream_api::{
     PrometheusMetricsRecorder, RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use stream_core::{
-    is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, ClusterControlBus, CoreError,
-    CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue, ManifestCache, MediaInspector,
-    MetadataStore, MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache,
-    RuntimePolicySnapshot, SecretCipher, ServerMode, StorageBackend, StorageBackendKind,
-    StorageResolver, TranscodeEngine, WebhookNotifier,
+    is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, ClusterControlBus,
+    ComputeDispatchRequest, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue,
+    ManifestCache, MediaInspector, MetadataStore, MetricsRecorder, NoopMetricsRecorder, Packager,
+    ReadyStatusCache, RuntimePolicySnapshot, SecretCipher, ServerMode, StorageBackend,
+    StorageBackendKind, StorageResolver, TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
@@ -274,7 +276,13 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     );
 
     let auth: Arc<dyn AuthPolicy> = Arc::new(
-        HotReloadableAuthPolicy::new(cfg.auth.clone(), Arc::clone(&metadata), cipher).await?,
+        HotReloadableAuthPolicy::new_with_options(
+            cfg.auth.clone(),
+            Arc::clone(&metadata),
+            cipher,
+            cfg.webhooks.allow_private_urls,
+        )
+        .await?,
     );
     let cancellations = Arc::new(CancellationRegistry::new());
     let metrics: Arc<dyn MetricsRecorder> = if cfg.observability.metrics_enabled {
@@ -474,8 +482,15 @@ pub async fn run_runtime_with_options(
                 .state
                 .as_ref()
                 .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
+            let watchdog = runtime
+                .state
+                .as_ref()
+                .map(|s| spawn_api_stale_job_watchdog(s, shutdown.clone()));
             let serve_res = serve_bound_listeners(bound, shutdown, shutting_down, grace_secs).await;
             if let Some(h) = bus_listener {
+                let _ = h.await;
+            }
+            if let Some(h) = watchdog {
                 let _ = h.await;
             }
             serve_res
@@ -546,11 +561,13 @@ pub async fn run_runtime_with_options(
             match target {
                 WorkerOnceTarget::JobId(target_job) => {
                     let _ = orchestrator
-                        .execute_single_job(&worker_id, &target_job)
+                        .execute_single_job_with_shutdown(&worker_id, &target_job, shutdown)
                         .await?;
                 }
                 WorkerOnceTarget::ClaimNext => {
-                    let _ = orchestrator.execute_next_job(&worker_id).await?;
+                    let _ = orchestrator
+                        .execute_next_job_with_shutdown(&worker_id, shutdown)
+                        .await?;
                 }
             }
             Ok(())
@@ -600,6 +617,67 @@ struct BoundHttpListeners {
     public_listener: TcpListener,
     public_router: Router,
     admin_listener: Option<(TcpListener, Router)>,
+}
+
+fn spawn_api_stale_job_watchdog(
+    state: &AppState,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_dispatched: HashMap<String, DateTime<Utc>> = HashMap::new();
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let dispatch_policy = state.runtime_policy.get().await.dispatch;
+                    let exec_kind = dispatch_policy.worker_executor.trim().to_ascii_lowercase();
+                    if exec_kind.is_empty() || exec_kind == "embedded" || exec_kind == "none" {
+                        continue;
+                    }
+                    let Ok(queued) = state.metadata.list_admin_jobs(Some("queued"), 50).await else {
+                        continue;
+                    };
+                    let now = Utc::now();
+                    if last_dispatched.len() > 500 {
+                        last_dispatched.retain(|_, ts| (now - *ts).num_seconds() < 300);
+                    }
+                    for job in queued {
+                        if job.claimed_by.is_some() || (now - job.updated_at).num_seconds() < 30 {
+                            continue;
+                        }
+                        if last_dispatched
+                            .get(&job.job_id)
+                            .is_some_and(|ts| (now - *ts).num_seconds() < 30)
+                        {
+                            continue;
+                        }
+                        let (storage_location, tenant_id) = match state.metadata.get_video(&job.video_id).await {
+                            Ok(v) => (v.storage_location, v.tenant_id),
+                            Err(_) => continue,
+                        };
+                        last_dispatched.insert(job.job_id.clone(), now);
+                        state.dispatch_bridge.notify_job_enqueued(
+                            dispatch_policy.clone(),
+                            ComputeDispatchRequest {
+                                job_id: job.job_id,
+                                video_id: job.video_id,
+                                storage_location,
+                                tenant_id,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn bind_addr(addr: &str) -> CoreResult<TcpListener> {
@@ -712,27 +790,51 @@ async fn serve_worker_http_listener(
 
     struct OrchestratorHttpHandler {
         orchestrator: Arc<PipelineOrchestrator>,
+        shutdown: CancellationToken,
     }
 
     #[async_trait::async_trait]
     impl stream_api::WorkerHttpHandler for OrchestratorHttpHandler {
         async fn execute_job_id(&self, job_id: &str) -> CoreResult<String> {
             let worker_id = format!("worker-http-{}", new_id());
-            let outcome = self.orchestrator.execute_single_job(&worker_id, job_id).await?;
+            let outcome = self
+                .orchestrator
+                .execute_single_job_with_shutdown(&worker_id, job_id, self.shutdown.clone())
+                .await?;
             Ok(format!("{outcome:?}"))
         }
     }
 
     let signing_secret = std::env::var("STREAM_MASTER_KEY")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET").ok())
-        .or_else(|| cfg.auth.jwt_hs256_secret.clone());
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+        .or_else(|| {
+            std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+        })
+        .or_else(|| {
+            cfg.auth
+                .jwt_hs256_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "--mode worker-http requires a >=32-byte signing secret via STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, or auth.jwt_hs256_secret"
+                    .into(),
+            )
+        })?;
     let router = stream_api::build_worker_http_router_with_metrics(
         Arc::new(OrchestratorHttpHandler {
             orchestrator: Arc::new(orchestrator),
+            shutdown: shutdown.clone(),
         }),
-        signing_secret,
+        Some(signing_secret),
         Some(metrics),
         cfg.observability.metrics_enabled,
         cfg.observability.metrics_auth_token.clone(),

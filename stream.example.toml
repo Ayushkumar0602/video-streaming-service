@@ -38,11 +38,11 @@ shutdown_grace_secs = 15
 readiness_timeout_ms = 1000
 
 [storage]
-# Storage backend: "local" (OpenDAL LocalFS) or "s3" (AWS S3, Cloudflare R2, MinIO).
+# Storage backend: "local" (OpenDAL LocalFS), "s3" (AWS S3, R2, MinIO), "azblob", or "gcs".
 backend = "local"
 # Root directory used when `backend = "local"`.
 local_root = "./data/storage"
-# Required when `backend = "s3"` (provide credentials via AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY).
+# Required when `backend = "s3"` / "azblob" / "gcs" (credentials via AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, AZURE_*, or GCS_*).
 # s3_bucket = "my-stream-bucket"
 # AWS region (use "auto" for Cloudflare R2 or your S3/MinIO region).
 s3_region = "us-east-1"
@@ -56,6 +56,10 @@ delete_raw_after_ready = false
 # When true and `public_base_url` is set, binary segment/asset requests to `/streams/{id}/*`
 # respond with `307 Temporary Redirect` to the signed `public_base_url` edge URL.
 redirect_segments_to_public_url = false
+# Edge URL signing mode: "auto", "none", "presigned_get", "cloudflare_hmac", "cloudfront_signed_url", or "cloudfront_prefix".
+# edge_signing_mode = "auto"
+# Allow private/loopback endpoints for local MinIO/LocalStack dev (keep false in multi-tenant production).
+# allow_private_endpoints = false
 # TTL in seconds passed to `EdgeUrlSigner` when issuing signed segment redirects (must be > 0).
 signed_url_ttl_secs = 300
 
@@ -111,7 +115,7 @@ raw_staging_dir = "./data/tmp"
 # allow_private_urls = false
 
 [auth]
-# Authentication mode: "disabled" (local dev), "api_key", or "jwt" (HS256).
+# Authentication mode: "disabled" (local dev), "api_key", "jwt" (HS256), or "oidc" (RS256).
 mode = "disabled"
 # Allow unauthenticated playback on `/streams/{id}/*` (set false for private tenant streams).
 allow_public_streams = true
@@ -121,15 +125,31 @@ allow_public_streams = true
 playback_token_ttl_secs = 3600
 # HS256 secret (>= 32 bytes) when `mode = "jwt"`.
 # jwt_hs256_secret = "replace-with-32-byte-jwt-hs256-secret"
-# Optional expected `iss` and `aud` claims when `mode = "jwt"`.
+# Optional expected `iss` and `aud` claims when `mode = "jwt"` or `"oidc"`.
 # jwt_issuer = "https://auth.example.com/"
 # jwt_audience = "video-streaming-service"
+# Optional OIDC JWKS URI & tenant claim when `mode = "oidc"` (HTTPS required unless webhooks.allow_private_urls = true).
+# oidc_jwks_uri = "https://auth.example.com/.well-known/jwks.json"
+# oidc_tenant_claim = "tenant_id"
 #
 # Static API keys when `mode = "api_key"`:
 # [[auth.api_keys]]
 # key = "sk_tenant_a_secret"
 # tenant_id = "tenant_a"
-# roles = ["writer"]
+# roles = ["uploader"]
+
+# Optional production security & admin isolation settings.
+# [security]
+# hardened = false
+# protect_admin_routes = true
+# allow_unauthenticated_admin = false
+# allow_plaintext_dev_secrets = false
+# admin_bootstrap_token = "replace-with-admin-bootstrap-token"
+# admin_listen_addr = "127.0.0.1:9090"
+# public_expose_admin = false
+# enable_hsts = true
+# embed_frame_ancestors = ["'self'"]
+# csp_extra_media_origins = []
 
 [observability]
 # Enable Prometheus exposition on GET /metrics.

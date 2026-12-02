@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::{
     AbrPlayerPolicySpec, AuthIdpAttachmentSpec, CoreError, CoreResult, DispatchPolicySpec,
-    MediaDefaultsSpec, ObservabilitySpec, RetentionPolicySpec, SecurityPolicySpec,
+    EdgeDeliveryPolicySpec, MediaDefaultsSpec, ObservabilitySpec, RetentionPolicySpec,
+    SecurityPolicySpec,
 };
 
 /// Generates a time-ordered UUID v7 string identifier for domain entities.
@@ -196,7 +197,12 @@ impl VideoStatus {
                 Self::Processing | Self::Failed | Self::Deleting | Self::Deleted
             ) | (
                 Self::Processing,
-                Self::Processing | Self::Queued | Self::Ready | Self::Failed | Self::Deleting | Self::Deleted
+                Self::Processing
+                    | Self::Queued
+                    | Self::Ready
+                    | Self::Failed
+                    | Self::Deleting
+                    | Self::Deleted
             ) | (Self::Ready, Self::Deleting | Self::Deleted)
                 | (Self::Failed, Self::Deleting | Self::Deleted)
                 | (Self::Deleting, Self::Deleted)
@@ -371,6 +377,26 @@ pub fn built_in_profiles() -> Vec<AbrProfile> {
             audio_kbps: 128,
             codec: Codec::H264,
         },
+        AbrProfile {
+            name: "1440p".to_string(),
+            max_width: 2560,
+            max_height: 1440,
+            crf: 20,
+            maxrate_kbps: 9000,
+            bufsize_kbps: 18000,
+            audio_kbps: 128,
+            codec: Codec::H264,
+        },
+        AbrProfile {
+            name: "2160p".to_string(),
+            max_width: 3840,
+            max_height: 2160,
+            crf: 19,
+            maxrate_kbps: 18000,
+            bufsize_kbps: 36000,
+            audio_kbps: 128,
+            codec: Codec::H264,
+        },
     ]
 }
 
@@ -414,6 +440,8 @@ pub struct VideoAsset {
     pub webhook_url: Option<String>,
     pub error_message: Option<String>,
     pub storage_location: String,
+    #[serde(default)]
+    pub encryption_mode: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -449,6 +477,7 @@ impl VideoAsset {
             webhook_url,
             error_message: None,
             storage_location: "local".to_string(),
+            encryption_mode: None,
             created_at: now,
             updated_at: now,
         }
@@ -517,6 +546,7 @@ pub enum DeletionJobStatus {
     Processing,
     Completed,
     Failed,
+    DeadLetter,
 }
 
 impl DeletionJobStatus {
@@ -526,6 +556,7 @@ impl DeletionJobStatus {
             Self::Processing => "processing",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::DeadLetter => "dead_letter",
         }
     }
 }
@@ -539,6 +570,7 @@ impl FromStr for DeletionJobStatus {
             "processing" => Ok(Self::Processing),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
+            "dead_letter" => Ok(Self::DeadLetter),
             other => Err(CoreError::Validation(format!(
                 "unknown deletion job status '{other}'"
             ))),
@@ -719,6 +751,12 @@ pub struct StorageProfileSummary {
     pub endpoint: Option<String>,
     pub region: Option<String>,
     pub public_base_url: Option<String>,
+    #[serde(default)]
+    pub upload_mode: Option<String>,
+    #[serde(default)]
+    pub edge_delivery: Option<String>,
+    #[serde(default)]
+    pub signed_url_ttl_secs: Option<u64>,
     pub delete_raw_after_ready: bool,
     pub access_key_id_masked: Option<String>,
     pub is_default_upload: bool,
@@ -743,11 +781,40 @@ pub struct StorageProfileInput {
     pub secret_access_key: String,
     pub public_base_url: Option<String>,
     #[serde(default)]
+    pub upload_mode: Option<String>,
+    #[serde(default)]
+    pub edge_delivery: Option<String>,
+    #[serde(default)]
+    pub signed_url_ttl_secs: Option<u64>,
+    #[serde(default)]
     pub delete_raw_after_ready: bool,
     #[serde(default)]
     pub is_default_upload: bool,
     #[serde(default = "default_true_profile")]
     pub enabled: bool,
+}
+
+impl Default for StorageProfileInput {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            tenant_id: None,
+            provider: "r2".to_string(),
+            account_id: None,
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: String::new(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            public_base_url: None,
+            upload_mode: None,
+            edge_delivery: None,
+            signed_url_ttl_secs: None,
+            delete_raw_after_ready: false,
+            is_default_upload: false,
+            enabled: true,
+        }
+    }
 }
 
 fn default_true_profile() -> bool {
@@ -777,6 +844,9 @@ pub struct StorageProfileSettingsPatch {
     pub bucket: Option<String>,
     pub region: Option<String>,
     pub public_base_url: Option<String>,
+    pub upload_mode: Option<String>,
+    pub edge_delivery: Option<String>,
+    pub signed_url_ttl_secs: Option<u64>,
     pub delete_raw_after_ready: Option<bool>,
     pub is_default_upload: Option<bool>,
     pub enabled: Option<bool>,
@@ -881,7 +951,9 @@ pub fn verify_job_token(
 
     let trimmed = secret.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::Unauthorized("missing job token verifier secret".into()));
+        return Err(CoreError::Unauthorized(
+            "missing job token verifier secret".into(),
+        ));
     }
     let Some((payload_b64, sig_b64)) = token.trim().split_once('.') else {
         return Err(CoreError::Unauthorized("malformed job token".into()));
@@ -896,7 +968,9 @@ pub fn verify_job_token(
     if provided_sig.len() != expected_sig.len()
         || !bool::from(provided_sig.as_slice().ct_eq(expected_sig.as_slice()))
     {
-        return Err(CoreError::Unauthorized("invalid job token signature".into()));
+        return Err(CoreError::Unauthorized(
+            "invalid job token signature".into(),
+        ));
     }
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64.as_bytes())
@@ -946,6 +1020,8 @@ pub struct RuntimePolicySnapshot {
     pub abr_player: AbrPlayerPolicySpec,
     pub security: SecurityPolicySpec,
     pub observability: ObservabilitySpec,
+    #[serde(default)]
+    pub edge_delivery: EdgeDeliveryPolicySpec,
     pub version: i64,
     pub updated_at: DateTime<Utc>,
 }
@@ -960,6 +1036,7 @@ impl Default for RuntimePolicySnapshot {
             abr_player: AbrPlayerPolicySpec::default(),
             security: SecurityPolicySpec::default(),
             observability: ObservabilitySpec::default(),
+            edge_delivery: EdgeDeliveryPolicySpec::default(),
             version: 0,
             updated_at: DateTime::UNIX_EPOCH,
         }
@@ -1010,6 +1087,12 @@ impl RuntimePolicySnapshot {
                 csp_extra_media_origins: cfg.security.csp_extra_media_origins.clone(),
             },
             observability: ObservabilitySpec::default(),
+            edge_delivery: EdgeDeliveryPolicySpec {
+                edge_signing_mode: Some(cfg.storage.edge_signing_mode.as_str().to_string()),
+                signed_url_ttl_secs: cfg.storage.signed_url_ttl_secs,
+                cloudfront_prefix_bucket_secs: 60,
+                redirect_segments_to_public_url: Some(cfg.storage.redirect_segments_to_public_url),
+            },
             version: 0,
             updated_at: DateTime::UNIX_EPOCH,
         }
@@ -1025,6 +1108,7 @@ impl RuntimePolicySnapshot {
             abr_player: self.abr_player.clone(),
             security: self.security.clone(),
             observability: self.observability.clone(),
+            edge_delivery: self.edge_delivery.clone(),
             version: self.version,
             updated_at: self.updated_at,
         }
@@ -1210,7 +1294,10 @@ impl fmt::Debug for AuthPolicyState {
             .field("mode", &self.mode)
             .field("allow_public_streams", &self.allow_public_streams)
             .field("playback_token_ttl_secs", &self.playback_token_ttl_secs)
-            .field("has_encrypted_secrets", &self.encrypted_secrets_json.is_some())
+            .field(
+                "has_encrypted_secrets",
+                &self.encrypted_secrets_json.is_some(),
+            )
             .field("updated_at", &self.updated_at)
             .finish()
     }
@@ -1282,13 +1369,15 @@ mod tests {
     #[test]
     fn built_in_profiles_match_exact_abr_spec() {
         let profiles = built_in_profiles();
-        assert_eq!(profiles.len(), 4);
+        assert_eq!(profiles.len(), 6);
 
         let expected = [
             ("360p", 640, 360, 24, 800, 1600),
             ("480p", 854, 480, 23, 1400, 2800),
             ("720p", 1280, 720, 22, 2800, 5600),
             ("1080p", 1920, 1080, 21, 5000, 10000),
+            ("1440p", 2560, 1440, 20, 9000, 18000),
+            ("2160p", 3840, 2160, 19, 18000, 36000),
         ];
 
         for (profile, (name, w, h, crf, maxrate, bufsize)) in profiles.iter().zip(expected) {

@@ -20,10 +20,10 @@ use stream_core::{
     AuthIdpAttachmentSpec, AuthPolicyState, Codec, CoreError, CoreResult, DatabaseBackendKind,
     DatabaseConfig, DeletionJobRecord, DeletionJobStatus, DeploymentManifestRecord,
     DispatchPolicySpec, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaDefaultsSpec,
-    MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys,
-    StorageProfileRecord, UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta,
-    UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent,
-    WebhookOutboxEntry, WebhookOutboxStatus,
+    MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord,
+    UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset,
+    VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent, WebhookOutboxEntry,
+    WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -284,7 +284,11 @@ impl SqliteMetadataStore {
                 sqlx::query(
                     "INSERT INTO upload_parts (
                         upload_id, part_number, storage_key, offset_start, size_bytes, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(upload_id, part_number) DO UPDATE SET
+                        storage_key = excluded.storage_key,
+                        offset_start = excluded.offset_start,
+                        size_bytes = excluded.size_bytes",
                 )
                 .bind(&p.upload_id)
                 .bind(i64::from(p.part_number))
@@ -402,7 +406,7 @@ impl MetadataStore for SqliteMetadataStore {
                 id, tenant_id, title, original_filename, source_type, manifest_mode,
                 status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                 poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                webhook_url, error_message, storage_location, created_at, updated_at
+                webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
             FROM videos
             WHERE id = ?1",
         )
@@ -435,7 +439,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = ?1
@@ -457,7 +461,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                       AND (created_at, id) < (?1, ?2)
@@ -477,7 +481,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = ?1
@@ -497,7 +501,7 @@ impl MetadataStore for SqliteMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                     ORDER BY created_at DESC, id DESC
@@ -711,6 +715,36 @@ impl MetadataStore for SqliteMetadataStore {
             return Err(CoreError::NotFound(format!("video '{video_id}'")));
         }
 
+        Ok(())
+    }
+
+    async fn set_video_encryption_mode(
+        &self,
+        video_id: &str,
+        encryption_mode: &str,
+    ) -> CoreResult<()> {
+        let normalized = encryption_mode.trim().to_ascii_lowercase();
+        let mode_val = if normalized.is_empty() {
+            "none".to_string()
+        } else {
+            normalized
+        };
+        let now = to_sqlite_ts(Utc::now());
+        let result = sqlx::query(
+            "UPDATE videos
+             SET encryption_mode = ?1,
+                 updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(mode_val)
+        .bind(now)
+        .bind(video_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        }
         Ok(())
     }
 
@@ -1982,7 +2016,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
         let row = sqlx::query(
-            "SELECT media_json, auth_json, dispatch_json, version, updated_at
+            "SELECT media_json, auth_json, dispatch_json, extras_json, version, updated_at
              FROM runtime_policies
              WHERE id = 'active'",
         )
@@ -1997,23 +2031,26 @@ impl MetadataStore for SqliteMetadataStore {
         &self,
         policy: &RuntimePolicySnapshot,
     ) -> CoreResult<RuntimePolicySnapshot> {
-        let (media_json, auth_json, dispatch_json) = serialize_runtime_policy_parts(policy)?;
+        let (media_json, auth_json, dispatch_json, extras_json) =
+            serialize_runtime_policy_parts(policy)?;
         let now_ts = to_sqlite_ts(Utc::now());
         let row = sqlx::query(
             "INSERT INTO runtime_policies (
-                id, media_json, auth_json, dispatch_json, version, updated_at
-            ) VALUES ('active', ?1, ?2, ?3, 1, ?4)
+                id, media_json, auth_json, dispatch_json, extras_json, version, updated_at
+            ) VALUES ('active', ?1, ?2, ?3, ?4, 1, ?5)
             ON CONFLICT(id) DO UPDATE SET
                 media_json = excluded.media_json,
                 auth_json = excluded.auth_json,
                 dispatch_json = excluded.dispatch_json,
+                extras_json = excluded.extras_json,
                 version = runtime_policies.version + 1,
                 updated_at = excluded.updated_at
-            RETURNING media_json, auth_json, dispatch_json, version, updated_at",
+            RETURNING media_json, auth_json, dispatch_json, extras_json, version, updated_at",
         )
         .bind(&media_json)
         .bind(&auth_json)
         .bind(&dispatch_json)
+        .bind(&extras_json)
         .bind(&now_ts)
         .fetch_one(&self.pool)
         .await
@@ -2235,6 +2272,7 @@ impl MetadataStore for SqliteMetadataStore {
                     j.id AS job_id,
                     j.video_id,
                     j.status,
+                    j.claimed_by,
                     j.max_attempts,
                     j.created_at,
                     v.status AS video_status
@@ -2250,8 +2288,15 @@ impl MetadataStore for SqliteMetadataStore {
 
             let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
             let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+            let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
             let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
-            validate_admin_job_retry_preconditions(job_id, &job_status, &video_id, &video_status)?;
+            validate_admin_job_retry_preconditions(
+                job_id,
+                &job_status,
+                claimed_by.as_deref(),
+                &video_id,
+                &video_status,
+            )?;
 
             let updated_job = sqlx::query(
                 "UPDATE jobs
@@ -2262,7 +2307,11 @@ impl MetadataStore for SqliteMetadataStore {
                      next_run_at = ?1,
                      last_error = NULL,
                      updated_at = ?1
-                 WHERE id = ?2 AND status IN ('dead', 'failed', 'cancelled')",
+                 WHERE id = ?2
+                   AND (
+                       status IN ('dead', 'failed', 'cancelled')
+                       OR (status IN ('pending', 'queued') AND (claimed_by IS NULL OR TRIM(claimed_by) = ''))
+                   )",
             )
             .bind(&now_ts)
             .bind(job_id)
@@ -2485,14 +2534,13 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn revoke_api_key(&self, id: &str, now: DateTime<Utc>) -> CoreResult<bool> {
         let now_ts = to_sqlite_ts(now);
-        let res = sqlx::query(
-            "UPDATE api_keys SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-        )
-        .bind(&now_ts)
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        let res =
+            sqlx::query("UPDATE api_keys SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL")
+                .bind(&now_ts)
+                .bind(id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -2913,6 +2961,58 @@ impl MetadataStore for SqliteMetadataStore {
         .map_err(map_sqlx_err)?;
         Ok(())
     }
+
+    async fn dead_letter_deletion_job(
+        &self,
+        job_id: &str,
+        error: &str,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let updated_ts = to_sqlite_ts(updated_at);
+        sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'dead_letter',
+                 last_error = ?1,
+                 updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(error)
+        .bind(&updated_ts)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_active_upload_ids(
+        &self,
+        cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<String>> {
+        let cutoff_ts = to_sqlite_ts(cutoff);
+        let now_ts = to_sqlite_ts(now);
+        sqlx::query_scalar(
+            "SELECT u.id
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE u.completed = 0
+               AND v.status = 'uploading'
+               AND (
+                   (u.expires_at IS NOT NULL AND u.expires_at > ?1)
+                   OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) >= ?2)
+               )
+             ORDER BY u.id ASC
+             LIMIT ?3",
+        )
+        .bind(&now_ts)
+        .bind(&cutoff_ts)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)
+    }
 }
 
 pub(crate) const DEFAULT_ADMIN_UPLOAD_EXPIRY_SECS: i64 = 86_400;
@@ -2961,6 +3061,7 @@ pub(crate) fn parse_admin_job_status_filter(raw: Option<&str>) -> CoreResult<Opt
 pub(crate) fn validate_admin_job_retry_preconditions(
     job_id: &str,
     job_status: &str,
+    claimed_by: Option<&str>,
     video_id: &str,
     video_status: &str,
 ) -> CoreResult<()> {
@@ -2970,6 +3071,13 @@ pub(crate) fn validate_admin_job_retry_preconditions(
         )));
     }
     if matches!(job_status, "dead" | "failed" | "cancelled") {
+        return Ok(());
+    }
+    let unclaimed = claimed_by
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    if matches!(job_status, "pending" | "queued") && unclaimed {
         return Ok(());
     }
     Err(CoreError::Conflict(format!(
@@ -3020,9 +3128,19 @@ fn row_to_admin_job_record(row: &SqliteRow) -> CoreResult<AdminJobRecord> {
     })
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct RuntimePolicyExtrasJson {
+    pub retention: stream_core::RetentionPolicySpec,
+    pub abr_player: stream_core::AbrPlayerPolicySpec,
+    pub security: stream_core::SecurityPolicySpec,
+    pub observability: stream_core::ObservabilitySpec,
+    pub edge_delivery: stream_core::EdgeDeliveryPolicySpec,
+}
+
 pub(crate) fn serialize_runtime_policy_parts(
     policy: &RuntimePolicySnapshot,
-) -> CoreResult<(String, String, String)> {
+) -> CoreResult<(String, String, String, String)> {
     let redacted = policy.redacted();
     let media_json = serde_json::to_string(&redacted.media).map_err(|err| {
         CoreError::External(format!("failed to serialize runtime media policy: {err}"))
@@ -3035,13 +3153,24 @@ pub(crate) fn serialize_runtime_policy_parts(
             "failed to serialize runtime dispatch policy: {err}"
         ))
     })?;
-    Ok((media_json, auth_json, dispatch_json))
+    let extras = RuntimePolicyExtrasJson {
+        retention: redacted.retention,
+        abr_player: redacted.abr_player,
+        security: redacted.security,
+        observability: redacted.observability,
+        edge_delivery: redacted.edge_delivery,
+    };
+    let extras_json = serde_json::to_string(&extras).map_err(|err| {
+        CoreError::External(format!("failed to serialize runtime extras policy: {err}"))
+    })?;
+    Ok((media_json, auth_json, dispatch_json, extras_json))
 }
 
 pub(crate) fn deserialize_runtime_policy_parts(
     media_json: &str,
     auth_json: &str,
     dispatch_json: &str,
+    extras_json: Option<&str>,
     version: i64,
     updated_at: DateTime<Utc>,
 ) -> CoreResult<RuntimePolicySnapshot> {
@@ -3053,13 +3182,24 @@ pub(crate) fn deserialize_runtime_policy_parts(
     let dispatch: DispatchPolicySpec = serde_json::from_str(dispatch_json).map_err(|err| {
         CoreError::Database(format!("invalid runtime_policies.dispatch_json: {err}"))
     })?;
+    let extras: RuntimePolicyExtrasJson = match extras_json.map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(raw) => serde_json::from_str(raw).map_err(|err| {
+            CoreError::Database(format!("invalid runtime_policies.extras_json: {err}"))
+        })?,
+        None => RuntimePolicyExtrasJson::default(),
+    };
     Ok(RuntimePolicySnapshot {
         media,
         auth,
         dispatch,
+        retention: extras.retention,
+        abr_player: extras.abr_player,
+        security: extras.security,
+        observability: extras.observability,
+        edge_delivery: extras.edge_delivery,
         version,
         updated_at,
-        ..RuntimePolicySnapshot::default()
     })
 }
 
@@ -3067,12 +3207,14 @@ fn row_to_runtime_policy(row: &SqliteRow) -> CoreResult<RuntimePolicySnapshot> {
     let media_json: String = row.try_get("media_json").map_err(map_sqlx_err)?;
     let auth_json: String = row.try_get("auth_json").map_err(map_sqlx_err)?;
     let dispatch_json: String = row.try_get("dispatch_json").map_err(map_sqlx_err)?;
+    let extras_json: Option<String> = row.try_get("extras_json").ok();
     let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
     let updated_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
     deserialize_runtime_policy_parts(
         &media_json,
         &auth_json,
         &dispatch_json,
+        extras_json.as_deref(),
         version,
         from_sqlite_ts(&updated_raw, "updated_at")?,
     )
@@ -3111,8 +3253,9 @@ pub(crate) fn deserialize_auth_policy_json(
     version: i64,
     updated_at: DateTime<Utc>,
 ) -> CoreResult<AuthPolicyState> {
-    let mut parsed: AuthPolicyState = serde_json::from_str(policy_json)
-        .map_err(|err| CoreError::Database(format!("invalid auth_policy_state.policy_json: {err}")))?;
+    let mut parsed: AuthPolicyState = serde_json::from_str(policy_json).map_err(|err| {
+        CoreError::Database(format!("invalid auth_policy_state.policy_json: {err}"))
+    })?;
     parsed.encrypted_secrets_json = encrypted_secrets_json;
     parsed.version = version;
     parsed.updated_at = updated_at;
@@ -3152,8 +3295,9 @@ fn row_to_api_key(row: &SqliteRow) -> CoreResult<ApiKeyRecord> {
 
 fn row_to_auth_policy_state(row: &SqliteRow) -> CoreResult<AuthPolicyState> {
     let policy_json: String = row.try_get("policy_json").map_err(map_sqlx_err)?;
-    let encrypted_secrets_json: Option<String> =
-        row.try_get("encrypted_secrets_json").map_err(map_sqlx_err)?;
+    let encrypted_secrets_json: Option<String> = row
+        .try_get("encrypted_secrets_json")
+        .map_err(map_sqlx_err)?;
     let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
     let updated_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
     deserialize_auth_policy_json(
@@ -3255,12 +3399,12 @@ async fn insert_video_and_upload_tx(
             id, tenant_id, title, original_filename, source_type, manifest_mode,
             status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
             poster_key, storyboard_key, has_dash, duration_secs, source_width,
-            source_height, webhook_url, error_message, storage_location, created_at, updated_at
+            source_height, webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12,
             ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24
         )",
     )
     .bind(&asset.id)
@@ -3288,6 +3432,7 @@ async fn insert_video_and_upload_tx(
     } else {
         asset.storage_location.trim()
     })
+    .bind(asset.encryption_mode.as_deref())
     .bind(to_sqlite_ts(asset.created_at))
     .bind(to_sqlite_ts(asset.updated_at))
     .execute(&mut *conn)
@@ -3522,6 +3667,7 @@ fn row_to_video_asset(row: &SqliteRow) -> CoreResult<VideoAsset> {
             .map_err(map_sqlx_err)?
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_string()),
+        encryption_mode: row.try_get("encryption_mode").unwrap_or(None),
         created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
     })

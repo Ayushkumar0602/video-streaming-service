@@ -346,6 +346,8 @@ pub enum EdgeSigningMode {
     CloudflareHmac,
     #[serde(rename = "cloudfront_signed_url")]
     CloudFrontSignedUrl,
+    #[serde(rename = "cloudfront_prefix")]
+    CloudFrontPrefix,
     None,
 }
 
@@ -356,7 +358,26 @@ impl EdgeSigningMode {
             Self::PresignedGet => "presigned_get",
             Self::CloudflareHmac => "cloudflare_hmac",
             Self::CloudFrontSignedUrl => "cloudfront_signed_url",
+            Self::CloudFrontPrefix => "cloudfront_prefix",
             Self::None => "none",
+        }
+    }
+}
+
+impl FromStr for EdgeSigningMode {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "presigned_get" | "presigned" => Ok(Self::PresignedGet),
+            "cloudflare_hmac" | "cloudflare" => Ok(Self::CloudflareHmac),
+            "cloudfront_signed_url" | "cloudfront" => Ok(Self::CloudFrontSignedUrl),
+            "cloudfront_prefix" => Ok(Self::CloudFrontPrefix),
+            "none" | "disabled" => Ok(Self::None),
+            other => Err(CoreError::Validation(format!(
+                "unknown edge_signing_mode '{other}'"
+            ))),
         }
     }
 }
@@ -1123,6 +1144,26 @@ impl AppConfig {
             ));
         }
         validate_encode_preset(&self.transcoder.encode_preset)?;
+        match self
+            .transcoder
+            .encryption_mode
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "none" | "aes128" | "aes-128" => {}
+            "cenc_clear_key" => {
+                return Err(CoreError::Validation(
+                    "transcoder.encryption_mode 'cenc_clear_key' is not yet implemented; use 'aes128' or 'none'"
+                        .to_string(),
+                ));
+            }
+            other => {
+                return Err(CoreError::Validation(format!(
+                    "unsupported transcoder.encryption_mode '{other}' (expected 'none' or 'aes128')"
+                )));
+            }
+        }
         if self.transcoder.chunk_split_min_duration_secs > 0
             && self.transcoder.chunk_split_min_duration_secs < self.transcoder.chunk_segment_secs
         {
@@ -1245,7 +1286,11 @@ impl AppConfig {
                                 .to_string(),
                         )
                     })?;
-                validate_http_url("auth.oidc_jwks_uri", jwks_uri)?;
+                validate_webhook_target_url(
+                    "auth.oidc_jwks_uri",
+                    jwks_uri,
+                    self.webhooks.allow_private_urls,
+                )?;
             }
         }
 
@@ -1315,7 +1360,8 @@ impl AppConfig {
             let trimmed = addr.trim();
             if trimmed.is_empty() {
                 return Err(CoreError::Validation(
-                    "observability.worker_metrics_listen_addr must not be empty when set".to_string(),
+                    "observability.worker_metrics_listen_addr must not be empty when set"
+                        .to_string(),
                 ));
             }
             if trimmed.parse::<std::net::SocketAddr>().is_err() {
@@ -1349,7 +1395,7 @@ impl AppConfig {
                     ));
                 }
             }
-            EdgeSigningMode::CloudFrontSignedUrl => {
+            EdgeSigningMode::CloudFrontSignedUrl | EdgeSigningMode::CloudFrontPrefix => {
                 if self
                     .storage
                     .cloudfront_key_pair_id
@@ -1366,8 +1412,10 @@ impl AppConfig {
                         .is_none()
                 {
                     return Err(CoreError::Validation(
-                        "storage.cloudfront_key_pair_id and storage.cloudfront_private_key_pem are required when storage.edge_signing_mode = 'cloudfront_signed_url'"
-                            .to_string(),
+                        format!(
+                            "storage.cloudfront_key_pair_id and storage.cloudfront_private_key_pem are required when storage.edge_signing_mode = '{}'",
+                            self.storage.edge_signing_mode.as_str()
+                        ),
                     ));
                 }
             }
@@ -1429,11 +1477,12 @@ impl AppConfig {
                 ));
             }
             let has_admin_auth = self.auth.mode != AuthMode::Disabled
-                || self
-                    .security
-                    .admin_bootstrap_token
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
+                || (self.security.protect_admin_routes
+                    && self
+                        .security
+                        .admin_bootstrap_token
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()));
             if !has_admin_auth && !self.security.allow_unauthenticated_admin {
                 return Err(CoreError::Validation(
                     "security.hardened = true requires auth.mode != 'disabled', security.admin_bootstrap_token, or explicit allow_unauthenticated_admin = true"
@@ -2689,10 +2738,12 @@ audio_kbps = 128
 
     #[test]
     fn storage_endpoint_allows_internal_minio_when_private_enabled_but_blocks_imds() {
-        assert!(
-            validate_storage_endpoint_url("storage.endpoint", "http://stream-minio:9000", true)
-                .is_ok()
-        );
+        assert!(validate_storage_endpoint_url(
+            "storage.endpoint",
+            "http://stream-minio:9000",
+            true
+        )
+        .is_ok());
         for imds in [
             "http://169.254.169.254/latest/meta-data",
             "http://169.254.170.2/v2/credentials",

@@ -161,7 +161,9 @@ mod tests {
         let hundred_gb = 100 * 1024 * 1024 * 1024u64;
         let two_gb = 2 * 1024 * 1024 * 1024u64;
         let probe = StubDiskProbe(twenty_gb);
-        assert!(!has_staging_headroom_for_job(&probe, Path::new("/tmp"), hundred_gb, two_gb).unwrap());
+        assert!(
+            !has_staging_headroom_for_job(&probe, Path::new("/tmp"), hundred_gb, two_gb).unwrap()
+        );
         assert!(has_staging_headroom_for_job(&probe, Path::new("/tmp"), two_gb, two_gb).unwrap());
     }
 }

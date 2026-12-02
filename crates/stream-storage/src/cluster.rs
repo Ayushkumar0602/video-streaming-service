@@ -12,11 +12,12 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    mask_secret, new_id, validate_webhook_target_url, ClusterControlBus, ClusterEvent, CoreError,
-    CoreResult, EncryptedSecret, MetadataStore, R2StatusSummary, RuntimeR2Config, SecretCipher,
-    StorageBackend, StorageBackendKind, StorageProfileInput, StorageProfileRecord,
-    StorageProfileRegistry, StorageProfileSettingsPatch, StorageProfileSummary, StorageResolver,
-    StorageRuntimeStatus, TenantScope,
+    manifest::normalize_profile_delivery_options, mask_secret, new_id, validate_webhook_target_url,
+    ClusterControlBus, ClusterEvent, CoreError, CoreResult, EncryptedSecret, MetadataStore,
+    R2StatusSummary, RuntimeR2Config, SecretCipher, StorageBackend, StorageBackendKind,
+    StorageDeliveryHints, StorageProfileInput, StorageProfileRecord, StorageProfileRegistry,
+    StorageProfileSettingsPatch, StorageProfileSummary, StorageResolver, StorageRuntimeStatus,
+    TenantScope,
 };
 use tracing::{info, warn};
 
@@ -24,6 +25,14 @@ use crate::{OpenDalStorage, StorageProviderFactory};
 
 const PROFILE_ID_MAX_LEN: usize = 64;
 const LEGACY_R2_CIPHER_CONTEXT: &str = "r2_runtime:secret_access_key";
+
+type ValidatedProfileParts = (
+    String,
+    String,
+    RuntimeR2Config,
+    OpenDalStorage,
+    (Option<String>, Option<String>, Option<u64>),
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProfileConfigJson {
@@ -33,18 +42,32 @@ struct ProfileConfigJson {
     pub region: String,
     pub public_base_url: Option<String>,
     #[serde(default)]
+    pub upload_mode: Option<String>,
+    #[serde(default)]
+    pub edge_delivery: Option<String>,
+    #[serde(default)]
+    pub signed_url_ttl_secs: Option<u64>,
+    #[serde(default)]
     pub delete_raw_after_ready: bool,
     pub access_key_id: String,
 }
 
 impl ProfileConfigJson {
-    fn from_normalized(normalized: &RuntimeR2Config) -> Self {
+    fn from_normalized(
+        normalized: &RuntimeR2Config,
+        upload_mode: Option<String>,
+        edge_delivery: Option<String>,
+        signed_url_ttl_secs: Option<u64>,
+    ) -> Self {
         Self {
             account_id: normalized.account_id.clone(),
             endpoint: normalized.endpoint.clone(),
             bucket: normalized.bucket.clone(),
             region: normalized.region.clone(),
             public_base_url: normalized.public_base_url.clone(),
+            upload_mode,
+            edge_delivery,
+            signed_url_ttl_secs,
             delete_raw_after_ready: normalized.delete_raw_after_ready,
             access_key_id: normalized.access_key_id.clone(),
         }
@@ -184,6 +207,7 @@ impl ClusterStorageResolver {
             delete_raw_after_ready: saved.config.delete_raw_after_ready,
             is_default_upload: saved.active_upload_target == "r2",
             enabled: true,
+            ..Default::default()
         };
 
         match self
@@ -220,9 +244,15 @@ impl ClusterStorageResolver {
     fn validate_profile_input(
         &self,
         input: &StorageProfileInput,
-    ) -> CoreResult<(String, String, RuntimeR2Config, OpenDalStorage)> {
+    ) -> CoreResult<ValidatedProfileParts> {
         let id = normalize_profile_id(&input.id)?;
         let provider = normalize_provider(&input.provider)?;
+        let delivery = normalize_profile_delivery_options(
+            &id,
+            input.upload_mode.as_deref(),
+            input.edge_delivery.as_deref(),
+            input.signed_url_ttl_secs,
+        )?;
         let normalized = normalize_profile_credentials(input, self.allow_private_endpoints)?;
         let backend = StorageProviderFactory::build_profile_backend(
             &provider,
@@ -234,7 +264,7 @@ impl ClusterStorageResolver {
             normalized.public_base_url.as_deref(),
             self.allow_private_endpoints,
         )?;
-        Ok((id, provider, normalized, backend))
+        Ok((id, provider, normalized, backend, delivery))
     }
 
     async fn prepare_profile_patch_record(
@@ -301,6 +331,21 @@ impl ClusterStorageResolver {
             Some(url) => normalize_opt_tenant(Some(&url)),
             None => cfg.public_base_url,
         };
+        let raw_upload_mode = match patch.upload_mode {
+            Some(u) => Some(u),
+            None => cfg.upload_mode,
+        };
+        let raw_edge_delivery = match patch.edge_delivery {
+            Some(e) => Some(e),
+            None => cfg.edge_delivery,
+        };
+        let raw_signed_url_ttl = patch.signed_url_ttl_secs.or(cfg.signed_url_ttl_secs);
+        let (upload_mode, edge_delivery, signed_url_ttl_secs) = normalize_profile_delivery_options(
+            &id_norm,
+            raw_upload_mode.as_deref(),
+            raw_edge_delivery.as_deref(),
+            raw_signed_url_ttl,
+        )?;
         let delete_raw_after_ready = patch
             .delete_raw_after_ready
             .unwrap_or(cfg.delete_raw_after_ready);
@@ -320,6 +365,9 @@ impl ClusterStorageResolver {
             access_key_id: cfg.access_key_id.clone(),
             secret_access_key,
             public_base_url,
+            upload_mode: upload_mode.clone(),
+            edge_delivery: edge_delivery.clone(),
+            signed_url_ttl_secs,
             delete_raw_after_ready,
             is_default_upload,
             enabled,
@@ -338,7 +386,12 @@ impl ClusterStorageResolver {
             self.allow_private_endpoints,
         )?;
 
-        let updated_cfg = ProfileConfigJson::from_normalized(&normalized);
+        let updated_cfg = ProfileConfigJson::from_normalized(
+            &normalized,
+            upload_mode,
+            edge_delivery,
+            signed_url_ttl_secs,
+        );
         let cfg_str = serde_json::to_string(&updated_cfg).map_err(|err| {
             CoreError::External(format!("failed to serialize storage profile config: {err}"))
         })?;
@@ -365,8 +418,14 @@ impl ClusterStorageResolver {
         verified_at: Option<DateTime<Utc>>,
     ) -> CoreResult<StorageProfileRecord> {
         self.ensure_cipher_can_persist()?;
-        let (id, provider, normalized, _backend) = self.validate_profile_input(&input)?;
-        let cfg_json = ProfileConfigJson::from_normalized(&normalized);
+        let (id, provider, normalized, _backend, (upload_mode, edge_delivery, signed_url_ttl_secs)) =
+            self.validate_profile_input(&input)?;
+        let cfg_json = ProfileConfigJson::from_normalized(
+            &normalized,
+            upload_mode,
+            edge_delivery,
+            signed_url_ttl_secs,
+        );
         let cfg_str = serde_json::to_string(&cfg_json).map_err(|err| {
             CoreError::External(format!("failed to serialize storage profile config: {err}"))
         })?;
@@ -582,6 +641,9 @@ impl StorageResolver for ClusterStorageResolver {
                 endpoint: Some(cfg.endpoint.clone()),
                 region: Some(cfg.region.clone()),
                 public_base_url: cfg.public_base_url.clone(),
+                upload_mode: cfg.upload_mode.clone(),
+                edge_delivery: cfg.edge_delivery.clone(),
+                signed_url_ttl_secs: cfg.signed_url_ttl_secs,
                 delete_raw_after_ready: cfg.delete_raw_after_ready,
                 access_key_id_masked: Some(mask_secret(&cfg.access_key_id)),
                 is_default_upload: record.is_default_upload,
@@ -673,6 +735,20 @@ impl StorageResolver for ClusterStorageResolver {
             .profiles
             .get(&normalized)
             .map(|p| p.cfg.delete_raw_after_ready)
+    }
+
+    fn profile_delivery_hints(&self, location: &str) -> Option<StorageDeliveryHints> {
+        let normalized = location.trim().to_ascii_lowercase();
+        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .profiles
+            .get(&normalized)
+            .map(|p| StorageDeliveryHints {
+                upload_mode: p.cfg.upload_mode.clone(),
+                edge_delivery: p.cfg.edge_delivery.clone(),
+                signed_url_ttl_secs: p.cfg.signed_url_ttl_secs,
+                public_base_url: p.cfg.public_base_url.clone(),
+            })
     }
 
     async fn set_active_upload_target(&self, target: &str) -> CoreResult<StorageRuntimeStatus> {
@@ -857,7 +933,8 @@ impl StorageProfileRegistry for ClusterStorageResolver {
     }
 
     async fn test_profile_connection(&self, input: &StorageProfileInput) -> CoreResult<u64> {
-        let (_id, _provider, _normalized, storage) = self.validate_profile_input(input)?;
+        let (_id, _provider, _normalized, storage, _delivery) =
+            self.validate_profile_input(input)?;
         probe_storage_roundtrip(&storage).await
     }
 
@@ -919,6 +996,7 @@ fn r2_cfg_to_input(id: &str, cfg: &RuntimeR2Config, make_active: bool) -> Storag
         delete_raw_after_ready: cfg.delete_raw_after_ready,
         is_default_upload: make_active,
         enabled: true,
+        ..Default::default()
     }
 }
 

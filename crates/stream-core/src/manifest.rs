@@ -53,6 +53,16 @@ pub struct PlatformManifestSpec {
     pub storage_profiles: Vec<StorageProfileManifestSpec>,
     pub auth_idp: AuthIdpAttachmentSpec,
     pub media_defaults: MediaDefaultsSpec,
+    #[serde(default)]
+    pub retention: RetentionPolicySpec,
+    #[serde(default)]
+    pub abr_player: AbrPlayerPolicySpec,
+    #[serde(default)]
+    pub security: SecurityPolicySpec,
+    #[serde(default)]
+    pub observability: ObservabilitySpec,
+    #[serde(default)]
+    pub edge_delivery: EdgeDeliveryPolicySpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +231,7 @@ pub struct StorageProfileManifestSpec {
     pub is_default_upload: bool,
     pub enabled: bool,
     pub edge_delivery: Option<String>,
+    pub signed_url_ttl_secs: Option<u64>,
     pub secret_ref: Option<String>,
     /// Write-only credentials accepted on `apply` and redacted to `None` on `export`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +256,7 @@ impl Default for StorageProfileManifestSpec {
             is_default_upload: false,
             enabled: true,
             edge_delivery: None,
+            signed_url_ttl_secs: None,
             secret_ref: None,
             access_key_id: None,
             secret_access_key: None,
@@ -403,7 +415,7 @@ pub struct AbrPlayerPolicySpec {
     pub min_buffer_secs: u32,
     #[serde(default = "default_max_buffer_secs")]
     pub max_buffer_secs: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub direct_segment_uris: bool,
 }
 
@@ -415,7 +427,36 @@ impl Default for AbrPlayerPolicySpec {
             min_payload_sample_bytes: default_min_payload_sample_bytes(),
             min_buffer_secs: default_min_buffer_secs(),
             max_buffer_secs: default_max_buffer_secs(),
-            direct_segment_uris: false,
+            direct_segment_uris: true,
+        }
+    }
+}
+
+fn default_edge_signed_url_ttl_secs() -> u64 {
+    300
+}
+fn default_cloudfront_prefix_bucket_secs() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgeDeliveryPolicySpec {
+    pub edge_signing_mode: Option<String>,
+    #[serde(default = "default_edge_signed_url_ttl_secs")]
+    pub signed_url_ttl_secs: u64,
+    #[serde(default = "default_cloudfront_prefix_bucket_secs")]
+    pub cloudfront_prefix_bucket_secs: u64,
+    pub redirect_segments_to_public_url: Option<bool>,
+}
+
+impl Default for EdgeDeliveryPolicySpec {
+    fn default() -> Self {
+        Self {
+            edge_signing_mode: None,
+            signed_url_ttl_secs: default_edge_signed_url_ttl_secs(),
+            cloudfront_prefix_bucket_secs: default_cloudfront_prefix_bucket_secs(),
+            redirect_segments_to_public_url: None,
         }
     }
 }
@@ -494,6 +535,8 @@ pub struct RuntimePolicySpec {
     pub abr_player: AbrPlayerPolicySpec,
     pub security: SecurityPolicySpec,
     pub observability: ObservabilitySpec,
+    #[serde(default)]
+    pub edge_delivery: EdgeDeliveryPolicySpec,
 }
 
 /// Independent declarative `RuntimePolicy` manifest resource (`kind: "RuntimePolicy"`).
@@ -787,15 +830,137 @@ pub fn validate_auth_idp_attachment(
     }
 }
 
-/// Validates media transcoding/packaging default policy settings.
+/// Validates media transcoding/packaging default policy settings against built-in profiles.
 pub fn validate_media_defaults(media: &MediaDefaultsSpec) -> CoreResult<()> {
+    validate_media_defaults_with_custom(media, &[])
+}
+
+/// Validates media defaults allowing both built-in profiles and statically configured custom profiles.
+pub fn validate_media_defaults_with_custom(
+    media: &MediaDefaultsSpec,
+    custom_profile_names: &[String],
+) -> CoreResult<()> {
     crate::validate_encode_preset(&media.encode_preset)?;
+    if media.segment_duration_secs == 0 || media.segment_duration_secs > 60 {
+        return Err(CoreError::Validation(format!(
+            "spec.media_defaults.segment_duration_secs ({}) must be between 1 and 60 seconds",
+            media.segment_duration_secs
+        )));
+    }
+    if media.profiles.is_empty() {
+        return Err(CoreError::Validation(
+            "spec.media_defaults.profiles must contain at least one ABR profile".into(),
+        ));
+    }
+    let builtins = crate::built_in_profiles();
+    for raw in &media.profiles {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(CoreError::Validation(
+                "spec.media_defaults.profiles must not contain empty entries".into(),
+            ));
+        }
+        let known_builtin = builtins.iter().any(|p| p.name == name);
+        let known_custom = custom_profile_names.iter().any(|c| c == name);
+        if !known_builtin && !known_custom {
+            return Err(CoreError::Validation(format!(
+                "unsupported transcoder profile '{name}' (not a built-in profile or configured custom profile)"
+            )));
+        }
+    }
     match media.encryption_mode.trim().to_ascii_lowercase().as_str() {
-        "none" | "aes128" | "cenc_clear_key" => Ok(()),
+        "none" | "aes128" | "aes-128" => Ok(()),
+        "cenc_clear_key" => Err(CoreError::Validation(
+            "spec.media_defaults.encryption_mode 'cenc_clear_key' is not yet implemented; use 'aes128' or 'none'"
+                .into(),
+        )),
         other => Err(CoreError::Validation(format!(
             "unsupported spec.media_defaults.encryption_mode '{other}'"
         ))),
     }
+}
+
+/// Validates runtime edge/CDN delivery and signed URL TTL controls.
+pub fn validate_edge_delivery_policy(edge: &EdgeDeliveryPolicySpec) -> CoreResult<()> {
+    if !(15..=3600).contains(&edge.signed_url_ttl_secs) {
+        return Err(CoreError::Validation(format!(
+            "spec.edge_delivery.signed_url_ttl_secs ({}) must be between 15 and 3600 seconds",
+            edge.signed_url_ttl_secs
+        )));
+    }
+    if edge.cloudfront_prefix_bucket_secs > 600 {
+        return Err(CoreError::Validation(format!(
+            "spec.edge_delivery.cloudfront_prefix_bucket_secs ({}) must not exceed 600 seconds",
+            edge.cloudfront_prefix_bucket_secs
+        )));
+    }
+    if let Some(ref mode) = edge.edge_signing_mode {
+        let trimmed = mode.trim();
+        if !trimmed.is_empty() {
+            trimmed.parse::<crate::EdgeSigningMode>()?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates ABR player policy settings.
+pub fn validate_abr_player_policy(abr: &AbrPlayerPolicySpec) -> CoreResult<()> {
+    if abr.default_bandwidth_bps < 50_000 || abr.default_bandwidth_bps > 500_000_000 {
+        return Err(CoreError::Validation(
+            "spec.abr_player.default_bandwidth_bps must be between 50000 and 500000000".into(),
+        ));
+    }
+    if abr.min_buffer_secs > abr.max_buffer_secs {
+        return Err(CoreError::Validation(
+            "spec.abr_player.min_buffer_secs must not exceed max_buffer_secs".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Normalizes and validates optional storage profile delivery/upload overrides (`upload_mode`,
+/// `edge_delivery`, and `signed_url_ttl_secs`). Empty strings normalize to `None`.
+pub fn normalize_profile_delivery_options(
+    profile_id: &str,
+    upload_mode: Option<&str>,
+    edge_delivery: Option<&str>,
+    signed_url_ttl_secs: Option<u64>,
+) -> CoreResult<(Option<String>, Option<String>, Option<u64>)> {
+    let norm_upload = match upload_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(um) => {
+            let norm = um.to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "direct_presigned" | "multipart_presigned" | "proxy"
+            ) {
+                return Err(CoreError::Validation(format!(
+                    "unsupported upload_mode '{um}' on storage profile '{profile_id}'"
+                )));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+    let norm_edge = match edge_delivery.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ed) => {
+            let norm = ed.to_ascii_lowercase();
+            if !matches!(norm.as_str(), "auto" | "presigned" | "public_url" | "proxy") {
+                return Err(CoreError::Validation(format!(
+                    "unsupported edge_delivery '{ed}' on storage profile '{profile_id}'"
+                )));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+    if let Some(ttl) = signed_url_ttl_secs {
+        if !(15..=3600).contains(&ttl) {
+            return Err(CoreError::Validation(format!(
+                "signed_url_ttl_secs ({ttl}) on storage profile '{profile_id}' must be between 15 and 3600"
+            )));
+        }
+    }
+    Ok((norm_upload, norm_edge, signed_url_ttl_secs))
 }
 
 /// Validates a single declarative storage profile specification and its endpoint URLs.
@@ -872,6 +1037,12 @@ pub fn validate_storage_profile(
             )?;
         }
     }
+    let _ = normalize_profile_delivery_options(
+        &id,
+        profile.upload_mode.as_deref(),
+        profile.edge_delivery.as_deref(),
+        profile.signed_url_ttl_secs,
+    )?;
     Ok(warnings)
 }
 
@@ -971,6 +1142,8 @@ impl RuntimePolicyResource {
         validate_non_empty_metadata_name(&self.metadata, RUNTIME_POLICY_KIND)?;
         validate_auth_idp_attachment(&self.spec.auth_idp, allow_private_endpoints)?;
         validate_media_defaults(&self.spec.media_defaults)?;
+        validate_abr_player_policy(&self.spec.abr_player)?;
+        validate_edge_delivery_policy(&self.spec.edge_delivery)?;
         Ok(Vec::new())
     }
 }
@@ -1245,6 +1418,8 @@ impl PlatformManifestV1 {
 
         validate_auth_idp_attachment(&self.spec.auth_idp, allow_private_endpoints)?;
         validate_media_defaults(&self.spec.media_defaults)?;
+        validate_abr_player_policy(&self.spec.abr_player)?;
+        validate_edge_delivery_policy(&self.spec.edge_delivery)?;
 
         validate_storage_profiles_batch(self.spec.storage_profiles.iter(), allow_private_endpoints)
     }
@@ -1743,5 +1918,24 @@ spec:
             ..ComputeAttachmentSpec::default()
         };
         assert!(validate_compute_attachment(&k8s_remote_bad, false).is_err());
+    }
+
+    #[test]
+    fn media_defaults_reject_cenc_clear_key_and_invalid_segment_duration() {
+        let bad_cenc = MediaDefaultsSpec {
+            encryption_mode: "cenc_clear_key".into(),
+            ..MediaDefaultsSpec::default()
+        };
+        assert!(validate_media_defaults(&bad_cenc).is_err());
+
+        let bad_seg = MediaDefaultsSpec {
+            segment_duration_secs: 0,
+            ..MediaDefaultsSpec::default()
+        };
+        assert!(validate_media_defaults(&bad_seg).is_err());
+
+        let mut cfg = crate::AppConfig::default();
+        cfg.transcoder.encryption_mode = "cenc_clear_key".into();
+        assert!(cfg.validate().is_err());
     }
 }

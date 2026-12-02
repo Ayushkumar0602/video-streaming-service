@@ -18,6 +18,10 @@ export function bindStorageView(ctx) {
     const account_id = provider === 'r2' ? el('sp-account-id').value.trim() || null : null;
     const public_base_url = el('sp-public-url').value.trim() || null;
     const tenant_id = el('sp-tenant-id').value.trim() || null;
+    const upload_mode = el('sp-upload-mode')?.value.trim() || null;
+    const edge_delivery = el('sp-edge-delivery')?.value.trim() || null;
+    const ttlRaw = el('sp-signed-ttl')?.value.trim();
+    const signed_url_ttl_secs = ttlRaw ? Number(ttlRaw) : null;
     const access_key_id = el('sp-access-key').value.trim();
     const secret_access_key = el('sp-secret-key').value.trim();
     const delete_raw_after_ready = Boolean(el('sp-delete-raw').checked);
@@ -27,6 +31,10 @@ export function bindStorageView(ctx) {
 
     if (!id || !bucket) {
       ctx.notify('error', 'Profile ID and Bucket are required.');
+      return;
+    }
+    if (signed_url_ttl_secs !== null && (signed_url_ttl_secs < 15 || signed_url_ttl_secs > 3600)) {
+      ctx.notify('error', 'Signed URL TTL must be between 15 and 3600 seconds.');
       return;
     }
 
@@ -46,6 +54,9 @@ export function bindStorageView(ctx) {
               region,
               account_id,
               public_base_url,
+              upload_mode,
+              edge_delivery,
+              signed_url_ttl_secs,
               delete_raw_after_ready,
               is_default_upload,
               enabled,
@@ -71,6 +82,9 @@ export function bindStorageView(ctx) {
           access_key_id,
           secret_access_key,
           public_base_url,
+          upload_mode,
+          edge_delivery,
+          signed_url_ttl_secs,
           delete_raw_after_ready,
           is_default_upload,
           enabled,
@@ -165,6 +179,13 @@ export function renderStorage(profiles, status, whoami) {
       const rawBadge = p.delete_raw_after_ready
         ? `<span class="badge badge-info mono">auto-clean raw</span>`
         : `<span class="badge badge-neutral mono">keep raw</span>`;
+      const deliveryLabel = [
+        p.edge_delivery ? `edge:${p.edge_delivery}` : '',
+        p.upload_mode ? `up:${p.upload_mode}` : '',
+        p.signed_url_ttl_secs ? `ttl:${p.signed_url_ttl_secs}s` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
       return `
         <tr>
           <td>
@@ -172,7 +193,7 @@ export function renderStorage(profiles, status, whoami) {
             <div class="muted mono">${escapeHtml(p.tenant_id || 'global')} · v${p.version}</div>
           </td>
           <td class="mono">${escapeHtml(p.provider)}</td>
-          <td class="mono">${escapeHtml(p.bucket || '—')}<div class="muted">${escapeHtml(p.endpoint || p.region || '')}</div></td>
+          <td class="mono">${escapeHtml(p.bucket || '—')}<div class="muted">${escapeHtml(p.endpoint || p.region || '')}</div>${deliveryLabel ? `<div class="muted mono">${escapeHtml(deliveryLabel)}</div>` : ''}</td>
           <td>${rawBadge}</td>
           <td class="muted">${escapeHtml(fmtDate(p.last_verified_at))}</td>
           <td class="right-cell">
@@ -207,6 +228,11 @@ function openStorageForm(ctx, profile) {
   el('sp-account-id').value = profile?.account_id || '';
   el('sp-public-url').value = profile?.public_base_url || '';
   el('sp-tenant-id').value = profile?.tenant_id || '';
+  if (el('sp-upload-mode')) el('sp-upload-mode').value = profile?.upload_mode || '';
+  if (el('sp-edge-delivery')) el('sp-edge-delivery').value = profile?.edge_delivery || '';
+  if (el('sp-signed-ttl')) {
+    el('sp-signed-ttl').value = profile?.signed_url_ttl_secs ? String(profile.signed_url_ttl_secs) : '';
+  }
   el('sp-access-key').value = '';
   el('sp-secret-key').value = '';
   el('sp-delete-raw').checked = Boolean(profile?.delete_raw_after_ready ?? true);

@@ -381,7 +381,9 @@ impl ControlPlaneClient {
     }
 
     async fn delete_json<T: DeserializeOwned>(&self, path: &str, action: &str) -> CliResult<T> {
-        let resp = self.send_authed(Method::DELETE, path, action, |r| r).await?;
+        let resp = self
+            .send_authed(Method::DELETE, path, action, |r| r)
+            .await?;
         resp.json::<T>()
             .await
             .map_err(|err| CliError::Network(format!("invalid JSON from {action}: {err}")))

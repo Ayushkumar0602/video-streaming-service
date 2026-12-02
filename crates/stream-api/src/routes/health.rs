@@ -125,10 +125,7 @@ pub fn render_prometheus_response(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    if let Some(expected) = metrics_auth_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(expected) = metrics_auth_token.map(str::trim).filter(|s| !s.is_empty()) {
         let provided = auth_context_from_headers(headers).bearer_token;
         let authorized = provided
             .as_deref()
@@ -179,14 +176,16 @@ pub fn build_worker_metrics_router(
         .route("/healthz/live", get(|| async { "ok" }))
         .route(
             "/metrics",
-            get(|State(st): State<WorkerMetricsState>, headers: HeaderMap| async move {
-                render_prometheus_response(
-                    st.metrics.as_ref(),
-                    st.metrics_enabled,
-                    st.metrics_auth_token.as_deref(),
-                    &headers,
-                )
-            }),
+            get(
+                |State(st): State<WorkerMetricsState>, headers: HeaderMap| async move {
+                    render_prometheus_response(
+                        st.metrics.as_ref(),
+                        st.metrics_enabled,
+                        st.metrics_auth_token.as_deref(),
+                        &headers,
+                    )
+                },
+            ),
         )
         .with_state(state)
 }

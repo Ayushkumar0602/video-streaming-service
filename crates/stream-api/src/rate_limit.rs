@@ -247,7 +247,10 @@ fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[IpCidr]) -> String 
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<IpAddr>().ok())
     {
-        return normalize_ip(real_ip).to_string();
+        let normalized = normalize_ip(real_ip);
+        if !is_trusted_proxy(normalized, trusted_proxies) {
+            return normalized.to_string();
+        }
     }
 
     peer.to_string()

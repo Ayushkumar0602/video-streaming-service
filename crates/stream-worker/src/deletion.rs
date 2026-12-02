@@ -13,12 +13,16 @@ use tracing::{info, warn};
 const DELETION_BACKOFF_BASE_SECS: i64 = 5;
 const DELETION_BACKOFF_CAP_SECS: i64 = 3600;
 
+/// Default maximum deletion retries before moving a job into `dead_letter`.
+const DEFAULT_DELETION_MAX_RETRIES: u32 = 12;
+
 /// Single-responsibility asynchronous deletion sub-service consuming `deletion_jobs`.
 #[derive(Clone)]
 pub struct VideoDeletionSubService {
     metadata: Arc<dyn MetadataStore>,
     storage_resolver: Arc<dyn StorageResolver>,
     metrics: Arc<dyn MetricsRecorder>,
+    max_retries: u32,
 }
 
 impl VideoDeletionSubService {
@@ -31,7 +35,14 @@ impl VideoDeletionSubService {
             metadata,
             storage_resolver,
             metrics,
+            max_retries: DEFAULT_DELETION_MAX_RETRIES,
         }
+    }
+
+    /// Configures maximum retry attempts before moving failed deletion jobs to `dead_letter`.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries.max(1);
+        self
     }
 
     /// Processes all due deletion outbox jobs up to `max_jobs` in one sweep.
@@ -48,7 +59,10 @@ impl VideoDeletionSubService {
     }
 
     /// Claims and executes one due deletion outbox job, scheduling retry backoff on failure.
-    pub async fn process_next_job(&self, now: DateTime<Utc>) -> CoreResult<Option<DeletionJobRecord>> {
+    pub async fn process_next_job(
+        &self,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Option<DeletionJobRecord>> {
         let Some(job) = self.metadata.claim_next_deletion_job(now).await? else {
             return Ok(None);
         };
@@ -58,7 +72,8 @@ impl VideoDeletionSubService {
                 self.metadata
                     .complete_deletion_job(&job.id, &job.video_id, reclaimed_bytes, now)
                     .await?;
-                self.metrics.record_deletion_job("completed", reclaimed_bytes);
+                self.metrics
+                    .record_deletion_job("completed", reclaimed_bytes);
                 let _ = self
                     .metadata
                     .record_audit_event(&AuditEvent {
@@ -85,24 +100,62 @@ impl VideoDeletionSubService {
                 );
             }
             Err(err) => {
-                let shift = job.attempts.saturating_sub(1).min(10);
-                let delay_secs = DELETION_BACKOFF_BASE_SECS
-                    .saturating_mul(1i64 << shift)
-                    .min(DELETION_BACKOFF_CAP_SECS);
-                let next_retry = now + ChronoDuration::seconds(delay_secs);
                 let err_msg = err.to_string();
-                warn!(
-                    job_id = %job.id,
-                    video_id = %job.video_id,
-                    attempts = job.attempts,
-                    delay_secs,
-                    error = %err_msg,
-                    "video deletion job failed transiently; scheduling exponential backoff"
-                );
-                self.metadata
-                    .fail_deletion_job(&job.id, &err_msg, next_retry, now)
-                    .await?;
-                self.metrics.record_deletion_job("failed", 0);
+                if job.attempts >= self.max_retries {
+                    warn!(
+                        job_id = %job.id,
+                        video_id = %job.video_id,
+                        attempts = job.attempts,
+                        max_retries = self.max_retries,
+                        error = %err_msg,
+                        "video deletion job exhausted retries; moving to dead_letter"
+                    );
+                    self.metadata
+                        .dead_letter_deletion_job(&job.id, &err_msg, now)
+                        .await?;
+                    self.metrics.record_deletion_job("dead_letter", 0);
+                    let _ = self
+                        .metadata
+                        .record_audit_event(&AuditEvent {
+                            id: new_id(),
+                            occurred_at: now,
+                            actor_subject: Some("worker-deletion-subservice".to_string()),
+                            actor_role: "worker".to_string(),
+                            tenant_id: job.tenant_id.clone(),
+                            action: "video.deletion_dead_letter".to_string(),
+                            target_type: "video".to_string(),
+                            target_id: Some(job.video_id.clone()),
+                            outcome: "error".to_string(),
+                            source_ip: None,
+                            metadata_json: Some(
+                                serde_json::json!({
+                                    "attempts": job.attempts,
+                                    "max_retries": self.max_retries,
+                                    "error": err_msg,
+                                })
+                                .to_string(),
+                            ),
+                        })
+                        .await;
+                } else {
+                    let shift = job.attempts.saturating_sub(1).min(10);
+                    let delay_secs = DELETION_BACKOFF_BASE_SECS
+                        .saturating_mul(1i64 << shift)
+                        .min(DELETION_BACKOFF_CAP_SECS);
+                    let next_retry = now + ChronoDuration::seconds(delay_secs);
+                    warn!(
+                        job_id = %job.id,
+                        video_id = %job.video_id,
+                        attempts = job.attempts,
+                        delay_secs,
+                        error = %err_msg,
+                        "video deletion job failed transiently; scheduling exponential backoff"
+                    );
+                    self.metadata
+                        .fail_deletion_job(&job.id, &err_msg, next_retry, now)
+                        .await?;
+                    self.metrics.record_deletion_job("failed", 0);
+                }
             }
         }
 
@@ -110,7 +163,13 @@ impl VideoDeletionSubService {
     }
 
     async fn execute_purge(&self, job: &DeletionJobRecord) -> CoreResult<u64> {
-        let storage = self.storage_resolver.resolve(&job.storage_location)?;
+        let storage = match self.storage_resolver.resolve(&job.storage_location) {
+            Ok(storage) => storage,
+            Err(_) => {
+                let _ = self.storage_resolver.sync_from_store().await;
+                self.storage_resolver.resolve(&job.storage_location)?
+            }
+        };
         let mut reclaimed: u64 = 0;
 
         if let (Some(upload_id), Some(mp_id)) = (&job.upload_id, &job.multipart_upload_id) {

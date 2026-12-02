@@ -2432,6 +2432,9 @@ async fn redirect_segments_to_public_url_redirects_binary_assets_through_edge_ur
         120,
     )
     .await;
+    let mut strict_policy = state.runtime_policy.get().await;
+    strict_policy.abr_player.direct_segment_uris = false;
+    state.runtime_policy.set(strict_policy).await;
 
     seed_video(&state, "vid-redir", VideoStatus::Ready, 100, true, None).await;
     let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8\n";

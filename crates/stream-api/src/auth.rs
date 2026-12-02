@@ -11,6 +11,8 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::redirect;
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 use rsa::sha2::Sha256 as RsaSha256;
 use rsa::signature::Verifier as _;
@@ -18,9 +20,10 @@ use rsa::{BigUint, RsaPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use stream_core::{
-    validate_webhook_target_url, AllowAllAuthPolicy, ApiKeyEntry, ApiKeyRecord, AuthConfig,
-    AuthContext, AuthMode, AuthPolicy, AuthPolicySecrets, AuthPolicyState, CoreError, CoreResult,
-    MetadataStore, SecretCipher, TenantScope, MIN_HMAC_SECRET_BYTES,
+    resolve_validated_socket_addrs, validate_webhook_target_url, AllowAllAuthPolicy, ApiKeyEntry,
+    ApiKeyRecord, AuthConfig, AuthContext, AuthMode, AuthPolicy, AuthPolicySecrets,
+    AuthPolicyState, CoreError, CoreResult, MetadataStore, SecretCipher, TenantScope,
+    MIN_HMAC_SECRET_BYTES,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, RwLock};
@@ -321,7 +324,26 @@ pub fn build_auth_policy(cfg: &AuthConfig) -> CoreResult<Arc<dyn AuthPolicy>> {
 }
 
 const JWKS_CACHE_TTL_SECS: u64 = 300;
+const JWKS_MISS_REFRESH_COOLDOWN_SECS: u64 = 10;
+const MAX_CONSECUTIVE_MISS_REFRESHES: u32 = 2;
 const JWKS_DEFAULT_KEY_ID: &str = "_default_";
+
+/// DNS resolver rejecting private, loopback, link-local, and metadata IPs at JWKS connect time.
+#[derive(Debug)]
+struct OidcSsrfSafeDnsResolver;
+
+impl Resolve for OidcSsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_validated_socket_addrs(&host, false)
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct JwkSetDoc {
@@ -345,6 +367,8 @@ struct JwkEntry {
 struct JwksCache {
     keys: HashMap<String, RsaPublicKey>,
     fetched_at: Option<Instant>,
+    last_miss_fetch_at: Option<Instant>,
+    consecutive_misses_without_hit: u32,
 }
 
 /// OIDC JWKS [`AuthPolicy`] validating RS256 JWT signatures with JWKS caching and key-rotation refresh.
@@ -402,12 +426,17 @@ impl OidcJwksAuthPolicy {
             } else {
                 claim
             },
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|err| {
+            http: {
+                let mut builder = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(redirect::Policy::none());
+                if !allow_private_endpoints {
+                    builder = builder.dns_resolver(Arc::new(OidcSsrfSafeDnsResolver));
+                }
+                builder.build().map_err(|err| {
                     CoreError::External(format!("failed building OIDC client: {err}"))
-                })?,
+                })?
+            },
             cache: RwLock::new(JwksCache::default()),
             refresh_lock: Mutex::new(()),
         })
@@ -429,6 +458,15 @@ impl OidcJwksAuthPolicy {
                         return Ok(only.clone());
                     }
                 }
+                if guard.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
+                    && guard.last_miss_fetch_at.is_some_and(|t| {
+                        t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
+                    })
+                {
+                    return Err(CoreError::Unauthorized(format!(
+                        "unknown OIDC key id '{target_kid}' (JWKS refresh throttled)"
+                    )));
+                }
             }
         }
 
@@ -443,16 +481,35 @@ impl OidcJwksAuthPolicy {
                 if let Some(key) = guard.keys.get(target_kid) {
                     return Ok(key.clone());
                 }
+                if guard.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
+                    && guard.last_miss_fetch_at.is_some_and(|t| {
+                        t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
+                    })
+                {
+                    return Err(CoreError::Unauthorized(format!(
+                        "unknown OIDC key id '{target_kid}' (JWKS refresh throttled)"
+                    )));
+                }
             }
         }
 
-        let resp = self
-            .http
-            .get(&self.jwks_uri)
-            .send()
-            .await
-            .map_err(|err| CoreError::Unauthorized(format!("failed fetching JWKS: {err}")))?;
+        let resp = match self.http.get(&self.jwks_uri).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let mut guard = self.cache.write().await;
+                guard.last_miss_fetch_at = Some(Instant::now());
+                guard.consecutive_misses_without_hit =
+                    guard.consecutive_misses_without_hit.saturating_add(1);
+                return Err(CoreError::Unauthorized(format!(
+                    "failed fetching JWKS: {err}"
+                )));
+            }
+        };
         if !resp.status().is_success() {
+            let mut guard = self.cache.write().await;
+            guard.last_miss_fetch_at = Some(Instant::now());
+            guard.consecutive_misses_without_hit =
+                guard.consecutive_misses_without_hit.saturating_add(1);
             return Err(CoreError::Unauthorized(format!(
                 "JWKS endpoint returned HTTP {}",
                 resp.status()
@@ -508,6 +565,9 @@ impl OidcJwksAuthPolicy {
                     return Ok(only.clone());
                 }
             }
+            guard.last_miss_fetch_at = Some(Instant::now());
+            guard.consecutive_misses_without_hit =
+                guard.consecutive_misses_without_hit.saturating_add(1);
         }
 
         Err(CoreError::Unauthorized(format!(
@@ -554,6 +614,10 @@ impl AuthPolicy for OidcJwksAuthPolicy {
         verifying_key
             .verify(signing_input.as_bytes(), &sig)
             .map_err(|_| CoreError::Unauthorized("invalid OIDC JWT signature".to_string()))?;
+        {
+            let mut guard = self.cache.write().await;
+            guard.consecutive_misses_without_hit = 0;
+        }
 
         let payload_bytes = decode_b64_url(payload_b64)
             .map_err(|_| CoreError::Unauthorized("invalid JWT payload encoding".to_string()))?;
@@ -895,6 +959,7 @@ pub struct DynamicAuthRuntime {
 /// and startup [`AuthConfig`] fallback, synchronized across replicas via [`stream_core::ClusterControlBus`].
 pub struct HotReloadableAuthPolicy {
     base_config: AuthConfig,
+    allow_private_oidc: bool,
     metadata: Arc<dyn MetadataStore>,
     cipher: Arc<dyn SecretCipher>,
     enforced: AtomicBool,
@@ -941,12 +1006,23 @@ impl HotReloadableAuthPolicy {
         metadata: Arc<dyn MetadataStore>,
         cipher: Arc<dyn SecretCipher>,
     ) -> CoreResult<Self> {
+        Self::new_with_options(base_config, metadata, cipher, false).await
+    }
+
+    /// Constructs a [`HotReloadableAuthPolicy`] with explicit private-network OIDC allowance.
+    pub async fn new_with_options(
+        base_config: AuthConfig,
+        metadata: Arc<dyn MetadataStore>,
+        cipher: Arc<dyn SecretCipher>,
+        allow_private_oidc: bool,
+    ) -> CoreResult<Self> {
         let initial_policy = Self::build_runtime_from_parts(
             &base_config,
             None,
             &[],
             &metadata,
             &cipher,
+            allow_private_oidc,
         )
         .await?;
         let enforced = initial_policy.mode != AuthMode::Disabled;
@@ -954,6 +1030,7 @@ impl HotReloadableAuthPolicy {
         let mode_code = encode_auth_mode(initial_policy.mode);
         let holder = Self {
             base_config,
+            allow_private_oidc,
             metadata,
             cipher,
             enforced: AtomicBool::new(enforced),
@@ -976,6 +1053,7 @@ impl HotReloadableAuthPolicy {
             &db_keys,
             &self.metadata,
             &self.cipher,
+            self.allow_private_oidc,
         )
         .await?;
         self.enforced
@@ -1024,7 +1102,9 @@ impl HotReloadableAuthPolicy {
             return Ok(AuthPolicySecrets::default());
         };
         let blob: stream_core::EncryptedSecret = serde_json::from_str(raw).map_err(|err| {
-            CoreError::Database(format!("invalid auth_policy_state encrypted_secrets: {err}"))
+            CoreError::Database(format!(
+                "invalid auth_policy_state encrypted_secrets: {err}"
+            ))
         })?;
         let plaintext = cipher.decrypt("auth_policy_state:active", &blob).await?;
         serde_json::from_slice(&plaintext).map_err(|err| {
@@ -1040,7 +1120,9 @@ impl HotReloadableAuthPolicy {
         let plaintext = serde_json::to_vec(secrets).map_err(|err| {
             CoreError::External(format!("failed to serialize auth policy secrets: {err}"))
         })?;
-        let blob = cipher.encrypt("auth_policy_state:active", &plaintext).await?;
+        let blob = cipher
+            .encrypt("auth_policy_state:active", &plaintext)
+            .await?;
         serde_json::to_string(&blob).map_err(|err| {
             CoreError::External(format!("failed to encode encrypted auth secrets: {err}"))
         })
@@ -1052,6 +1134,7 @@ impl HotReloadableAuthPolicy {
         db_keys: &[ApiKeyRecord],
         metadata: &Arc<dyn MetadataStore>,
         cipher: &Arc<dyn SecretCipher>,
+        allow_private_oidc: bool,
     ) -> CoreResult<DynamicAuthRuntime> {
         let secrets = match persisted {
             Some(p) => Self::decrypt_secrets(cipher.as_ref(), p).await?,
@@ -1111,10 +1194,6 @@ impl HotReloadableAuthPolicy {
             )?),
             AuthMode::Oidc => {
                 let jwks = oidc_jwks_uri.as_deref().unwrap_or_default();
-                let allow_private = reqwest::Url::parse(jwks.trim())
-                    .ok()
-                    .and_then(|u| u.host_str().map(stream_core::is_loopback_host))
-                    .unwrap_or(false);
                 Arc::new(OidcJwksAuthPolicy::new(
                     jwks,
                     jwt_issuer.clone(),
@@ -1122,7 +1201,7 @@ impl HotReloadableAuthPolicy {
                     oidc_tenant_claim
                         .clone()
                         .unwrap_or_else(|| "tenant_id".to_string()),
-                    allow_private,
+                    allow_private_oidc,
                 )?)
             }
         };

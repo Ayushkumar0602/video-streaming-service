@@ -3,6 +3,9 @@ target/
 .worktrees/
 .superpowers/
 data/
+temp/
+docs/
+usage-docs/
 stream.toml
 *.db
 *.db-shm

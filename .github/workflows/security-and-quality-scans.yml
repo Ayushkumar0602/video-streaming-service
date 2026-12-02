@@ -1,0 +1,192 @@
+name: Security & Quality Scans (No Image Push)
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+concurrency:
+  group: scans-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gitleaks:
+    name: Secret & Git History Scan (Gitleaks)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: gitleaks
+
+      - name: Scan git history & working tree
+        run: gitleaks git . --verbose --redact
+
+  trivy:
+    name: Filesystem, IaC & Dependency Scan (Trivy)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+
+      - name: Trivy full report (vuln, misconfig, secret)
+        run: |
+          trivy fs . \
+            --scanners vuln,misconfig,secret \
+            --format table \
+            --output trivy-fs-report.txt
+          cat trivy-fs-report.txt
+          trivy fs . \
+            --scanners vuln,misconfig,secret \
+            --format json \
+            --output trivy-fs-report.json
+
+      - name: Enforce Trivy HIGH/CRITICAL gate
+        run: |
+          trivy fs . \
+            --scanners vuln,misconfig,secret \
+            --severity HIGH,CRITICAL \
+            --exit-code 1
+
+      - name: Upload Trivy report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-fs-report
+          path: |
+            trivy-fs-report.txt
+            trivy-fs-report.json
+
+  rust-quality-and-audit:
+    name: Rust Fmt, Clippy, Audit & Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libsqlite3-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy strict lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run RustSec dependency audit
+        run: cargo audit
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+  sast-semgrep-container-js:
+    name: SAST (Semgrep), Dockerfile (Hadolint), Workflows & JS Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python for Semgrep
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js for frontend checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Hadolint, Actionlint & ShellCheck
+        uses: taiki-e/install-action@v2
+        with:
+          tool: hadolint,actionlint,shellcheck
+
+      - name: Lint Dockerfile (Hadolint)
+        run: hadolint Dockerfile
+
+      - name: Lint GitHub Actions workflows (Actionlint)
+        run: actionlint
+
+      - name: Frontend JS syntax & ABR unit tests
+        run: |
+          node --test web/abr-engine.test.mjs
+          node --check web/app.js web/abr-engine.js web/admin/js/*.js web/admin/js/views/*.js
+
+      - name: Run Semgrep SAST (Rust, JS, Dockerfile, Secrets, OWASP, CI)
+        run: |
+          python3 -m venv /tmp/semgrep-venv
+          /tmp/semgrep-venv/bin/pip install --no-cache-dir semgrep
+          /tmp/semgrep-venv/bin/semgrep scan \
+            --config p/rust \
+            --config p/javascript \
+            --config p/dockerfile \
+            --config p/secrets \
+            --config p/owasp-top-ten \
+            --config p/ci \
+            --json -o semgrep-report.json \
+            --text \
+            --error
+
+      - name: Upload Semgrep report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep-report.json
+
+  codeql:
+    name: CodeQL SAST (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        language:
+          - javascript-typescript
+          - actions
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"

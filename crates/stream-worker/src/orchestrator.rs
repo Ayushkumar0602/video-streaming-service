@@ -157,9 +157,14 @@ impl PipelineOrchestrator {
         self
     }
 
-    async fn run_claimed_once(&self, job: TranscodeJob, worker_id: &str) -> CoreResult<String> {
+    async fn run_claimed_once_with_shutdown(
+        &self,
+        job: TranscodeJob,
+        worker_id: &str,
+        shutdown: CancellationToken,
+    ) -> CoreResult<String> {
         let job_id = job.id.clone();
-        self.process_job_with_worker(job, worker_id.to_string())
+        self.process_job_with_worker_and_shutdown(job, worker_id.to_string(), shutdown)
             .await?;
         let _ = self.outbox.dispatch_due_once().await;
         Ok(job_id)
@@ -170,6 +175,18 @@ impl PipelineOrchestrator {
     /// Returns `Ok(true)` if the job was claimed and processed, or `Ok(false)` idempotently if
     /// another worker has already completed or currently holds the lease on `job_id`.
     pub async fn execute_single_job(&self, worker_id: &str, job_id: &str) -> CoreResult<bool> {
+        self.execute_single_job_with_shutdown(worker_id, job_id, CancellationToken::new())
+            .await
+    }
+
+    /// Claims and executes a single job by `job_id`, honoring `shutdown` cancellation for clean
+    /// lease release (`ServerMode::WorkerOnce` / `ServerMode::WorkerHttp`).
+    pub async fn execute_single_job_with_shutdown(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        shutdown: CancellationToken,
+    ) -> CoreResult<bool> {
         let lease_secs = self.worker.effective_lease_secs();
         let Some(job) = self
             .deps
@@ -180,7 +197,9 @@ impl PipelineOrchestrator {
             info!(job_id = %job_id, worker_id = %worker_id, "job already claimed or finished; worker-once exiting idempotently");
             return Ok(false);
         };
-        let _ = self.run_claimed_once(job, worker_id).await?;
+        let _ = self
+            .run_claimed_once_with_shutdown(job, worker_id, shutdown)
+            .await?;
         Ok(true)
     }
 
@@ -189,12 +208,24 @@ impl PipelineOrchestrator {
     /// Returns `Ok(Some(job_id))` if a job was claimed and processed, or `Ok(None)` idempotently
     /// when the queue has no ready jobs.
     pub async fn execute_next_job(&self, worker_id: &str) -> CoreResult<Option<String>> {
+        self.execute_next_job_with_shutdown(worker_id, CancellationToken::new())
+            .await
+    }
+
+    /// Atomically claims and executes the next pending job, honoring `shutdown` cancellation.
+    pub async fn execute_next_job_with_shutdown(
+        &self,
+        worker_id: &str,
+        shutdown: CancellationToken,
+    ) -> CoreResult<Option<String>> {
         let lease_secs = self.worker.effective_lease_secs();
         let Some(job) = self.deps.queue.claim_next(worker_id, lease_secs).await? else {
             info!(worker_id = %worker_id, "no pending job available; worker-once --claim-next exiting idempotently");
             return Ok(None);
         };
-        let job_id = self.run_claimed_once(job, worker_id).await?;
+        let job_id = self
+            .run_claimed_once_with_shutdown(job, worker_id, shutdown)
+            .await?;
         Ok(Some(job_id))
     }
 
@@ -237,11 +268,17 @@ impl PipelineOrchestrator {
         self.process_job_with_worker(job, worker_id).await
     }
 
-    /// Reaps incomplete upload sessions older than `server.upload_expiry_secs`,
-    /// aborts staged storage uploads, deletes orphan prefixes, and marks videos failed.
+    /// Reaps incomplete upload sessions older than runtime `retention.upload_retention_secs`
+    /// (falling back to `server.upload_expiry_secs`), aborts staged storage uploads, deletes orphan
+    /// prefixes safely excluding active sessions, and marks expired videos failed.
     pub async fn cleanup_expired_uploads(&self) -> CoreResult<u64> {
-        let expiry_secs = i64::try_from(self.config.server.upload_expiry_secs).unwrap_or(i64::MAX);
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(expiry_secs);
+        let retention_secs = match self.deps.metadata.get_runtime_policy().await {
+            Ok(Some(policy)) => policy.retention.upload_retention_secs.max(60),
+            _ => self.config.server.upload_expiry_secs,
+        };
+        let expiry_secs = i64::try_from(retention_secs).unwrap_or(i64::MAX);
+        let now_ts = chrono::Utc::now();
+        let cutoff = now_ts - chrono::Duration::seconds(expiry_secs);
         let expired = self
             .deps
             .metadata
@@ -332,7 +369,12 @@ impl PipelineOrchestrator {
                 backend_upload_id: session.storage_upload_id.clone(),
             };
             let mut storage_ok = true;
-            if let Ok(Some(meta)) = self.deps.metadata.get_upload_resumption_meta(&session.id).await {
+            if let Ok(Some(meta)) = self
+                .deps
+                .metadata
+                .get_upload_resumption_meta(&session.id)
+                .await
+            {
                 if let Some(ref mp_id) = meta.multipart_upload_id {
                     if let Err(err) = storage
                         .abort_multipart_upload_by_key(&session.target_key, mp_id)
@@ -449,17 +491,66 @@ impl PipelineOrchestrator {
             self.dispatch_or_wake_outbox().await;
         }
 
-        // Sweep un-tracked orphan staged objects/prefixes older than upload expiry across active backends.
-        let stale_secs = self.config.server.upload_expiry_secs.max(60);
-        for target in self.deps.storage_resolver.status().available_targets {
-            if let Ok(storage) = self.deps.storage_resolver.resolve(&target) {
-                if let Ok(extra) = storage.cleanup_stale_staging(stale_secs).await {
-                    cleaned = cleaned.saturating_add(extra);
+        // Sweep un-tracked orphan staged objects/prefixes older than upload retention, excluding active uploads.
+        let stale_secs = match self.deps.metadata.get_runtime_policy().await {
+            Ok(Some(policy)) => policy.retention.upload_retention_secs.max(60),
+            _ => self.config.server.upload_expiry_secs.max(60),
+        };
+        const ACTIVE_UPLOAD_GUARD_LIMIT: u32 = 10_000;
+        let active_cutoff = chrono::Utc::now()
+            - chrono::Duration::seconds(i64::try_from(stale_secs).unwrap_or(i64::MAX));
+        match self
+            .deps
+            .metadata
+            .list_active_upload_ids(active_cutoff, chrono::Utc::now(), ACTIVE_UPLOAD_GUARD_LIMIT)
+            .await
+        {
+            Ok(active_ids) if active_ids.len() < ACTIVE_UPLOAD_GUARD_LIMIT as usize => {
+                let protected_prefixes: Vec<String> = active_ids
+                    .iter()
+                    .filter_map(|id| StorageKeys::upload_prefix(id).ok())
+                    .collect();
+                for target in self.deps.storage_resolver.status().available_targets {
+                    if let Ok(storage) = self.deps.storage_resolver.resolve(&target) {
+                        if let Ok(extra) = storage
+                            .cleanup_stale_staging_excluding(stale_secs, &protected_prefixes)
+                            .await
+                        {
+                            cleaned = cleaned.saturating_add(extra);
+                        }
+                    }
                 }
+            }
+            Ok(_) => {
+                warn!(
+                    "active upload guard saturated (>= 10000); skipping stale upload prefix sweep"
+                );
+            }
+            Err(err) => {
+                warn!(error = %err, "failed listing active uploads; skipping stale upload prefix sweep");
             }
         }
 
         Ok(cleaned)
+    }
+
+    async fn run_deletion_sweep(&self, worker_id: &str) {
+        let (batch_size, max_retries) = match self.deps.metadata.get_runtime_policy().await {
+            Ok(Some(policy)) => (
+                policy.retention.deletion_batch_size.clamp(1, 5_000),
+                policy.retention.deletion_max_retries.max(1),
+            ),
+            _ => (16usize, 12u32),
+        };
+        let deletion_svc = crate::deletion::VideoDeletionSubService::new(
+            Arc::clone(&self.deps.metadata),
+            Arc::clone(&self.deps.storage_resolver),
+            Arc::clone(&self.deps.metrics),
+        )
+        .with_max_retries(max_retries);
+        if let Err(err) = deletion_svc.drain_due_jobs(batch_size).await {
+            warn!(worker_id = %worker_id, error = %err, "video deletion outbox sweep failed");
+        }
     }
 
     fn staging_disk_has_headroom(&self) -> bool {
@@ -489,7 +580,7 @@ impl PipelineOrchestrator {
                 warn!(
                     error = %err,
                     staging_dir = %self.config.transcoder.raw_staging_dir,
-                    "failed probing staging free disk space; continuing claim check"
+                    "failed probing staging free disk space; pausing job claim safely"
                 );
                 false
             }
@@ -574,6 +665,10 @@ impl PipelineOrchestrator {
 
         let force_abort = CancellationToken::new();
 
+        if !shutdown.is_cancelled() {
+            self.run_deletion_sweep(&worker_id).await;
+        }
+
         loop {
             while let Some(res) = tasks.try_join_next() {
                 log_spawned_job_exit(res);
@@ -589,14 +684,7 @@ impl PipelineOrchestrator {
                 if let Err(err) = self.cleanup_expired_uploads().await {
                     warn!(worker_id = %worker_id, error = %err, "expired upload reaper sweep failed");
                 }
-                let deletion_svc = crate::deletion::VideoDeletionSubService::new(
-                    Arc::clone(&self.deps.metadata),
-                    Arc::clone(&self.deps.storage_resolver),
-                    Arc::clone(&self.deps.metrics),
-                );
-                if let Err(err) = deletion_svc.drain_due_jobs(16).await {
-                    warn!(worker_id = %worker_id, error = %err, "video deletion outbox sweep failed");
-                }
+                self.run_deletion_sweep(&worker_id).await;
                 if let Err(err) = self
                     .deps
                     .metadata
@@ -831,7 +919,11 @@ impl PipelineOrchestrator {
         final_res
     }
 
-    async fn resolve_effective_transcoder_config(&self, job_id: &str) -> TranscoderConfig {
+    async fn resolve_effective_transcoder_config(
+        &self,
+        job_id: &str,
+        source_fps: Option<f64>,
+    ) -> TranscoderConfig {
         let mut transcoder = self.config.transcoder.clone();
         match self.deps.metadata.get_runtime_policy().await {
             Ok(Some(policy)) => {
@@ -849,12 +941,22 @@ impl PipelineOrchestrator {
                 if policy.media.segment_duration_secs > 0 {
                     transcoder.segment_duration_secs = policy.media.segment_duration_secs;
                 }
-                if policy.media.gop_size > 0 {
-                    let kf = (policy.media.gop_size / 24).max(1);
-                    if transcoder.segment_duration_secs.is_multiple_of(kf) {
-                        transcoder.keyframe_interval_secs = kf;
-                    }
-                }
+                let fps = source_fps
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f.round().clamp(1.0, 120.0) as u32)
+                    .unwrap_or(24);
+                let target_kf = if policy.media.gop_size > 0 {
+                    (policy.media.gop_size / fps).max(1)
+                } else {
+                    transcoder.keyframe_interval_secs.max(1)
+                };
+                // Pick the largest divisor of segment_duration_secs <= target_kf so planner
+                // divisibility invariants always hold across arbitrary FPS and GOP settings.
+                let aligned_kf = (1..=target_kf.min(transcoder.segment_duration_secs))
+                    .rev()
+                    .find(|d| transcoder.segment_duration_secs.is_multiple_of(*d))
+                    .unwrap_or(1);
+                transcoder.keyframe_interval_secs = aligned_kf;
             }
             Ok(None) => {}
             Err(err) => {
@@ -888,10 +990,12 @@ impl PipelineOrchestrator {
         let wrap_err = |err: CoreError| PipelineFailure {
             err,
             webhook_url: webhook_url.clone(),
-            defer_lease: false,
+            defer_lease_after: None,
         };
 
-        if video.status == VideoStatus::Deleted || cancel.is_cancelled() {
+        if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted)
+            || cancel.is_cancelled()
+        {
             return Err(wrap_err(CoreError::Cancelled));
         }
         if video.status == VideoStatus::Ready {
@@ -939,13 +1043,15 @@ impl PipelineOrchestrator {
                 self.config.transcoder.min_free_staging_bytes,
             ) {
                 self.deps.metrics.record_worker_staging_pressure(true);
+                let defer_secs =
+                    u64::try_from(self.worker.retry_after_secs.clamp(5, 60)).unwrap_or(15);
                 return Err(PipelineFailure {
                     err: CoreError::Storage(format!(
                         "insufficient staging disk space for {} byte source '{}'",
                         source_meta.size, source_key
                     )),
                     webhook_url: None,
-                    defer_lease: true,
+                    defer_lease_after: Some(Duration::from_secs(defer_secs)),
                 });
             }
         }
@@ -978,7 +1084,9 @@ impl PipelineOrchestrator {
             res = self.deps.inspector.probe(&input_path) => res.map_err(&wrap_err)?,
         };
 
-        let effective_transcoder = self.resolve_effective_transcoder_config(&job.id).await;
+        let effective_transcoder = self
+            .resolve_effective_transcoder_config(&job.id, Some(probe.fps))
+            .await;
         let profiles =
             AppConfig::resolve_transcoder_profiles(&effective_transcoder).map_err(&wrap_err)?;
         let plan =
@@ -1045,6 +1153,7 @@ impl PipelineOrchestrator {
         } else {
             None
         };
+        let is_encrypted = encryption.is_some();
         let cmaf_dir = staging_dir.join("cmaf");
         let pkg_artifacts = self
             .deps
@@ -1060,7 +1169,7 @@ impl PipelineOrchestrator {
                         video.manifest_mode,
                         self.config.transcoder.packaging_layout,
                     ),
-                    segment_duration_secs: self.config.transcoder.segment_duration_secs,
+                    segment_duration_secs: effective_transcoder.segment_duration_secs,
                     encryption,
                 },
                 cancel.clone(),
@@ -1105,12 +1214,14 @@ impl PipelineOrchestrator {
             return Ok(false);
         }
 
+        let persisted_encryption_mode = if is_encrypted { "aes128" } else { "none" };
         let has_outbox = match self
             .commit_ready_metadata(
                 &job.video_id,
                 &probe,
                 &pkg_artifacts,
                 uploaded_storyboard_key.as_deref(),
+                persisted_encryption_mode,
                 webhook_url.as_deref(),
             )
             .await
@@ -1567,6 +1678,7 @@ impl PipelineOrchestrator {
         probe: &MediaProbe,
         pkg_artifacts: &PackageArtifacts,
         storyboard_key: Option<&str>,
+        encryption_mode: &str,
         webhook_url: Option<&str>,
     ) -> CoreResult<bool> {
         self.deps
@@ -1578,6 +1690,11 @@ impl PipelineOrchestrator {
                 probe.display_height,
                 pkg_artifacts.has_dash,
             )
+            .await?;
+
+        self.deps
+            .metadata
+            .set_video_encryption_mode(video_id, encryption_mode)
             .await?;
 
         if let Some(sb_key) = storyboard_key {
@@ -1622,7 +1739,7 @@ impl PipelineOrchestrator {
         }
         let video = self.deps.metadata.get_video(&job.video_id).await?;
         match video.status {
-            VideoStatus::Deleted => Err(CoreError::Cancelled),
+            VideoStatus::Deleting | VideoStatus::Deleted => Err(CoreError::Cancelled),
             VideoStatus::Ready => {
                 self.complete_already_ready_job(job, worker_id, Some(heartbeat))
                     .await;
@@ -1658,7 +1775,10 @@ impl PipelineOrchestrator {
 
     async fn is_video_deleted(&self, video_id: &str) -> CoreResult<bool> {
         let video = self.deps.metadata.get_video(video_id).await?;
-        Ok(video.status == VideoStatus::Deleted)
+        Ok(matches!(
+            video.status,
+            VideoStatus::Deleting | VideoStatus::Deleted
+        ))
     }
 
     async fn is_video_ready(&self, video_id: &str) -> CoreResult<bool> {
@@ -1716,7 +1836,10 @@ impl PipelineOrchestrator {
             .as_ref()
             .map(|v| v.storage_location.as_str())
             .unwrap_or("local");
-        let deleted_in_db = video_status == Some(VideoStatus::Deleted);
+        let deleted_in_db = matches!(
+            video_status,
+            Some(VideoStatus::Deleting | VideoStatus::Deleted)
+        );
         let ready_in_db = video_status == Some(VideoStatus::Ready);
 
         if ready_in_db {
@@ -1729,12 +1852,12 @@ impl PipelineOrchestrator {
                 .await;
         }
 
-        if failure.defer_lease || (shutdown_triggered && !deleted_in_db) {
+        if !deleted_in_db && (failure.defer_lease_after.is_some() || shutdown_triggered) {
             warn!(
                 job_id = %job.id,
                 video_id = %job.video_id,
                 worker_id = %worker_id,
-                defer_lease = failure.defer_lease,
+                defer_lease_secs = failure.defer_lease_after.map(|d| d.as_secs()),
                 shutdown_triggered,
                 "releasing job lease cleanly back to pending queue"
             );
@@ -1743,7 +1866,15 @@ impl PipelineOrchestrator {
                 .metadata
                 .transition_video_status(&job.video_id, VideoStatus::Queued, Some(0), None)
                 .await;
-            if let Err(err) = self.deps.queue.release_lease(&job.id, worker_id).await {
+            let release_res = if let Some(delay) = failure.defer_lease_after {
+                self.deps
+                    .queue
+                    .release_lease_after(&job.id, worker_id, delay)
+                    .await
+            } else {
+                self.deps.queue.release_lease(&job.id, worker_id).await
+            };
+            if let Err(err) = release_res {
                 warn!(
                     job_id = %job.id,
                     worker_id = %worker_id,
@@ -1842,7 +1973,7 @@ enum ActiveState {
 struct PipelineFailure {
     err: CoreError,
     webhook_url: Option<String>,
-    defer_lease: bool,
+    defer_lease_after: Option<Duration>,
 }
 
 impl PipelineFailure {
@@ -1850,7 +1981,7 @@ impl PipelineFailure {
         Self {
             err,
             webhook_url: None,
-            defer_lease: false,
+            defer_lease_after: None,
         }
     }
 }
@@ -2095,7 +2226,7 @@ fn resolve_source_key(
     StorageKeys::raw_source(&video.id, &ext).map_err(|err| PipelineFailure {
         err,
         webhook_url: video.webhook_url.clone(),
-        defer_lease: false,
+        defer_lease_after: None,
     })
 }
 

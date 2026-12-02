@@ -284,7 +284,7 @@ impl MetadataStore for PostgresMetadataStore {
                 id, tenant_id, title, original_filename, source_type, manifest_mode,
                 status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                 poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                webhook_url, error_message, storage_location, created_at, updated_at
+                webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
             FROM videos
             WHERE id = $1",
         )
@@ -317,7 +317,7 @@ impl MetadataStore for PostgresMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = $1
@@ -339,7 +339,7 @@ impl MetadataStore for PostgresMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                       AND (created_at, id) < ($1, $2)
@@ -359,7 +359,7 @@ impl MetadataStore for PostgresMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = $1
@@ -379,7 +379,7 @@ impl MetadataStore for PostgresMetadataStore {
                         id, tenant_id, title, original_filename, source_type, manifest_mode,
                         status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
-                        webhook_url, error_message, storage_location, created_at, updated_at
+                        webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
                     FROM videos
                     WHERE status NOT IN ('deleted', 'deleting')
                     ORDER BY created_at DESC, id DESC
@@ -582,6 +582,35 @@ impl MetadataStore for PostgresMetadataStore {
         .await
         .map_err(map_sqlx_err)?;
 
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        }
+        Ok(())
+    }
+
+    async fn set_video_encryption_mode(
+        &self,
+        video_id: &str,
+        encryption_mode: &str,
+    ) -> CoreResult<()> {
+        let normalized = encryption_mode.trim().to_ascii_lowercase();
+        let mode_val = if normalized.is_empty() {
+            "none".to_string()
+        } else {
+            normalized
+        };
+        let result = sqlx::query(
+            "UPDATE videos
+             SET encryption_mode = $1,
+                 updated_at = $2
+             WHERE id = $3",
+        )
+        .bind(mode_val)
+        .bind(Utc::now())
+        .bind(video_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         if result.rows_affected() == 0 {
             return Err(CoreError::NotFound(format!("video '{video_id}'")));
         }
@@ -1752,7 +1781,7 @@ impl MetadataStore for PostgresMetadataStore {
 
     async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
         let row = sqlx::query(
-            "SELECT media_json, auth_json, dispatch_json, version, updated_at
+            "SELECT media_json, auth_json, dispatch_json, extras_json, version, updated_at
              FROM runtime_policies
              WHERE id = 'active'",
         )
@@ -1767,22 +1796,25 @@ impl MetadataStore for PostgresMetadataStore {
         &self,
         policy: &RuntimePolicySnapshot,
     ) -> CoreResult<RuntimePolicySnapshot> {
-        let (media_json, auth_json, dispatch_json) = serialize_runtime_policy_parts(policy)?;
+        let (media_json, auth_json, dispatch_json, extras_json) =
+            serialize_runtime_policy_parts(policy)?;
         let row = sqlx::query(
             "INSERT INTO runtime_policies (
-                id, media_json, auth_json, dispatch_json, version, updated_at
-            ) VALUES ('active', $1, $2, $3, 1, $4)
+                id, media_json, auth_json, dispatch_json, extras_json, version, updated_at
+            ) VALUES ('active', $1, $2, $3, $4, 1, $5)
             ON CONFLICT(id) DO UPDATE SET
                 media_json = EXCLUDED.media_json,
                 auth_json = EXCLUDED.auth_json,
                 dispatch_json = EXCLUDED.dispatch_json,
+                extras_json = EXCLUDED.extras_json,
                 version = runtime_policies.version + 1,
                 updated_at = EXCLUDED.updated_at
-            RETURNING media_json, auth_json, dispatch_json, version, updated_at",
+            RETURNING media_json, auth_json, dispatch_json, extras_json, version, updated_at",
         )
         .bind(&media_json)
         .bind(&auth_json)
         .bind(&dispatch_json)
+        .bind(&extras_json)
         .bind(Utc::now())
         .fetch_one(&self.pool)
         .await
@@ -1994,6 +2026,7 @@ impl MetadataStore for PostgresMetadataStore {
                 j.id AS job_id,
                 j.video_id,
                 j.status,
+                j.claimed_by,
                 j.max_attempts,
                 j.created_at,
                 v.status AS video_status
@@ -2010,8 +2043,15 @@ impl MetadataStore for PostgresMetadataStore {
 
         let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
         let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+        let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
         let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
-        validate_admin_job_retry_preconditions(job_id, &job_status, &video_id, &video_status)?;
+        validate_admin_job_retry_preconditions(
+            job_id,
+            &job_status,
+            claimed_by.as_deref(),
+            &video_id,
+            &video_status,
+        )?;
 
         let updated_job = sqlx::query(
             "UPDATE jobs
@@ -2022,7 +2062,11 @@ impl MetadataStore for PostgresMetadataStore {
                  next_run_at = $1,
                  last_error = NULL,
                  updated_at = $1
-             WHERE id = $2 AND status IN ('dead', 'failed', 'cancelled')",
+             WHERE id = $2
+               AND (
+                   status IN ('dead', 'failed', 'cancelled')
+                   OR (status IN ('pending', 'queued') AND (claimed_by IS NULL OR BTRIM(claimed_by) = ''))
+               )",
         )
         .bind(now)
         .bind(job_id)
@@ -2221,14 +2265,13 @@ impl MetadataStore for PostgresMetadataStore {
     }
 
     async fn revoke_api_key(&self, id: &str, now: DateTime<Utc>) -> CoreResult<bool> {
-        let res = sqlx::query(
-            "UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        let res =
+            sqlx::query("UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
+                .bind(now)
+                .bind(id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -2330,7 +2373,9 @@ impl MetadataStore for PostgresMetadataStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        row.as_ref().map(pg_row_to_upload_resumption_meta).transpose()
+        row.as_ref()
+            .map(pg_row_to_upload_resumption_meta)
+            .transpose()
     }
 
     async fn find_resumable_upload(
@@ -2421,13 +2466,12 @@ impl MetadataStore for PostgresMetadataStore {
 
     async fn enqueue_video_deletion(&self, job: &DeletionJobRecord) -> CoreResult<()> {
         let mut tx = self.begin_tx().await?;
-        let status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM videos WHERE id = $1 FOR UPDATE",
-        )
-        .bind(&job.video_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM videos WHERE id = $1 FOR UPDATE")
+                .bind(&job.video_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
 
         let Some(status) = status else {
             return Err(CoreError::NotFound(format!("video '{}'", job.video_id)));
@@ -2596,6 +2640,55 @@ impl MetadataStore for PostgresMetadataStore {
         .map_err(map_sqlx_err)?;
         Ok(())
     }
+
+    async fn dead_letter_deletion_job(
+        &self,
+        job_id: &str,
+        error: &str,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'dead_letter',
+                 last_error = $1,
+                 updated_at = $2
+             WHERE id = $3",
+        )
+        .bind(error)
+        .bind(updated_at)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_active_upload_ids(
+        &self,
+        cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT u.id
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE u.completed = FALSE
+               AND v.status = 'uploading'
+               AND (
+                   (u.expires_at IS NOT NULL AND u.expires_at > $1)
+                   OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) >= $2)
+               )
+             ORDER BY u.id ASC
+             LIMIT $3",
+        )
+        .bind(now)
+        .bind(cutoff)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)
+    }
 }
 
 fn pg_row_to_admin_job_record(row: &PgRow) -> CoreResult<AdminJobRecord> {
@@ -2624,9 +2717,17 @@ fn pg_row_to_runtime_policy(row: &PgRow) -> CoreResult<RuntimePolicySnapshot> {
     let media_json: String = row.try_get("media_json").map_err(map_sqlx_err)?;
     let auth_json: String = row.try_get("auth_json").map_err(map_sqlx_err)?;
     let dispatch_json: String = row.try_get("dispatch_json").map_err(map_sqlx_err)?;
+    let extras_json: Option<String> = row.try_get("extras_json").ok();
     let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_sqlx_err)?;
-    deserialize_runtime_policy_parts(&media_json, &auth_json, &dispatch_json, version, updated_at)
+    deserialize_runtime_policy_parts(
+        &media_json,
+        &auth_json,
+        &dispatch_json,
+        extras_json.as_deref(),
+        version,
+        updated_at,
+    )
 }
 
 fn pg_row_to_deployment_manifest(row: &PgRow) -> CoreResult<DeploymentManifestRecord> {
@@ -2659,8 +2760,9 @@ fn pg_row_to_api_key(row: &PgRow) -> CoreResult<ApiKeyRecord> {
 
 fn pg_row_to_auth_policy_state(row: &PgRow) -> CoreResult<AuthPolicyState> {
     let policy_json: String = row.try_get("policy_json").map_err(map_sqlx_err)?;
-    let encrypted_secrets_json: Option<String> =
-        row.try_get("encrypted_secrets_json").map_err(map_sqlx_err)?;
+    let encrypted_secrets_json: Option<String> = row
+        .try_get("encrypted_secrets_json")
+        .map_err(map_sqlx_err)?;
     let version: i64 = row.try_get("version").map_err(map_sqlx_err)?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_sqlx_err)?;
     deserialize_auth_policy_json(&policy_json, encrypted_secrets_json, version, updated_at)
@@ -2736,12 +2838,12 @@ async fn insert_video_and_upload_tx(
             id, tenant_id, title, original_filename, source_type, manifest_mode,
             status, progress_pct, stage_detail, source_key, hls_master_key, dash_manifest_key,
             poster_key, storyboard_key, has_dash, duration_secs, source_width,
-            source_height, webhook_url, error_message, storage_location, created_at, updated_at
+            source_height, webhook_url, error_message, storage_location, encryption_mode, created_at, updated_at
         ) VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10, $11, $12,
             $13, $14, $15, $16, $17,
-            $18, $19, $20, $21, $22, $23
+            $18, $19, $20, $21, $22, $23, $24
         )",
     )
     .bind(&asset.id)
@@ -2769,6 +2871,7 @@ async fn insert_video_and_upload_tx(
     } else {
         asset.storage_location.trim()
     })
+    .bind(asset.encryption_mode.as_deref())
     .bind(asset.created_at)
     .bind(asset.updated_at)
     .execute(&mut *conn)
@@ -2919,6 +3022,7 @@ fn row_to_video_asset(row: &PgRow) -> CoreResult<VideoAsset> {
             .map_err(map_sqlx_err)?
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_string()),
+        encryption_mode: row.try_get("encryption_mode").unwrap_or(None),
         created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
         updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
     })

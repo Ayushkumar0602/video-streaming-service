@@ -216,7 +216,10 @@ impl S3MultipartSigner {
             .map(|seg| pct_encode(seg, false))
             .collect::<Vec<_>>()
             .join("/");
-        let canonical_uri = format!("{base_path}/{}/{encoded_key}", pct_encode(&self.bucket, false));
+        let canonical_uri = format!(
+            "{base_path}/{}/{encoded_key}",
+            pct_encode(&self.bucket, false)
+        );
         let full_base = format!(
             "{}/{}/{}",
             self.endpoint,
@@ -248,9 +251,8 @@ impl S3MultipartSigner {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let datestamp = now.format("%Y%m%d").to_string();
         let payload_hash = hex::encode(Sha256::digest(payload));
-        let canonical_headers = format!(
-            "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-        );
+        let canonical_headers =
+            format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
         let signed_headers = "host;x-amz-content-sha256;x-amz-date";
         let canonical_request = format!(
             "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
@@ -345,9 +347,8 @@ impl S3MultipartSigner {
             .map(|seg| pct_encode(seg, false))
             .collect::<Vec<_>>()
             .join("/");
-        let (host, canonical_uri, full_base) = if let Some(base_raw) = endpoint_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let (host, canonical_uri, full_base) = if let Some(base_raw) =
+            endpoint_override.map(str::trim).filter(|s| !s.is_empty())
         {
             let clean_base = base_raw.trim_end_matches('/');
             let parsed = reqwest::Url::parse(clean_base).map_err(|err| {
@@ -391,7 +392,9 @@ impl S3MultipartSigner {
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
         let k_signing = self.signing_key(&datestamp)?;
         let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
-        Ok(format!("{full_base}?{canonical_query}&X-Amz-Signature={sig}"))
+        Ok(format!(
+            "{full_base}?{canonical_query}&X-Amz-Signature={sig}"
+        ))
     }
 
     pub async fn init_multipart_upload(
@@ -722,11 +725,15 @@ mod tests {
                 fixed_now,
             )
             .unwrap();
-        assert!(pub_signed.starts_with("https://cdn.example.com/media-bucket/videos/v1/cmaf/seg.m4s?"));
+        assert!(
+            pub_signed.starts_with("https://cdn.example.com/media-bucket/videos/v1/cmaf/seg.m4s?")
+        );
         let internal_signed = signer
             .presign_get_at(None, "videos/v1/cmaf/seg.m4s", 300, fixed_now)
             .unwrap();
-        assert!(internal_signed.starts_with("http://minio:9000/media-bucket/videos/v1/cmaf/seg.m4s?"));
+        assert!(
+            internal_signed.starts_with("http://minio:9000/media-bucket/videos/v1/cmaf/seg.m4s?")
+        );
         assert_ne!(pub_signed, internal_signed);
     }
 }

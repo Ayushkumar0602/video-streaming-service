@@ -38,7 +38,8 @@ impl Default for LocalBlueprintParams {
         Self {
             api_image: "ghcr.io/ayushkumar0602/video-streaming-service-control-plane:latest"
                 .to_string(),
-            worker_image: "ghcr.io/ayushkumar0602/video-streaming-service-worker:latest".to_string(),
+            worker_image: "ghcr.io/ayushkumar0602/video-streaming-service-worker:latest"
+                .to_string(),
             scrape_interval: "15s".to_string(),
             api_target: "control-plane:9090".to_string(),
             worker_target: "worker:9091".to_string(),
@@ -619,7 +620,8 @@ fn render_k8s_observability_yaml(
         if idx > 0 {
             out.push_str("---\n");
         }
-        let rendered = serde_yaml::to_string(doc).map_err(|e| CliError::Validation(e.to_string()))?;
+        let rendered =
+            serde_yaml::to_string(doc).map_err(|e| CliError::Validation(e.to_string()))?;
         out.push_str(&rendered);
     }
     Ok(out)
@@ -631,12 +633,10 @@ fn dashboard_panel(
     panel_type: &str,
     expr: &str,
     legend: &str,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+    grid: [u32; 4],
     unit: &str,
 ) -> Value {
+    let [x, y, w, h] = grid;
     json!({
         "id": id,
         "type": panel_type,
@@ -674,7 +674,7 @@ fn build_control_plane_dashboard_json() -> String {
                 "timeseries",
                 "sum by (route, status) (rate(http_requests_total[1m]))",
                 "{{route}} {{status}}",
-                0, 0, 12, 8, "reqps"
+                [0, 0, 12, 8], "reqps"
             ),
             dashboard_panel(
                 2,
@@ -682,7 +682,7 @@ fn build_control_plane_dashboard_json() -> String {
                 "timeseries",
                 "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))",
                 "p95",
-                12, 0, 12, 8, "s"
+                [12, 0, 12, 8], "s"
             ),
             dashboard_panel(
                 3,
@@ -690,7 +690,7 @@ fn build_control_plane_dashboard_json() -> String {
                 "timeseries",
                 "sum by (cache, result) (rate(stream_cache_hits_total[1m]))",
                 "{{cache}} ({{result}})",
-                0, 8, 8, 7, "ops"
+                [0, 8, 8, 7], "ops"
             ),
             dashboard_panel(
                 4,
@@ -698,7 +698,7 @@ fn build_control_plane_dashboard_json() -> String {
                 "stat",
                 "rate(stream_manifest_singleflight_coalesced_total[5m])",
                 "coalesced/s",
-                8, 8, 8, 7, "ops"
+                [8, 8, 8, 7], "ops"
             ),
             dashboard_panel(
                 5,
@@ -706,7 +706,7 @@ fn build_control_plane_dashboard_json() -> String {
                 "timeseries",
                 "sum by (scope) (rate(rate_limit_rejected_total[1m]))",
                 "{{scope}}",
-                16, 8, 8, 7, "reqps"
+                [16, 8, 8, 7], "reqps"
             ),
             dashboard_panel(
                 6,
@@ -714,7 +714,7 @@ fn build_control_plane_dashboard_json() -> String {
                 "timeseries",
                 "sum by (method) (rate(uploads_bytes_total[1m]))",
                 "{{method}}",
-                0, 15, 12, 7, "Bps"
+                [0, 15, 12, 7], "Bps"
             ),
             dashboard_panel(
                 7,
@@ -722,7 +722,7 @@ fn build_control_plane_dashboard_json() -> String {
                 "timeseries",
                 "stream_upload_resumed_bytes_saved_total",
                 "bytes saved",
-                12, 15, 12, 7, "bytes"
+                [12, 15, 12, 7], "bytes"
             )
         ]
     });
@@ -745,7 +745,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "stat",
                 "sum(stream_worker_jobs_active)",
                 "active jobs",
-                0, 0, 6, 6, "short"
+                [0, 0, 6, 6], "short"
             ),
             dashboard_panel(
                 2,
@@ -753,7 +753,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "stat",
                 "max(stream_worker_staging_pressure)",
                 "pressure",
-                6, 0, 6, 6, "short"
+                [6, 0, 6, 6], "short"
             ),
             dashboard_panel(
                 3,
@@ -761,7 +761,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "timeseries",
                 "sum(rate(stream_worker_disk_deferrals_total[5m]))",
                 "deferrals/s",
-                12, 0, 12, 6, "ops"
+                [12, 0, 12, 6], "ops"
             ),
             dashboard_panel(
                 4,
@@ -769,7 +769,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "timeseries",
                 "sum by (status, encoder) (rate(transcode_jobs_total[5m]))",
                 "{{status}} ({{encoder}})",
-                0, 6, 12, 8, "ops"
+                [0, 6, 12, 8], "ops"
             ),
             dashboard_panel(
                 5,
@@ -777,7 +777,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "timeseries",
                 "histogram_quantile(0.95, sum by (le, encoder) (rate(transcode_duration_seconds_bucket[15m])))",
                 "{{encoder}} p95",
-                12, 6, 12, 8, "s"
+                [12, 6, 12, 8], "s"
             ),
             dashboard_panel(
                 6,
@@ -785,7 +785,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "stat",
                 "sum(stream_deleted_bytes_reclaimed_total)",
                 "reclaimed",
-                0, 14, 8, 7, "bytes"
+                [0, 14, 8, 7], "bytes"
             ),
             dashboard_panel(
                 7,
@@ -793,7 +793,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "timeseries",
                 "sum by (outcome) (rate(stream_deletion_jobs_total[5m]))",
                 "{{outcome}}",
-                8, 14, 8, 7, "ops"
+                [8, 14, 8, 7], "ops"
             ),
             dashboard_panel(
                 8,
@@ -801,7 +801,7 @@ fn build_workers_pipeline_dashboard_json() -> String {
                 "timeseries",
                 "sum(rate(stream_expired_uploads_reaped_total[5m]))",
                 "reaped/s",
-                16, 14, 8, 7, "ops"
+                [16, 14, 8, 7], "ops"
             )
         ]
     });

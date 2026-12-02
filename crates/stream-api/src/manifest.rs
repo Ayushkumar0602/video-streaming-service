@@ -107,7 +107,17 @@ pub fn rewrite_media_playlist_m3u8(
     let Some(base) = normalize_base_url(public_base_url) else {
         return raw.to_string();
     };
+    rewrite_media_playlist_m3u8_with_map(raw, |uri| {
+        rewrite_relative_uri(uri, Some(base), video_id, Some(playlist_rel_dir))
+    })
+}
 
+/// Transforms relative media/init URIs inside an HLS media playlist using `transform_uri`,
+/// strictly preserving `#EXT-X-KEY`, `#EXT-X-SESSION-KEY`, and root-relative (`/streams/...`) URIs.
+pub fn rewrite_media_playlist_m3u8_with_map<F>(raw: &str, mut transform_uri: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -115,24 +125,61 @@ pub fn rewrite_media_playlist_m3u8(
             continue;
         }
         if trimmed.starts_with('#') {
-            out.push_str(&rewrite_uri_attr(
-                trimmed,
-                Some(base),
-                video_id,
-                Some(playlist_rel_dir),
-            ));
+            if trimmed.starts_with("#EXT-X-KEY:") || trimmed.starts_with("#EXT-X-SESSION-KEY:") {
+                out.push_str(trimmed);
+            } else if let Some((start, end)) = find_uri_attr_span(trimmed) {
+                let inner = &trimmed[start..end];
+                if inner.trim_start().starts_with('/') {
+                    out.push_str(trimmed);
+                } else {
+                    let replaced = transform_uri(inner);
+                    out.push_str(&trimmed[..start]);
+                    out.push_str(&replaced);
+                    out.push_str(&trimmed[end..]);
+                }
+            } else {
+                out.push_str(trimmed);
+            }
+        } else if trimmed.starts_with('/') {
+            out.push_str(trimmed);
         } else {
-            out.push_str(&rewrite_relative_uri(
-                trimmed,
-                Some(base),
-                video_id,
-                Some(playlist_rel_dir),
-            ));
+            out.push_str(&transform_uri(trimmed));
         }
         out.push('\n');
     }
 
     out
+}
+
+/// Collects unique relative/non-root URIs referenced in an HLS media playlist (media segments and
+/// `#EXT-X-MAP`/`#EXT-X-MEDIA` `URI="..."`, excluding `#EXT-X-KEY`, `#EXT-X-SESSION-KEY`, `http(s)://`, and `/...`).
+pub fn collect_media_playlist_uris(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut uris = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = if trimmed.starts_with('#') {
+            if trimmed.starts_with("#EXT-X-KEY:") || trimmed.starts_with("#EXT-X-SESSION-KEY:") {
+                None
+            } else {
+                find_uri_attr_span(trimmed).map(|(s, e)| &trimmed[s..e])
+            }
+        } else {
+            Some(trimmed)
+        };
+        if let Some(uri) = candidate {
+            if !uri.trim_start().starts_with('/')
+                && !is_absolute_http_uri(uri)
+                && seen.insert(uri.to_string())
+            {
+                uris.push(uri.to_string());
+            }
+        }
+    }
+    uris
 }
 
 /// Injects or replaces `<BaseURL>` inside a DASH MPD manifest when `public_base_url` is set.
@@ -188,7 +235,19 @@ pub fn rewrite_storyboard_vtt(raw: &str, public_base_url: Option<&str>, video_id
     let Some(base) = normalize_base_url(public_base_url) else {
         return raw.to_string();
     };
+    rewrite_storyboard_vtt_with_map(raw, |trimmed| {
+        let clean = trimmed.trim_start_matches("./");
+        let clean = clean.strip_prefix("thumbnails/").unwrap_or(clean);
+        format!("{base}/videos/{video_id}/thumbnails/{clean}")
+    })
+}
 
+/// Transforms relative cue image URIs inside a WebVTT storyboard file while preserving headers,
+/// `NOTE` blocks, timestamps, comments, root-relative paths, and `http(s)://` URLs.
+pub fn rewrite_storyboard_vtt_with_map<F>(raw: &str, mut transform_uri: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
     let mut out = String::with_capacity(raw.len());
     let mut in_note_block = false;
 
@@ -223,19 +282,35 @@ pub fn rewrite_storyboard_vtt(raw: &str, public_base_url: Option<&str>, video_id
             continue;
         }
 
-        if trimmed.starts_with('#') || trimmed.contains("-->") || is_absolute_http_uri(trimmed) {
+        if trimmed.starts_with('#')
+            || trimmed.starts_with('/')
+            || trimmed.contains("-->")
+            || is_absolute_http_uri(trimmed)
+        {
             out.push_str(line);
             out.push('\n');
             continue;
         }
 
-        let clean = trimmed.trim_start_matches("./");
-        let clean = clean.strip_prefix("thumbnails/").unwrap_or(clean);
-        out.push_str(&format!("{base}/videos/{video_id}/thumbnails/{clean}"));
+        out.push_str(&transform_uri(trimmed));
         out.push('\n');
     }
 
     out
+}
+
+/// Collects unique relative cue image paths (without `#xywh=...` fragments) in a storyboard WebVTT file.
+pub fn collect_storyboard_vtt_targets(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    let _ = rewrite_storyboard_vtt_with_map(raw, |trimmed| {
+        let (path_part, _) = trimmed.split_once('#').unwrap_or((trimmed, ""));
+        if seen.insert(path_part.to_string()) {
+            targets.push(path_part.to_string());
+        }
+        String::new()
+    });
+    targets
 }
 
 fn normalize_base_url(public_base_url: Option<&str>) -> Option<&str> {
@@ -261,7 +336,7 @@ fn rewrite_relative_uri(
     let Some(base) = base else {
         return uri.to_string();
     };
-    if is_absolute_http_uri(uri) {
+    if is_absolute_http_uri(uri) || uri.trim_start().starts_with('/') {
         return uri.to_string();
     }
 

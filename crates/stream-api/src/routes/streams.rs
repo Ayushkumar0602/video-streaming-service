@@ -1,5 +1,6 @@
 //! Stream delivery routes for HLS master/media playlists, DASH manifests, CMAF segments, and thumbnails.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,18 +12,20 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use chrono::Utc;
-use futures_util::StreamExt;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    authorize_tenant_access, AuthMode, CachedManifest, CoreError, ManifestCacheKey, ManifestMode,
-    ObjectMeta, ReadyVideoSummary, StorageKeys, TenantScope, VideoStatus,
+    authorize_tenant_access, AuthMode, CachedManifest, CoreError, EdgeDeliveryPolicySpec,
+    EdgeSigningMode, ManifestCacheKey, ManifestMode, ObjectMeta, ReadyVideoSummary,
+    RuntimePolicySnapshot, StorageBackend, StorageKeys, TenantScope, VideoStatus,
 };
 
 use crate::cache::{BoundedManifestCache, ManifestInflightSlot};
 use crate::error::{json_error_response, ApiError};
 use crate::manifest::{
-    filter_and_rewrite_m3u8, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
-    rewrite_storyboard_vtt,
+    collect_media_playlist_uris, collect_storyboard_vtt_targets, filter_and_rewrite_m3u8,
+    rewrite_media_playlist_m3u8, rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url,
+    rewrite_storyboard_vtt, rewrite_storyboard_vtt_with_map,
 };
 use crate::range::{parse_http_range, RangeError};
 use crate::state::{auth_context_from_headers, resolve_storage_with_sync};
@@ -83,13 +86,10 @@ pub async fn get_master_m3u8(
     };
     let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
 
+    let runtime_policy = state.runtime_policy.get().await;
+    let delivery = resolve_effective_delivery(&state, &video.storage_location, &runtime_policy);
     let (profiles_filter, variant_key) = parse_profiles_query(query.profiles.as_deref())?;
-    let abr_policy = state.runtime_policy.get().await.abr_player;
-    let rewrite_base = manifest_rewrite_base_url_with_policy(
-        &state,
-        &video.storage_location,
-        abr_policy.direct_segment_uris,
-    );
+    let rewrite_base = delivery.master_or_mpd_rewrite_base(&state);
     let key = StorageKeys::cmaf_master_hls(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -110,7 +110,7 @@ pub async fn get_master_m3u8(
             Ok(filter_and_rewrite_m3u8(
                 raw,
                 profiles_filter.as_deref(),
-                rewrite_base,
+                rewrite_base.as_deref(),
                 &id,
             )?)
         },
@@ -155,12 +155,9 @@ pub async fn get_manifest_mpd(
         ));
     }
 
-    let abr_policy = state.runtime_policy.get().await.abr_player;
-    let rewrite_base = manifest_rewrite_base_url_with_policy(
-        &state,
-        &video.storage_location,
-        abr_policy.direct_segment_uris,
-    );
+    let runtime_policy = state.runtime_policy.get().await;
+    let delivery = resolve_effective_delivery(&state, &video.storage_location, &runtime_policy);
+    let rewrite_base = delivery.master_or_mpd_rewrite_base(&state);
     let key = StorageKeys::cmaf_manifest_dash(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
@@ -177,7 +174,7 @@ pub async fn get_manifest_mpd(
         cache_key,
         &key,
         "application/dash+xml",
-        |raw| Ok(rewrite_mpd_base_url(raw, rewrite_base, &id)),
+        |raw| Ok(rewrite_mpd_base_url(raw, rewrite_base.as_deref(), &id)),
     )
     .await?;
 
@@ -205,18 +202,21 @@ pub async fn get_encryption_key(
     let stream_auth =
         authorize_stream_access(&state, &id, &headers, query.token.as_deref()).await?;
 
-    let _video = match ensure_video_ready(&state, &id, stream_auth.scope.as_ref()).await? {
+    let video_summary = match ensure_video_ready(&state, &id, stream_auth.scope.as_ref()).await? {
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
 
     let policy = state.runtime_policy.get().await;
-    let effective_encryption_mode = if policy.media.encryption_mode.trim().is_empty() {
-        state.config.transcoder.encryption_mode.as_str()
-    } else {
-        policy.media.encryption_mode.as_str()
-    };
-    if !stream_worker::is_aes128_encryption_mode(effective_encryption_mode) {
+    let full_video = state.metadata.get_video(&id).await?;
+    let aes128_enabled = is_aes128_enabled_for_video(
+        &state,
+        &full_video,
+        &video_summary.storage_location,
+        &policy,
+    )
+    .await?;
+    if !aes128_enabled {
         return Err(ApiError(CoreError::NotFound(
             "encryption key is not enabled for this stream".into(),
         )));
@@ -273,12 +273,8 @@ pub async fn get_stream_artifact(
         StorageKeys::cmaf_file(&id, &path)?
     };
 
-    let abr_policy = state.runtime_policy.get().await.abr_player;
-    let rewrite_base = manifest_rewrite_base_url_with_policy(
-        &state,
-        &video.storage_location,
-        abr_policy.direct_segment_uris,
-    );
+    let runtime_policy = state.runtime_policy.get().await;
+    let delivery = resolve_effective_delivery(&state, &video.storage_location, &runtime_policy);
 
     if is_m3u8_path(&path) {
         let rel_dir = Path::new(&path)
@@ -290,20 +286,49 @@ pub async fn get_stream_artifact(
             artifact_path: path.clone(),
             variant_key: String::new(),
         };
-        let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
-        let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+        let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
+        let unsigned_rewrite_base = if delivery.requires_dynamic_segment_signing(&state) {
+            None
+        } else {
+            delivery.static_media_rewrite_base(&state)
+        };
+        let (template, cache_hit) = fetch_or_render_manifest_template(
             &state,
             &storage,
-            &headers,
             video.manifest_mode,
-            &policy,
             cache_key,
             &storage_key,
             "application/vnd.apple.mpegurl",
-            |raw| Ok(rewrite_media_playlist_m3u8(raw, rewrite_base, &id, rel_dir)),
+            |raw| {
+                Ok(rewrite_media_playlist_m3u8(
+                    raw,
+                    unsigned_rewrite_base.as_deref(),
+                    &id,
+                    rel_dir,
+                ))
+            },
         )
         .await?;
 
+        let (final_cached, final_policy) = if delivery.requires_dynamic_segment_signing(&state) {
+            sign_media_playlist_template(
+                &state,
+                storage.as_ref(),
+                &id,
+                rel_dir,
+                &template.body,
+                template.manifest_mode,
+                &delivery,
+                &stream_auth,
+                base_policy,
+            )
+            .await?
+        } else {
+            (template, base_policy)
+        };
+
+        let (resp, status, bytes_served) =
+            cached_manifest_response(&headers, &final_cached, &final_policy)?;
         log_stream_delivery(&id, &path, status, "-", bytes_served, cache_hit, started);
         return Ok(resp);
     }
@@ -314,20 +339,47 @@ pub async fn get_stream_artifact(
             artifact_path: "storyboard.vtt".to_string(),
             variant_key: String::new(),
         };
-        let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
-        let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+        let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
+        let unsigned_rewrite_base = if delivery.requires_dynamic_segment_signing(&state) {
+            None
+        } else {
+            delivery.static_media_rewrite_base(&state)
+        };
+        let (template, cache_hit) = fetch_or_render_manifest_template(
             &state,
             &storage,
-            &headers,
             video.manifest_mode,
-            &policy,
             cache_key,
             &storage_key,
             "text/vtt; charset=utf-8",
-            |raw| Ok(rewrite_storyboard_vtt(raw, rewrite_base, &id)),
+            |raw| {
+                Ok(rewrite_storyboard_vtt(
+                    raw,
+                    unsigned_rewrite_base.as_deref(),
+                    &id,
+                ))
+            },
         )
         .await?;
 
+        let (final_cached, final_policy) = if delivery.requires_dynamic_segment_signing(&state) {
+            sign_storyboard_vtt_template(
+                &state,
+                storage.as_ref(),
+                &id,
+                &template.body,
+                template.manifest_mode,
+                &delivery,
+                &stream_auth,
+                base_policy,
+            )
+            .await?
+        } else {
+            (template, base_policy)
+        };
+
+        let (resp, status, bytes_served) =
+            cached_manifest_response(&headers, &final_cached, &final_policy)?;
         log_stream_delivery(&id, &path, status, "-", bytes_served, cache_hit, started);
         return Ok(resp);
     }
@@ -337,21 +389,58 @@ pub async fn get_stream_artifact(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-");
 
-    if state.config.storage.redirect_segments_to_public_url
+    if !delivery.is_proxy_forced()
         && !is_manifest_or_vtt_path(&path)
-        && state.config.storage.edge_signing_mode != stream_core::EdgeSigningMode::None
+        && (delivery.redirect_segments_to_public_url
+            || delivery.profile_edge_delivery.as_deref() == Some("public_url")
+            || delivery.is_presigned_forced())
+        && (delivery.edge_signing_mode != EdgeSigningMode::None
+            || delivery.profile_edge_delivery.is_some())
     {
-        let ttl = state.config.storage.signed_url_ttl_secs;
-        let redirect_target: Option<(String, bool)> = if state.config.storage.edge_signing_mode
-            == stream_core::EdgeSigningMode::PresignedGet
+        let ttl = delivery.signed_url_ttl_secs;
+        let scope_prefix = if is_storyboard_vtt
+            || path == "poster.jpg"
+            || path == "thumbnails/poster.jpg"
+            || path == "sprite.jpg"
+            || path == "thumbnails/sprite.jpg"
         {
+            "thumbnails"
+        } else {
+            "cmaf"
+        };
+        let redirect_target: Option<(String, bool)> = if delivery.is_presigned_forced() {
             storage
                 .presign_get_for_edge(&storage_key, ttl)
                 .await?
                 .map(|url| (url, true))
-        } else if let Some(raw_url) = storage.public_url(&storage_key) {
-            let signed_url = state.url_signer.sign_url(&raw_url, ttl).await?;
-            Some((signed_url, state.url_signer.is_per_request_signed()))
+        } else if let Some(ref base) = delivery.public_base_url {
+            let clean_base = base.trim_end_matches('/');
+            let raw_url = format!("{clean_base}/{storage_key}");
+            if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix {
+                let wildcard = format!("{clean_base}/videos/{id}/{scope_prefix}/*");
+                match state
+                    .url_signer
+                    .sign_prefix_query(&wildcard, ttl, delivery.cloudfront_prefix_bucket_secs)
+                    .await?
+                {
+                    Some(prefix_q) => Some((
+                        state.url_signer.apply_prefix_query(&raw_url, &prefix_q),
+                        false,
+                    )),
+                    None => Some((state.url_signer.sign_url(&raw_url, ttl).await?, true)),
+                }
+            } else if delivery.edge_signing_mode == EdgeSigningMode::None {
+                Some((raw_url, false))
+            } else {
+                let signed_url = state.url_signer.sign_url(&raw_url, ttl).await?;
+                let per_req = matches!(
+                    delivery.edge_signing_mode,
+                    EdgeSigningMode::CloudFrontSignedUrl
+                        | EdgeSigningMode::CloudflareHmac
+                        | EdgeSigningMode::PresignedGet
+                ) || state.url_signer.is_per_request_signed();
+                Some((signed_url, per_req))
+            }
         } else {
             storage
                 .presign_get_for_edge(&storage_key, ttl)
@@ -365,7 +454,7 @@ pub async fn get_stream_artifact(
                     "invalid signed redirect URL header: {err}"
                 )))
             })?;
-            let policy = redirect_cache_policy(&state, &stream_auth);
+            let policy = redirect_cache_policy_with_ttl(&state, &stream_auth, &delivery);
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::LOCATION, location);
             if per_request_signed {
@@ -814,19 +903,30 @@ fn artifact_cache_policy(
     }
 }
 
-fn redirect_cache_policy(state: &AppState, stream_auth: &StreamAuth) -> StreamCachePolicy {
+fn redirect_cache_policy_with_ttl(
+    state: &AppState,
+    stream_auth: &StreamAuth,
+    delivery: &EffectiveDeliveryConfig,
+) -> StreamCachePolicy {
+    let raw_ttl = if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix
+        && delivery.cloudfront_prefix_bucket_secs > 0
+    {
+        delivery
+            .signed_url_ttl_secs
+            .min(delivery.cloudfront_prefix_bucket_secs)
+    } else {
+        delivery.signed_url_ttl_secs
+    };
     if state.effective_allow_public_streams() {
         return StreamCachePolicy {
-            cache_control: Some(redirect_cache_control_str(
-                state.config.storage.signed_url_ttl_secs,
-            )),
+            cache_control: Some(redirect_cache_control_str(raw_ttl)),
             vary: "Origin",
         };
     }
 
     match stream_auth.via_token_exp {
         Some(exp_unix) => {
-            let intended_ttl = (state.config.storage.signed_url_ttl_secs / 2).min(60);
+            let intended_ttl = (raw_ttl / 2).min(60);
             StreamCachePolicy {
                 cache_control: Some(private_token_cache_control(exp_unix, intended_ttl)),
                 vary: "Origin",
@@ -837,6 +937,425 @@ fn redirect_cache_policy(state: &AppState, stream_auth: &StreamAuth) -> StreamCa
             vary: "Origin, Authorization, X-API-Key",
         },
     }
+}
+
+#[derive(Debug, Clone)]
+struct EffectiveDeliveryConfig {
+    edge_signing_mode: EdgeSigningMode,
+    signed_url_ttl_secs: u64,
+    cloudfront_prefix_bucket_secs: u64,
+    redirect_segments_to_public_url: bool,
+    direct_segment_uris: bool,
+    public_base_url: Option<String>,
+    profile_edge_delivery: Option<String>,
+}
+
+impl EffectiveDeliveryConfig {
+    fn is_proxy_forced(&self) -> bool {
+        self.profile_edge_delivery.as_deref() == Some("proxy")
+    }
+
+    fn is_presigned_forced(&self) -> bool {
+        self.profile_edge_delivery.as_deref() == Some("presigned")
+            || self.edge_signing_mode == EdgeSigningMode::PresignedGet
+    }
+
+    fn requires_dynamic_segment_signing(&self, state: &AppState) -> bool {
+        if !self.direct_segment_uris || self.is_proxy_forced() {
+            return false;
+        }
+        if self.is_presigned_forced() {
+            return true;
+        }
+        self.public_base_url.is_some()
+            && self.edge_signing_mode != EdgeSigningMode::None
+            && (self.edge_signing_mode != EdgeSigningMode::Auto
+                || self.redirect_segments_to_public_url
+                || state.url_signer.is_per_request_signed())
+    }
+
+    fn static_media_rewrite_base(&self, _state: &AppState) -> Option<String> {
+        if !self.direct_segment_uris || self.is_proxy_forced() || self.is_presigned_forced() {
+            return None;
+        }
+        self.public_base_url.clone()
+    }
+
+    fn master_or_mpd_rewrite_base(&self, state: &AppState) -> Option<String> {
+        if !self.direct_segment_uris
+            || self.is_proxy_forced()
+            || self.is_presigned_forced()
+            || self.requires_dynamic_segment_signing(state)
+            || self.redirect_segments_to_public_url
+        {
+            return None;
+        }
+        self.public_base_url.clone()
+    }
+}
+
+fn resolve_effective_delivery(
+    state: &AppState,
+    storage_location: &str,
+    policy: &RuntimePolicySnapshot,
+) -> EffectiveDeliveryConfig {
+    let hints = state
+        .storage_resolver
+        .profile_delivery_hints(storage_location)
+        .unwrap_or_default();
+    let default_edge = EdgeDeliveryPolicySpec::default();
+    let has_runtime_edge_override = policy.version > 0 || policy.edge_delivery != default_edge;
+
+    let mut edge_signing_mode = policy
+        .edge_delivery
+        .edge_signing_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<EdgeSigningMode>().ok())
+        .unwrap_or(state.config.storage.edge_signing_mode);
+    if hints.edge_delivery.as_deref() == Some("presigned") {
+        edge_signing_mode = EdgeSigningMode::PresignedGet;
+    }
+
+    let signed_url_ttl_secs = hints
+        .signed_url_ttl_secs
+        .unwrap_or(if has_runtime_edge_override {
+            policy.edge_delivery.signed_url_ttl_secs
+        } else {
+            state.config.storage.signed_url_ttl_secs
+        })
+        .max(1);
+
+    let redirect_segments_to_public_url = policy
+        .edge_delivery
+        .redirect_segments_to_public_url
+        .unwrap_or(state.config.storage.redirect_segments_to_public_url);
+
+    let public_base_url = hints
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| {
+            if storage_location.eq_ignore_ascii_case(state.config.storage.backend.as_str()) {
+                normalized_public_base_url(state).map(|s| s.trim_end_matches('/').to_string())
+            } else {
+                None
+            }
+        });
+
+    EffectiveDeliveryConfig {
+        edge_signing_mode,
+        signed_url_ttl_secs,
+        cloudfront_prefix_bucket_secs: policy.edge_delivery.cloudfront_prefix_bucket_secs,
+        redirect_segments_to_public_url,
+        direct_segment_uris: policy.abr_player.direct_segment_uris,
+        public_base_url,
+        profile_edge_delivery: hints.edge_delivery,
+    }
+}
+
+async fn is_aes128_enabled_for_video(
+    state: &AppState,
+    video: &stream_core::VideoAsset,
+    storage_location: &str,
+    policy: &RuntimePolicySnapshot,
+) -> Result<bool, ApiError> {
+    if let Some(ref mode) = video.encryption_mode {
+        return Ok(stream_worker::is_aes128_encryption_mode(mode));
+    }
+    let global_mode = if policy.media.encryption_mode.trim().is_empty() {
+        state.config.transcoder.encryption_mode.as_str()
+    } else {
+        policy.media.encryption_mode.as_str()
+    };
+    if stream_worker::is_aes128_encryption_mode(global_mode) {
+        return Ok(true);
+    }
+    let Ok(storage) = resolve_storage_with_sync(state, storage_location, None).await else {
+        return Ok(false);
+    };
+    let Ok(master_key) = StorageKeys::cmaf_master_hls(&video.id) else {
+        return Ok(false);
+    };
+    let Ok(master_raw) = read_storage_utf8(state, &storage, &master_key).await else {
+        return Ok(false);
+    };
+    let first_variant = master_raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'));
+    let Some(rel_variant) = first_variant else {
+        return Ok(false);
+    };
+    let Ok(variant_key) = StorageKeys::cmaf_file(&video.id, rel_variant) else {
+        return Ok(false);
+    };
+    let Ok(variant_raw) = read_storage_utf8(state, &storage, &variant_key).await else {
+        return Ok(false);
+    };
+    Ok(variant_raw.contains("#EXT-X-KEY:METHOD=AES-128"))
+}
+
+fn signed_manifest_cache_policy(
+    state: &AppState,
+    stream_auth: &StreamAuth,
+    delivery: &EffectiveDeliveryConfig,
+    is_prefix_mode: bool,
+    fallback: StreamCachePolicy,
+) -> StreamCachePolicy {
+    if !is_prefix_mode {
+        return StreamCachePolicy {
+            cache_control: Some("private, no-store".to_string()),
+            vary: fallback.vary,
+        };
+    }
+    let bucket_cap = if delivery.cloudfront_prefix_bucket_secs == 0 {
+        1
+    } else {
+        delivery.cloudfront_prefix_bucket_secs
+    };
+    let max_age = (delivery.signed_url_ttl_secs / 4)
+        .min(bucket_cap)
+        .clamp(1, 30);
+    if state.effective_allow_public_streams() {
+        return StreamCachePolicy {
+            cache_control: Some(format!("private, max-age={max_age}")),
+            vary: "Origin",
+        };
+    }
+    match stream_auth.via_token_exp {
+        Some(exp_unix) => StreamCachePolicy {
+            cache_control: Some(private_token_cache_control(exp_unix, max_age)),
+            vary: "Origin",
+        },
+        None => StreamCachePolicy {
+            cache_control: Some("private, no-store".to_string()),
+            vary: "Origin, Authorization, X-API-Key",
+        },
+    }
+}
+
+fn validated_video_asset_key(
+    video_id: &str,
+    scope_prefix: &str,
+    rel_dir: &str,
+    raw_uri: &str,
+) -> Option<String> {
+    let clean = raw_uri.trim_start_matches("./");
+    if scope_prefix == "thumbnails" {
+        let clean_thumb = clean.strip_prefix("thumbnails/").unwrap_or(clean);
+        if clean_thumb == "sprite.jpg" {
+            StorageKeys::storyboard_sprite(video_id).ok()
+        } else if clean_thumb == "poster.jpg" {
+            StorageKeys::poster_thumbnail(video_id).ok()
+        } else if StorageKeys::cmaf_file(video_id, clean_thumb).is_ok() {
+            Some(format!("videos/{video_id}/thumbnails/{clean_thumb}"))
+        } else {
+            None
+        }
+    } else {
+        let clean_dir = rel_dir.trim().trim_matches('/');
+        let joined = if clean_dir.is_empty() {
+            clean.to_string()
+        } else {
+            format!("{clean_dir}/{clean}")
+        };
+        StorageKeys::cmaf_file(video_id, &joined).ok()
+    }
+}
+
+async fn sign_unique_delivery_urls(
+    state: &AppState,
+    storage: &dyn StorageBackend,
+    video_id: &str,
+    scope_prefix: &str,
+    rel_dir: &str,
+    unique_uris: Vec<String>,
+    delivery: &EffectiveDeliveryConfig,
+) -> Result<(HashMap<String, String>, bool), ApiError> {
+    let ttl = delivery.signed_url_ttl_secs;
+    let mut url_map = HashMap::with_capacity(unique_uris.len());
+
+    let validated_keys: Vec<(String, String)> = unique_uris
+        .into_iter()
+        .filter_map(|orig_uri| {
+            validated_video_asset_key(video_id, scope_prefix, rel_dir, &orig_uri)
+                .map(|obj_key| (orig_uri, obj_key))
+        })
+        .collect();
+
+    if delivery.is_presigned_forced() || delivery.public_base_url.is_none() {
+        let signed_pairs: Vec<(String, Option<String>)> = stream::iter(validated_keys)
+            .map(|(orig_uri, obj_key)| async move {
+                let res = storage.presign_get_for_edge(&obj_key, ttl).await;
+                res.map(|opt| (orig_uri, opt))
+            })
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (orig_uri, signed_opt) in signed_pairs {
+            if let Some(signed_url) = signed_opt {
+                url_map.insert(orig_uri, signed_url);
+            }
+        }
+        return Ok((url_map, false));
+    }
+
+    let Some(ref base) = delivery.public_base_url else {
+        return Ok((url_map, false));
+    };
+    let clean_base = base.trim_end_matches('/');
+
+    let raw_urls: Vec<(String, String)> = validated_keys
+        .into_iter()
+        .map(|(orig_uri, obj_key)| {
+            let full = format!("{clean_base}/{obj_key}");
+            (orig_uri, full)
+        })
+        .collect();
+
+    if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix {
+        let wildcard = format!("{clean_base}/videos/{video_id}/{scope_prefix}/*");
+        if let Some(prefix_q) = state
+            .url_signer
+            .sign_prefix_query(&wildcard, ttl, delivery.cloudfront_prefix_bucket_secs)
+            .await?
+        {
+            for (orig_uri, full) in raw_urls {
+                url_map.insert(
+                    orig_uri,
+                    state.url_signer.apply_prefix_query(&full, &prefix_q),
+                );
+            }
+            return Ok((url_map, true));
+        }
+    }
+
+    let url_signer = Arc::clone(&state.url_signer);
+    let signed_pairs: Vec<(String, String)> = stream::iter(raw_urls)
+        .map(|(orig_uri, full)| {
+            let signer = Arc::clone(&url_signer);
+            async move {
+                let signed = signer.sign_url(&full, ttl).await?;
+                Ok::<(String, String), CoreError>((orig_uri, signed))
+            }
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (orig_uri, signed) in signed_pairs {
+        url_map.insert(orig_uri, signed);
+    }
+    Ok((url_map, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sign_media_playlist_template(
+    state: &AppState,
+    storage: &dyn StorageBackend,
+    video_id: &str,
+    rel_dir: &str,
+    raw_body: &str,
+    manifest_mode: ManifestMode,
+    delivery: &EffectiveDeliveryConfig,
+    stream_auth: &StreamAuth,
+    fallback_policy: StreamCachePolicy,
+) -> Result<(CachedManifest, StreamCachePolicy), ApiError> {
+    let unique_uris = collect_media_playlist_uris(raw_body);
+    let (url_map, is_prefix_mode) = sign_unique_delivery_urls(
+        state,
+        storage,
+        video_id,
+        "cmaf",
+        rel_dir,
+        unique_uris,
+        delivery,
+    )
+    .await?;
+    let body = rewrite_media_playlist_m3u8_with_map(raw_body, |uri| {
+        url_map.get(uri).cloned().unwrap_or_else(|| uri.to_string())
+    });
+    let etag = fnv1a_64_etag(body.as_bytes());
+    let policy = signed_manifest_cache_policy(
+        state,
+        stream_auth,
+        delivery,
+        is_prefix_mode,
+        fallback_policy,
+    );
+    Ok((
+        CachedManifest {
+            body: Arc::from(body),
+            etag,
+            content_type: "application/vnd.apple.mpegurl",
+            manifest_mode,
+        },
+        policy,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sign_storyboard_vtt_template(
+    state: &AppState,
+    storage: &dyn StorageBackend,
+    video_id: &str,
+    raw_body: &str,
+    manifest_mode: ManifestMode,
+    delivery: &EffectiveDeliveryConfig,
+    stream_auth: &StreamAuth,
+    fallback_policy: StreamCachePolicy,
+) -> Result<(CachedManifest, StreamCachePolicy), ApiError> {
+    let unique_targets = collect_storyboard_vtt_targets(raw_body);
+    let (url_map, is_prefix_mode) = sign_unique_delivery_urls(
+        state,
+        storage,
+        video_id,
+        "thumbnails",
+        "",
+        unique_targets,
+        delivery,
+    )
+    .await?;
+    let body = rewrite_storyboard_vtt_with_map(raw_body, |uri| {
+        let (path_part, frag_part) = match uri.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (uri, None),
+        };
+        let signed_base = url_map
+            .get(path_part)
+            .cloned()
+            .unwrap_or_else(|| path_part.to_string());
+        match frag_part {
+            Some(frag) => format!("{signed_base}#{frag}"),
+            None => signed_base,
+        }
+    });
+    let etag = fnv1a_64_etag(body.as_bytes());
+    let policy = signed_manifest_cache_policy(
+        state,
+        stream_auth,
+        delivery,
+        is_prefix_mode,
+        fallback_policy,
+    );
+    Ok((
+        CachedManifest {
+            body: Arc::from(body),
+            etag,
+            content_type: "text/vtt; charset=utf-8",
+            manifest_mode,
+        },
+        policy,
+    ))
 }
 
 fn fnv1a_64_etag(bytes: &[u8]) -> String {
@@ -941,15 +1460,39 @@ async fn serve_cached_or_render_manifest<F>(
 where
     F: FnOnce(&str) -> Result<String, ApiError>,
 {
+    let (cached, cache_hit) = fetch_or_render_manifest_template(
+        state,
+        storage,
+        manifest_mode,
+        cache_key,
+        storage_key,
+        content_type,
+        render,
+    )
+    .await?;
+    let (resp, status, bytes_served) = cached_manifest_response(req_headers, &cached, policy)?;
+    Ok((resp, status, bytes_served, cache_hit))
+}
+
+async fn fetch_or_render_manifest_template<F>(
+    state: &AppState,
+    storage: &Arc<dyn stream_core::StorageBackend>,
+    manifest_mode: ManifestMode,
+    cache_key: ManifestCacheKey,
+    storage_key: &str,
+    content_type: &'static str,
+    render: F,
+) -> Result<(CachedManifest, bool), ApiError>
+where
+    F: FnOnce(&str) -> Result<String, ApiError>,
+{
     let use_cache = manifest_mode == ManifestMode::Vod;
     let mut inflight_leader = None;
 
     if use_cache {
         if let Some(cached) = state.manifest_cache.get(&cache_key) {
             state.metrics.record_cache_lookup("manifest", true);
-            let (resp, status, bytes_served) =
-                cached_manifest_response(req_headers, &cached, policy)?;
-            return Ok((resp, status, bytes_served, true));
+            return Ok((cached, true));
         }
 
         if let Some(bounded) = state
@@ -964,9 +1507,7 @@ where
                             Ok(cached) => {
                                 state.metrics.record_cache_lookup("manifest", true);
                                 state.metrics.record_manifest_singleflight_coalesced();
-                                let (resp, status, bytes_served) =
-                                    cached_manifest_response(req_headers, &cached, policy)?;
-                                return Ok((resp, status, bytes_served, true));
+                                return Ok((cached, true));
                             }
                             Err(msg) => return Err(ApiError(CoreError::Storage(msg))),
                         }
@@ -980,9 +1521,7 @@ where
                     if let Some(cached) = state.manifest_cache.get(&cache_key) {
                         state.metrics.record_cache_lookup("manifest", true);
                         guard.finish(Ok(cached.clone()));
-                        let (resp, status, bytes_served) =
-                            cached_manifest_response(req_headers, &cached, policy)?;
-                        return Ok((resp, status, bytes_served, true));
+                        return Ok((cached, true));
                     }
                     inflight_leader = Some(guard);
                 }
@@ -1027,8 +1566,7 @@ where
         guard.finish(Ok(cached.clone()));
     }
 
-    let (resp, status, bytes_served) = cached_manifest_response(req_headers, &cached, policy)?;
-    Ok((resp, status, bytes_served, false))
+    Ok((cached, false))
 }
 
 fn cached_manifest_response(
@@ -1126,12 +1664,10 @@ pub async fn get_video_abr_config(
     if let Some(caller) = stream_auth.scope.as_ref() {
         authorize_tenant_access(caller, video.tenant_id.as_deref(), &format!("video '{id}'"))?;
     }
-    let abr = state.runtime_policy.get().await.abr_player;
-    let renditions = state
-        .metadata
-        .get_renditions(&id)
-        .await
-        .unwrap_or_default();
+    let runtime_policy = state.runtime_policy.get().await;
+    let delivery = resolve_effective_delivery(&state, &video.storage_location, &runtime_policy);
+    let abr = runtime_policy.abr_player;
+    let renditions = state.metadata.get_renditions(&id).await.unwrap_or_default();
     let mut ladder: Vec<serde_json::Value> = renditions
         .into_iter()
         .map(|r| {
@@ -1152,7 +1688,7 @@ pub async fn get_video_abr_config(
         "min_payload_sample_bytes": abr.min_payload_sample_bytes,
         "min_buffer_secs": abr.min_buffer_secs,
         "max_buffer_secs": abr.max_buffer_secs,
-        "direct_segment_uris": abr.direct_segment_uris,
+        "direct_segment_uris": delivery.direct_segment_uris && !delivery.is_proxy_forced(),
         "renditions": ladder,
     });
     Ok((
@@ -1161,28 +1697,6 @@ pub async fn get_video_abr_config(
         axum::Json(payload),
     )
         .into_response())
-}
-
-fn manifest_rewrite_base_url_with_policy<'a>(
-    state: &'a AppState,
-    storage_location: &str,
-    direct_segment_uris: bool,
-) -> Option<&'a str> {
-    let can_direct_override = direct_segment_uris
-        && !state.url_signer.is_per_request_signed()
-        && state.config.storage.edge_signing_mode != stream_core::EdgeSigningMode::PresignedGet;
-    if (state.config.storage.redirect_segments_to_public_url && !can_direct_override)
-        || !storage_location.eq_ignore_ascii_case(state.config.storage.backend.as_str())
-    {
-        None
-    } else {
-        normalized_public_base_url(state)
-    }
-}
-
-#[allow(dead_code)]
-fn manifest_rewrite_base_url<'a>(state: &'a AppState, storage_location: &str) -> Option<&'a str> {
-    manifest_rewrite_base_url_with_policy(state, storage_location, false)
 }
 
 fn path_extension(path: &str) -> Option<&str> {

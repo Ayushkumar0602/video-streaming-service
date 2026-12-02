@@ -19,10 +19,10 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stream_core::{
-    enforce_tenant_isolation, new_id, validate_webhook_target_url, BoxAsyncRead,
-    CompletedPartSpec, ComputeDispatchRequest, CoreError, IdempotencyRecord, MetadataStore,
-    PresignedUploadTarget, SignedPartTarget, StorageKeys, TenantScope, UploadHandle,
-    UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset, VideoStatus,
+    enforce_tenant_isolation, new_id, validate_webhook_target_url, BoxAsyncRead, CompletedPartSpec,
+    ComputeDispatchRequest, CoreError, IdempotencyRecord, MetadataStore, PresignedUploadTarget,
+    SignedPartTarget, StorageKeys, TenantScope, UploadHandle, UploadPartRecord,
+    UploadResumptionMeta, UploadSession, VideoAsset, VideoStatus,
 };
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
@@ -226,7 +226,12 @@ async fn create_video_inner(
         Some(tid)
     };
 
-    let strategy = parse_upload_strategy(json_req.upload_strategy.as_deref())?;
+    let requested_strategy = json_req
+        .upload_strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let strategy = parse_upload_strategy(requested_strategy)?;
     let upload_fingerprint = normalize_opt_string(json_req.upload_fingerprint).or_else(|| {
         tus_meta
             .get("fingerprint")
@@ -268,6 +273,24 @@ async fn create_video_inner(
     };
     let upload_storage =
         resolve_storage_with_sync(state, &storage_location, effective_tenant_id.as_deref()).await?;
+    let profile_upload_mode = state
+        .storage_resolver
+        .profile_delivery_hints(&storage_location)
+        .and_then(|h| h.upload_mode);
+    let strategy = if let Some(ref mode) = profile_upload_mode {
+        match (requested_strategy, mode.as_str()) {
+            (Some(_), "proxy") if strategy != UploadStrategyKind::Tus => {
+                return Err(ApiError(CoreError::Validation(format!(
+                    "storage profile '{storage_location}' enforces proxy upload_mode; direct presigned uploads are disabled"
+                ))));
+            }
+            (None, "direct_presigned") if !is_tus => UploadStrategyKind::Presigned,
+            (None, "multipart_presigned") if !is_tus => UploadStrategyKind::MultipartPresigned,
+            _ => strategy,
+        }
+    } else {
+        strategy
+    };
     if is_tus && strategy != UploadStrategyKind::Tus {
         return Err(ApiError(CoreError::Validation(format!(
             "upload_strategy '{}' cannot be combined with Tus-Resumable",
@@ -287,11 +310,14 @@ async fn create_video_inner(
         UploadStrategyKind::Presigned | UploadStrategyKind::MultipartPresigned => {
             let len = match json_size_bytes {
                 Some(sz) => validate_upload_length(sz, state.config.server.max_upload_bytes)?,
-                None => parse_required_upload_length(headers, state.config.server.max_upload_bytes)?,
+                None => {
+                    parse_required_upload_length(headers, state.config.server.max_upload_bytes)?
+                }
             };
             if len == 0 {
                 return Err(ApiError(CoreError::Validation(
-                    "size_bytes / Upload-Length must be greater than 0 for presigned uploads".into(),
+                    "size_bytes / Upload-Length must be greater than 0 for presigned uploads"
+                        .into(),
                 )));
             }
             len
@@ -376,8 +402,12 @@ async fn create_video_inner(
                             now_resume + ChronoDuration::seconds(retention_secs),
                         )
                         .await;
-                    let existing_video = state.metadata.get_video(&existing_session.video_id).await?;
-                    let parts = state.metadata.list_upload_parts(&existing_session.id).await?;
+                    let existing_video =
+                        state.metadata.get_video(&existing_session.video_id).await?;
+                    let parts = state
+                        .metadata
+                        .list_upload_parts(&existing_session.id)
+                        .await?;
                     let uploaded_parts: Vec<u32> = parts.iter().map(|p| p.part_number).collect();
                     let multipart_id = res_meta.and_then(|m| m.multipart_upload_id);
                     let (upload_url, parts_url, complete_url, upload_method) =
@@ -591,7 +621,10 @@ async fn create_video_inner(
                 return Ok(build_replayed_create_response(&existing, is_tus));
             }
             Ok(None) => {
-                let _ = state.metadata.save_upload_resumption_meta(&resumption_meta).await;
+                let _ = state
+                    .metadata
+                    .save_upload_resumption_meta(&resumption_meta)
+                    .await;
             }
             Err(err) => {
                 if let Some(h) = &handle {
@@ -606,7 +639,10 @@ async fn create_video_inner(
         }
         return Err(ApiError(err));
     } else {
-        let _ = state.metadata.save_upload_resumption_meta(&resumption_meta).await;
+        let _ = state
+            .metadata
+            .save_upload_resumption_meta(&resumption_meta)
+            .await;
     }
 
     Ok((StatusCode::CREATED, resp_headers, Json(payload)).into_response())
@@ -1185,8 +1221,7 @@ pub async fn presign_upload_parts(
             .await?;
 
     let existing_parts = state.metadata.list_upload_parts(&upload_id).await?;
-    let already_completed_parts: Vec<u32> =
-        existing_parts.iter().map(|p| p.part_number).collect();
+    let already_completed_parts: Vec<u32> = existing_parts.iter().map(|p| p.part_number).collect();
     let completed_set: HashSet<u32> = already_completed_parts.iter().copied().collect();
 
     let ttl_secs = state.config.effective_presigned_ttl_secs();
@@ -1200,7 +1235,11 @@ pub async fn presign_upload_parts(
         if completed_set.contains(&part_number) {
             continue;
         }
-        let part_len = req.part_sizes.get(&part_number).copied().or(req.part_size_bytes);
+        let part_len = req
+            .part_sizes
+            .get(&part_number)
+            .copied()
+            .or(req.part_size_bytes);
         let signed = storage
             .presign_upload_part(&session.target_key, &meta, part_number, part_len, ttl_secs)
             .await?
@@ -1216,7 +1255,11 @@ pub async fn presign_upload_parts(
     let retention_secs = effective_upload_retention_secs(&state).await;
     let _ = state
         .metadata
-        .touch_upload_activity(&upload_id, now, now + ChronoDuration::seconds(retention_secs))
+        .touch_upload_activity(
+            &upload_id,
+            now,
+            now + ChronoDuration::seconds(retention_secs),
+        )
         .await;
 
     Ok(Json(PresignUploadPartsResponse {
@@ -1287,7 +1330,10 @@ pub async fn complete_upload(
         target_key: session.target_key.clone(),
         backend_upload_id: session.storage_upload_id.clone(),
     };
-    let resumption_meta = state.metadata.get_upload_resumption_meta(&upload_id).await?;
+    let resumption_meta = state
+        .metadata
+        .get_upload_resumption_meta(&upload_id)
+        .await?;
     let multipart_id = resumption_meta
         .as_ref()
         .and_then(|m| m.multipart_upload_id.as_deref());
@@ -1306,9 +1352,19 @@ pub async fn complete_upload(
     } else if let Some(mp_id) = multipart_id {
         let mut merged_parts: BTreeMap<u32, (String, u64)> = BTreeMap::new();
         for existing in state.metadata.list_upload_parts(&upload_id).await? {
-            merged_parts.insert(existing.part_number, (existing.storage_key, existing.size_bytes));
+            merged_parts.insert(
+                existing.part_number,
+                (existing.storage_key, existing.size_bytes),
+            );
         }
         for item in &req_body.parts {
+            if item.part_number == 0 || item.part_number > 10_000 {
+                writer_lease.release().await;
+                return Err(ApiError(CoreError::Validation(format!(
+                    "invalid part_number {}; expected 1..=10000",
+                    item.part_number
+                ))));
+            }
             let clean_etag = item.etag.trim().trim_matches('"').to_string();
             let size = item.size_bytes.unwrap_or(0);
             merged_parts.insert(item.part_number, (clean_etag.clone(), size));

@@ -64,7 +64,7 @@ export function renderJobs(jobs, whoami) {
     .map((j) => {
       const st = String(j.status || 'queued');
       const cls = st === 'completed' ? 'ok' : st === 'failed' ? 'err' : st === 'running' ? 'info' : 'warn';
-      const canRetry = canOperate && (st === 'failed' || st === 'cancelled');
+      const canRetry = canOperate && (st === 'failed' || st === 'cancelled' || (st === 'queued' && !j.claimed_by));
       const canCancel = canOperate && (st === 'queued' || st === 'running');
       return `
         <tr>

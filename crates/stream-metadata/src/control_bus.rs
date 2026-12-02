@@ -52,6 +52,13 @@ impl PostgresNotifyControlBus {
                             channel = PG_CONTROL_CHANNEL,
                             "postgres cluster control bus listener active"
                         );
+                        // Trigger catch-up sync for all subscribers on initial connect and reconnect.
+                        let _ = listener_tx.send(ClusterEvent::RuntimePolicyChanged { version: 0 });
+                        let _ = listener_tx.send(ClusterEvent::StorageProfileChanged {
+                            profile_id: "*".to_string(),
+                            version: 0,
+                        });
+                        let _ = listener_tx.send(ClusterEvent::AuthPolicyChanged { version: 0 });
                         loop {
                             tokio::select! {
                                 biased;

@@ -14,7 +14,9 @@ use stream_core::{
 };
 use stream_storage::{LocalAesGcmCipher, NoopDevCipher};
 
-use crate::auth::{generate_api_key_material, normalize_and_validate_roles, HotReloadableAuthPolicy};
+use crate::auth::{
+    generate_api_key_material, normalize_and_validate_roles, HotReloadableAuthPolicy,
+};
 use crate::error::ApiError;
 use crate::state::{
     authorize_request, is_bootstrap_admin_request, record_control_audit_event,
@@ -181,12 +183,7 @@ async fn resolve_caller_scope(
             roles: vec!["admin".to_string()],
         }
     } else {
-        authorize_request(
-            state,
-            headers,
-            cached_scope.as_ref().map(|Extension(s)| s),
-        )
-        .await?
+        authorize_request(state, headers, cached_scope.as_ref().map(|Extension(s)| s)).await?
     };
     Ok((is_bootstrap, scope))
 }
@@ -257,6 +254,9 @@ pub async fn update_policy(
     require_admin_access(&state, &headers, &scope, "update auth policy")?;
 
     let mode = parse_mode(&req.mode)?;
+    if mode == AuthMode::Disabled {
+        ensure_auth_mode_disable_allowed(&state)?;
+    }
     if req.playback_token_ttl_secs == 0 {
         return Err(ApiError(CoreError::Validation(
             "playback_token_ttl_secs must be greater than 0".into(),
@@ -303,14 +303,14 @@ pub async fn update_policy(
             )));
         };
         validate_webhook_target_url(
-            uri,
             "oidc_jwks_uri",
+            uri,
             state.config.webhooks.allow_private_urls,
         )?;
     } else if let Some(uri) = jwks_uri.as_deref() {
         validate_webhook_target_url(
-            uri,
             "oidc_jwks_uri",
+            uri,
             state.config.webhooks.allow_private_urls,
         )?;
     }
@@ -346,6 +346,7 @@ pub async fn update_policy(
 
     let saved = state.metadata.upsert_auth_policy_state(&next_state).await?;
     sync_dynamic_auth_if_present(&state).await?;
+    sync_runtime_policy_auth_snapshot(&state, &saved).await?;
     let _ = state
         .control_bus
         .publish(ClusterEvent::AuthPolicyChanged {
@@ -595,6 +596,137 @@ fn resolve_cipher(state: &AppState) -> Result<Arc<dyn SecretCipher>, ApiError> {
     Err(ApiError(CoreError::Validation(
         "STREAM_MASTER_KEY is required to encrypt access-control secrets".into(),
     )))
+}
+
+pub(crate) fn ensure_auth_mode_disable_allowed(state: &AppState) -> Result<(), ApiError> {
+    let has_bootstrap = state.config.security.protect_admin_routes
+        && state
+            .config
+            .security
+            .admin_bootstrap_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let non_loopback = !stream_core::is_loopback_host(&state.config.server.host);
+    if (state.config.security.hardened || non_loopback)
+        && !state.config.security.allow_unauthenticated_admin
+        && !has_bootstrap
+    {
+        return Err(ApiError(CoreError::Validation(
+            "cannot disable auth at runtime on non-loopback or hardened deployments without allow_unauthenticated_admin = true or admin_bootstrap_token"
+                .into(),
+        )));
+    }
+    Ok(())
+}
+
+async fn sync_runtime_policy_auth_snapshot(
+    state: &AppState,
+    saved: &AuthPolicyState,
+) -> Result<(), ApiError> {
+    let mut policy = match state.metadata.get_runtime_policy().await? {
+        Some(p) => p,
+        None => state.runtime_policy.get().await,
+    };
+    policy.auth = stream_core::AuthIdpAttachmentSpec {
+        mode: saved.mode.clone(),
+        issuer: saved.jwt_issuer.clone(),
+        jwks_uri: saved.oidc_jwks_uri.clone(),
+        audience: saved.jwt_audience.clone(),
+        tenant_claim: saved.oidc_tenant_claim.clone(),
+    };
+    let saved_rp = state.metadata.upsert_runtime_policy(&policy).await?;
+    state.runtime_policy.set(saved_rp.clone()).await;
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::RuntimePolicyChanged {
+            version: saved_rp.version,
+        })
+        .await;
+    Ok(())
+}
+
+pub(crate) async fn sync_auth_policy_from_manifest(
+    state: &AppState,
+    auth_spec: &stream_core::AuthIdpAttachmentSpec,
+) -> Result<(), ApiError> {
+    let mode = parse_mode(&auth_spec.mode)?;
+    if mode == AuthMode::Disabled {
+        ensure_auth_mode_disable_allowed(state)?;
+    }
+    let jwks_uri = clean_opt(auth_spec.jwks_uri.as_deref());
+    if mode == AuthMode::Oidc {
+        let Some(uri) = jwks_uri.as_deref() else {
+            return Err(ApiError(CoreError::Validation(
+                "spec.auth_idp.jwks_uri is required when mode is 'oidc'".into(),
+            )));
+        };
+        validate_webhook_target_url(
+            "spec.auth_idp.jwks_uri",
+            uri,
+            state.config.webhooks.allow_private_urls,
+        )?;
+    } else if let Some(uri) = jwks_uri.as_deref() {
+        validate_webhook_target_url(
+            "spec.auth_idp.jwks_uri",
+            uri,
+            state.config.webhooks.allow_private_urls,
+        )?;
+    }
+
+    let cipher = resolve_cipher(state)?;
+    let existing = state.metadata.get_auth_policy_state().await?;
+    let secrets = match existing.as_ref() {
+        Some(prev) => HotReloadableAuthPolicy::decrypt_secrets(cipher.as_ref(), prev).await?,
+        None => AuthPolicySecrets {
+            jwt_hs256_secret: state.config.auth.jwt_hs256_secret.clone(),
+            playback_signing_secret: state.config.auth.playback_signing_secret.clone(),
+        },
+    };
+    if mode == AuthMode::Jwt
+        && secrets
+            .jwt_hs256_secret
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(ApiError(CoreError::Validation(
+            "jwt_hs256_secret is required before switching auth_idp.mode to 'jwt' (set via PUT /v1/admin/auth/policy or config)"
+                .into(),
+        )));
+    }
+    let encrypted_secrets_json =
+        HotReloadableAuthPolicy::encrypt_secrets(cipher.as_ref(), &secrets).await?;
+    let allow_public_streams = existing
+        .as_ref()
+        .map(|p| p.allow_public_streams)
+        .unwrap_or_else(|| state.effective_allow_public_streams());
+    let playback_token_ttl_secs = existing
+        .as_ref()
+        .map(|p| p.playback_token_ttl_secs)
+        .unwrap_or(state.config.auth.playback_token_ttl_secs.max(1));
+
+    let next_state = AuthPolicyState {
+        version: existing.as_ref().map(|e| e.version + 1).unwrap_or(1),
+        mode: mode.as_str().to_string(),
+        allow_public_streams,
+        playback_token_ttl_secs,
+        jwt_issuer: clean_opt(auth_spec.issuer.as_deref()),
+        jwt_audience: clean_opt(auth_spec.audience.as_deref()),
+        oidc_jwks_uri: jwks_uri,
+        oidc_tenant_claim: clean_opt(auth_spec.tenant_claim.as_deref())
+            .or_else(|| Some("tenant_id".to_string())),
+        encrypted_secrets_json: Some(encrypted_secrets_json),
+        updated_at: Utc::now(),
+    };
+    let saved = state.metadata.upsert_auth_policy_state(&next_state).await?;
+    sync_dynamic_auth_if_present(state).await?;
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::AuthPolicyChanged {
+            version: saved.version,
+        })
+        .await;
+    Ok(())
 }
 
 fn clean_opt(raw: Option<&str>) -> Option<String> {

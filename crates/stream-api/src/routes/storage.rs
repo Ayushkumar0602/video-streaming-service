@@ -11,8 +11,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use stream_core::{
     AuditEvent, CoreError, EdgeSigningMode, PlaybackProbeReport, RuntimeR2Config, StorageBackend,
-    StorageProfileInput, StorageProfileRecord, StorageProfileRegistry, StorageProfileSummary,
-    StorageRuntimeStatus, TenantScope,
+    StorageProfileInput, StorageProfileRecord, StorageProfileRegistry, StorageProfileSettingsPatch,
+    StorageProfileSummary, StorageRuntimeStatus, TenantScope,
 };
 use stream_storage::{probe_storage_playback_cors, probe_storage_roundtrip};
 
@@ -32,6 +32,12 @@ pub struct R2ConfigRequest {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub public_base_url: Option<String>,
+    #[serde(default)]
+    pub upload_mode: Option<String>,
+    #[serde(default)]
+    pub edge_delivery: Option<String>,
+    #[serde(default)]
+    pub signed_url_ttl_secs: Option<u64>,
     #[serde(default)]
     pub delete_raw_after_ready: bool,
     #[serde(default = "default_make_active")]
@@ -137,6 +143,12 @@ pub struct StorageProfileRequest {
     pub secret_access_key: String,
     pub public_base_url: Option<String>,
     #[serde(default)]
+    pub upload_mode: Option<String>,
+    #[serde(default)]
+    pub edge_delivery: Option<String>,
+    #[serde(default)]
+    pub signed_url_ttl_secs: Option<u64>,
+    #[serde(default)]
     pub delete_raw_after_ready: bool,
     #[serde(default)]
     pub is_default_upload: bool,
@@ -173,6 +185,9 @@ fn build_profile_input(
         access_key_id: req.access_key_id,
         secret_access_key: req.secret_access_key,
         public_base_url: req.public_base_url,
+        upload_mode: req.upload_mode,
+        edge_delivery: req.edge_delivery,
+        signed_url_ttl_secs: req.signed_url_ttl_secs,
         delete_raw_after_ready: req.delete_raw_after_ready,
         is_default_upload: req.is_default_upload,
         enabled: req.enabled,
@@ -196,6 +211,7 @@ fn resolve_profile_tenant_scope(
     }
 
     if state.auth.is_enforced() {
+        crate::state::require_write_access(state, scope, action_desc)?;
         let Some(caller_tid) = scope
             .tenant_id
             .as_deref()
@@ -232,7 +248,13 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/v1/storage/profiles/{id}",
-            axum::routing::put(upsert_storage_profile).delete(delete_storage_profile),
+            axum::routing::put(upsert_storage_profile)
+                .patch(patch_storage_profile_settings)
+                .delete(delete_storage_profile),
+        )
+        .route(
+            "/v1/storage/profiles/{id}/settings",
+            axum::routing::patch(patch_storage_profile_settings),
         )
         .route(
             "/v1/storage/profiles/{id}/default",
@@ -361,6 +383,7 @@ pub async fn upsert_storage_profile(
     let registry = profile_registry(&state)?;
     let input = build_profile_input(id.clone(), req, tenant_id);
     let summary = registry.upsert_profile(input, expected_version).await?;
+    state.manifest_cache.invalidate_all();
     record_control_audit_event(
         &state,
         &headers,
@@ -375,6 +398,61 @@ pub async fn upsert_storage_profile(
                 "tenant_id": summary.tenant_id,
                 "version": summary.version,
                 "is_default_upload": summary.is_default_upload,
+            }),
+        },
+    )
+    .await;
+    Ok(Json(summary))
+}
+
+/// `PATCH /v1/storage/profiles/{id}` updates non-secret settings (delivery mode, TTL, endpoint,
+/// active flags) on an existing storage profile without re-submitting credentials.
+pub async fn patch_storage_profile_settings(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Json(patch): Json<StorageProfileSettingsPatch>,
+) -> Result<Json<StorageProfileSummary>, ApiError> {
+    let scope = authorize_admin_or_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    let actor_tenant = if state.auth.is_enforced() && !scope.is_admin() {
+        resolve_profile_tenant_scope(
+            &state,
+            &headers,
+            &scope,
+            scope.tenant_id.as_deref(),
+            "patch storage profile settings",
+        )?
+    } else {
+        require_admin_access(&state, &headers, &scope, "patch storage profile settings")?;
+        None
+    };
+
+    let registry = profile_registry(&state)?;
+    let summary = registry
+        .update_profile_settings(&id, patch, actor_tenant.as_deref())
+        .await?;
+    state.manifest_cache.invalidate_all();
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "storage.profile.patch",
+            target_type: "storage_profile",
+            target_id: Some(&summary.id),
+            outcome: "ok",
+            metadata: serde_json::json!({
+                "version": summary.version,
+                "upload_mode": summary.upload_mode,
+                "edge_delivery": summary.edge_delivery,
+                "signed_url_ttl_secs": summary.signed_url_ttl_secs,
+                "enabled": summary.enabled,
             }),
         },
     )
@@ -400,6 +478,7 @@ pub async fn delete_storage_profile(
     registry
         .delete_profile(&id, &scope, state.auth.is_enforced())
         .await?;
+    state.manifest_cache.invalidate_all();
     record_control_audit_event(
         &state,
         &headers,
@@ -451,6 +530,7 @@ pub async fn set_default_storage_profile(
     let summary = registry
         .set_default_profile(&id, target_tenant.as_deref())
         .await?;
+    state.manifest_cache.invalidate_all();
     record_control_audit_event(
         &state,
         &headers,
@@ -741,9 +821,37 @@ pub async fn verify_storage_profile_playback(
     let id_norm = target.id_norm;
     let storage = target.storage;
 
-    let redirect_enabled = state.config.storage.redirect_segments_to_public_url
-        && state.config.storage.edge_signing_mode != EdgeSigningMode::None;
-    let url_signer = if state.config.storage.edge_signing_mode == EdgeSigningMode::PresignedGet {
+    let runtime_policy = state.runtime_policy.get().await;
+    let hints = state
+        .storage_resolver
+        .profile_delivery_hints(&id_norm)
+        .unwrap_or_default();
+    let effective_signing_mode = runtime_policy
+        .edge_delivery
+        .edge_signing_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<EdgeSigningMode>().ok())
+        .unwrap_or(state.config.storage.edge_signing_mode);
+    let runtime_redirect = runtime_policy
+        .edge_delivery
+        .redirect_segments_to_public_url
+        .unwrap_or(state.config.storage.redirect_segments_to_public_url);
+    let redirect_enabled = if hints.edge_delivery.as_deref() == Some("proxy") {
+        false
+    } else if matches!(
+        hints.edge_delivery.as_deref(),
+        Some("public_url") | Some("presigned")
+    ) {
+        true
+    } else {
+        (runtime_redirect || runtime_policy.abr_player.direct_segment_uris)
+            && effective_signing_mode != EdgeSigningMode::None
+    };
+    let url_signer = if effective_signing_mode == EdgeSigningMode::PresignedGet
+        || hints.edge_delivery.as_deref() == Some("presigned")
+    {
         None
     } else {
         Some(state.url_signer.as_ref())
@@ -995,6 +1103,7 @@ pub async fn configure_r2(
     let delete_raw_after_ready = cfg.delete_raw_after_ready;
     match state.storage_resolver.configure_r2(cfg, make_active).await {
         Ok(status) => {
+            state.manifest_cache.invalidate_all();
             record_control_audit_event(
                 &state,
                 &headers,
@@ -1059,6 +1168,7 @@ pub async fn disconnect_r2(
 
     match state.storage_resolver.clear_r2().await {
         Ok(status) => {
+            state.manifest_cache.invalidate_all();
             record_control_audit_event(
                 &state,
                 &headers,
@@ -1115,6 +1225,7 @@ pub async fn set_upload_target(
         .await
     {
         Ok(status) => {
+            state.manifest_cache.invalidate_all();
             record_control_audit_event(
                 &state,
                 &headers,

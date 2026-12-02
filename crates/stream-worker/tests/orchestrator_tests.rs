@@ -3927,3 +3927,145 @@ async fn cleanup_expired_uploads_uses_runtime_retention_and_protects_active_stag
     assert_eq!(excluded_calls.len(), 1);
     assert_eq!(excluded_calls[0], vec!["uploads/up_ret_act/".to_string()]);
 }
+
+#[tokio::test]
+async fn orchestrator_and_deletion_resolve_tenant_byos_storage() {
+    struct TenantByosResolver {
+        byos: Arc<dyn StorageBackend>,
+    }
+
+    #[async_trait]
+    impl stream_core::StorageResolver for TenantByosResolver {
+        fn default_upload_location(&self) -> String {
+            "local".to_string()
+        }
+
+        fn resolve(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>> {
+            self.resolve_for_tenant(location, None)
+        }
+
+        fn resolve_for_tenant(
+            &self,
+            location: &str,
+            tenant_id: Option<&str>,
+        ) -> CoreResult<Arc<dyn StorageBackend>> {
+            if location == "tenant-b-byos" {
+                if tenant_id == Some("tenant-b") {
+                    return Ok(Arc::clone(&self.byos));
+                }
+                return Err(CoreError::Forbidden(
+                    "storage profile 'tenant-b-byos' belongs to another tenant".into(),
+                ));
+            }
+            Err(CoreError::Validation(format!(
+                "unknown location {location}"
+            )))
+        }
+
+        fn resolve_internal(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>> {
+            if location == "tenant-b-byos" {
+                return Ok(Arc::clone(&self.byos));
+            }
+            Err(CoreError::Validation(format!(
+                "unknown location {location}"
+            )))
+        }
+
+        fn status(&self) -> stream_core::StorageRuntimeStatus {
+            stream_core::StorageRuntimeStatus {
+                default_backend: "local".to_string(),
+                active_upload_target: "local".to_string(),
+                available_targets: vec!["local".to_string(), "tenant-b-byos".to_string()],
+                presigned_targets: vec!["tenant-b-byos".to_string()],
+                r2: Default::default(),
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let byos = Arc::new(InMemoryStorage::new());
+    byos.seed("videos/vid_byos_1/raw/source.mp4", b"raw-byos-video");
+    let meta = Arc::new(
+        stream_metadata::SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    let now = Utc::now();
+    let mut video = VideoAsset::new_vod("vid_byos_1", None, None, None);
+    video.tenant_id = Some("tenant-b".to_string());
+    video.storage_location = "tenant-b-byos".to_string();
+    video.status = VideoStatus::Queued;
+    let upload = UploadSession {
+        id: "up_byos_1".into(),
+        video_id: "vid_byos_1".into(),
+        target_key: "videos/vid_byos_1/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 14,
+        received_bytes: 14,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    meta.create_video(&video, &upload).await.unwrap();
+
+    let resolver: Arc<dyn stream_core::StorageResolver> =
+        Arc::new(TenantByosResolver { byos: byos.clone() });
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().join("staging").to_string_lossy().into_owned();
+
+    let orchestrator = PipelineOrchestrator::with_worker_config(
+        OrchestratorDeps {
+            storage: Arc::clone(&byos) as Arc<dyn StorageBackend>,
+            storage_resolver: Arc::clone(&resolver),
+            metadata: meta.clone(),
+            queue: Arc::new(InMemoryQueue::new()),
+            inspector: Arc::new(MockInspector::ok()),
+            transcoder: Arc::new(MockTranscoder {
+                behavior: TranscodeBehavior::EmitProgressAndFiles {
+                    progress_steps: vec![100],
+                    delay: Duration::ZERO,
+                },
+            }),
+            packager: Arc::new(MockPackager { has_dash: false }),
+            webhook: Arc::new(stream_core::NoopWebhookNotifier),
+            cancellation: Arc::new(CancellationRegistry::new()),
+            metrics: Arc::new(stream_core::NoopMetricsRecorder),
+        },
+        cfg,
+        WorkerConfig::default(),
+    );
+
+    let mut job = test_job("vid_byos_1");
+    job.source_key = "videos/vid_byos_1/raw/source.mp4".to_string();
+    orchestrator.process_job(job).await.unwrap();
+    assert_eq!(
+        meta.get_video("vid_byos_1").await.unwrap().status,
+        VideoStatus::Ready
+    );
+
+    // Also verify VideoDeletionSubService resolves tenant-owned BYOS profiles via resolve_internal
+    meta.enqueue_video_deletion(&stream_core::DeletionJobRecord {
+        id: "del_byos_1".into(),
+        video_id: "vid_byos_1".into(),
+        tenant_id: Some("tenant-b".into()),
+        storage_location: "tenant-b-byos".into(),
+        upload_id: None,
+        multipart_upload_id: None,
+        status: stream_core::DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let svc = stream_worker::deletion::VideoDeletionSubService::new(
+        meta.clone(),
+        resolver,
+        Arc::new(stream_core::NoopMetricsRecorder),
+    );
+    assert!(svc.process_next_job(now).await.unwrap().is_some());
+    assert!(byos.get("videos/vid_byos_1/cmaf/master.m3u8").is_none());
+}

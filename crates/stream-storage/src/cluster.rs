@@ -509,6 +509,49 @@ impl ClusterStorageResolver {
             ))
         })
     }
+
+    fn resolve_inner(
+        &self,
+        location: &str,
+        tenant_id: Option<&str>,
+        enforce_tenant: bool,
+    ) -> CoreResult<Arc<dyn StorageBackend>> {
+        let normalized = location.trim().to_ascii_lowercase();
+        let default_loc = self.default_backend.as_str();
+        if normalized.is_empty() || normalized == default_loc {
+            return Ok(Arc::clone(&self.primary));
+        }
+
+        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(loaded) = guard.profiles.get(&normalized) {
+            if !loaded.record.enabled {
+                return Err(CoreError::Validation(format!(
+                    "storage profile '{normalized}' is disabled"
+                )));
+            }
+            if enforce_tenant {
+                if let Some(owner) = loaded.record.tenant_id.as_deref() {
+                    let caller = tenant_id.map(str::trim).filter(|s| !s.is_empty());
+                    if caller != Some(owner) {
+                        return Err(CoreError::Forbidden(format!(
+                            "storage profile '{normalized}' belongs to another tenant"
+                        )));
+                    }
+                }
+            }
+            return Ok(Arc::clone(&loaded.backend));
+        }
+
+        if normalized == "r2" {
+            return Err(CoreError::Validation(
+                "Cloudflare R2 is not configured; connect R2 in Settings/Storage to store or stream R2 videos"
+                    .to_string(),
+            ));
+        }
+        Err(CoreError::Validation(format!(
+            "unsupported or unconfigured storage location '{location}' on server with default '{default_loc}'"
+        )))
+    }
 }
 
 #[async_trait]
@@ -538,6 +581,18 @@ impl StorageResolver for ClusterStorageResolver {
         self.resolve_for_tenant(location, None)
     }
 
+    fn resolve_for_tenant(
+        &self,
+        location: &str,
+        tenant_id: Option<&str>,
+    ) -> CoreResult<Arc<dyn StorageBackend>> {
+        self.resolve_inner(location, tenant_id, true)
+    }
+
+    fn resolve_internal(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>> {
+        self.resolve_inner(location, None, false)
+    }
+
     fn active_storage_origins(&self) -> Vec<String> {
         let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
         let mut out = Vec::new();
@@ -553,46 +608,6 @@ impl StorageResolver for ClusterStorageResolver {
             }
         }
         out
-    }
-
-    fn resolve_for_tenant(
-        &self,
-        location: &str,
-        tenant_id: Option<&str>,
-    ) -> CoreResult<Arc<dyn StorageBackend>> {
-        let normalized = location.trim().to_ascii_lowercase();
-        let default_loc = self.default_backend.as_str();
-        if normalized.is_empty() || normalized == default_loc {
-            return Ok(Arc::clone(&self.primary));
-        }
-
-        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
-        if let Some(loaded) = guard.profiles.get(&normalized) {
-            if !loaded.record.enabled {
-                return Err(CoreError::Validation(format!(
-                    "storage profile '{normalized}' is disabled"
-                )));
-            }
-            if let Some(owner) = loaded.record.tenant_id.as_deref() {
-                let caller = tenant_id.map(str::trim).filter(|s| !s.is_empty());
-                if caller != Some(owner) {
-                    return Err(CoreError::Forbidden(format!(
-                        "storage profile '{normalized}' belongs to another tenant"
-                    )));
-                }
-            }
-            return Ok(Arc::clone(&loaded.backend));
-        }
-
-        if normalized == "r2" {
-            return Err(CoreError::Validation(
-                "Cloudflare R2 is not configured; connect R2 in Settings/Storage to store or stream R2 videos"
-                    .to_string(),
-            ));
-        }
-        Err(CoreError::Validation(format!(
-            "unsupported or unconfigured storage location '{location}' on server with default '{default_loc}'"
-        )))
     }
 
     async fn sync_from_store(&self) -> CoreResult<()> {

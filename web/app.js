@@ -734,7 +734,11 @@
     if (loc === 's3') {
       return { loc, label: 'S3 Storage', shortLabel: 'S3', className: 'storage-s3' };
     }
-    return { loc, label: 'EC2 Local', shortLabel: 'EC2 Local', className: 'storage-local' };
+    if (loc === 'local') {
+      return { loc, label: 'EC2 Local', shortLabel: 'EC2 Local', className: 'storage-local' };
+    }
+    const display = String(raw || loc).trim() || loc;
+    return { loc, label: display, shortLabel: display, className: 'storage-s3' };
   }
 
   function videoMatchesStorageFilter(video) {
@@ -2473,8 +2477,8 @@
     let uploadedBytes = completedSet.size * PART_BYTES;
     updateUploadProgress(Math.min(uploadedBytes, file.size), file.size, `Direct multipart upload (${completedSet.size}/${totalParts} parts cached)…`);
 
-    for (let i = 0; i < missing.length; i += 20) {
-      const batch = missing.slice(i, i + 20);
+    for (let i = 0; i < missing.length; i += 5) {
+      const batch = missing.slice(i, i + 5);
       const partSizes = {};
       for (const pn of batch) {
         const start = (pn - 1) * PART_BYTES;

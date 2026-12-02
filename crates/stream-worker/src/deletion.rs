@@ -163,11 +163,15 @@ impl VideoDeletionSubService {
     }
 
     async fn execute_purge(&self, job: &DeletionJobRecord) -> CoreResult<u64> {
-        let storage = match self.storage_resolver.resolve(&job.storage_location) {
+        let storage = match self
+            .storage_resolver
+            .resolve_internal(&job.storage_location)
+        {
             Ok(storage) => storage,
             Err(_) => {
                 let _ = self.storage_resolver.sync_from_store().await;
-                self.storage_resolver.resolve(&job.storage_location)?
+                self.storage_resolver
+                    .resolve_internal(&job.storage_location)?
             }
         };
         let mut reclaimed: u64 = 0;

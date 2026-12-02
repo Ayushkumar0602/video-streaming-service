@@ -755,7 +755,7 @@ pub async fn verify_storage_profile_playback(
         &id_norm,
         redirect_enabled,
         &origin,
-        state.config.webhooks.allow_private_urls,
+        state.config.effective_allow_private_storage_endpoints(),
     )
     .await
     {

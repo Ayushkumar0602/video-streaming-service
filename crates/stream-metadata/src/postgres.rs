@@ -53,6 +53,7 @@ impl PostgresMetadataStore {
             .saturating_mul(1000)
             .min(i32::MAX as u64);
         let pool = PgPoolOptions::new()
+            .min_connections(1)
             .max_connections(cfg.max_connections.max(1))
             .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
             .after_connect(move |conn, _meta| {

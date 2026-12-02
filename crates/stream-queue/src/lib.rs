@@ -471,6 +471,49 @@ impl JobQueue for SqliteJobQueue {
             }
         }
     }
+
+    async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let now_ts = to_sqlite_ts(Utc::now());
+            let updated = sqlx::query(
+                "UPDATE jobs
+                 SET status = 'pending',
+                     attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                     claimed_by = NULL,
+                     lease_expires_at = NULL,
+                     next_run_at = ?1,
+                     updated_at = ?1
+                 WHERE id = ?2 AND status = 'leased' AND claimed_by = ?3",
+            )
+            .bind(&now_ts)
+            .bind(job_id)
+            .bind(worker_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            if updated.rows_affected() == 0 {
+                return Err(CoreError::Conflict(format!(
+                    "job '{job_id}' cannot release lease for worker '{worker_id}'"
+                )));
+            }
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Write-lock-first SQLite transaction that rolls back if dropped before [`Self::commit`].

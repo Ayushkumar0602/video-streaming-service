@@ -1,5 +1,6 @@
 //! Background worker pipeline and HTTP webhook delivery for `stream-worker`.
 
+pub mod adapters;
 pub mod cancellation;
 pub mod compute;
 pub mod disk;

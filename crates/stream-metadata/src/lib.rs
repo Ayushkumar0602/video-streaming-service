@@ -57,6 +57,70 @@ pub async fn connect_metadata_backend(cfg: &DatabaseConfig) -> CoreResult<Metada
     }
 }
 
+/// Connects and migrates the metadata backend using mode-appropriate pool sizing
+/// and bounded exponential backoff up to `cfg.connect_retry_max_wait_secs`.
+pub async fn connect_metadata_backend_with_retry<F, Fut>(
+    cfg: &DatabaseConfig,
+    mode: stream_core::ServerMode,
+    shutdown: tokio_util::sync::CancellationToken,
+    mut connect_fn: F,
+) -> CoreResult<MetadataBackend>
+where
+    F: FnMut(DatabaseConfig) -> Fut,
+    Fut: std::future::Future<Output = CoreResult<MetadataBackend>>,
+{
+    let mut effective_cfg = cfg.clone();
+    effective_cfg.max_connections = cfg.effective_max_connections(mode);
+
+    let max_wait = std::time::Duration::from_secs(cfg.connect_retry_max_wait_secs);
+    let started = tokio::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(250);
+    let mut attempt: u32 = 0;
+
+    loop {
+        attempt += 1;
+        match connect_fn(effective_cfg.clone()).await {
+            Ok(backend) => return Ok(backend),
+            Err(err) => {
+                let elapsed = started.elapsed();
+                if elapsed >= max_wait {
+                    return Err(err);
+                }
+                let remaining = max_wait.saturating_sub(elapsed);
+                let sleep_dur = delay.min(remaining);
+                if sleep_dur.is_zero() {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    attempt,
+                    retry_in_ms = sleep_dur.as_millis() as u64,
+                    error = %err,
+                    "metadata database not ready yet; retrying startup connection"
+                );
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        return Err(CoreError::External("database startup connection cancelled by shutdown".into()));
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+                delay = (delay * 2).min(std::time::Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+/// Production helper connecting the metadata backend for `mode` with bounded startup retry.
+pub async fn connect_metadata_backend_for_mode(
+    cfg: &DatabaseConfig,
+    mode: stream_core::ServerMode,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> CoreResult<MetadataBackend> {
+    connect_metadata_backend_with_retry(cfg, mode, shutdown, |c| async move {
+        connect_metadata_backend(&c).await
+    })
+    .await
+}
+
 /// Internal parameter object for [`SqliteMetadataStore::commit_upload_chunk_inner`].
 struct ChunkCommit<'a> {
     upload_id: &'a str,
@@ -2621,6 +2685,7 @@ pub(crate) fn deserialize_runtime_policy_parts(
         dispatch,
         version,
         updated_at,
+        ..RuntimePolicySnapshot::default()
     })
 }
 

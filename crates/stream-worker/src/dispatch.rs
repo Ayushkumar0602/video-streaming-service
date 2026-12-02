@@ -10,9 +10,11 @@ use stream_core::{
 };
 use tokio::sync::Semaphore;
 
-use crate::compute::{
-    EcsTaskExecutor, EmbeddedWorkerExecutor, ExternalWebhookExecutor, KubernetesJobExecutor,
+use crate::adapters::{
+    AwsSigV4Config, EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor,
+    KubernetesJobExecutor, KubernetesJobTemplate,
 };
+use crate::compute::EmbeddedWorkerExecutor;
 
 /// Default upper bound on concurrent in-flight push dispatch HTTP requests.
 pub const DEFAULT_MAX_CONCURRENT_DISPATCHES: usize = 32;
@@ -120,17 +122,39 @@ impl ComputeDispatchBridge {
                     CoreError::Validation("kubernetes_job executor requires worker_image".into())
                 })?;
                 let bearer_token = env_non_empty("STREAM_K8S_BEARER_TOKEN");
-                let service_account = spec
-                    .autoscaling_hints
-                    .get("service_account")
-                    .and_then(|s| non_empty_opt(Some(s.as_str())));
+                let service_account = non_empty_opt(spec.k8s_service_account.as_deref())
+                    .or_else(|| {
+                        spec.autoscaling_hints
+                            .get("service_account")
+                            .and_then(|s| non_empty_opt(Some(s.as_str())))
+                    });
+                let template = KubernetesJobTemplate {
+                    env_from_secrets: spec.k8s_env_from_secrets.clone(),
+                    env_from_configmaps: spec.k8s_env_from_configmaps.clone(),
+                    image_pull_secrets: spec.k8s_image_pull_secrets.clone(),
+                    cpu_request: spec.k8s_cpu_request.clone(),
+                    cpu_limit: spec.k8s_cpu_limit.clone(),
+                    memory_request: spec.k8s_memory_request.clone(),
+                    memory_limit: spec.k8s_memory_limit.clone(),
+                    ephemeral_storage_request: spec.k8s_ephemeral_storage_request.clone(),
+                    ephemeral_storage_limit: spec.k8s_ephemeral_storage_limit.clone(),
+                    scratch_mount_path: None,
+                    scratch_size_limit: spec.k8s_scratch_size_limit.clone(),
+                    node_selector: spec.k8s_node_selector.clone(),
+                    run_as_non_root: true,
+                    run_as_user: None,
+                    ttl_seconds_after_finished: spec.k8s_ttl_seconds_after_finished.unwrap_or(3600),
+                    ca_cert_pem: non_empty_opt(spec.k8s_ca_cert_pem.as_deref())
+                        .or_else(|| env_non_empty("STREAM_K8S_CA_CERT_PEM")),
+                };
 
-                Ok(Arc::new(KubernetesJobExecutor::new(
+                Ok(Arc::new(KubernetesJobExecutor::with_template(
                     api_server_url,
                     namespace,
                     image,
                     bearer_token,
                     service_account,
+                    template,
                     self.allow_private_endpoints,
                 )?))
             }
@@ -144,27 +168,62 @@ impl ComputeDispatchBridge {
                             "ecs_task executor requires ecs_task_definition".into(),
                         )
                     })?;
-                let endpoint_url = non_empty_opt(spec.webhook_url.as_deref())
-                    .or_else(|| env_non_empty("STREAM_ECS_ENDPOINT_URL"))
-                    .unwrap_or_else(|| {
-                        let region = spec
-                            .autoscaling_hints
+                let region = non_empty_opt(spec.ecs_region.as_deref())
+                    .or_else(|| {
+                        spec.autoscaling_hints
                             .get("region")
                             .and_then(|s| non_empty_opt(Some(s.as_str())))
-                            .or_else(|| env_non_empty("STREAM_ECS_REGION"))
-                            .or_else(|| env_non_empty("AWS_REGION"))
-                            .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
-                            .unwrap_or_else(|| "us-east-1".to_string());
-                        format!("https://ecs.{region}.amazonaws.com")
-                    });
+                    })
+                    .or_else(|| env_non_empty("STREAM_ECS_REGION"))
+                    .or_else(|| env_non_empty("AWS_REGION"))
+                    .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+                    .unwrap_or_else(|| "us-east-1".to_string());
+                let endpoint_url = non_empty_opt(spec.webhook_url.as_deref())
+                    .or_else(|| env_non_empty("STREAM_ECS_ENDPOINT_URL"))
+                    .unwrap_or_else(|| format!("https://ecs.{region}.amazonaws.com"));
 
-                Ok(Arc::new(EcsTaskExecutor::new(
-                    endpoint_url,
-                    cluster,
-                    task_definition,
-                    "worker",
-                    self.allow_private_endpoints,
-                )?))
+                let runtime = EcsTaskRuntimeConfig {
+                    launch_type: spec.ecs_launch_type.clone(),
+                    subnets: if spec.ecs_subnets.is_empty() {
+                        env_csv("STREAM_ECS_SUBNETS")
+                    } else {
+                        spec.ecs_subnets.clone()
+                    },
+                    security_groups: if spec.ecs_security_groups.is_empty() {
+                        env_csv("STREAM_ECS_SECURITY_GROUPS")
+                    } else {
+                        spec.ecs_security_groups.clone()
+                    },
+                    assign_public_ip: spec.ecs_assign_public_ip,
+                    cpu: spec.ecs_task_cpu.clone(),
+                    memory: spec.ecs_task_memory.clone(),
+                    ephemeral_storage_gib: spec.ecs_ephemeral_storage_gib,
+                };
+
+                let sigv4 = match (
+                    env_non_empty("AWS_ACCESS_KEY_ID"),
+                    env_non_empty("AWS_SECRET_ACCESS_KEY"),
+                ) {
+                    (Some(ak), Some(sk)) => Some(AwsSigV4Config {
+                        region,
+                        access_key_id: ak,
+                        secret_access_key: sk,
+                        session_token: env_non_empty("AWS_SESSION_TOKEN"),
+                    }),
+                    _ => None,
+                };
+
+                Ok(Arc::new(
+                    EcsTaskExecutor::new(
+                        endpoint_url,
+                        cluster,
+                        task_definition,
+                        "worker",
+                        self.allow_private_endpoints,
+                    )?
+                    .with_runtime_config(runtime)
+                    .with_sigv4(sigv4),
+                ))
             }
             "external_webhook" | "webhook" => {
                 let endpoint_url = non_empty_opt(spec.webhook_url.as_deref()).ok_or_else(|| {
@@ -176,7 +235,13 @@ impl ComputeDispatchBridge {
                     bearer_token,
                     self.allow_private_endpoints,
                 )?
-                .with_hmac_secret(self.webhook_signing_secret.clone());
+                .with_hmac_secret(self.webhook_signing_secret.clone())
+                .with_signed_envelope_config(
+                    spec.webhook_envelope_mode.clone(),
+                    env_non_empty("STREAM_CONTROL_PLANE_INTERNAL_URL"),
+                    env_non_empty("STREAM_MASTER_KEY")
+                        .or_else(|| self.webhook_signing_secret.clone()),
+                );
 
                 Ok(Arc::new(executor))
             }
@@ -305,6 +370,16 @@ fn env_non_empty(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
         .and_then(|val| non_empty_opt(Some(&val)))
+}
+
+fn env_csv(var: &str) -> Vec<String> {
+    let Some(raw) = env_non_empty(var) else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 #[cfg(test)]

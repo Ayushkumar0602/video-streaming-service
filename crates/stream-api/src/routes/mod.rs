@@ -4,6 +4,7 @@ pub mod admin_ops;
 pub mod auth_admin;
 pub mod blueprints;
 pub mod health;
+pub mod internal_workers;
 pub mod manifest;
 pub mod storage;
 pub mod streams;
@@ -107,6 +108,7 @@ pub fn base_api_router(state: AppState) -> Router {
 
     router
         .merge(control_plane_routes)
+        .merge(internal_workers::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             http_metrics_middleware,

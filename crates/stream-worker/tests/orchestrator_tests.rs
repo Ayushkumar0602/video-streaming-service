@@ -917,6 +917,15 @@ impl JobQueue for InMemoryQueue {
         ));
         Ok(())
     }
+
+    async fn release_lease(&self, job_id: &str, _worker_id: &str) -> CoreResult<()> {
+        let mut job = test_job(&format!("vid_{}", job_id));
+        job.id = job_id.to_string();
+        job.claimed_by = None;
+        job.attempts = 0;
+        self.pending.lock().unwrap().push_back(job);
+        Ok(())
+    }
 }
 
 struct MockInspector {
@@ -1864,6 +1873,60 @@ async fn worker_loop_drains_active_tasks_on_graceful_shutdown() {
     assert_eq!(ctx.queue.claimed_count.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn worker_sigterm_releases_lease_when_grace_timeout_expires() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let wcfg = WorkerConfig {
+        poll_interval: Duration::from_millis(10),
+        shutdown_drain_timeout: Some(Duration::from_millis(50)),
+        ..WorkerConfig::default()
+    };
+
+    let ctx = TestHarness::builder()
+        .with_worker_config(wcfg)
+        .with_transcoder(Arc::new(MockTranscoder {
+            behavior: TranscodeBehavior::TrackConcurrency {
+                in_flight,
+                max_seen,
+                delay: Duration::from_secs(10),
+                started: Some(Arc::clone(&started)),
+            },
+        }))
+        .build()
+        .await;
+
+    ctx.storage
+        .seed(&StorageKeys::raw_source("vid_slow", "mp4").unwrap(), b"raw");
+    ctx.meta.insert_video(test_video("vid_slow"));
+    let mut job = test_job("vid_slow");
+    job.id = "job_slow".into();
+    job.attempts = 0;
+    job.claimed_by = None;
+    ctx.queue.push_job(job);
+
+    let shutdown = CancellationToken::new();
+    let loop_handle = tokio::spawn({
+        let orch = ctx.orchestrator.clone();
+        let token = shutdown.clone();
+        async move { orch.run_worker_loop("spot-worker".into(), token).await }
+    });
+
+    started.notified().await;
+    shutdown.cancel();
+    loop_handle.await.unwrap();
+
+    // Job aborted at grace timeout must revert to Queued and release lease to pending (not complete/fail!).
+    assert_eq!(
+        ctx.meta.get_video("vid_slow").await.unwrap().status,
+        VideoStatus::Queued
+    );
+    assert!(ctx.queue.completed.lock().unwrap().is_empty());
+    assert!(ctx.queue.failed.lock().unwrap().is_empty());
+    assert_eq!(ctx.queue.pending.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn cancellation_registry_ignores_stale_token_removal() {
     let reg = CancellationRegistry::new();
@@ -2089,8 +2152,8 @@ async fn cleanup_expired_uploads_aborts_staging_and_fails_expired_videos() {
 
     let meta = Arc::new(InMemoryMetadata::new());
     let now = Utc::now();
-    let expired_ts = now - chrono::Duration::seconds(90_000);
-    let fresh_ts = now - chrono::Duration::seconds(60);
+    let expired_ts = now - chrono::Duration::seconds(180_000);
+    let fresh_ts = now - chrono::Duration::seconds(90_000);
 
     let mut expired_video = VideoAsset::new_vod("vid_expired", None, None, None);
     expired_video.created_at = expired_ts;
@@ -2162,7 +2225,7 @@ async fn cleanup_expired_uploads_retries_on_storage_failure_and_skips_active_lea
     *storage.fail_delete_prefix.lock().unwrap() = Some("videos/vid_retry_reap/".into());
 
     let meta = Arc::new(InMemoryMetadata::new());
-    let expired_ts = Utc::now() - chrono::Duration::seconds(90_000);
+    let expired_ts = Utc::now() - chrono::Duration::seconds(180_000);
     let mut video = VideoAsset::new_vod("vid_retry_reap", None, None, None);
     video.created_at = expired_ts;
     video.updated_at = expired_ts;

@@ -7,7 +7,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{AuthIdpAttachmentSpec, CoreError, CoreResult, DispatchPolicySpec, MediaDefaultsSpec};
+use crate::{
+    AbrPlayerPolicySpec, AuthIdpAttachmentSpec, CoreError, CoreResult, DispatchPolicySpec,
+    MediaDefaultsSpec, ObservabilitySpec, RetentionPolicySpec, SecurityPolicySpec,
+};
 
 /// Generates a time-ordered UUID v7 string identifier for domain entities.
 pub fn new_id() -> String {
@@ -745,6 +748,100 @@ pub struct ComputeDispatchReceipt {
     pub execution_ref: String,
 }
 
+/// Scoped short-lived claims encoded inside a `job_token` for stateless/remote workers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedJobClaims {
+    pub job_id: String,
+    pub video_id: String,
+    pub tenant_id: Option<String>,
+    pub exp_unix: i64,
+}
+
+/// Stateless signed execution envelope sent to HTTP/serverless compute workers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedExecutionEnvelope {
+    pub dispatch: ComputeDispatchRequest,
+    pub envelope_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_callback_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_callback_url: Option<String>,
+}
+
+/// Mints a constant-time-verifiable HMAC-SHA256 `job_token` for remote/serverless workers.
+pub fn mint_job_token(secret: &str, claims: &SignedJobClaims) -> CoreResult<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(
+            "job_token signing secret must not be empty".into(),
+        ));
+    }
+    let payload_bytes = serde_json::to_vec(claims)
+        .map_err(|err| CoreError::External(format!("failed serializing job claims: {err}")))?;
+    let payload_b64 = URL_SAFE_NO_PAD.encode(payload_bytes);
+    let mut mac = Hmac::<Sha256>::new_from_slice(trimmed.as_bytes())
+        .map_err(|err| CoreError::External(format!("invalid HMAC secret: {err}")))?;
+    mac.update(payload_b64.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    Ok(format!("{payload_b64}.{sig_b64}"))
+}
+
+/// Verifies an HMAC-SHA256 `job_token`, enforcing constant-time signature comparison,
+/// `expected_job_id` match, and expiration against `now_unix`.
+pub fn verify_job_token(
+    secret: &str,
+    token: &str,
+    expected_job_id: &str,
+    now_unix: i64,
+) -> CoreResult<SignedJobClaims> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use subtle::ConstantTimeEq;
+
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Unauthorized("missing job token verifier secret".into()));
+    }
+    let Some((payload_b64, sig_b64)) = token.trim().split_once('.') else {
+        return Err(CoreError::Unauthorized("malformed job token".into()));
+    };
+    let provided_sig = URL_SAFE_NO_PAD
+        .decode(sig_b64.as_bytes())
+        .map_err(|_| CoreError::Unauthorized("malformed job token signature".into()))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(trimmed.as_bytes())
+        .map_err(|err| CoreError::External(format!("invalid HMAC secret: {err}")))?;
+    mac.update(payload_b64.as_bytes());
+    let expected_sig = mac.finalize().into_bytes();
+    if provided_sig.len() != expected_sig.len()
+        || !bool::from(provided_sig.as_slice().ct_eq(expected_sig.as_slice()))
+    {
+        return Err(CoreError::Unauthorized("invalid job token signature".into()));
+    }
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64.as_bytes())
+        .map_err(|_| CoreError::Unauthorized("malformed job token payload".into()))?;
+    let claims: SignedJobClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| CoreError::Unauthorized("invalid job token claims".into()))?;
+    if claims.job_id != expected_job_id {
+        return Err(CoreError::Forbidden(
+            "job token is not scoped to requested job_id".into(),
+        ));
+    }
+    if claims.exp_unix <= now_unix {
+        return Err(CoreError::Unauthorized("job token has expired".into()));
+    }
+    Ok(claims)
+}
+
 /// Issued media encryption key returned by [`crate::EncryptionKeyProvider`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaEncryptionKey {
@@ -773,6 +870,10 @@ pub struct RuntimePolicySnapshot {
     pub media: MediaDefaultsSpec,
     pub auth: AuthIdpAttachmentSpec,
     pub dispatch: DispatchPolicySpec,
+    pub retention: RetentionPolicySpec,
+    pub abr_player: AbrPlayerPolicySpec,
+    pub security: SecurityPolicySpec,
+    pub observability: ObservabilitySpec,
     pub version: i64,
     pub updated_at: DateTime<Utc>,
 }
@@ -783,6 +884,10 @@ impl Default for RuntimePolicySnapshot {
             media: MediaDefaultsSpec::default(),
             auth: AuthIdpAttachmentSpec::default(),
             dispatch: DispatchPolicySpec::default(),
+            retention: RetentionPolicySpec::default(),
+            abr_player: AbrPlayerPolicySpec::default(),
+            security: SecurityPolicySpec::default(),
+            observability: ObservabilitySpec::default(),
             version: 0,
             updated_at: DateTime::UNIX_EPOCH,
         }
@@ -799,6 +904,12 @@ impl RuntimePolicySnapshot {
                 encryption_mode: cfg.transcoder.encryption_mode.clone(),
                 encode_preset: cfg.transcoder.encode_preset.clone(),
                 ffmpeg_threads: cfg.transcoder.ffmpeg_threads,
+                segment_duration_secs: cfg.transcoder.segment_duration_secs,
+                gop_size: cfg
+                    .transcoder
+                    .keyframe_interval_secs
+                    .saturating_mul(24)
+                    .max(24),
             },
             auth: AuthIdpAttachmentSpec {
                 mode: cfg.auth.mode.as_str().to_string(),
@@ -815,6 +926,18 @@ impl RuntimePolicySnapshot {
                 min_free_staging_gb: cfg.transcoder.min_free_staging_bytes / (1024 * 1024 * 1024),
                 ..Default::default()
             },
+            retention: RetentionPolicySpec {
+                upload_retention_secs: cfg.server.upload_expiry_secs,
+                enable_upload_resumption: cfg.server.enable_upload_resumption,
+                ..Default::default()
+            },
+            abr_player: AbrPlayerPolicySpec::default(),
+            security: SecurityPolicySpec {
+                embed_frame_ancestors: cfg.security.embed_frame_ancestors.clone(),
+                enable_hsts: cfg.security.enable_hsts,
+                csp_extra_media_origins: cfg.security.csp_extra_media_origins.clone(),
+            },
+            observability: ObservabilitySpec::default(),
             version: 0,
             updated_at: DateTime::UNIX_EPOCH,
         }
@@ -826,6 +949,10 @@ impl RuntimePolicySnapshot {
             media: self.media.clone(),
             auth: self.auth.clone(),
             dispatch: self.dispatch.redacted(),
+            retention: self.retention.clone(),
+            abr_player: self.abr_player.clone(),
+            security: self.security.clone(),
+            observability: self.observability.clone(),
             version: self.version,
             updated_at: self.updated_at,
         }
@@ -1184,5 +1311,24 @@ mod tests {
         assert_ne!(a, b);
         let parsed = Uuid::parse_str(&a).unwrap();
         assert_eq!(parsed.get_version_num(), 7);
+    }
+
+    #[test]
+    fn job_token_roundtrip_and_tamper_or_expiry_rejected() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let claims = SignedJobClaims {
+            job_id: "job_123".into(),
+            video_id: "vid_456".into(),
+            tenant_id: Some("tenant-a".into()),
+            exp_unix: 2_000_000_000,
+        };
+        let token = mint_job_token(secret, &claims).unwrap();
+        let verified = verify_job_token(secret, &token, "job_123", 1_999_999_000).unwrap();
+        assert_eq!(verified, claims);
+
+        assert!(verify_job_token(secret, &token, "job_other", 1_999_999_000).is_err());
+        assert!(verify_job_token(secret, &token, "job_123", 2_000_000_001).is_err());
+        let tampered = format!("{token}a");
+        assert!(verify_job_token(secret, &tampered, "job_123", 1_999_999_000).is_err());
     }
 }

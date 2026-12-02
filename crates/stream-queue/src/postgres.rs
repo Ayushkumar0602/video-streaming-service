@@ -492,6 +492,43 @@ impl JobQueue for PostgresJobQueue {
         Ok(())
     }
 
+    async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        validate_non_empty(worker_id, "worker_id")?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let now = Utc::now();
+        let updated = sqlx::query(
+            "UPDATE jobs
+             SET status = 'pending',
+                 attempts = GREATEST(0, attempts - 1),
+                 claimed_by = NULL,
+                 lease_expires_at = NULL,
+                 next_run_at = $1,
+                 updated_at = $1
+             WHERE id = $2 AND status = 'leased' AND claimed_by = $3",
+        )
+        .bind(now)
+        .bind(job_id)
+        .bind(worker_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if updated.rows_affected() == 0 {
+            return Err(CoreError::Conflict(format!(
+                "job '{job_id}' cannot release lease for worker '{worker_id}'"
+            )));
+        }
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(JOB_ENQUEUED_CHANNEL)
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
     async fn wait_until_ready(&self, max_wait: Duration) {
         let notified = self.signal.wake.notified();
         tokio::pin!(notified);

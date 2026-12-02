@@ -53,6 +53,8 @@ pub struct WorkerConfig {
     pub retry_after_secs: i64,
     /// Minimum progress percentage delta before persisting a `Processing` update.
     pub progress_step_pct: u8,
+    /// Optional explicit drain timeout on shutdown before releasing active leases back to pending.
+    pub shutdown_drain_timeout: Option<Duration>,
 }
 
 impl Default for WorkerConfig {
@@ -64,6 +66,7 @@ impl Default for WorkerConfig {
             poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
             retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
             progress_step_pct: DEFAULT_PROGRESS_STEP_PCT,
+            shutdown_drain_timeout: None,
         }
     }
 }
@@ -546,6 +549,8 @@ impl PipelineOrchestrator {
         let mut idle_backoff = base_backoff;
         let mut idle_attempt: u64 = 0;
 
+        let force_abort = CancellationToken::new();
+
         loop {
             while let Some(res) = tasks.try_join_next() {
                 log_spawned_job_exit(res);
@@ -607,12 +612,13 @@ impl PipelineOrchestrator {
                     self.deps.metrics.record_queue_claim_wait(wait_secs);
                     let orchestrator = self.clone();
                     let task_worker_id = worker_id.clone();
+                    let task_abort = force_abort.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
                         let job_id = job.id.clone();
                         let video_id = job.video_id.clone();
                         if let Err(err) = orchestrator
-                            .process_job_with_worker(job, task_worker_id)
+                            .process_job_with_worker_and_shutdown(job, task_worker_id, task_abort)
                             .await
                         {
                             if matches!(err, CoreError::Cancelled) {
@@ -649,8 +655,29 @@ impl PipelineOrchestrator {
             }
         }
 
-        while let Some(res) = tasks.join_next().await {
-            log_spawned_job_exit(res);
+        let drain_grace = self.worker.shutdown_drain_timeout.unwrap_or_else(|| {
+            Duration::from_secs(
+                self.config
+                    .server
+                    .shutdown_grace_secs
+                    .saturating_sub(2)
+                    .max(1),
+            )
+        });
+        let drain_fut = async {
+            while let Some(res) = tasks.join_next().await {
+                log_spawned_job_exit(res);
+            }
+        };
+        if tokio::time::timeout(drain_grace, drain_fut).await.is_err() {
+            warn!(
+                drain_grace_secs = drain_grace.as_secs(),
+                "worker drain grace expired; cancelling active jobs and releasing leases"
+            );
+            force_abort.cancel();
+            while let Some(res) = tasks.join_next().await {
+                log_spawned_job_exit(res);
+            }
         }
 
         outbox_shutdown.cancel();
@@ -668,6 +695,16 @@ impl PipelineOrchestrator {
         job: TranscodeJob,
         worker_id: String,
     ) -> CoreResult<()> {
+        self.process_job_with_worker_and_shutdown(job, worker_id, CancellationToken::new())
+            .await
+    }
+
+    async fn process_job_with_worker_and_shutdown(
+        &self,
+        job: TranscodeJob,
+        worker_id: String,
+        shutdown: CancellationToken,
+    ) -> CoreResult<()> {
         let job_started = std::time::Instant::now();
         validate_path_segment(&job.id, "job.id")?;
         StorageKeys::cmaf_master_hls(&job.video_id)?;
@@ -678,6 +715,15 @@ impl PipelineOrchestrator {
             video_id: job.video_id.clone(),
             token: cancel.clone(),
         };
+
+        let shutdown_triggered = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown_triggered);
+        let shutdown_child = cancel.clone();
+        let shutdown_watcher = tokio::spawn(async move {
+            shutdown.cancelled().await;
+            shutdown_flag.store(true, Ordering::Release);
+            shutdown_child.cancel();
+        });
 
         let mut heartbeat = HeartbeatGuard::spawn(
             Arc::clone(&self.deps.queue),
@@ -706,12 +752,10 @@ impl PipelineOrchestrator {
                 staging.cleanup().await;
                 res
             }
-            Err(err) => Err(PipelineFailure {
-                err,
-                webhook_url: None,
-            }),
+            Err(err) => Err(PipelineFailure::without_hook(err)),
         };
 
+        shutdown_watcher.abort();
         heartbeat.stop_and_await().await;
 
         let final_res = match outcome {
@@ -722,8 +766,15 @@ impl PipelineOrchestrator {
                 Ok(())
             }
             Err(failure) => {
-                self.handle_pipeline_failure(&job, &worker_id, &cancel, upload_started, failure)
-                    .await
+                self.handle_pipeline_failure(
+                    &job,
+                    &worker_id,
+                    &cancel,
+                    shutdown_triggered.load(Ordering::Acquire),
+                    upload_started,
+                    failure,
+                )
+                .await
             }
         };
 
@@ -755,6 +806,15 @@ impl PipelineOrchestrator {
                     transcoder.encode_preset = policy.media.encode_preset;
                 }
                 transcoder.ffmpeg_threads = policy.media.ffmpeg_threads;
+                if policy.media.segment_duration_secs > 0 {
+                    transcoder.segment_duration_secs = policy.media.segment_duration_secs;
+                }
+                if policy.media.gop_size > 0 {
+                    let kf = (policy.media.gop_size / 24).max(1);
+                    if transcoder.segment_duration_secs.is_multiple_of(kf) {
+                        transcoder.keyframe_interval_secs = kf;
+                    }
+                }
             }
             Ok(None) => {}
             Err(err) => {
@@ -788,6 +848,7 @@ impl PipelineOrchestrator {
         let wrap_err = |err: CoreError| PipelineFailure {
             err,
             webhook_url: webhook_url.clone(),
+            defer_lease: false,
         };
 
         if video.status == VideoStatus::Deleted || cancel.is_cancelled() {
@@ -830,6 +891,24 @@ impl PipelineOrchestrator {
         }
 
         let source_key = resolve_source_key(job, &video)?;
+        if let Ok(source_meta) = job_storage.stat(&source_key).await {
+            if let Ok(false) = crate::disk::has_staging_headroom_for_job(
+                self.disk_probe.as_ref(),
+                Path::new(&self.config.transcoder.raw_staging_dir),
+                source_meta.size,
+                self.config.transcoder.min_free_staging_bytes,
+            ) {
+                self.deps.metrics.record_worker_staging_pressure(true);
+                return Err(PipelineFailure {
+                    err: CoreError::Storage(format!(
+                        "insufficient staging disk space for {} byte source '{}'",
+                        source_meta.size, source_key
+                    )),
+                    webhook_url: None,
+                    defer_lease: true,
+                });
+            }
+        }
         let input_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
         let input_path = staging_dir.join(format!("input.{input_ext}"));
 
@@ -1587,6 +1666,7 @@ impl PipelineOrchestrator {
         job: &TranscodeJob,
         worker_id: &str,
         cancel: &CancellationToken,
+        shutdown_triggered: bool,
         upload_started: bool,
         failure: PipelineFailure,
     ) -> CoreResult<()> {
@@ -1604,13 +1684,38 @@ impl PipelineOrchestrator {
             return Ok(());
         }
 
-        let is_cancelled =
-            matches!(failure.err, CoreError::Cancelled) || cancel.is_cancelled() || deleted_in_db;
-
         if (upload_started || deleted_in_db) && video_status.is_some() {
             self.cleanup_published_artifacts(storage_location, &job.video_id)
                 .await;
         }
+
+        if failure.defer_lease || (shutdown_triggered && !deleted_in_db) {
+            warn!(
+                job_id = %job.id,
+                video_id = %job.video_id,
+                worker_id = %worker_id,
+                defer_lease = failure.defer_lease,
+                shutdown_triggered,
+                "releasing job lease cleanly back to pending queue"
+            );
+            let _ = self
+                .deps
+                .metadata
+                .transition_video_status(&job.video_id, VideoStatus::Queued, Some(0), None)
+                .await;
+            if let Err(err) = self.deps.queue.release_lease(&job.id, worker_id).await {
+                warn!(
+                    job_id = %job.id,
+                    worker_id = %worker_id,
+                    error = %err,
+                    "failed releasing lease; fallback expiry reaper will recover"
+                );
+            }
+            return Err(CoreError::Cancelled);
+        }
+
+        let is_cancelled =
+            matches!(failure.err, CoreError::Cancelled) || cancel.is_cancelled() || deleted_in_db;
 
         if is_cancelled {
             if let Err(err) = self.deps.queue.complete(&job.id, worker_id).await {
@@ -1697,6 +1802,7 @@ enum ActiveState {
 struct PipelineFailure {
     err: CoreError,
     webhook_url: Option<String>,
+    defer_lease: bool,
 }
 
 impl PipelineFailure {
@@ -1704,6 +1810,7 @@ impl PipelineFailure {
         Self {
             err,
             webhook_url: None,
+            defer_lease: false,
         }
     }
 }
@@ -1744,7 +1851,6 @@ impl HeartbeatGuard {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
-
             loop {
                 tokio::select! {
                     biased;
@@ -1949,6 +2055,7 @@ fn resolve_source_key(
     StorageKeys::raw_source(&video.id, &ext).map_err(|err| PipelineFailure {
         err,
         webhook_url: video.webhook_url.clone(),
+        defer_lease: false,
     })
 }
 

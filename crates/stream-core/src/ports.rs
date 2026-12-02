@@ -1222,7 +1222,10 @@ pub trait MetricsRecorder: Send + Sync {
     fn record_compute_dispatch(&self, _executor: &str, _outcome: &str) {}
     fn record_storage_error(&self, _op: &str) {}
     fn record_worker_staging_pressure(&self, _under_pressure: bool) {}
+    fn record_worker_job_active(&self, _active: bool) {}
+    fn record_worker_disk_deferral(&self) {}
     fn record_upload_resumed(&self, _bytes_saved: u64) {}
+    fn record_expired_upload_reaped(&self) {}
     fn record_deletion_job(&self, _outcome: &str, _reclaimed_bytes: u64) {}
     fn record_manifest_singleflight_coalesced(&self) {}
     fn render_prometheus(&self) -> String {

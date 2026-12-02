@@ -13,6 +13,10 @@ use stream_core::{
     RuntimePolicySnapshot, StorageProfileSummary, StorageRuntimeStatus,
 };
 
+use crate::blueprints::{
+    render_multi_infra_blueprint, render_observability_bundle, render_storage_profile_blueprint,
+    LocalBlueprintParams,
+};
 use crate::client::{
     ApiKeyView, AuthPolicyView, BlueprintOptions, ControlPlaneClient, CreateApiKeyPayload,
     CreateApiKeyResponse, ManifestApplyResponse, ManifestBatchOptions, ManifestBatchResponse,
@@ -316,6 +320,17 @@ pub enum BlueprintTargetArg {
     #[value(name = "ecs-fargate")]
     EcsFargate,
     Systemd,
+    Observability,
+    #[value(name = "storage-profile")]
+    StorageProfile,
+    #[value(name = "ec2-ecs")]
+    Ec2Ecs,
+    #[value(name = "eks-multi-cluster")]
+    EksMultiCluster,
+    #[value(name = "ec2-lambda-http")]
+    Ec2LambdaHttp,
+    #[value(name = "ec2-compose")]
+    Ec2Compose,
 }
 
 impl BlueprintTargetArg {
@@ -326,7 +341,25 @@ impl BlueprintTargetArg {
             Self::K8sScaledJob => "k8s-scaledjob",
             Self::EcsFargate => "ecs-fargate",
             Self::Systemd => "systemd",
+            Self::Observability => "observability",
+            Self::StorageProfile => "storage-profile",
+            Self::Ec2Ecs => "ec2-ecs",
+            Self::EksMultiCluster => "eks-multi-cluster",
+            Self::Ec2LambdaHttp => "ec2-lambda-http",
+            Self::Ec2Compose => "ec2-compose",
         }
+    }
+
+    fn is_local_bundle(self) -> bool {
+        matches!(
+            self,
+            Self::Observability
+                | Self::StorageProfile
+                | Self::Ec2Ecs
+                | Self::EksMultiCluster
+                | Self::Ec2LambdaHttp
+                | Self::Ec2Compose
+        )
     }
 }
 
@@ -409,6 +442,34 @@ pub struct BlueprintArgs {
     /// Write rendered blueprint content atomically to a file instead of stdout.
     #[arg(long = "out", alias = "output-file", value_name = "PATH")]
     pub out_file: Option<PathBuf>,
+
+    /// Sub-target for observability blueprints (`compose` or `k8s`).
+    #[arg(long = "target", value_name = "SUB_TARGET")]
+    pub sub_target: Option<String>,
+
+    /// Directory to write multi-file blueprint bundles (e.g., Prometheus + Grafana stack).
+    #[arg(long = "out-dir", value_name = "DIR")]
+    pub out_dir: Option<PathBuf>,
+
+    /// Prometheus scrape interval override (default: `15s`).
+    #[arg(long = "scrape-interval")]
+    pub scrape_interval: Option<String>,
+
+    /// Control-plane metrics scrape target host:port (default: `control-plane:9090`).
+    #[arg(long = "api-target")]
+    pub api_target: Option<String>,
+
+    /// Worker metrics scrape target host:port (default: `worker:9091`).
+    #[arg(long = "worker-target")]
+    pub worker_target: Option<String>,
+
+    /// Storage provider for `storage-profile` blueprint (`s3`, `r2`, `minio`, `gcs`, `azblob`, `local`).
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Storage profile identifier for `storage-profile` blueprint.
+    #[arg(long)]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -866,6 +927,89 @@ pub(crate) async fn handle_blueprint(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> CliResult<()> {
+    if args.target.is_local_bundle() {
+        let defaults = LocalBlueprintParams::default();
+        let params = LocalBlueprintParams {
+            api_image: args.api_image.clone().unwrap_or(defaults.api_image),
+            worker_image: args.worker_image.clone().unwrap_or(defaults.worker_image),
+            scrape_interval: args
+                .scrape_interval
+                .clone()
+                .unwrap_or(defaults.scrape_interval),
+            api_target: args.api_target.clone().unwrap_or(defaults.api_target),
+            worker_target: args.worker_target.clone().unwrap_or(defaults.worker_target),
+            storage_provider: args.provider.clone().unwrap_or(defaults.storage_provider),
+            storage_id: args.id.clone().unwrap_or(defaults.storage_id),
+        };
+        let bundle = match args.target {
+            BlueprintTargetArg::Observability => {
+                let sub = args.sub_target.as_deref().unwrap_or("compose");
+                render_observability_bundle(sub, &params)?
+            }
+            BlueprintTargetArg::StorageProfile => render_storage_profile_blueprint(&params),
+            _ => render_multi_infra_blueprint(args.target.as_str(), &params)?,
+        };
+
+        if let Some(ref dir) = args.out_dir {
+            for (rel_path, content) in &bundle.files {
+                write_file_atomic(&dir.join(rel_path), content.as_bytes())?;
+            }
+            return match cli.output {
+                OutputFormat::Json => write_json(stdout, &bundle),
+                OutputFormat::Yaml => write_yaml(stdout, &bundle),
+                OutputFormat::Table | OutputFormat::Wide => {
+                    writeln!(
+                        stdout,
+                        "Wrote {} blueprint bundle ({} files) to '{}'",
+                        bundle.target,
+                        bundle.files.len(),
+                        dir.display()
+                    )?;
+                    for rel_path in bundle.files.keys() {
+                        writeln!(stdout, "  - {}", dir.join(rel_path).display())?;
+                    }
+                    Ok(())
+                }
+            };
+        }
+
+        if let Some(ref out_path) = args.out_file {
+            write_file_atomic(out_path, bundle.content.as_bytes())?;
+            let summary = BlueprintWriteOutput {
+                target: bundle.target.clone(),
+                output_file: out_path.display().to_string(),
+                bytes: bundle.content.len(),
+                topology: bundle.sub_target.clone(),
+                db: "n/a".to_string(),
+                worker_mode: "declarative".to_string(),
+            };
+            return match cli.output {
+                OutputFormat::Json => write_json(stdout, &summary),
+                OutputFormat::Yaml => write_yaml(stdout, &summary),
+                OutputFormat::Table | OutputFormat::Wide => {
+                    writeln!(
+                        stdout,
+                        "Wrote {} blueprint ({} bytes) to '{}'",
+                        summary.target, summary.bytes, summary.output_file
+                    )?;
+                    Ok(())
+                }
+            };
+        }
+
+        return match cli.output {
+            OutputFormat::Json => write_json(stdout, &bundle),
+            OutputFormat::Yaml => write_yaml(stdout, &bundle),
+            OutputFormat::Table | OutputFormat::Wide => {
+                write!(stdout, "{}", bundle.content)?;
+                if !bundle.content.ends_with('\n') {
+                    writeln!(stdout)?;
+                }
+                Ok(())
+            }
+        };
+    }
+
     let client = build_client(cli, stderr)?;
     let opts = BlueprintOptions {
         db: args.db.map(|d| d.as_str().to_string()),
@@ -1705,9 +1849,20 @@ fn render_created_api_key(
     resp: &CreateApiKeyResponse,
     out: &mut dyn Write,
 ) -> CliResult<()> {
+    #[derive(Serialize)]
+    struct CreatedApiKeyOut<'a> {
+        key: &'a str,
+        secret: &'a str,
+        api_key: &'a ApiKeyView,
+    }
+    let payload = CreatedApiKeyOut {
+        key: &resp.key,
+        secret: resp.secret.as_deref().unwrap_or(&resp.key),
+        api_key: &resp.api_key,
+    };
     match format {
-        OutputFormat::Json => write_json(out, resp),
-        OutputFormat::Yaml => write_yaml(out, resp),
+        OutputFormat::Json => write_json(out, &payload),
+        OutputFormat::Yaml => write_yaml(out, &payload),
         OutputFormat::Table | OutputFormat::Wide => {
             writeln!(out, "Created API key '{}' (id={})", resp.api_key.name, resp.api_key.id)?;
             writeln!(out, "Roles:   {}", resp.api_key.roles.join(", "))?;

@@ -87,6 +87,12 @@ struct MetricsState {
     cache_lookups: BTreeMap<(String, &'static str), u64>,
     rate_limit_rejected: BTreeMap<String, u64>,
     uploads_bytes: BTreeMap<String, u64>,
+    upload_resumptions: u64,
+    upload_resumed_bytes_saved: u64,
+    expired_uploads_reaped: u64,
+    deletion_jobs: BTreeMap<String, u64>,
+    deleted_bytes_reclaimed: u64,
+    manifest_singleflight_coalesced: u64,
     transcode_jobs: BTreeMap<(String, String), u64>,
     transcode_duration: BTreeMap<String, HistogramState>,
     queue_claim_wait: HistogramState,
@@ -94,6 +100,8 @@ struct MetricsState {
     compute_dispatch: BTreeMap<(String, String), u64>,
     storage_errors: BTreeMap<String, u64>,
     worker_staging_pressure: u8,
+    worker_jobs_active: u64,
+    worker_disk_deferrals: u64,
 }
 
 /// Thread-safe Prometheus text (`0.0.4`) [`MetricsRecorder`] with bounded label cardinality.
@@ -207,6 +215,48 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
     fn record_worker_staging_pressure(&self, under_pressure: bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.worker_staging_pressure = u8::from(under_pressure);
+    }
+
+    fn record_worker_job_active(&self, active: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if active {
+            guard.worker_jobs_active = guard.worker_jobs_active.saturating_add(1);
+        } else {
+            guard.worker_jobs_active = guard.worker_jobs_active.saturating_sub(1);
+        }
+    }
+
+    fn record_worker_disk_deferral(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.worker_disk_deferrals = guard.worker_disk_deferrals.saturating_add(1);
+    }
+
+    fn record_upload_resumed(&self, bytes_saved: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.upload_resumptions = guard.upload_resumptions.saturating_add(1);
+        guard.upload_resumed_bytes_saved = guard
+            .upload_resumed_bytes_saved
+            .saturating_add(bytes_saved);
+    }
+
+    fn record_expired_upload_reaped(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.expired_uploads_reaped = guard.expired_uploads_reaped.saturating_add(1);
+    }
+
+    fn record_deletion_job(&self, outcome: &str, reclaimed_bytes: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let key = bounded_single_label(outcome, &guard.deletion_jobs);
+        increment_counter(&mut guard.deletion_jobs, key);
+        guard.deleted_bytes_reclaimed = guard
+            .deleted_bytes_reclaimed
+            .saturating_add(reclaimed_bytes);
+    }
+
+    fn record_manifest_singleflight_coalesced(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.manifest_singleflight_coalesced =
+            guard.manifest_singleflight_coalesced.saturating_add(1);
     }
 
     fn render_prometheus(&self) -> String {
@@ -360,6 +410,103 @@ impl MetricsRecorder for PrometheusMetricsRecorder {
             guard.worker_staging_pressure
         );
 
+        out.push_str(
+            "# HELP stream_worker_jobs_active Active transcode jobs currently running on this process.\n\
+             # TYPE stream_worker_jobs_active gauge\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_worker_jobs_active {}",
+            guard.worker_jobs_active
+        );
+
+        out.push_str(
+            "# HELP stream_worker_disk_deferrals_total Total worker poll cycles deferred due to low staging disk headroom.\n\
+             # TYPE stream_worker_disk_deferrals_total counter\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_worker_disk_deferrals_total {}",
+            guard.worker_disk_deferrals
+        );
+
+        out.push_str(
+            "# HELP stream_upload_resumptions_total Total interrupted upload sessions resumed cleanly.\n\
+             # TYPE stream_upload_resumptions_total counter\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_upload_resumptions_total {}",
+            guard.upload_resumptions
+        );
+
+        out.push_str(
+            "# HELP stream_upload_resumed_bytes_saved_total Total previously uploaded bytes skipped via resumption.\n\
+             # TYPE stream_upload_resumed_bytes_saved_total counter\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_upload_resumed_bytes_saved_total {}",
+            guard.upload_resumed_bytes_saved
+        );
+
+        out.push_str(
+            "# HELP stream_expired_uploads_reaped_total Total abandoned uploads cleaned after retention expiry.\n\
+             # TYPE stream_expired_uploads_reaped_total counter\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_expired_uploads_reaped_total {}",
+            guard.expired_uploads_reaped
+        );
+
+        out.push_str(
+            "# HELP stream_deletion_jobs_total Video deletion outbox jobs partitioned by outcome.\n\
+             # TYPE stream_deletion_jobs_total counter\n",
+        );
+        for (outcome, count) in &guard.deletion_jobs {
+            let _ = writeln!(
+                out,
+                "stream_deletion_jobs_total{{outcome=\"{}\"}} {}",
+                escape_label_value(outcome),
+                count
+            );
+        }
+
+        let completed_deletions = guard.deletion_jobs.get("completed").copied().unwrap_or(0);
+        let failed_deletions = guard.deletion_jobs.get("failed").copied().unwrap_or(0);
+        out.push_str(
+            "# HELP stream_deletions_completed_total Total video deletions purged from storage cleanly.\n\
+             # TYPE stream_deletions_completed_total counter\n",
+        );
+        let _ = writeln!(out, "stream_deletions_completed_total {completed_deletions}");
+
+        out.push_str(
+            "# HELP stream_deletions_failed_total Total video deletion purge attempts scheduled for retry.\n\
+             # TYPE stream_deletions_failed_total counter\n",
+        );
+        let _ = writeln!(out, "stream_deletions_failed_total {failed_deletions}");
+
+        out.push_str(
+            "# HELP stream_deleted_bytes_reclaimed_total Total storage bytes reclaimed by asynchronous video deletions.\n\
+             # TYPE stream_deleted_bytes_reclaimed_total counter\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_deleted_bytes_reclaimed_total {}",
+            guard.deleted_bytes_reclaimed
+        );
+
+        out.push_str(
+            "# HELP stream_manifest_singleflight_coalesced_total Total thundering-herd cold manifest fetches coalesced by singleflight.\n\
+             # TYPE stream_manifest_singleflight_coalesced_total counter\n",
+        );
+        let _ = writeln!(
+            out,
+            "stream_manifest_singleflight_coalesced_total {}",
+            guard.manifest_singleflight_coalesced
+        );
+
         out
     }
 }
@@ -484,5 +631,37 @@ mod tests {
         assert!(rendered.contains("http_request_duration_seconds_bucket{le=\"0.005\"} 2"));
         assert!(rendered.contains("http_request_duration_seconds_count 2"));
         assert!(rendered.contains(r#"storage_errors_total{op="get\r err"} 1"#));
+    }
+
+    #[test]
+    fn prometheus_metrics_render_resumption_deletion_cache_and_worker_series() {
+        let rec = PrometheusMetricsRecorder::new();
+        rec.record_upload_resumed(524_288);
+        rec.record_upload_resumed(1_048_576);
+        rec.record_expired_upload_reaped();
+        rec.record_deletion_job("completed", 4_194_304);
+        rec.record_deletion_job("failed", 0);
+        rec.record_manifest_singleflight_coalesced();
+        rec.record_manifest_singleflight_coalesced();
+        rec.record_cache_lookup("manifest", true);
+        rec.record_worker_job_active(true);
+        rec.record_worker_job_active(true);
+        rec.record_worker_job_active(false);
+        rec.record_worker_disk_deferral();
+        rec.record_worker_staging_pressure(true);
+
+        let rendered = rec.render_prometheus();
+        assert!(rendered.contains("stream_upload_resumptions_total 2"));
+        assert!(rendered.contains("stream_upload_resumed_bytes_saved_total 1572864"));
+        assert!(rendered.contains("stream_expired_uploads_reaped_total 1"));
+        assert!(rendered.contains("stream_deletions_completed_total 1"));
+        assert!(rendered.contains("stream_deletions_failed_total 1"));
+        assert!(rendered.contains("stream_deletion_jobs_total{outcome=\"completed\"} 1"));
+        assert!(rendered.contains("stream_deleted_bytes_reclaimed_total 4194304"));
+        assert!(rendered.contains("stream_manifest_singleflight_coalesced_total 2"));
+        assert!(rendered.contains("stream_cache_hits_total{cache=\"manifest\",result=\"hit\"} 1"));
+        assert!(rendered.contains("stream_worker_jobs_active 1"));
+        assert!(rendered.contains("stream_worker_disk_deferrals_total 1"));
+        assert!(rendered.contains("stream_worker_staging_pressure 1"));
     }
 }

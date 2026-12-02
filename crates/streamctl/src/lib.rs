@@ -1,5 +1,6 @@
 //! Library entry point for `streamctl` CLI argument parsing and command execution.
 
+pub mod blueprints;
 pub mod client;
 pub mod commands;
 pub mod config;

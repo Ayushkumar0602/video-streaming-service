@@ -818,6 +818,7 @@ pub struct ObservabilityConfig {
     pub otlp_endpoint: Option<String>,
     #[serde(default = "default_service_name")]
     pub service_name: String,
+    pub worker_metrics_listen_addr: Option<String>,
 }
 
 impl Default for ObservabilityConfig {
@@ -827,6 +828,7 @@ impl Default for ObservabilityConfig {
             metrics_auth_token: None,
             otlp_endpoint: None,
             service_name: default_service_name(),
+            worker_metrics_listen_addr: None,
         }
     }
 }
@@ -1308,6 +1310,19 @@ impl AppConfig {
             return Err(CoreError::Validation(
                 "observability.service_name must not be empty".to_string(),
             ));
+        }
+        if let Some(addr) = &self.observability.worker_metrics_listen_addr {
+            let trimmed = addr.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(
+                    "observability.worker_metrics_listen_addr must not be empty when set".to_string(),
+                ));
+            }
+            if trimmed.parse::<std::net::SocketAddr>().is_err() {
+                return Err(CoreError::Validation(format!(
+                    "observability.worker_metrics_listen_addr must be a valid host:port socket address, got '{trimmed}'"
+                )));
+            }
         }
 
         if let Some(secret) = &self.storage.edge_hmac_secret {
@@ -2492,6 +2507,13 @@ audio_kbps = 128
         assert!(cfg.validate().is_err());
 
         cfg.observability.service_name = "video-streaming-service".into();
+        cfg.observability.worker_metrics_listen_addr = Some("  ".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.observability.worker_metrics_listen_addr = Some("not-a-socket-addr".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.observability.worker_metrics_listen_addr = Some("0.0.0.0:9091".into());
         cfg.server.shutdown_grace_secs = 0;
         assert!(cfg.validate().is_err());
 

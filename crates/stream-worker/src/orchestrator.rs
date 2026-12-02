@@ -411,6 +411,7 @@ impl PipelineOrchestrator {
             {
                 Ok(()) => {
                     cleaned += 1;
+                    self.deps.metrics.record_expired_upload_reaped();
                     info!(
                         upload_id = %session.id,
                         video_id = %session.video_id,
@@ -481,6 +482,7 @@ impl PipelineOrchestrator {
                     "worker staging disk below watermark; skipping job claim"
                 );
                 self.deps.metrics.record_worker_staging_pressure(true);
+                self.deps.metrics.record_worker_disk_deferral();
                 false
             }
             Err(err) => {
@@ -734,6 +736,15 @@ impl PipelineOrchestrator {
         worker_id: String,
         shutdown: CancellationToken,
     ) -> CoreResult<()> {
+        struct ActiveJobGuard(Arc<dyn MetricsRecorder>);
+        impl Drop for ActiveJobGuard {
+            fn drop(&mut self) {
+                self.0.record_worker_job_active(false);
+            }
+        }
+        self.deps.metrics.record_worker_job_active(true);
+        let _active_job_guard = ActiveJobGuard(Arc::clone(&self.deps.metrics));
+
         let job_started = std::time::Instant::now();
         validate_path_segment(&job.id, "job.id")?;
         StorageKeys::cmaf_master_hls(&job.video_id)?;

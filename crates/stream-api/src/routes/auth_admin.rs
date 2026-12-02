@@ -157,6 +157,7 @@ pub struct CreateApiKeyRequest {
 #[derive(Debug, Serialize)]
 pub struct CreateApiKeyResponse {
     pub key: String,
+    pub secret: String,
     pub api_key: ApiKeyView,
 }
 
@@ -458,7 +459,8 @@ pub async fn create_key(
     .await;
 
     Ok(Json(CreateApiKeyResponse {
-        key: secret,
+        key: secret.clone(),
+        secret,
         api_key: ApiKeyView::from_record(record, now),
     }))
 }

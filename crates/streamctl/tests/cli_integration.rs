@@ -1062,3 +1062,118 @@ spec:
         "saved admin context should still succeed: {admin_ov_err}"
     );
 }
+
+#[tokio::test]
+async fn blueprint_observability_and_multi_infra_generate_valid_yaml_and_grafana_json() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("streamctl-unused.toml");
+
+    // 1. Compose Prometheus + Grafana observability stack written cleanly to --out-dir (offline, no server required).
+    let obs_compose_dir = dir.path().join("obs-compose");
+    let (obs_c_code, obs_c_out, obs_c_err) = run_ctl(
+        &cfg_path,
+        &[
+            "-o",
+            "json",
+            "blueprint",
+            "observability",
+            "--target",
+            "compose",
+            "--out-dir",
+            obs_compose_dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(obs_c_code, 0, "observability compose failed: {obs_c_err}");
+    let obs_c_json: Value = serde_json::from_str(&obs_c_out).expect("obs compose json");
+    assert_eq!(obs_c_json["target"], "observability");
+    assert_eq!(obs_c_json["sub_target"], "compose");
+
+    let prom_yml = fs::read_to_string(obs_compose_dir.join("prometheus.yml")).expect("prometheus.yml");
+    let prom_val: serde_yaml::Value = serde_yaml::from_str(&prom_yml).expect("valid prometheus.yml");
+    assert!(prom_val["scrape_configs"].as_sequence().unwrap().len() >= 2);
+
+    let compose_yml =
+        fs::read_to_string(obs_compose_dir.join("docker-compose.observability.yml"))
+            .expect("compose yml");
+    let compose_val: serde_yaml::Value =
+        serde_yaml::from_str(&compose_yml).expect("valid compose yml");
+    assert!(compose_val["services"]["prometheus"].is_mapping());
+    assert!(compose_val["services"]["grafana"].is_mapping());
+
+    let ds_yml = fs::read_to_string(obs_compose_dir.join("grafana/provisioning/datasources/prometheus.yaml"))
+        .expect("datasource yaml");
+    let _: serde_yaml::Value = serde_yaml::from_str(&ds_yml).expect("valid datasource yaml");
+
+    let dash1_raw = fs::read_to_string(
+        obs_compose_dir.join("grafana/dashboards/control-plane-abr-delivery.json"),
+    )
+    .expect("dashboard 1");
+    let dash1: Value = serde_json::from_str(&dash1_raw).expect("valid dashboard 1 json");
+    assert!(dash1["panels"].as_array().unwrap().len() >= 6);
+    assert!(dash1_raw.contains("stream_manifest_singleflight_coalesced_total"));
+
+    let dash2_raw = fs::read_to_string(
+        obs_compose_dir.join("grafana/dashboards/workers-uploads-deletion-cost.json"),
+    )
+    .expect("dashboard 2");
+    let dash2: Value = serde_json::from_str(&dash2_raw).expect("valid dashboard 2 json");
+    assert!(dash2["panels"].as_array().unwrap().len() >= 6);
+    assert!(dash2_raw.contains("stream_deleted_bytes_reclaimed_total"));
+    assert!(dash2_raw.contains("stream_worker_jobs_active"));
+
+    // 2. Kubernetes observability bundle parses as multi-doc YAML with ServiceMonitor.
+    let (obs_k_code, obs_k_out, obs_k_err) = run_ctl(
+        &cfg_path,
+        &["blueprint", "observability", "--target", "k8s"],
+    )
+    .await;
+    assert_eq!(obs_k_code, 0, "observability k8s failed: {obs_k_err}");
+    let k8s_docs: Vec<serde_yaml::Value> = serde_yaml::Deserializer::from_str(&obs_k_out)
+        .map(|doc| serde::Deserialize::deserialize(doc).expect("valid k8s obs yaml"))
+        .collect();
+    assert!(k8s_docs.len() >= 4);
+    assert!(obs_k_out.contains("ServiceMonitor"));
+
+    // 3. Multi-infra & storage-profile offline blueprints validate as clean YAML.
+    for target in [
+        "storage-profile",
+        "ec2-ecs",
+        "eks-multi-cluster",
+        "ec2-lambda-http",
+        "ec2-compose",
+    ] {
+        let (code, out, err) = run_ctl(&cfg_path, &["blueprint", target]).await;
+        assert_eq!(code, 0, "blueprint {target} failed: {err}");
+        let docs: Vec<serde_yaml::Value> = serde_yaml::Deserializer::from_str(&out)
+            .map(|doc| serde::Deserialize::deserialize(doc).expect("valid multi-infra yaml"))
+            .collect();
+        assert!(!docs.is_empty(), "blueprint {target} returned empty YAML");
+    }
+
+    // 4. `auth keys create -o json` exposes both `key` and `secret` cleanly.
+    let h = spawn_harness(false).await;
+    let (k_code, k_out, k_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "--server",
+            &h.server_url,
+            "--token",
+            ADMIN_TOKEN,
+            "-o",
+            "json",
+            "auth",
+            "keys",
+            "create",
+            "--name",
+            "ci-pipeline",
+            "--role",
+            "writer",
+        ],
+    )
+    .await;
+    assert_eq!(k_code, 0, "auth keys create failed: {k_err}");
+    let created: Value = serde_json::from_str(&k_out).expect("created key json");
+    assert_eq!(created["key"], created["secret"]);
+    assert!(!created["secret"].as_str().unwrap_or("").is_empty());
+}

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -200,6 +201,9 @@ enum WorkerInvokePayload {
 struct WorkerHttpState {
     handler: Arc<dyn WorkerHttpHandler>,
     signing_secret: Option<String>,
+    metrics: Option<Arc<dyn stream_core::MetricsRecorder>>,
+    metrics_enabled: bool,
+    metrics_auth_token: Option<String>,
 }
 
 /// Builds the stateless HTTP serverless worker router (`--mode worker-http`).
@@ -207,16 +211,44 @@ pub fn build_worker_http_router(
     handler: Arc<dyn WorkerHttpHandler>,
     signing_secret: Option<String>,
 ) -> Router {
+    build_worker_http_router_with_metrics(handler, signing_secret, None, false, None)
+}
+
+/// Builds the stateless HTTP serverless worker router (`--mode worker-http`) with optional `/metrics`.
+pub fn build_worker_http_router_with_metrics(
+    handler: Arc<dyn WorkerHttpHandler>,
+    signing_secret: Option<String>,
+    metrics: Option<Arc<dyn stream_core::MetricsRecorder>>,
+    metrics_enabled: bool,
+    metrics_auth_token: Option<String>,
+) -> Router {
     let state = WorkerHttpState {
         handler,
         signing_secret: signing_secret
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        metrics,
+        metrics_enabled,
+        metrics_auth_token,
     };
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/healthz/live", get(|| async { "ok" }))
         .route("/healthz/ready", get(|| async { "ready" }))
+        .route(
+            "/metrics",
+            get(|State(st): State<WorkerHttpState>, headers: HeaderMap| async move {
+                match st.metrics {
+                    Some(ref rec) => crate::routes::health::render_prometheus_response(
+                        rec.as_ref(),
+                        st.metrics_enabled,
+                        st.metrics_auth_token.as_deref(),
+                        &headers,
+                    ),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
         .route("/invoke", post(handle_worker_invoke))
         .with_state(state)
 }

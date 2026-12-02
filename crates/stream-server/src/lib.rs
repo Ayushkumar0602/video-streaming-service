@@ -50,6 +50,7 @@ pub struct ServerRuntime {
     pub router: Option<Router>,
     pub admin_router: Option<Router>,
     pub orchestrator: Option<PipelineOrchestrator>,
+    pub metrics: Arc<dyn MetricsRecorder>,
     pub capabilities: MediaCapabilities,
     pub shutting_down: Arc<AtomicBool>,
     pub control_bus_shutdown: CancellationToken,
@@ -196,6 +197,7 @@ pub async fn build_runtime_with_logs(
         router,
         admin_router,
         orchestrator,
+        metrics: core.metrics,
         capabilities,
         shutting_down: core.shutting_down,
         control_bus_shutdown: core.control_bus_shutdown,
@@ -482,8 +484,57 @@ pub async fn run_runtime_with_options(
             let orchestrator = runtime.orchestrator.ok_or_else(|| {
                 CoreError::External("worker orchestrator missing in ServerMode::Worker".into())
             })?;
+            let metrics_task = if runtime.config.observability.metrics_enabled {
+                if let Some(addr) = runtime
+                    .config
+                    .observability
+                    .worker_metrics_listen_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let listener = bind_addr(addr).await?;
+                    let local_addr = listener
+                        .local_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|_| addr.to_string());
+                    info!(address = %local_addr, "Worker metrics HTTP server listening");
+                    let metrics_router = stream_api::build_worker_metrics_router(
+                        Arc::clone(&runtime.metrics),
+                        runtime.config.observability.metrics_enabled,
+                        runtime.config.observability.metrics_auth_token.clone(),
+                    );
+                    let metrics_shutdown = shutdown.clone();
+                    let metrics_shutting_down = Arc::clone(&shutting_down);
+                    Some(tokio::spawn(async move {
+                        serve_http(
+                            listener,
+                            metrics_router,
+                            metrics_shutdown,
+                            metrics_shutting_down,
+                            grace_secs,
+                        )
+                        .await
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let worker_id = format!("worker-{}", new_id());
             orchestrator.run_worker_loop(worker_id, shutdown).await;
+            if let Some(handle) = metrics_task {
+                match handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(err),
+                    Err(err) => {
+                        return Err(CoreError::External(format!(
+                            "worker metrics listener task failed: {err}"
+                        )))
+                    }
+                }
+            }
             Ok(())
         }
         ServerMode::WorkerOnce => {
@@ -508,7 +559,8 @@ pub async fn run_runtime_with_options(
             let orchestrator = runtime.orchestrator.ok_or_else(|| {
                 CoreError::External("worker orchestrator missing in ServerMode::WorkerHttp".into())
             })?;
-            serve_worker_http_listener(&runtime.config, orchestrator, shutdown).await
+            serve_worker_http_listener(&runtime.config, orchestrator, runtime.metrics, shutdown)
+                .await
         }
         ServerMode::All => {
             let orchestrator = runtime.orchestrator.clone().ok_or_else(|| {
@@ -647,6 +699,7 @@ async fn serve_bound_listeners(
 async fn serve_worker_http_listener(
     cfg: &AppConfig,
     orchestrator: PipelineOrchestrator,
+    metrics: Arc<dyn MetricsRecorder>,
     shutdown: CancellationToken,
 ) -> CoreResult<()> {
     let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
@@ -675,11 +728,14 @@ async fn serve_worker_http_listener(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET").ok())
         .or_else(|| cfg.auth.jwt_hs256_secret.clone());
-    let router = stream_api::build_worker_http_router(
+    let router = stream_api::build_worker_http_router_with_metrics(
         Arc::new(OrchestratorHttpHandler {
             orchestrator: Arc::new(orchestrator),
         }),
         signing_secret,
+        Some(metrics),
+        cfg.observability.metrics_enabled,
+        cfg.observability.metrics_auth_token.clone(),
     );
 
     serve_http(
@@ -1396,5 +1452,76 @@ mod tests {
             matches!(err, CoreError::External(ref msg) if msg.contains("failed to bind HTTP listener")),
             "expected upfront bind error, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn worker_mode_exposes_metrics_listener_when_configured() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Worker, "stream_worker_metrics.db");
+        cfg.observability.metrics_enabled = true;
+        cfg.observability.worker_metrics_listen_addr = Some("127.0.0.1:0".to_string());
+        cfg.observability.metrics_auth_token = Some("worker-scrape-token".to_string());
+
+        let diagnostics_logs = Arc::new(RingDiagnosticsLogStore::default());
+        let diagnostics_trait: Arc<dyn DiagnosticsLogStore> = diagnostics_logs.clone();
+        let runtime = build_runtime_with_logs(cfg, None, Arc::clone(&diagnostics_trait))
+            .await
+            .unwrap();
+        runtime.metrics.record_worker_disk_deferral();
+
+        let subscriber =
+            tracing_subscriber::registry().with(RingLogLayer::new(Arc::clone(&diagnostics_trait)));
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run_runtime(runtime, shutdown.clone()).with_subscriber(subscriber));
+
+        let bound_addr: SocketAddr = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(addr) = diagnostics_logs.recent(30).into_iter().find_map(|entry| {
+                    let marker = "Worker metrics HTTP server listening [address=";
+                    let start = entry.message.find(marker)? + marker.len();
+                    let rest = &entry.message[start..];
+                    let end = rest.find(']')?;
+                    rest[..end].parse::<SocketAddr>().ok()
+                }) {
+                    return addr;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for worker metrics listener address");
+
+        let client = reqwest::Client::new();
+        let live = client
+            .get(format!("http://{bound_addr}/healthz/live"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live.status(), reqwest::StatusCode::OK);
+
+        let unauth = client
+            .get(format!("http://{bound_addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let authed = client
+            .get(format!("http://{bound_addr}/metrics"))
+            .bearer_auth("worker-scrape-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), reqwest::StatusCode::OK);
+        let body = authed.text().await.unwrap();
+        assert!(body.contains("stream_worker_disk_deferrals_total 1"));
+        assert!(body.contains("stream_worker_jobs_active 0"));
+
+        shutdown.cancel();
+        let exit = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("worker shutdown timed out")
+            .expect("worker task panicked");
+        assert!(exit.is_ok(), "worker returned error: {exit:?}");
     }
 }

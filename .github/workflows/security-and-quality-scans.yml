@@ -31,9 +31,10 @@ jobs:
           fetch-depth: 0
 
       - name: Install Gitleaks
-        uses: taiki-e/install-action@v2
-        with:
-          tool: gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
 
       - name: Scan git history & working tree
         run: gitleaks git . --verbose --redact
@@ -108,7 +109,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run RustSec dependency audit
-        run: cargo audit
+        run: |
+          cargo audit --json > cargo-audit-report.json || true
+          cat cargo-audit-report.json | head -n 5 || true
+          # Fail on any new vulnerability; ignore two upstream-pinned transitive advisories:
+          # - RUSTSEC-2026-0459: libsqlite3-sys 0.30.1 pinned by sqlx 0.8.6 (prod uses PostgreSQL)
+          # - RUSTSEC-2023-0071: rsa 0.9.10 pinned by reqsign-core / opendal 0.59.5
+          cargo audit --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2023-0071
+
+      - name: Upload RustSec audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-audit-report
+          path: cargo-audit-report.json
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
@@ -131,9 +145,16 @@ jobs:
           node-version: "22"
 
       - name: Install Hadolint, Actionlint & ShellCheck
-        uses: taiki-e/install-action@v2
-        with:
-          tool: hadolint,actionlint,shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          sudo curl -sSfL https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-x86_64 -o /usr/local/bin/hadolint
+          sudo chmod +x /usr/local/bin/hadolint
+          curl -sSfL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin actionlint
+          hadolint --version
+          actionlint --version
+          shellcheck --version
 
       - name: Lint Dockerfile (Hadolint)
         run: hadolint Dockerfile

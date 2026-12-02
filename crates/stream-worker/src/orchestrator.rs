@@ -342,7 +342,11 @@ impl PipelineOrchestrator {
                 continue;
             }
 
-            let storage = match self.deps.storage_resolver.resolve(&video.storage_location) {
+            let storage = match self
+                .deps
+                .storage_resolver
+                .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
+            {
                 Ok(storage) => storage,
                 Err(err) => {
                     warn!(
@@ -511,7 +515,7 @@ impl PipelineOrchestrator {
                     .filter_map(|id| StorageKeys::upload_prefix(id).ok())
                     .collect();
                 for target in self.deps.storage_resolver.status().available_targets {
-                    if let Ok(storage) = self.deps.storage_resolver.resolve(&target) {
+                    if let Ok(storage) = self.deps.storage_resolver.resolve_internal(&target) {
                         if let Ok(extra) = storage
                             .cleanup_stale_staging_excluding(stale_secs, &protected_prefixes)
                             .await
@@ -1004,13 +1008,17 @@ impl PipelineOrchestrator {
             return Ok(false);
         }
 
-        let job_storage = match self.deps.storage_resolver.resolve(&video.storage_location) {
+        let job_storage = match self
+            .deps
+            .storage_resolver
+            .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
+        {
             Ok(s) => s,
             Err(_) => {
                 let _ = self.deps.storage_resolver.sync_from_store().await;
                 self.deps
                     .storage_resolver
-                    .resolve(&video.storage_location)
+                    .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
                     .map_err(&wrap_err)?
             }
         };
@@ -1787,7 +1795,11 @@ impl PipelineOrchestrator {
     }
 
     async fn cleanup_published_artifacts(&self, storage_location: &str, video_id: &str) {
-        let storage = match self.deps.storage_resolver.resolve(storage_location) {
+        let storage = match self
+            .deps
+            .storage_resolver
+            .resolve_internal(storage_location)
+        {
             Ok(storage) => storage,
             Err(err) => {
                 warn!(

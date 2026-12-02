@@ -1417,6 +1417,11 @@ pub trait StorageResolver: Send + Sync {
     ) -> CoreResult<Arc<dyn StorageBackend>> {
         self.resolve(location)
     }
+    /// Resolves `location` for trusted background system tasks (worker sweeps/purges) without
+    /// enforcing a caller-tenant ownership guard.
+    fn resolve_internal(&self, location: &str) -> CoreResult<Arc<dyn StorageBackend>> {
+        self.resolve(location)
+    }
     /// Reloads profile state from backing cluster store when present.
     async fn sync_from_store(&self) -> CoreResult<()> {
         Ok(())

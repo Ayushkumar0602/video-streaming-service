@@ -122,6 +122,17 @@ streamctl blueprint systemd --db postgres --topology split --out systemd.txt
 
 # Render .env skeleton (keys only, no secrets)
 streamctl blueprint env --db postgres --out .env.example
+
+# Offline multi-infra & storage scaffolds (no live control-plane needed)
+streamctl blueprint storage-profile --provider s3 --id prod-s3 --out storage.yaml
+streamctl blueprint ec2-ecs --out ec2-ecs.yaml
+streamctl blueprint eks-multi-cluster --out eks-multi-cluster.yaml
+streamctl blueprint ec2-lambda-http --out ec2-lambda-http.yaml
+streamctl blueprint ec2-compose --out docker-compose.ec2.yml
+
+# On-demand Prometheus + Grafana + 2 prebuilt Grafana JSON dashboards
+streamctl blueprint observability --target compose --out-dir ./observability
+streamctl blueprint observability --target k8s --out ./k8s-observability.yaml
 ```
 
 ---
@@ -194,8 +205,9 @@ streamctl auth set-policy \
   --playback-token-ttl-secs 900 \
   --playback-signing-secret "<32+_BYTE_SECRET>"
 
-# Create scoped RBAC API keys (roles: admin, operator, uploader, viewer)
-streamctl auth keys create --name ci-uploader --role uploader --tenant acme --ttl-days 90
+# Create scoped RBAC API keys (roles: admin, operator, writer, read_only)
+streamctl auth keys create --name ci-uploader --role writer --tenant acme --ttl-days 90 -o json
+# Note: `-o json` returns both `"key"` and `"secret"` (and revoking immediately evicts active caches cluster-wide).
 streamctl auth keys create --name oncall-ops --role operator
 
 # List active/revoked dynamic API keys (never reveals secrets or hashes)

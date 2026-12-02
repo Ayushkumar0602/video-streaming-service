@@ -2,6 +2,8 @@
 
 This guide covers everything needed to **deploy the split container images**, **configure storage, policies, and compute scaling declaratively** (without hardcoding infrastructure), and **integrate client applications** for upload, transcode orchestration, and adaptive bitrate playback.
 
+> See also: [`DEPLOYMENT_RECIPES.md`](./DEPLOYMENT_RECIPES.md) (EC2+EC2, EC2+ECS, EKS+KEDA, EC2+Functions, Prometheus/Grafana) and [`MANIFEST_REFERENCE.md`](./MANIFEST_REFERENCE.md) (`streamstudio.io/v1alpha1` schema).
+
 ---
 
 ## 1. Container Images & Runtime Modes
@@ -282,18 +284,41 @@ curl -i -X PATCH "https://api.example.com${UPLOAD_PATH}" \
   --data-binary @"$FILE"
 ```
 
-### Polling Readiness, Webhooks & Playback
+### Option C: 48-Hour Resumable Upload & Multipart Direct-to-Object-Store (`multipart_presigned`)
 
-- **Metadata & progress:** `GET /v1/videos/{video_id}` returns `status` (`uploading` | `queued` | `processing` | `ready` | `failed`), `progress_pct`, `stage_detail`, `hls_url`, `dash_url`, `poster_url`, `storyboard_vtt_url`, and `renditions[]`.
-- **Master HLS playlist:** `GET /streams/{video_id}/master.m3u8` (returns `HTTP 202 JSON` while processing, `HTTP 200` M3U8 once `ready`; supports `?profiles=360p,720p` subset filtering).
+To resume interrupted uploads seamlessly across reloads or network drops, send an optional `sha256_fingerprint` (e.g., head+tail SHA-256 + file size) on `POST /v1/videos`.
+
+- If a non-expired upload session exists for the same `(tenant_id, sha256_fingerprint)` within the **48-hour** retention window (`upload_expiry_secs = 172800`), `POST /v1/videos` returns **`200 OK`** with `{ "resumed": true, "video_id": "...", "upload_id": "...", "upload_offset": <bytes>, "uploaded_parts": [...] }` and resets the sliding 48h TTL.
+- For multi-GB S3/R2/Azure uploads with zero control-plane bandwidth, use `"upload_strategy": "multipart_presigned"`, request signed part URLs via `POST /v1/uploads/{upload_id}/parts` (`{ "part_number": 1 }`), `PUT` parts directly to object storage (recording the returned `ETag`), and pass `"parts": [{ "part_number": 1, "etag": "..." }]` to `POST /v1/uploads/{upload_id}/complete`.
+- On `local` storage, `"upload_strategy": "multipart_presigned"` falls back automatically to TUS `PATCH /v1/uploads/{id}` resumption.
+- Unfinished uploads exceeding 48 hours are automatically reaped by background workers (aborting orphan S3 multipart uploads and deleting temporary prefixes).
+
+### YouTube-Grade Adaptive Bitrate (ABR) Playback
+
+Fetch live player policy from **`GET /v1/videos/{video_id}/abr-config`** (or use [`web/abr-engine.js`](../web/abr-engine.js)):
+- Excludes `< 64 KB` init/audio chunks and `307` CDN redirect TTFB latency via ResourceTiming transfer duration, preventing false low-bandwidth lock-in on high-speed links.
+- Set `abr_player.direct_segment_uris: true` in `RuntimePolicy` to embed presigned segment URLs directly into playlists and avoid `307` hops altogether.
+
+### Polling Readiness, Webhooks & Async Deletion Sub-Service
+
+- **Metadata & progress:** `GET /v1/videos/{video_id}` returns `status` (`uploading` | `queued` | `processing` | `ready` | `failed` | `deleting`), `progress_pct`, `stage_detail`, `hls_url`, `dash_url`, `poster_url`, `storyboard_vtt_url`, and `renditions[]`.
+- **Master HLS playlist:** `GET /streams/{video_id}/master.m3u8` (returns `HTTP 202 JSON` while processing, `HTTP 200` M3U8 once `ready`; supports `?profiles=360p,720p` subset filtering; cold misses coalesce cleanly via singleflight).
 - **MPEG-DASH MPD (clear CMAF):** `GET /streams/{video_id}/manifest.mpd`.
 - **Signed private playback tokens:** When `[auth].allow_public_streams = false`, append `?token=<hmac_token>` to player requests.
 - **Webhook verification:** When `webhook_url` is provided on `POST /v1/videos` (or global `[webhooks].url`), verify `X-Stream-Signature: sha256=<hex>` computed as HMAC-SHA256 over `"{timestamp}.{raw_body}"`.
-- **Delete / cancel active job:** `DELETE /v1/videos/{video_id}` cancels in-flight transcodes immediately and purges manifests, segments, thumbnails, and metadata.
+- **Atomic Deletion Sub-Service:** `DELETE /v1/videos/{video_id}` cancels active jobs, tombstones the video immediately (`404` on `/streams/*` + cache eviction across cluster pods), and queues durable cleanup into `deletion_jobs` purged asynchronously with exponential backoff (`5s`..`1h`).
 
 ---
 
-## 7. Required Object-Store CORS Policy (for Direct Browser `307` Playback & Presigned `PUT`)
+## 7. On-Demand Prometheus + Grafana & HTTP Security Headers
+
+- **Metrics Endpoints:** Control-plane exposes `/metrics` on `:9090` (or `admin_listen_addr`); workers expose optional `/metrics` when `STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR=0.0.0.0:9091` is set. Protect with `STREAM_OBSERVABILITY__METRICS_AUTH_TOKEN`.
+- **Generate Ready-to-Run Stack:** `streamctl blueprint observability --target compose --out-dir ./observability` (or `--target k8s`) outputs `prometheus.yml`, provisioned datasources, and **2 Grafana JSON dashboards**.
+- **Security Headers:** Dynamic Content-Security-Policy (`connect-src`/`media-src` derived from active `StorageProfile` endpoints + `csp_extra_media_origins`), `X-Content-Type-Options: nosniff`, `X-Frame-Options` / `frame-ancestors`, and conditional HTTPS-only `Strict-Transport-Security`.
+
+---
+
+## 8. Required Object-Store CORS Policy (for Direct Browser `307` Playback & Presigned `PUT`)
 
 Configure this JSON CORS policy on S3/R2 (also copyable from `/admin/` -> Storage & CORS Studio -> `verify-playback` remediation):
 

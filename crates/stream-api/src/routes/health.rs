@@ -1,15 +1,17 @@
 //! Health, readiness, Prometheus metrics, media-capability, and runtime log diagnostics endpoints.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::routing::get;
+use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stream_core::{ServerMode, TenantScope};
+use stream_core::{MetricsRecorder, ServerMode, TenantScope};
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
@@ -104,19 +106,30 @@ pub async fn healthz_ready(State(state): State<AppState>) -> (StatusCode, Json<R
 
 /// `GET /metrics` Prometheus text exposition endpoint (`0.0.4`).
 pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.config.observability.metrics_enabled {
+    render_prometheus_response(
+        state.metrics.as_ref(),
+        state.config.observability.metrics_enabled,
+        state.config.observability.metrics_auth_token.as_deref(),
+        &headers,
+    )
+}
+
+/// Shared Prometheus `0.0.4` exposition responder enforcing `metrics_enabled` and constant-time Bearer token auth.
+pub fn render_prometheus_response(
+    metrics: &dyn MetricsRecorder,
+    metrics_enabled: bool,
+    metrics_auth_token: Option<&str>,
+    headers: &HeaderMap,
+) -> Response {
+    if !metrics_enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    if let Some(expected) = state
-        .config
-        .observability
-        .metrics_auth_token
-        .as_deref()
+    if let Some(expected) = metrics_auth_token
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let provided = auth_context_from_headers(&headers).bearer_token;
+        let provided = auth_context_from_headers(headers).bearer_token;
         let authorized = provided
             .as_deref()
             .is_some_and(|tok| constant_time_hash_eq(tok.as_bytes(), expected.as_bytes()));
@@ -130,7 +143,7 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         }
     }
 
-    let body = state.metrics.render_prometheus();
+    let body = metrics.render_prometheus();
     (
         StatusCode::OK,
         [(
@@ -140,6 +153,42 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         body,
     )
         .into_response()
+}
+
+/// Builds a lightweight HTTP router for standalone worker nodes exposing `/healthz`, `/healthz/live`, and `/metrics`.
+pub fn build_worker_metrics_router(
+    metrics: Arc<dyn MetricsRecorder>,
+    metrics_enabled: bool,
+    metrics_auth_token: Option<String>,
+) -> Router {
+    #[derive(Clone)]
+    struct WorkerMetricsState {
+        metrics: Arc<dyn MetricsRecorder>,
+        metrics_enabled: bool,
+        metrics_auth_token: Option<String>,
+    }
+
+    let state = WorkerMetricsState {
+        metrics,
+        metrics_enabled,
+        metrics_auth_token,
+    };
+
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz/live", get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            get(|State(st): State<WorkerMetricsState>, headers: HeaderMap| async move {
+                render_prometheus_response(
+                    st.metrics.as_ref(),
+                    st.metrics_enabled,
+                    st.metrics_auth_token.as_deref(),
+                    &headers,
+                )
+            }),
+        )
+        .with_state(state)
 }
 
 fn constant_time_hash_eq(a: &[u8], b: &[u8]) -> bool {

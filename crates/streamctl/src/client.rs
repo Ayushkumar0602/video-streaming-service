@@ -222,6 +222,8 @@ pub struct CreateApiKeyPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateApiKeyResponse {
     pub key: String,
+    #[serde(default)]
+    pub secret: Option<String>,
     pub api_key: ApiKeyView,
 }
 

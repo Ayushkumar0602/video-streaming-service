@@ -3487,15 +3487,18 @@ name = "stream-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "figment",
  "futures-core",
  "hex",
+ "hmac 0.12.1",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
+ "subtle",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -3554,6 +3557,7 @@ dependencies = [
 name = "stream-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
  "clap",

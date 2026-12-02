@@ -1,6 +1,6 @@
 //! Resumable `tus` v1.0.0 upload and direct `PUT` streaming upload handlers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stream_core::{
     enforce_tenant_isolation, new_id, validate_webhook_target_url, BoxAsyncRead,
-    ComputeDispatchRequest, CoreError, IdempotencyRecord, MetadataStore, PresignedUploadTarget,
-    StorageKeys, TenantScope, UploadHandle, UploadPartRecord, UploadSession, VideoAsset,
-    VideoStatus,
+    CompletedPartSpec, ComputeDispatchRequest, CoreError, IdempotencyRecord, MetadataStore,
+    PresignedUploadTarget, SignedPartTarget, StorageKeys, TenantScope, UploadHandle,
+    UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset, VideoStatus,
 };
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
@@ -51,12 +51,29 @@ struct CreateVideoRequest {
     webhook_url: Option<String>,
     upload_strategy: Option<String>,
     storage_target: Option<String>,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+    #[serde(default)]
+    upload_fingerprint: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UploadStrategyKind {
     Tus,
     Presigned,
+    MultipartPresigned,
+}
+
+impl UploadStrategyKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tus => "tus",
+            Self::Presigned => "presigned",
+            Self::MultipartPresigned => "multipart_presigned",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +87,16 @@ struct CreateVideoResponse {
     presigned_put: Option<PresignedUploadTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     complete_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multipart_upload_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parts_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uploaded_parts: Vec<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,6 +227,20 @@ async fn create_video_inner(
     };
 
     let strategy = parse_upload_strategy(json_req.upload_strategy.as_deref())?;
+    let upload_fingerprint = normalize_opt_string(json_req.upload_fingerprint).or_else(|| {
+        tus_meta
+            .get("fingerprint")
+            .and_then(|v| normalize_opt_string(Some(v.clone())))
+    });
+    if let Some(ref fp) = upload_fingerprint {
+        validate_max_len("upload_fingerprint", fp, 256)?;
+    }
+    let content_type = normalize_opt_string(json_req.content_type).or_else(|| {
+        tus_meta
+            .get("filetype")
+            .and_then(|v| normalize_opt_string(Some(v.clone())))
+    });
+    let json_size_bytes = json_req.size_bytes;
     let requested_storage_target = normalize_opt_string(json_req.storage_target)
         .or_else(|| {
             tus_meta
@@ -227,35 +268,42 @@ async fn create_video_inner(
     };
     let upload_storage =
         resolve_storage_with_sync(state, &storage_location, effective_tenant_id.as_deref()).await?;
-    if is_tus && strategy == UploadStrategyKind::Presigned {
-        return Err(ApiError(CoreError::Validation(
-            "upload_strategy 'presigned' cannot be combined with Tus-Resumable".into(),
-        )));
+    if is_tus && strategy != UploadStrategyKind::Tus {
+        return Err(ApiError(CoreError::Validation(format!(
+            "upload_strategy '{}' cannot be combined with Tus-Resumable",
+            strategy.as_str()
+        ))));
     }
-    if strategy == UploadStrategyKind::Presigned
+    if strategy != UploadStrategyKind::Tus
         && (headers.contains_key("upload-offset") || headers.contains_key("upload-defer-length"))
     {
-        return Err(ApiError(CoreError::Validation(
-            "upload_strategy 'presigned' cannot be combined with tus offset or defer-length headers".into(),
-        )));
+        return Err(ApiError(CoreError::Validation(format!(
+            "upload_strategy '{}' cannot be combined with tus offset or defer-length headers",
+            strategy.as_str()
+        ))));
     }
 
     let total_bytes = match strategy {
-        UploadStrategyKind::Presigned => {
-            let len = parse_required_upload_length(headers, state.config.server.max_upload_bytes)?;
+        UploadStrategyKind::Presigned | UploadStrategyKind::MultipartPresigned => {
+            let len = match json_size_bytes {
+                Some(sz) => validate_upload_length(sz, state.config.server.max_upload_bytes)?,
+                None => parse_required_upload_length(headers, state.config.server.max_upload_bytes)?,
+            };
             if len == 0 {
                 return Err(ApiError(CoreError::Validation(
-                    "Upload-Length must be greater than 0 for presigned uploads".into(),
+                    "size_bytes / Upload-Length must be greater than 0 for presigned uploads".into(),
                 )));
             }
             len
         }
-        UploadStrategyKind::Tus if is_tus => {
-            parse_required_upload_length(headers, state.config.server.max_upload_bytes)?
-        }
-        UploadStrategyKind::Tus => {
-            parse_optional_upload_length(headers, state.config.server.max_upload_bytes)?
-        }
+        UploadStrategyKind::Tus if is_tus => match json_size_bytes {
+            Some(sz) => validate_upload_length(sz, state.config.server.max_upload_bytes)?,
+            None => parse_required_upload_length(headers, state.config.server.max_upload_bytes)?,
+        },
+        UploadStrategyKind::Tus => match json_size_bytes {
+            Some(sz) => validate_upload_length(sz, state.config.server.max_upload_bytes)?,
+            None => parse_optional_upload_length(headers, state.config.server.max_upload_bytes)?,
+        },
     };
 
     let idempotency_key = parse_idempotency_key(headers)?;
@@ -300,15 +348,92 @@ async fn create_video_inner(
         (None, None, None)
     };
 
+    if idempotency_key.is_none() && total_bytes > 0 && effective_resumption_enabled(state).await {
+        if let Some(ref fp) = upload_fingerprint {
+            let tenant_norm = effective_tenant_id.as_deref().unwrap_or("");
+            let now_resume = Utc::now();
+            if let Some(existing_session) = state
+                .metadata
+                .find_resumable_upload(tenant_norm, fp, total_bytes, now_resume)
+                .await?
+            {
+                let res_meta = state
+                    .metadata
+                    .get_upload_resumption_meta(&existing_session.id)
+                    .await?;
+                let existing_strategy = res_meta
+                    .as_ref()
+                    .map(|m| m.upload_strategy.as_str())
+                    .unwrap_or("tus")
+                    .to_string();
+                if existing_strategy == strategy.as_str() {
+                    let retention_secs = effective_upload_retention_secs(state).await;
+                    let _ = state
+                        .metadata
+                        .touch_upload_activity(
+                            &existing_session.id,
+                            now_resume,
+                            now_resume + ChronoDuration::seconds(retention_secs),
+                        )
+                        .await;
+                    let existing_video = state.metadata.get_video(&existing_session.video_id).await?;
+                    let parts = state.metadata.list_upload_parts(&existing_session.id).await?;
+                    let uploaded_parts: Vec<u32> = parts.iter().map(|p| p.part_number).collect();
+                    let multipart_id = res_meta.and_then(|m| m.multipart_upload_id);
+                    let (upload_url, parts_url, complete_url, upload_method) =
+                        match existing_strategy.as_str() {
+                            "multipart_presigned" => (
+                                format!("/v1/uploads/{}/parts", existing_session.id),
+                                Some(format!("/v1/uploads/{}/parts", existing_session.id)),
+                                Some(format!("/v1/uploads/{}/complete", existing_session.id)),
+                                "multipart_presigned",
+                            ),
+                            _ => (
+                                format!("/v1/uploads/{}", existing_session.id),
+                                None,
+                                None,
+                                "tus",
+                            ),
+                        };
+                    let mut resp_headers = HeaderMap::new();
+                    if let Ok(loc) = HeaderValue::from_str(&upload_url) {
+                        resp_headers.insert(header::LOCATION, loc);
+                    }
+                    if upload_method == "tus" {
+                        resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
+                    }
+                    state
+                        .metrics
+                        .record_upload_resumed(existing_session.received_bytes);
+                    let resume_payload = CreateVideoResponse {
+                        video_id: existing_session.video_id,
+                        upload_id: existing_session.id,
+                        storage_location: existing_video.storage_location,
+                        upload_url,
+                        upload_method,
+                        presigned_put: None,
+                        complete_url,
+                        resumed: Some(true),
+                        upload_offset: Some(existing_session.received_bytes),
+                        multipart_upload_id: multipart_id,
+                        parts_url,
+                        uploaded_parts,
+                    };
+                    return Ok((StatusCode::OK, resp_headers, Json(resume_payload)).into_response());
+                }
+            }
+        }
+    }
+
     let video_id = new_id();
     let upload_id = new_id();
     let ext = sanitize_extension(filename.as_deref());
     let target_key = StorageKeys::raw_source(&video_id, &ext)?;
 
-    let (handle, presigned_put) = match strategy {
+    let (handle, presigned_put, multipart_upload_id, effective_strategy) = match strategy {
         UploadStrategyKind::Tus => {
             let handle = upload_storage.init_upload(&upload_id, &target_key).await?;
-            (Some(handle), None)
+            (Some(handle), None, None, UploadStrategyKind::Tus)
         }
         UploadStrategyKind::Presigned => {
             let presigned_key = StorageKeys::upload_presigned(&upload_id)?;
@@ -319,13 +444,32 @@ async fn create_video_inner(
                         .into(),
                 )));
             };
-            (None, Some(target))
+            (None, Some(target), None, UploadStrategyKind::Presigned)
+        }
+        UploadStrategyKind::MultipartPresigned => {
+            match upload_storage
+                .init_multipart_upload(&target_key, content_type.as_deref())
+                .await?
+            {
+                Some(mp_id) => (
+                    None,
+                    None,
+                    Some(mp_id),
+                    UploadStrategyKind::MultipartPresigned,
+                ),
+                None => {
+                    // Storage backend (e.g. LocalFS) does not support native multipart presigning:
+                    // degrade cleanly to resumable chunked TUS without failing client request.
+                    let handle = upload_storage.init_upload(&upload_id, &target_key).await?;
+                    (Some(handle), None, None, UploadStrategyKind::Tus)
+                }
+            }
         }
     };
 
     let now = Utc::now();
     let mut asset = VideoAsset::new_vod(video_id.clone(), title, filename, webhook_url);
-    asset.tenant_id = effective_tenant_id;
+    asset.tenant_id = effective_tenant_id.clone();
     asset.storage_location = storage_location.clone();
     asset.source_key = Some(target_key.clone());
     asset.created_at = now;
@@ -335,7 +479,9 @@ async fn create_video_inner(
         id: upload_id.clone(),
         video_id: video_id.clone(),
         target_key,
-        storage_upload_id: handle.as_ref().and_then(|h| h.backend_upload_id.clone()),
+        storage_upload_id: multipart_upload_id
+            .clone()
+            .or_else(|| handle.as_ref().and_then(|h| h.backend_upload_id.clone())),
         total_bytes,
         received_bytes: 0,
         completed: false,
@@ -344,38 +490,76 @@ async fn create_video_inner(
     };
 
     let mut resp_headers = HeaderMap::new();
-    let payload = match presigned_put {
-        Some(target) => {
-            let complete_url = format!("/v1/uploads/{upload_id}/complete");
-            if let Ok(loc) = HeaderValue::from_str(&complete_url) {
-                resp_headers.insert(header::LOCATION, loc);
-            }
-            CreateVideoResponse {
-                video_id,
-                upload_id,
-                storage_location: storage_location.clone(),
-                upload_url: target.url.clone(),
-                upload_method: "presigned",
-                presigned_put: Some(target),
-                complete_url: Some(complete_url),
-            }
+    let payload = if let Some(target) = presigned_put {
+        let complete_url = format!("/v1/uploads/{upload_id}/complete");
+        if let Ok(loc) = HeaderValue::from_str(&complete_url) {
+            resp_headers.insert(header::LOCATION, loc);
         }
-        None => {
-            let upload_url = format!("/v1/uploads/{upload_id}");
-            if let Ok(loc) = HeaderValue::from_str(&upload_url) {
-                resp_headers.insert(header::LOCATION, loc);
-            }
-            resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
-            CreateVideoResponse {
-                video_id,
-                upload_id,
-                storage_location: storage_location.clone(),
-                upload_url,
-                upload_method: "tus",
-                presigned_put: None,
-                complete_url: None,
-            }
+        CreateVideoResponse {
+            video_id,
+            upload_id: upload_id.clone(),
+            storage_location: storage_location.clone(),
+            upload_url: target.url.clone(),
+            upload_method: "presigned",
+            presigned_put: Some(target),
+            complete_url: Some(complete_url),
+            resumed: None,
+            upload_offset: None,
+            multipart_upload_id: None,
+            parts_url: None,
+            uploaded_parts: Vec::new(),
         }
+    } else if let Some(ref mp_id) = multipart_upload_id {
+        let parts_url = format!("/v1/uploads/{upload_id}/parts");
+        let complete_url = format!("/v1/uploads/{upload_id}/complete");
+        if let Ok(loc) = HeaderValue::from_str(&parts_url) {
+            resp_headers.insert(header::LOCATION, loc);
+        }
+        CreateVideoResponse {
+            video_id,
+            upload_id: upload_id.clone(),
+            storage_location: storage_location.clone(),
+            upload_url: parts_url.clone(),
+            upload_method: "multipart_presigned",
+            presigned_put: None,
+            complete_url: Some(complete_url),
+            resumed: Some(false),
+            upload_offset: Some(0),
+            multipart_upload_id: Some(mp_id.clone()),
+            parts_url: Some(parts_url),
+            uploaded_parts: Vec::new(),
+        }
+    } else {
+        let upload_url = format!("/v1/uploads/{upload_id}");
+        if let Ok(loc) = HeaderValue::from_str(&upload_url) {
+            resp_headers.insert(header::LOCATION, loc);
+        }
+        resp_headers.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
+        CreateVideoResponse {
+            video_id,
+            upload_id: upload_id.clone(),
+            storage_location: storage_location.clone(),
+            upload_url,
+            upload_method: "tus",
+            presigned_put: None,
+            complete_url: None,
+            resumed: None,
+            upload_offset: None,
+            multipart_upload_id: None,
+            parts_url: None,
+            uploaded_parts: Vec::new(),
+        }
+    };
+
+    let retention_secs = effective_upload_retention_secs(state).await;
+    let resumption_meta = UploadResumptionMeta {
+        upload_id: upload_id.clone(),
+        tenant_id: effective_tenant_id,
+        upload_fingerprint,
+        upload_strategy: effective_strategy.as_str().to_string(),
+        multipart_upload_id,
+        last_activity_at: now,
+        expires_at: now + ChronoDuration::seconds(retention_secs),
     };
 
     if let (Some(idem_key), Some(tenant_scope_str), Some(req_hash)) =
@@ -406,7 +590,9 @@ async fn create_video_inner(
                 }
                 return Ok(build_replayed_create_response(&existing, is_tus));
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let _ = state.metadata.save_upload_resumption_meta(&resumption_meta).await;
+            }
             Err(err) => {
                 if let Some(h) = &handle {
                     let _ = upload_storage.abort_upload(h).await;
@@ -419,6 +605,8 @@ async fn create_video_inner(
             let _ = upload_storage.abort_upload(h).await;
         }
         return Err(ApiError(err));
+    } else {
+        let _ = state.metadata.save_upload_resumption_meta(&resumption_meta).await;
     }
 
     Ok((StatusCode::CREATED, resp_headers, Json(payload)).into_response())
@@ -727,6 +915,16 @@ async fn patch_upload_inner(
             return Err(ApiError(err));
         }
         writer_lease.mark_released();
+        let activity_now = Utc::now();
+        let retention_secs = effective_upload_retention_secs(state).await;
+        let _ = state
+            .metadata
+            .touch_upload_activity(
+                &session.id,
+                activity_now,
+                activity_now + ChronoDuration::seconds(retention_secs),
+            )
+            .await;
         state.metrics.record_upload_bytes("tus", chunk_bytes);
     } else {
         // Record the final part without setting `completed = 1` or releasing the writer lease yet;
@@ -900,12 +1098,143 @@ pub async fn put_upload(
         .into_response())
 }
 
-/// `POST /v1/uploads/{upload_id}/complete` verifies a presigned upload (or retries finalization) and queues transcoding.
+#[derive(Debug, Deserialize)]
+pub struct PresignUploadPartsRequest {
+    pub part_numbers: Vec<u32>,
+    #[serde(default)]
+    pub part_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub part_sizes: BTreeMap<u32, u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PresignUploadPartsResponse {
+    pub upload_id: String,
+    pub video_id: String,
+    pub multipart_upload_id: String,
+    pub urls: Vec<SignedPartTarget>,
+    pub already_completed_parts: Vec<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CompleteUploadRequestBody {
+    #[serde(default)]
+    parts: Vec<CompletePartItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletePartItem {
+    part_number: u32,
+    etag: String,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+}
+
+async fn effective_upload_retention_secs(state: &AppState) -> i64 {
+    let policy = state.runtime_policy.get().await;
+    let secs = if policy.retention.upload_retention_secs > 0 {
+        policy.retention.upload_retention_secs
+    } else {
+        state.config.server.upload_expiry_secs
+    };
+    i64::try_from(secs.max(60)).unwrap_or(172_800)
+}
+
+async fn effective_resumption_enabled(state: &AppState) -> bool {
+    let policy = state.runtime_policy.get().await;
+    state.config.server.enable_upload_resumption && policy.retention.enable_upload_resumption
+}
+
+/// `POST /v1/uploads/{upload_id}/parts` issues signed per-part PUT URLs for `multipart_presigned` uploads,
+/// skipping any part numbers already persisted in `upload_parts`.
+pub async fn presign_upload_parts(
+    State(state): State<AppState>,
+    AxumPath(upload_id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Json(req): Json<PresignUploadPartsRequest>,
+) -> Result<Json<PresignUploadPartsResponse>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    require_write_access(&state, &scope, "presign upload parts")?;
+
+    if req.part_numbers.is_empty() || req.part_numbers.len() > 100 {
+        return Err(ApiError(CoreError::Validation(
+            "part_numbers must contain between 1 and 100 entries per request".into(),
+        )));
+    }
+
+    let (session, video) = load_active_upload_session(&state, &scope, &upload_id, false).await?;
+    let meta = state
+        .metadata
+        .get_upload_resumption_meta(&upload_id)
+        .await?
+        .and_then(|m| m.multipart_upload_id)
+        .ok_or_else(|| {
+            ApiError(CoreError::Conflict(format!(
+                "upload '{upload_id}' is not a multipart_presigned session"
+            )))
+        })?;
+
+    let storage =
+        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+            .await?;
+
+    let existing_parts = state.metadata.list_upload_parts(&upload_id).await?;
+    let already_completed_parts: Vec<u32> =
+        existing_parts.iter().map(|p| p.part_number).collect();
+    let completed_set: HashSet<u32> = already_completed_parts.iter().copied().collect();
+
+    let ttl_secs = state.config.effective_presigned_ttl_secs();
+    let mut urls = Vec::with_capacity(req.part_numbers.len());
+    for part_number in req.part_numbers {
+        if part_number == 0 || part_number > 10_000 {
+            return Err(ApiError(CoreError::Validation(format!(
+                "invalid part_number {part_number}; expected 1..=10000"
+            ))));
+        }
+        if completed_set.contains(&part_number) {
+            continue;
+        }
+        let part_len = req.part_sizes.get(&part_number).copied().or(req.part_size_bytes);
+        let signed = storage
+            .presign_upload_part(&session.target_key, &meta, part_number, part_len, ttl_secs)
+            .await?
+            .ok_or_else(|| {
+                ApiError(CoreError::Validation(
+                    "multipart_presigned is not supported by the active storage backend".into(),
+                ))
+            })?;
+        urls.push(signed);
+    }
+
+    let now = Utc::now();
+    let retention_secs = effective_upload_retention_secs(&state).await;
+    let _ = state
+        .metadata
+        .touch_upload_activity(&upload_id, now, now + ChronoDuration::seconds(retention_secs))
+        .await;
+
+    Ok(Json(PresignUploadPartsResponse {
+        upload_id,
+        video_id: session.video_id,
+        multipart_upload_id: meta,
+        urls,
+        already_completed_parts,
+    }))
+}
+
+/// `POST /v1/uploads/{upload_id}/complete` verifies a presigned/multipart upload (or retries finalization) and queues transcoding.
 pub async fn complete_upload(
     State(state): State<AppState>,
     AxumPath(upload_id): AxumPath<String>,
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
     let scope = match authorize_tus_aware(
         &state,
@@ -916,6 +1245,16 @@ pub async fn complete_upload(
     {
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
+    };
+
+    let req_body: CompleteUploadRequestBody = if body.is_empty() {
+        CompleteUploadRequestBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            ApiError(CoreError::Validation(format!(
+                "invalid JSON complete upload payload: {err}"
+            )))
+        })?
     };
 
     let (session, video) = load_active_upload_session(&state, &scope, &upload_id, true).await?;
@@ -948,10 +1287,13 @@ pub async fn complete_upload(
         target_key: session.target_key.clone(),
         backend_upload_id: session.storage_upload_id.clone(),
     };
+    let resumption_meta = state.metadata.get_upload_resumption_meta(&upload_id).await?;
+    let multipart_id = resumption_meta
+        .as_ref()
+        .and_then(|m| m.multipart_upload_id.as_deref());
 
-    // If all declared bytes were already received (e.g. tus final PATCH or presigned copy succeeded
-    // before a transient finalize/enqueue error), idempotently finalize/enqueue from existing state.
-    if session.received_bytes == session.total_bytes {
+    // If all declared bytes were already received via TUS or prior commit, idempotently finalize/enqueue.
+    if session.received_bytes == session.total_bytes && multipart_id.is_none() {
         finalize_and_queue_upload(
             &state,
             &storage,
@@ -959,6 +1301,108 @@ pub async fn complete_upload(
             &mut writer_lease,
             FinalizeStorageAction::TusParts(&handle),
             session.received_bytes,
+        )
+        .await?;
+    } else if let Some(mp_id) = multipart_id {
+        let mut merged_parts: BTreeMap<u32, (String, u64)> = BTreeMap::new();
+        for existing in state.metadata.list_upload_parts(&upload_id).await? {
+            merged_parts.insert(existing.part_number, (existing.storage_key, existing.size_bytes));
+        }
+        for item in &req_body.parts {
+            let clean_etag = item.etag.trim().trim_matches('"').to_string();
+            let size = item.size_bytes.unwrap_or(0);
+            merged_parts.insert(item.part_number, (clean_etag.clone(), size));
+            state
+                .metadata
+                .upsert_multipart_part(&UploadPartRecord {
+                    upload_id: upload_id.clone(),
+                    part_number: item.part_number,
+                    storage_key: clean_etag,
+                    offset_start: 0,
+                    size_bytes: size,
+                })
+                .await?;
+        }
+
+        if merged_parts.is_empty() {
+            writer_lease.release().await;
+            return Err(ApiError(CoreError::Validation(
+                "multipart upload completion requires uploaded part records".into(),
+            )));
+        }
+
+        let specs: Vec<CompletedPartSpec> = merged_parts
+            .into_iter()
+            .map(|(part_number, (etag, _))| CompletedPartSpec { part_number, etag })
+            .collect();
+
+        // Only call CompleteMultipartUpload if target object does not already exist (idempotent retry).
+        let final_meta = match storage.stat(&session.target_key).await {
+            Ok(meta) => meta,
+            Err(CoreError::NotFound(_)) => {
+                if let Err(err) = storage
+                    .complete_multipart_upload(&session.target_key, mp_id, &specs)
+                    .await
+                {
+                    writer_lease.release().await;
+                    return Err(ApiError(err));
+                }
+                match storage.stat(&session.target_key).await {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        writer_lease.release().await;
+                        return Err(ApiError(err));
+                    }
+                }
+            }
+            Err(err) => {
+                writer_lease.release().await;
+                return Err(ApiError(err));
+            }
+        };
+
+        if final_meta.size > state.config.server.max_upload_bytes {
+            let _ = storage.delete_prefix(&session.target_key).await;
+            writer_lease.release().await;
+            return Err(ApiError(CoreError::PayloadTooLarge(format!(
+                "uploaded object size {} exceeds max_upload_bytes {}",
+                final_meta.size, state.config.server.max_upload_bytes
+            ))));
+        }
+        if session.total_bytes > 0 && final_meta.size != session.total_bytes {
+            writer_lease.release().await;
+            return Err(ApiError(CoreError::Conflict(format!(
+                "uploaded object size {} does not match declared total_bytes {}",
+                final_meta.size, session.total_bytes
+            ))));
+        }
+        if session.received_bytes != final_meta.size {
+            if let Err(err) = state
+                .metadata
+                .record_upload_chunk(
+                    &session.id,
+                    writer_lease.token(),
+                    session.received_bytes,
+                    final_meta.size,
+                    None,
+                )
+                .await
+            {
+                writer_lease.release().await;
+                return Err(ApiError(err));
+            }
+        }
+        state
+            .metrics
+            .record_upload_bytes("multipart_presigned", final_meta.size);
+
+        finalize_and_queue_upload(
+            &state,
+            &storage,
+            &session,
+            &mut writer_lease,
+            FinalizeStorageAction::AlreadyAtTarget,
+            final_meta.size,
         )
         .await?;
     } else {
@@ -1204,7 +1648,7 @@ async fn ensure_video_not_deleted(
     storage: &Arc<dyn stream_core::StorageBackend>,
 ) -> Result<(), ApiError> {
     let video = state.metadata.get_video(&session.video_id).await?;
-    if video.status == VideoStatus::Deleted {
+    if matches!(video.status, VideoStatus::Deleted | VideoStatus::Deleting) {
         cleanup_deleted_upload(storage, session).await;
         return Err(ApiError(CoreError::NotFound(format!(
             "upload session '{}'",
@@ -1300,7 +1744,7 @@ async fn finalize_and_queue_upload_inner(
     final_offset: u64,
 ) -> Result<(), ApiError> {
     let video = state.metadata.get_video(&session.video_id).await?;
-    if video.status == VideoStatus::Deleted {
+    if matches!(video.status, VideoStatus::Deleted | VideoStatus::Deleting) {
         cleanup_deleted_upload(storage, session).await;
         return Err(ApiError(CoreError::NotFound(format!(
             "upload session '{}'",
@@ -1327,7 +1771,7 @@ async fn finalize_and_queue_upload_inner(
             Ok(()) => true,
             Err(CoreError::InvalidState { .. }) => {
                 let latest = state.metadata.get_video(&session.video_id).await?;
-                if latest.status == VideoStatus::Deleted {
+                if matches!(latest.status, VideoStatus::Deleted | VideoStatus::Deleting) {
                     cleanup_deleted_upload(storage, session).await;
                     return Err(ApiError(CoreError::NotFound(format!(
                         "video '{}'",
@@ -1568,8 +2012,9 @@ fn parse_upload_strategy(raw: Option<&str>) -> Result<UploadStrategyKind, ApiErr
     match strategy {
         "tus" => Ok(UploadStrategyKind::Tus),
         "presigned" => Ok(UploadStrategyKind::Presigned),
+        "multipart_presigned" => Ok(UploadStrategyKind::MultipartPresigned),
         other => Err(ApiError(CoreError::Validation(format!(
-            "unsupported upload_strategy '{other}'; expected 'tus' or 'presigned'"
+            "unsupported upload_strategy '{other}'; expected 'tus', 'presigned', or 'multipart_presigned'"
         )))),
     }
 }
@@ -1827,10 +2272,7 @@ fn compute_create_video_request_hash(
         filename,
         webhook_url,
         upload_length,
-        upload_strategy: match strategy {
-            UploadStrategyKind::Tus => "tus",
-            UploadStrategyKind::Presigned => "presigned",
-        },
+        upload_strategy: strategy.as_str(),
         storage_target,
         tus_meta: ordered_meta,
     };

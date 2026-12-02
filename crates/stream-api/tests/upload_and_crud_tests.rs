@@ -786,6 +786,11 @@ async fn videos_list_detail_pagination_urls_and_delete_cancels_and_cleans_storag
         .unwrap();
     assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
     assert!(cancel_token.is_cancelled());
+    assert_eq!(
+        h.state.metadata.get_video(ready_id).await.unwrap().status,
+        stream_core::VideoStatus::Deleting
+    );
+    drain_next_deletion_job(&h.state).await;
     assert!(matches!(
         h.state.storage.stat(&seg_key).await,
         Err(CoreError::NotFound(_))
@@ -1223,6 +1228,7 @@ async fn delete_while_uploading_purges_staging_directory_and_blocks_late_patch()
         .await
         .unwrap();
     assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    drain_next_deletion_job(&h.state).await;
     assert!(matches!(
         h.state.storage.stat(&staging_part_key).await,
         Err(CoreError::NotFound(_))
@@ -2609,4 +2615,375 @@ async fn tus_401_includes_tus_resumable_header_and_create_validates_metadata_bou
         .await
         .unwrap();
     assert_eq!(bad_meta_pairs.status(), StatusCode::BAD_REQUEST);
+}
+
+async fn drain_next_deletion_job(state: &AppState) {
+    let svc = stream_worker::deletion::VideoDeletionSubService::new(
+        state.metadata.clone(),
+        state.storage_resolver.clone(),
+        state.metrics.clone(),
+    );
+    let processed = svc.process_next_job(Utc::now()).await.unwrap();
+    assert!(processed.is_some(), "expected a queued deletion job");
+}
+
+#[tokio::test]
+async fn fingerprint_resume_on_reupload_continues_from_saved_offset_and_isolates_tenants() {
+    let auth: Arc<dyn AuthPolicy> = Arc::new(BearerAuthPolicy {
+        expected: "tok_secret".into(),
+    });
+    let h = test_harness(1024 * 1024, None, Some(auth)).await;
+
+    // Tenant A starts a TUS upload of 11 bytes with an explicit upload_fingerprint.
+    let create_a = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::AUTHORIZATION, "Bearer tok_secret")
+                .header("x-tenant-id", "tenant-a")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "11")
+                .body(Body::from(
+                    json!({
+                        "title": "Drop Resume Test",
+                        "filename": "drop.mp4",
+                        "upload_fingerprint": "sha256-deadbeef-11"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_a.status(), StatusCode::CREATED);
+    let created_a = read_json(create_a).await;
+    let upload_id = created_a["upload_id"].as_str().unwrap().to_string();
+    let video_id = created_a["video_id"].as_str().unwrap().to_string();
+
+    // Upload first 5 bytes before network drop.
+    let patch_1 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/v1/uploads/{upload_id}"))
+                .header(header::AUTHORIZATION, "Bearer tok_secret")
+                .header("x-tenant-id", "tenant-a")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-offset", "0")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .body(Body::from(&b"hello"[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_1.status(), StatusCode::NO_CONTENT);
+
+    // Tenant B uploading the exact same fingerprint must NOT resume Tenant A's upload.
+    let create_b = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::AUTHORIZATION, "Bearer tok_secret")
+                .header("x-tenant-id", "tenant-b")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "11")
+                .body(Body::from(
+                    json!({
+                        "title": "Tenant B File",
+                        "filename": "drop.mp4",
+                        "upload_fingerprint": "sha256-deadbeef-11"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_b.status(), StatusCode::CREATED);
+    let created_b = read_json(create_b).await;
+    assert_ne!(created_b["upload_id"], upload_id);
+
+    // Tenant A re-uploads the exact same file -> resumes at offset 5!
+    let resume_a = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::AUTHORIZATION, "Bearer tok_secret")
+                .header("x-tenant-id", "tenant-a")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-length", "11")
+                .body(Body::from(
+                    json!({
+                        "title": "Drop Resume Test",
+                        "filename": "drop.mp4",
+                        "upload_fingerprint": "sha256-deadbeef-11"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resume_a.status(), StatusCode::OK);
+    let resumed_json = read_json(resume_a).await;
+    assert_eq!(resumed_json["resumed"], true);
+    assert_eq!(resumed_json["upload_id"], upload_id);
+    assert_eq!(resumed_json["upload_offset"], 5);
+
+    // Upload remaining 6 bytes starting from resumed offset 5.
+    let patch_2 = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/v1/uploads/{upload_id}"))
+                .header(header::AUTHORIZATION, "Bearer tok_secret")
+                .header("x-tenant-id", "tenant-a")
+                .header("tus-resumable", "1.0.0")
+                .header("upload-offset", "5")
+                .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+                .body(Body::from(&b"-world"[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_2.status(), StatusCode::NO_CONTENT);
+
+    let target_key = StorageKeys::raw_source(&video_id, "mp4").unwrap();
+    let stored = collect_storage_bytes(h.state.storage.as_ref(), &target_key).await;
+    assert_eq!(&stored[..], b"hello-world");
+}
+
+struct MockMultipartStorage {
+    inner: Arc<OpenDalStorage>,
+    completed_parts: Mutex<Vec<stream_core::CompletedPartSpec>>,
+}
+
+#[async_trait]
+impl StorageBackend for MockMultipartStorage {
+    async fn put_stream(&self, key: &str, reader: BoxAsyncRead) -> CoreResult<u64> {
+        self.inner.put_stream(key, reader).await
+    }
+    async fn put_bytes(&self, key: &str, data: Bytes) -> CoreResult<()> {
+        self.inner.put_bytes(key, data).await
+    }
+    async fn open_read(
+        &self,
+        key: &str,
+        range: Option<std::ops::RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        self.inner.open_read(key, range).await
+    }
+    async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
+        self.inner.stat(key).await
+    }
+    async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
+        self.inner.delete_prefix(prefix).await
+    }
+    async fn init_upload(&self, upload_id: &str, target_key: &str) -> CoreResult<UploadHandle> {
+        self.inner.init_upload(upload_id, target_key).await
+    }
+    async fn append_upload_chunk(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        self.inner.append_upload_chunk(handle, offset, reader).await
+    }
+    async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()> {
+        self.inner.copy_object(src_key, dst_key).await
+    }
+    async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
+        self.inner.finalize_upload(handle, target_key).await
+    }
+    async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+        self.inner.abort_upload(handle).await
+    }
+    async fn init_multipart_upload(
+        &self,
+        _key: &str,
+        _content_type: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        Ok(Some("mp-mock-99".to_string()))
+    }
+    async fn presign_upload_part(
+        &self,
+        key: &str,
+        multipart_upload_id: &str,
+        part_number: u32,
+        _content_length: Option<u64>,
+        expires_in_secs: u64,
+    ) -> CoreResult<Option<stream_core::SignedPartTarget>> {
+        Ok(Some(stream_core::SignedPartTarget {
+            part_number,
+            method: "PUT".to_string(),
+            url: format!("https://mock-bucket.invalid/{key}?partNumber={part_number}&uploadId={multipart_upload_id}"),
+            headers: std::collections::BTreeMap::new(),
+            expires_in_secs,
+        }))
+    }
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        _multipart_upload_id: &str,
+        parts: &[stream_core::CompletedPartSpec],
+    ) -> CoreResult<()> {
+        *self.completed_parts.lock().unwrap() = parts.to_vec();
+        self.inner
+            .put_bytes(key, Bytes::from_static(b"1234567890"))
+            .await
+    }
+    fn public_url(&self, key: &str) -> Option<String> {
+        self.inner.public_url(key)
+    }
+}
+
+#[tokio::test]
+async fn multipart_presigned_degrades_on_local_and_completes_skipping_cached_parts() {
+    // 1. LocalFS gracefully degrades multipart_presigned -> tus without error.
+    let local_h = test_harness(1024 * 1024, None, None).await;
+    let fallback_res = local_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Local Fallback",
+                        "filename": "local.mp4",
+                        "size_bytes": 100,
+                        "upload_strategy": "multipart_presigned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_res.status(), StatusCode::CREATED);
+    let fallback_json = read_json(fallback_res).await;
+    assert_eq!(fallback_json["upload_method"], "tus");
+
+    // 2. Object-store multipart_presigned: create -> presign parts -> skip already-persisted part 1 -> complete.
+    let mut s3_h = test_harness(1024 * 1024, None, None).await;
+    let underlying = Arc::new(
+        OpenDalStorage::from_config(&s3_h.state.config.storage)
+            .await
+            .unwrap(),
+    );
+    s3_h.state.storage = Arc::new(MockMultipartStorage {
+        inner: underlying,
+        completed_parts: Mutex::new(Vec::new()),
+    });
+    s3_h.state.storage_resolver = Arc::new(stream_core::DefaultStorageResolver::new(
+        Arc::clone(&s3_h.state.storage),
+        "local",
+    ));
+    s3_h.router = base_api_router(s3_h.state.clone());
+
+    let create_res = s3_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Multipart Object Store",
+                        "filename": "mp.mp4",
+                        "size_bytes": 10,
+                        "upload_fingerprint": "fp-mp-10",
+                        "upload_strategy": "multipart_presigned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = read_json(create_res).await;
+    assert_eq!(created["upload_method"], "multipart_presigned");
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+
+    // Simulate part 1 already uploaded before browser refresh.
+    s3_h.state
+        .metadata
+        .upsert_multipart_part(&UploadPartRecord {
+            upload_id: upload_id.clone(),
+            part_number: 1,
+            storage_key: "etag-part-1".into(),
+            offset_start: 0,
+            size_bytes: 5,
+        })
+        .await
+        .unwrap();
+
+    // Request parts [1, 2] -> already_completed_parts=[1], urls only signs part 2!
+    let parts_res = s3_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/uploads/{upload_id}/parts"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "part_numbers": [1, 2], "part_size_bytes": 5 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parts_res.status(), StatusCode::OK);
+    let parts_json = read_json(parts_res).await;
+    assert_eq!(parts_json["already_completed_parts"], json!([1]));
+    let urls = parts_json["urls"].as_array().unwrap();
+    assert_eq!(urls.len(), 1);
+    assert_eq!(urls[0]["part_number"], 2);
+
+    // Complete multipart passing only part 2 -> merges part 1 from DB + part 2 and queues transcode!
+    let complete_res = s3_h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/uploads/{upload_id}/complete"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "parts": [{ "part_number": 2, "etag": "\"etag-part-2\"", "size_bytes": 5 }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(complete_res.status(), StatusCode::OK);
+    let final_video = s3_h.state.metadata.get_video(&video_id).await.unwrap();
+    assert_eq!(final_video.status, VideoStatus::Queued);
 }

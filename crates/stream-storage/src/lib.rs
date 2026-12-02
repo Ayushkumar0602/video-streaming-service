@@ -4,6 +4,7 @@ pub mod cipher;
 pub mod cluster;
 pub mod edge;
 pub mod factory;
+pub mod multipart;
 pub mod playback_probe;
 pub mod runtime;
 pub mod ssrf;
@@ -26,6 +27,7 @@ pub use edge::{build_edge_url_signer, CloudFrontSignedUrlSigner, CloudflareHmacS
 pub use factory::{
     AzureBlobSasSigner, CustomObjectPresigner, GcsV4SignedUrlSigner, StorageProviderFactory,
 };
+pub use multipart::S3MultipartSigner;
 use futures_util::StreamExt;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};
@@ -36,9 +38,9 @@ pub use ssrf::{
     build_ssrf_safe_http_client, build_ssrf_safe_http_transporter, ValidatedPublicDnsResolver,
 };
 use stream_core::{
-    validate_webhook_target_url, BoxAsyncRead, ByteStream, CoreError, CoreResult, ObjectMeta,
-    PresignedUploadTarget, StorageBackend, StorageBackendKind, StorageConfig, UploadHandle,
-    UploadPartRecord,
+    validate_webhook_target_url, BoxAsyncRead, ByteStream, CompletedPartSpec, CoreError,
+    CoreResult, ObjectMeta, PresignedUploadTarget, SignedPartTarget, StorageBackend,
+    StorageBackendKind, StorageConfig, UploadHandle, UploadPartRecord,
 };
 use tokio::io::AsyncReadExt;
 
@@ -60,6 +62,7 @@ pub struct OpenDalStorage {
     public_base_url: Option<String>,
     upload: UploadCoordinator,
     custom_presigner: Option<Arc<dyn CustomObjectPresigner>>,
+    s3_multipart: Option<Arc<S3MultipartSigner>>,
 }
 
 impl OpenDalStorage {
@@ -91,6 +94,7 @@ impl OpenDalStorage {
             .layer(RetryLayer::default());
 
         let upload = UploadCoordinator::new(cfg.backend, op.clone(), local_root.clone())?;
+        let s3_multipart = build_s3_multipart_from_config(cfg);
 
         Ok(Self {
             op,
@@ -99,6 +103,7 @@ impl OpenDalStorage {
             public_base_url,
             upload,
             custom_presigner: None,
+            s3_multipart,
         })
     }
 
@@ -172,6 +177,16 @@ impl OpenDalStorage {
             .layer(LoggingLayer::default())
             .layer(RetryLayer::default());
         let upload = UploadCoordinator::new(StorageBackendKind::S3, op.clone(), None)?;
+        let s3_multipart = S3MultipartSigner::new(
+            endpoint,
+            bucket,
+            effective_region,
+            access_key_id,
+            secret_access_key,
+            allow_private_endpoints,
+        )
+        .ok()
+        .map(Arc::new);
         let clean_public_url = public_base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -184,6 +199,7 @@ impl OpenDalStorage {
             public_base_url: clean_public_url,
             upload,
             custom_presigner: None,
+            s3_multipart,
         })
     }
 
@@ -250,6 +266,45 @@ fn build_s3_operator(cfg: &StorageConfig) -> CoreResult<Operator> {
     }
 
     Operator::new(builder).map_err(map_opendal_err)
+}
+
+fn build_s3_multipart_from_config(cfg: &StorageConfig) -> Option<Arc<S3MultipartSigner>> {
+    if cfg.backend != StorageBackendKind::S3 {
+        return None;
+    }
+    let bucket = cfg.s3_bucket.as_deref()?.trim();
+    if bucket.is_empty() {
+        return None;
+    }
+    let access_key = std::env::var("AWS_ACCESS_KEY_ID")
+        .or_else(|_| std::env::var("S3_ACCESS_KEY_ID"))
+        .ok()?;
+    let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+        .or_else(|_| std::env::var("S3_SECRET_ACCESS_KEY"))
+        .ok()?;
+    let region = cfg
+        .s3_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("us-east-1");
+    let default_endpoint = format!("https://s3.{region}.amazonaws.com");
+    let endpoint = cfg
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_endpoint);
+    S3MultipartSigner::new(
+        endpoint,
+        bucket,
+        region,
+        access_key,
+        secret_key,
+        cfg.allow_private_endpoints,
+    )
+    .ok()
+    .map(Arc::new)
 }
 
 /// RAII guard that aborts an uncommitted `put_stream` writer and deletes any partial object
@@ -610,6 +665,130 @@ impl StorageBackend for OpenDalStorage {
 
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
         self.upload.abort_upload(handle).await
+    }
+
+    async fn init_multipart_upload(
+        &self,
+        key: &str,
+        content_type: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        let key = normalize_key(key)?;
+        if let Some(ref signer) = self.custom_presigner {
+            return signer.init_multipart_upload(key, content_type).await;
+        }
+        if let Some(ref signer) = self.s3_multipart {
+            return signer
+                .init_multipart_upload(key, content_type)
+                .await
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    async fn presign_upload_part(
+        &self,
+        key: &str,
+        multipart_upload_id: &str,
+        part_number: u32,
+        content_length: Option<u64>,
+        expires_in_secs: u64,
+    ) -> CoreResult<Option<SignedPartTarget>> {
+        if expires_in_secs == 0 {
+            return Err(CoreError::Validation(
+                "presigned upload expiration must be greater than 0 seconds".to_string(),
+            ));
+        }
+        let key = normalize_key(key)?;
+        if let Some(ref signer) = self.custom_presigner {
+            return signer
+                .presign_upload_part(
+                    key,
+                    multipart_upload_id,
+                    part_number,
+                    content_length,
+                    expires_in_secs,
+                )
+                .await;
+        }
+        if let Some(ref signer) = self.s3_multipart {
+            return signer
+                .presign_upload_part(
+                    key,
+                    multipart_upload_id,
+                    part_number,
+                    content_length,
+                    expires_in_secs,
+                    Utc::now(),
+                )
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        multipart_upload_id: &str,
+        parts: &[CompletedPartSpec],
+    ) -> CoreResult<()> {
+        let key = normalize_key(key)?;
+        if let Some(ref signer) = self.custom_presigner {
+            return signer
+                .complete_multipart_upload(key, multipart_upload_id, parts)
+                .await;
+        }
+        if let Some(ref signer) = self.s3_multipart {
+            return signer
+                .complete_multipart_upload(key, multipart_upload_id, parts)
+                .await;
+        }
+        Err(CoreError::Validation(
+            "multipart_presigned is not supported by this storage backend".into(),
+        ))
+    }
+
+    async fn abort_multipart_upload_by_key(
+        &self,
+        key: &str,
+        multipart_upload_id: &str,
+    ) -> CoreResult<()> {
+        let key = normalize_key(key)?;
+        if let Some(ref signer) = self.custom_presigner {
+            return signer
+                .abort_multipart_upload_by_key(key, multipart_upload_id)
+                .await;
+        }
+        if let Some(ref signer) = self.s3_multipart {
+            return signer
+                .abort_multipart_upload(key, multipart_upload_id)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn delete_prefix_reclaimed_bytes(&self, prefix: &str) -> CoreResult<u64> {
+        let normalized = prefix.trim_start_matches('/');
+        if normalized.is_empty() {
+            return Err(CoreError::Validation(
+                "storage delete prefix must not be empty".into(),
+            ));
+        }
+        let mut reclaimed: u64 = 0;
+        if let Ok(mut lister) = self.op.lister_with(normalized).recursive(true).await {
+            while let Some(entry_res) = lister.next().await {
+                if let Ok(entry) = entry_res {
+                    if entry.metadata().is_file() {
+                        reclaimed = reclaimed.saturating_add(entry.metadata().content_length());
+                    }
+                }
+            }
+        }
+        self.op
+            .delete_with(normalized)
+            .recursive(true)
+            .await
+            .map_err(map_opendal_err)?;
+        Ok(reclaimed)
     }
 
     async fn cleanup_stale_staging(&self, older_than_secs: u64) -> CoreResult<u64> {

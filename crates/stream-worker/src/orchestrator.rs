@@ -332,15 +332,35 @@ impl PipelineOrchestrator {
                 backend_upload_id: session.storage_upload_id.clone(),
             };
             let mut storage_ok = true;
-            if let Err(err) = storage.abort_upload(&handle).await {
-                if !matches!(err, CoreError::NotFound(_)) {
-                    warn!(
-                        upload_id = %session.id,
-                        video_id = %session.video_id,
-                        error = %err,
-                        "failed to abort expired upload storage handle; will retry on next sweep"
-                    );
-                    storage_ok = false;
+            if let Ok(Some(meta)) = self.deps.metadata.get_upload_resumption_meta(&session.id).await {
+                if let Some(ref mp_id) = meta.multipart_upload_id {
+                    if let Err(err) = storage
+                        .abort_multipart_upload_by_key(&session.target_key, mp_id)
+                        .await
+                    {
+                        if !matches!(err, CoreError::NotFound(_)) {
+                            warn!(
+                                upload_id = %session.id,
+                                multipart_upload_id = %mp_id,
+                                error = %err,
+                                "failed to abort expired multipart upload; will retry on next sweep"
+                            );
+                            storage_ok = false;
+                        }
+                    }
+                }
+            }
+            if storage_ok {
+                if let Err(err) = storage.abort_upload(&handle).await {
+                    if !matches!(err, CoreError::NotFound(_)) {
+                        warn!(
+                            upload_id = %session.id,
+                            video_id = %session.video_id,
+                            error = %err,
+                            "failed to abort expired upload storage handle; will retry on next sweep"
+                        );
+                        storage_ok = false;
+                    }
                 }
             }
             if storage_ok {
@@ -565,6 +585,14 @@ impl PipelineOrchestrator {
                 next_reap_at = now + sweep_interval;
                 if let Err(err) = self.cleanup_expired_uploads().await {
                     warn!(worker_id = %worker_id, error = %err, "expired upload reaper sweep failed");
+                }
+                let deletion_svc = crate::deletion::VideoDeletionSubService::new(
+                    Arc::clone(&self.deps.metadata),
+                    Arc::clone(&self.deps.storage_resolver),
+                    Arc::clone(&self.deps.metrics),
+                );
+                if let Err(err) = deletion_svc.drain_due_jobs(16).await {
+                    warn!(worker_id = %worker_id, error = %err, "video deletion outbox sweep failed");
                 }
                 if let Err(err) = self
                     .deps

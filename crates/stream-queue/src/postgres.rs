@@ -251,7 +251,7 @@ impl JobQueue for PostgresJobQueue {
                  SELECT j.id
                  FROM jobs j
                  INNER JOIN videos v ON v.id = j.video_id
-                 WHERE v.status != 'deleted'
+                 WHERE v.status NOT IN ('deleted', 'deleting')
                    AND j.attempts < j.max_attempts
                    AND (
                        (j.status = 'pending' AND j.next_run_at <= $2)
@@ -316,7 +316,7 @@ impl JobQueue for PostgresJobQueue {
              WHERE id = $4
                AND attempts < max_attempts
                AND EXISTS (
-                   SELECT 1 FROM videos v WHERE v.id = jobs.video_id AND v.status != 'deleted'
+                   SELECT 1 FROM videos v WHERE v.id = jobs.video_id AND v.status NOT IN ('deleted', 'deleting')
                )
                AND (
                    (status = 'pending' AND next_run_at <= $2)
@@ -381,7 +381,7 @@ impl JobQueue for PostgresJobQueue {
             .await
             .map_err(map_sqlx_err)?;
 
-            if video_status.as_deref() == Some("deleted") {
+            if matches!(video_status.as_deref(), Some("deleted" | "deleting")) {
                 HeartbeatOutcome::CancelRequested
             } else {
                 HeartbeatOutcome::Continue

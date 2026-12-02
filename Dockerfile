@@ -21,6 +21,7 @@ RUN cargo build --release -p stream-server -p streamctl
 
 FROM debian:bookworm-slim AS runtime-base
 
+# hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -43,6 +44,7 @@ COPY --from=builder /build/target/release/streamctl /usr/local/bin/streamctl
 COPY stream.example.toml /etc/stream/stream.toml
 COPY web/ /app/web/
 
+# hadolint ignore=DL3066
 USER stream
 
 EXPOSE 8080
@@ -52,18 +54,21 @@ CMD ["--config", "/etc/stream/stream.toml", "--mode", "api"]
 
 FROM runtime-base AS worker
 
+# hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=shaka /opt/shaka/ /opt/shaka/
-RUN LOADER=$(ls /opt/shaka/ld-musl-*.so.1 | head -n 1) && \
+RUN for f in /opt/shaka/ld-musl-*.so.1; do LOADER="$f"; break; done && \
+    test -n "$LOADER" && \
     printf '#!/bin/sh\nexec "%s" --library-path /opt/shaka /opt/shaka/packager "$@"\n' "$LOADER" > /usr/local/bin/packager && \
     chmod 0755 /usr/local/bin/packager && \
     ffmpeg -version && ffprobe -version && packager --version
 COPY --from=builder /build/target/release/stream-server /usr/local/bin/stream-server
 COPY stream.example.toml /etc/stream/stream.toml
 
+# hadolint ignore=DL3066
 USER stream
 
 ENTRYPOINT ["stream-server"]

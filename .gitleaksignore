@@ -1,0 +1,11 @@
+# Verified historical non-secret fingerprints (synthetic unit-test keys, example placeholders, and UI localStorage key)
+2c24b4bf33fd7d9e62207263047fc39b9e466a65:crates/stream-core/src/domain.rs:generic-api-key:1318
+2c24b4bf33fd7d9e62207263047fc39b9e466a65:crates/stream-api/src/routes/internal_workers.rs:generic-api-key:298
+89d1fabe26586b72b4dcb4587a801455f2323d12:crates/streamctl/tests/cli_integration.rs:generic-api-key:985
+1dd9fa4b3279254e9192cd02aca198901d1dc337:crates/streamctl/tests/cli_integration.rs:generic-api-key:799
+d71d4a47d2081f32ebdbfb12b391c0405dbca8eb:crates/stream-worker/tests/orchestrator_tests.rs:generic-api-key:2951
+e6b8a26b5a4a2ada74fcbd3b2cb32561b9a1b301:crates/stream-api/tests/runtime_r2_storage_tests.rs:generic-api-key:206
+e6b8a26b5a4a2ada74fcbd3b2cb32561b9a1b301:crates/stream-api/tests/runtime_r2_storage_tests.rs:generic-api-key:230
+52857304b590fb406744cbfcdc424dfc67878116:stream.example.toml:generic-api-key:113
+4c12deb10ee2a0f5eb657356c2ab8cc4046a6c75:stream.example.toml:generic-api-key:110
+36014a3ef1e35c9d6e56c4566744d5ae1141bccf:web/app.js:generic-api-key:6

@@ -111,7 +111,8 @@ jobs:
       - name: Run RustSec dependency audit
         run: |
           cargo audit --json > cargo-audit-report.json || true
-          cat cargo-audit-report.json | head -n 5 || true
+          head -c 500 cargo-audit-report.json || true
+          echo ""
           # Fail on any new vulnerability; ignore two upstream-pinned transitive advisories:
           # - RUSTSEC-2026-0459: libsqlite3-sys 0.30.1 pinned by sqlx 0.8.6 (prod uses PostgreSQL)
           # - RUSTSEC-2023-0071: rsa 0.9.10 pinned by reqsign-core / opendal 0.59.5

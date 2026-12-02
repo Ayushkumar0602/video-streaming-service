@@ -45,7 +45,12 @@ impl StagingDiskProbe for OsStagingDiskProbe {
             let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
                 CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
             })?;
+            // SAFETY: `c_path` is a valid NUL-terminated CString pointing to an existing directory
+            // ancestor, `stat` is a C POD struct zero-initialized on the stack, and return code
+            // `rc == 0` is checked immediately before reading any fields.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();

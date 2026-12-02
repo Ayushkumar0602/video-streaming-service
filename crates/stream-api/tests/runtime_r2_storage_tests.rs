@@ -514,6 +514,20 @@ async fn hybrid_storage_routes_existing_local_videos_and_new_r2_videos_independe
         .await
         .unwrap();
     assert_eq!(del_r2.status(), StatusCode::NO_CONTENT);
+    let del_job = metadata
+        .claim_next_deletion_job(chrono::Utc::now())
+        .await
+        .unwrap()
+        .expect("expected r2 deletion job");
+    assert_eq!(del_job.storage_location, "r2");
+    r2_backend
+        .delete_prefix_reclaimed_bytes(&StorageKeys::video_root(&del_job.video_id).unwrap())
+        .await
+        .unwrap();
+    metadata
+        .complete_deletion_job(&del_job.id, &del_job.video_id, 0, chrono::Utc::now())
+        .await
+        .unwrap();
     assert!(r2_backend.stat(&raw_key).await.is_err());
     assert!(local_backend
         .stat(&StorageKeys::cmaf_master_hls("vid-legacy-ec2").unwrap())

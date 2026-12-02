@@ -3326,3 +3326,81 @@ async fn worker_fails_job_if_runtime_policy_enables_aes128_without_key_provider(
     assert_eq!(failed.len(), 1);
     assert!(failed[0].2.contains("no EncryptionKeyProvider configured"));
 }
+
+#[tokio::test]
+async fn deletion_subservice_retries_transient_s3_failure_until_clean_purge() {
+    let meta = Arc::new(
+        stream_metadata::SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.seed("videos/vid_purge/cmaf/master.m3u8", b"#EXTM3U");
+    storage.seed("uploads/up_purge/part_0001", b"chunk-bytes");
+    *storage.fail_delete_prefix.lock().unwrap() = Some("videos/vid_purge/".into());
+
+    let now = Utc::now();
+    let asset = VideoAsset::new_vod("vid_purge", Some("tenant-a".into()), None, None);
+    let upload = UploadSession {
+        id: "up_purge".into(),
+        video_id: "vid_purge".into(),
+        target_key: "videos/vid_purge/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 100,
+        received_bytes: 100,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    meta.create_video(&asset, &upload).await.unwrap();
+    meta.enqueue_video_deletion(&stream_core::DeletionJobRecord {
+        id: "del_sub_1".into(),
+        video_id: "vid_purge".into(),
+        tenant_id: Some("tenant-a".into()),
+        storage_location: "local".into(),
+        upload_id: Some("up_purge".into()),
+        multipart_upload_id: None,
+        status: stream_core::DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let svc = stream_worker::deletion::VideoDeletionSubService::new(
+        meta.clone(),
+        Arc::new(stream_core::DefaultStorageResolver::new(storage.clone(), "local")),
+        Arc::new(stream_core::NoopMetricsRecorder),
+    );
+
+    // Attempt 1 hits transient storage failure -> stays Deleting and backoff prevents immediate reclaim.
+    let first = svc.process_next_job(now).await.unwrap();
+    assert!(first.is_some());
+    assert_eq!(meta.get_video("vid_purge").await.unwrap().status, VideoStatus::Deleting);
+    assert!(svc
+        .process_next_job(now + chrono::Duration::seconds(1))
+        .await
+        .unwrap()
+        .is_none());
+
+    // Recover storage and run after backoff -> purges all prefixes and marks VideoStatus::Deleted.
+    *storage.fail_delete_prefix.lock().unwrap() = None;
+    let second = svc
+        .process_next_job(now + chrono::Duration::seconds(10))
+        .await
+        .unwrap();
+    assert!(second.is_some());
+    assert_eq!(meta.get_video("vid_purge").await.unwrap().status, VideoStatus::Deleted);
+    assert!(matches!(
+        storage.stat("videos/vid_purge/cmaf/master.m3u8").await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        storage.stat("uploads/up_purge/part_0001").await,
+        Err(CoreError::NotFound(_))
+    ));
+}

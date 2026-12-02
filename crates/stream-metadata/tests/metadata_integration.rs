@@ -1544,3 +1544,243 @@ async fn db_startup_retry_bounds_wait_and_stops_on_cancel() {
     .unwrap_err();
     assert!(err.to_string().contains("cancelled"));
 }
+
+#[tokio::test]
+async fn upload_resumption_respects_tenant_isolation_and_48h_sliding_retention() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let asset_a = VideoAsset::new_vod(
+        "vid_res_a",
+        Some("tenant-a".into()),
+        Some("movie.mp4".into()),
+        None,
+    );
+    let upload_a = UploadSession {
+        id: "up_res_a".to_string(),
+        video_id: "vid_res_a".to_string(),
+        target_key: "uploads/up_res_a/raw".to_string(),
+        storage_upload_id: Some("mp-123".to_string()),
+        total_bytes: 1_000_000,
+        received_bytes: 500_000,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_video(&asset_a, &upload_a).await.unwrap();
+    store
+        .save_upload_resumption_meta(&stream_core::UploadResumptionMeta {
+            upload_id: "up_res_a".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            upload_fingerprint: Some("fp_sha256_abc".to_string()),
+            upload_strategy: "multipart_presigned".to_string(),
+            multipart_upload_id: Some("mp-123".to_string()),
+            last_activity_at: now,
+            expires_at: now + chrono::Duration::seconds(172_800),
+        })
+        .await
+        .unwrap();
+
+    // Cross-tenant lookup must NEVER match another tenant's upload.
+    assert!(store
+        .find_resumable_upload("tenant-b", "fp_sha256_abc", 1_000_000, now)
+        .await
+        .unwrap()
+        .is_none());
+    // Mismatched byte size must not match.
+    assert!(store
+        .find_resumable_upload("tenant-a", "fp_sha256_abc", 999_999, now)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Exact match within 48h window resumes cleanly.
+    let found = store
+        .find_resumable_upload("tenant-a", "fp_sha256_abc", 1_000_000, now)
+        .await
+        .unwrap()
+        .expect("expected resumable upload");
+    assert_eq!(found.id, "up_res_a");
+
+    // Not expired at +47h.
+    let before_48h = now + chrono::Duration::hours(47);
+    assert!(store
+        .find_expired_uploads(before_48h - chrono::Duration::hours(48), 20)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Simulate inactivity past 48h; upload is now expired for GC and excluded from resumption.
+    let expired_at = now - chrono::Duration::seconds(5);
+    store
+        .touch_upload_activity("up_res_a", now - chrono::Duration::hours(49), expired_at)
+        .await
+        .unwrap();
+    assert!(store
+        .find_resumable_upload("tenant-a", "fp_sha256_abc", 1_000_000, now)
+        .await
+        .unwrap()
+        .is_none());
+    let due_gc = store
+        .find_expired_uploads(now - chrono::Duration::hours(48), 20)
+        .await
+        .unwrap();
+    assert_eq!(due_gc.len(), 1);
+    assert_eq!(due_gc[0].id, "up_res_a");
+}
+
+#[tokio::test]
+async fn upsert_multipart_part_handles_retries_and_orders_parts() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let asset = VideoAsset::new_vod("vid_mp", None, Some("clip.mp4".into()), None);
+    let upload = UploadSession {
+        id: "up_mp".to_string(),
+        video_id: "vid_mp".to_string(),
+        target_key: "uploads/up_mp/raw".to_string(),
+        storage_upload_id: Some("mp-id".to_string()),
+        total_bytes: 15_000_000,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_video(&asset, &upload).await.unwrap();
+
+    store
+        .upsert_multipart_part(&stream_core::UploadPartRecord {
+            upload_id: "up_mp".to_string(),
+            part_number: 2,
+            storage_key: "etag-part2-v1".to_string(),
+            offset_start: 5_242_880,
+            size_bytes: 5_242_880,
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_multipart_part(&stream_core::UploadPartRecord {
+            upload_id: "up_mp".to_string(),
+            part_number: 1,
+            storage_key: "etag-part1".to_string(),
+            offset_start: 0,
+            size_bytes: 5_242_880,
+        })
+        .await
+        .unwrap();
+    // Overwrite part 2 idempotently
+    store
+        .upsert_multipart_part(&stream_core::UploadPartRecord {
+            upload_id: "up_mp".to_string(),
+            part_number: 2,
+            storage_key: "etag-part2-v2".to_string(),
+            offset_start: 5_242_880,
+            size_bytes: 5_242_880,
+        })
+        .await
+        .unwrap();
+
+    let parts = store.list_upload_parts("up_mp").await.unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].part_number, 1);
+    assert_eq!(parts[1].part_number, 2);
+    assert_eq!(parts[1].storage_key, "etag-part2-v2");
+}
+
+#[tokio::test]
+async fn deletion_outbox_tombstones_video_cancels_jobs_and_retries_until_complete() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let asset = VideoAsset::new_vod(
+        "vid_del_outbox",
+        Some("tenant-a".into()),
+        Some("d.mp4".into()),
+        None,
+    );
+    let upload = UploadSession {
+        id: "up_del_outbox".to_string(),
+        video_id: "vid_del_outbox".to_string(),
+        target_key: "uploads/up_del_outbox/raw".to_string(),
+        storage_upload_id: None,
+        total_bytes: 1024,
+        received_bytes: 1024,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_video(&asset, &upload).await.unwrap();
+
+    // Enqueue a transcode job first so deletion cancellation can be verified.
+    sqlx::query(
+        "INSERT INTO jobs (id, video_id, source_key, status, attempts, max_attempts, next_run_at, created_at, updated_at)
+         VALUES ('job_del_1', 'vid_del_outbox', 'videos/vid_del_outbox/raw.mp4', 'pending', 0, 3, ?1, ?1, ?1)",
+    )
+    .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let del_job = stream_core::DeletionJobRecord {
+        id: "del_job_1".to_string(),
+        video_id: "vid_del_outbox".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        storage_location: "local".to_string(),
+        upload_id: Some("up_del_outbox".to_string()),
+        multipart_upload_id: None,
+        status: stream_core::DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.enqueue_video_deletion(&del_job).await.unwrap();
+    // Idempotent second call while Deleting must succeed without duplicate row.
+    store.enqueue_video_deletion(&del_job).await.unwrap();
+
+    let tombstoned = store.get_video("vid_del_outbox").await.unwrap();
+    assert_eq!(tombstoned.status, stream_core::VideoStatus::Deleting);
+    let job_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = 'job_del_1'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(job_status, "cancelled");
+
+    let claimed = store
+        .claim_next_deletion_job(now)
+        .await
+        .unwrap()
+        .expect("should claim pending deletion job");
+    assert_eq!(claimed.attempts, 1);
+
+    let retry_at = now + chrono::Duration::seconds(30);
+    store
+        .fail_deletion_job(&claimed.id, "s3 503", retry_at, now)
+        .await
+        .unwrap();
+    assert!(store
+        .claim_next_deletion_job(now + chrono::Duration::seconds(5))
+        .await
+        .unwrap()
+        .is_none());
+
+    let retried = store
+        .claim_next_deletion_job(retry_at)
+        .await
+        .unwrap()
+        .expect("should reclaim after backoff");
+    assert_eq!(retried.attempts, 2);
+
+    store
+        .complete_deletion_job(&retried.id, "vid_del_outbox", 8192, retry_at)
+        .await
+        .unwrap();
+    let final_video = store.get_video("vid_del_outbox").await.unwrap();
+    assert_eq!(final_video.status, stream_core::VideoStatus::Deleted);
+}

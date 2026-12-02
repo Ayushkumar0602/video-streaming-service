@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod cancellation;
 pub mod compute;
+pub mod deletion;
 pub mod disk;
 pub mod dispatch;
 pub mod orchestrator;

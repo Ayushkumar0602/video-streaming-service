@@ -19,7 +19,7 @@ serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 subtle = "2.6"
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["io-util", "net", "sync"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
 

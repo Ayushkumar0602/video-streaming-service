@@ -163,6 +163,7 @@ pub enum VideoStatus {
     Processing,
     Ready,
     Failed,
+    Deleting,
     Deleted,
 }
 
@@ -175,6 +176,7 @@ impl VideoStatus {
             Self::Processing => "processing",
             Self::Ready => "ready",
             Self::Failed => "failed",
+            Self::Deleting => "deleting",
             Self::Deleted => "deleted",
         }
     }
@@ -186,17 +188,18 @@ impl VideoStatus {
     pub fn can_transition_to(&self, next: VideoStatus) -> bool {
         matches!(
             (self, next),
-            (Self::Uploading, Self::Queued | Self::Failed | Self::Deleted)
-                | (
-                    Self::Queued,
-                    Self::Processing | Self::Failed | Self::Deleted
-                )
-                | (
-                    Self::Processing,
-                    Self::Processing | Self::Queued | Self::Ready | Self::Failed | Self::Deleted
-                )
-                | (Self::Ready, Self::Deleted)
-                | (Self::Failed, Self::Deleted)
+            (
+                Self::Uploading,
+                Self::Queued | Self::Failed | Self::Deleting | Self::Deleted
+            ) | (
+                Self::Queued,
+                Self::Processing | Self::Failed | Self::Deleting | Self::Deleted
+            ) | (
+                Self::Processing,
+                Self::Processing | Self::Queued | Self::Ready | Self::Failed | Self::Deleting | Self::Deleted
+            ) | (Self::Ready, Self::Deleting | Self::Deleted)
+                | (Self::Failed, Self::Deleting | Self::Deleted)
+                | (Self::Deleting, Self::Deleted)
         )
     }
 
@@ -229,6 +232,7 @@ impl FromStr for VideoStatus {
             "processing" => Ok(Self::Processing),
             "ready" => Ok(Self::Ready),
             "failed" => Ok(Self::Failed),
+            "deleting" => Ok(Self::Deleting),
             "deleted" => Ok(Self::Deleted),
             other => Err(CoreError::Validation(format!(
                 "unknown video status '{other}'"
@@ -490,6 +494,74 @@ pub struct UploadPartRecord {
     pub storage_key: String,
     pub offset_start: u64,
     pub size_bytes: u64,
+}
+
+/// Resumption, 48h archive retention, and multipart state attached to an [`UploadSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResumptionMeta {
+    pub upload_id: String,
+    pub tenant_id: Option<String>,
+    pub upload_fingerprint: Option<String>,
+    pub upload_strategy: String,
+    pub multipart_upload_id: Option<String>,
+    pub last_activity_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Durable deletion outbox job status processed asynchronously by `VideoDeletionSubService`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletionJobStatus {
+    #[default]
+    Pending,
+    Processing,
+    Completed,
+    Failed,
+}
+
+impl DeletionJobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl FromStr for DeletionJobStatus {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "processing" => Ok(Self::Processing),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            other => Err(CoreError::Validation(format!(
+                "unknown deletion job status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Durable outbox entry for asynchronous batch video deletion and multipart abort cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionJobRecord {
+    pub id: String,
+    pub video_id: String,
+    pub tenant_id: Option<String>,
+    pub storage_location: String,
+    pub upload_id: Option<String>,
+    pub multipart_upload_id: Option<String>,
+    pub status: DeletionJobStatus,
+    pub attempts: u32,
+    pub next_retry_at: DateTime<Utc>,
+    pub last_error: Option<String>,
+    pub reclaimed_bytes: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Durable background transcode job claimed with a timed worker lease.

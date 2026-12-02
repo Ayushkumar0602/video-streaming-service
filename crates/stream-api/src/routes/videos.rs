@@ -9,15 +9,15 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    enforce_tenant_isolation, ClusterEvent, CoreError, ManifestMode, Rendition, SourceType,
-    StorageKeys, TenantScope, VideoAsset, VideoCursor, VideoStatus,
+    enforce_tenant_isolation, new_id, ClusterEvent, CoreError, DeletionJobRecord,
+    DeletionJobStatus, ManifestMode, Rendition, SourceType, StorageKeys, TenantScope, VideoAsset,
+    VideoCursor, VideoStatus,
 };
 
 use crate::auth::PlaybackTokenSigner;
 use crate::error::ApiError;
 use crate::state::{
-    authorize_request, record_control_audit_event, require_write_access, resolve_storage_with_sync,
-    AuditRecordInput,
+    authorize_request, record_control_audit_event, require_write_access, AuditRecordInput,
 };
 use crate::AppState;
 
@@ -219,7 +219,7 @@ pub async fn list_videos(
 
     let mut videos = Vec::with_capacity(assets.len());
     for asset in assets {
-        if asset.status == VideoStatus::Deleted {
+        if matches!(asset.status, VideoStatus::Deleted | VideoStatus::Deleting) {
             continue;
         }
         videos.push(VideoResponse::from_asset(
@@ -252,7 +252,7 @@ pub async fn get_video(
 
     StorageKeys::video_root(&id)?;
     let asset = state.metadata.get_video(&id).await?;
-    if asset.status == VideoStatus::Deleted {
+    if matches!(asset.status, VideoStatus::Deleted | VideoStatus::Deleting) {
         return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
     }
     enforce_tenant_isolation(
@@ -291,9 +291,9 @@ pub async fn delete_video(
     .await?;
     require_write_access(&state, &scope, "delete video")?;
 
-    let root_prefix = StorageKeys::video_root(&id)?;
+    let _ = StorageKeys::video_root(&id)?;
     let asset = state.metadata.get_video(&id).await?;
-    if asset.status == VideoStatus::Deleted {
+    if matches!(asset.status, VideoStatus::Deleted | VideoStatus::Deleting) {
         return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
     }
     enforce_tenant_isolation(
@@ -303,13 +303,35 @@ pub async fn delete_video(
         &format!("video '{id}'"),
     )?;
 
-    let storage =
-        resolve_storage_with_sync(&state, &asset.storage_location, asset.tenant_id.as_deref())
-            .await?;
     state.cancellations.cancel(&id);
+    let session = state.metadata.get_upload_by_video(&id).await?;
+    let multipart_upload_id = if let Some(ref s) = session {
+        state
+            .metadata
+            .get_upload_resumption_meta(&s.id)
+            .await?
+            .and_then(|m| m.multipart_upload_id)
+    } else {
+        None
+    };
+    let now = Utc::now();
     state
         .metadata
-        .transition_video_status(&id, VideoStatus::Deleted, None, None)
+        .enqueue_video_deletion(&DeletionJobRecord {
+            id: new_id(),
+            video_id: id.clone(),
+            tenant_id: asset.tenant_id.clone(),
+            storage_location: asset.storage_location.clone(),
+            upload_id: session.as_ref().map(|s| s.id.clone()),
+            multipart_upload_id,
+            status: DeletionJobStatus::Pending,
+            attempts: 0,
+            next_retry_at: now,
+            last_error: None,
+            reclaimed_bytes: 0,
+            created_at: now,
+            updated_at: now,
+        })
         .await?;
     state.ready_cache.invalidate(&id);
     state.manifest_cache.invalidate_video(&id);
@@ -319,13 +341,6 @@ pub async fn delete_video(
             video_id: id.clone(),
         })
         .await;
-    storage.delete_prefix(&root_prefix).await?;
-    if let Some(session) = state.metadata.get_upload_by_video(&id).await? {
-        let upload_prefix = StorageKeys::upload_prefix(&session.id)?;
-        storage.delete_prefix(&upload_prefix).await?;
-    }
-    state.ready_cache.invalidate(&id);
-    state.manifest_cache.invalidate_video(&id);
     let _ = state
         .control_bus
         .publish(ClusterEvent::VideoInvalidated {

@@ -1,0 +1,148 @@
+//! Dedicated asynchronous deletion sub-service reclaiming video & upload artifacts reliably.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use stream_core::{
+    new_id, AuditEvent, CoreError, CoreResult, DeletionJobRecord, MetadataStore, MetricsRecorder,
+    StorageKeys, StorageResolver,
+};
+use tracing::{info, warn};
+
+/// Exponential backoff base delay (5s -> 10s -> 20s -> ... capped at 1h).
+const DELETION_BACKOFF_BASE_SECS: i64 = 5;
+const DELETION_BACKOFF_CAP_SECS: i64 = 3600;
+
+/// Single-responsibility asynchronous deletion sub-service consuming `deletion_jobs`.
+#[derive(Clone)]
+pub struct VideoDeletionSubService {
+    metadata: Arc<dyn MetadataStore>,
+    storage_resolver: Arc<dyn StorageResolver>,
+    metrics: Arc<dyn MetricsRecorder>,
+}
+
+impl VideoDeletionSubService {
+    pub fn new(
+        metadata: Arc<dyn MetadataStore>,
+        storage_resolver: Arc<dyn StorageResolver>,
+        metrics: Arc<dyn MetricsRecorder>,
+    ) -> Self {
+        Self {
+            metadata,
+            storage_resolver,
+            metrics,
+        }
+    }
+
+    /// Processes all due deletion outbox jobs up to `max_jobs` in one sweep.
+    pub async fn drain_due_jobs(&self, max_jobs: usize) -> CoreResult<u64> {
+        let mut completed = 0u64;
+        for _ in 0..max_jobs.max(1) {
+            let now = Utc::now();
+            match self.process_next_job(now).await? {
+                Some(_) => completed = completed.saturating_add(1),
+                None => break,
+            }
+        }
+        Ok(completed)
+    }
+
+    /// Claims and executes one due deletion outbox job, scheduling retry backoff on failure.
+    pub async fn process_next_job(&self, now: DateTime<Utc>) -> CoreResult<Option<DeletionJobRecord>> {
+        let Some(job) = self.metadata.claim_next_deletion_job(now).await? else {
+            return Ok(None);
+        };
+
+        match self.execute_purge(&job).await {
+            Ok(reclaimed_bytes) => {
+                self.metadata
+                    .complete_deletion_job(&job.id, &job.video_id, reclaimed_bytes, now)
+                    .await?;
+                self.metrics.record_deletion_job("completed", reclaimed_bytes);
+                let _ = self
+                    .metadata
+                    .record_audit_event(&AuditEvent {
+                        id: new_id(),
+                        occurred_at: now,
+                        actor_subject: Some("worker-deletion-subservice".to_string()),
+                        actor_role: "worker".to_string(),
+                        tenant_id: job.tenant_id.clone(),
+                        action: "video.deleted".to_string(),
+                        target_type: "video".to_string(),
+                        target_id: Some(job.video_id.clone()),
+                        outcome: "ok".to_string(),
+                        source_ip: None,
+                        metadata_json: Some(
+                            serde_json::json!({ "reclaimed_bytes": reclaimed_bytes }).to_string(),
+                        ),
+                    })
+                    .await;
+                info!(
+                    job_id = %job.id,
+                    video_id = %job.video_id,
+                    reclaimed_bytes,
+                    "video deletion subservice purged artifacts cleanly"
+                );
+            }
+            Err(err) => {
+                let shift = job.attempts.saturating_sub(1).min(10);
+                let delay_secs = DELETION_BACKOFF_BASE_SECS
+                    .saturating_mul(1i64 << shift)
+                    .min(DELETION_BACKOFF_CAP_SECS);
+                let next_retry = now + ChronoDuration::seconds(delay_secs);
+                let err_msg = err.to_string();
+                warn!(
+                    job_id = %job.id,
+                    video_id = %job.video_id,
+                    attempts = job.attempts,
+                    delay_secs,
+                    error = %err_msg,
+                    "video deletion job failed transiently; scheduling exponential backoff"
+                );
+                self.metadata
+                    .fail_deletion_job(&job.id, &err_msg, next_retry, now)
+                    .await?;
+                self.metrics.record_deletion_job("failed", 0);
+            }
+        }
+
+        Ok(Some(job))
+    }
+
+    async fn execute_purge(&self, job: &DeletionJobRecord) -> CoreResult<u64> {
+        let storage = self.storage_resolver.resolve(&job.storage_location)?;
+        let mut reclaimed: u64 = 0;
+
+        if let (Some(upload_id), Some(mp_id)) = (&job.upload_id, &job.multipart_upload_id) {
+            if let Ok(session) = self.metadata.get_upload_session(upload_id).await {
+                if let Err(err) = storage
+                    .abort_multipart_upload_by_key(&session.target_key, mp_id)
+                    .await
+                {
+                    if !matches!(err, CoreError::NotFound(_)) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let video_prefix = StorageKeys::video_root(&job.video_id)?;
+        match storage.delete_prefix_reclaimed_bytes(&video_prefix).await {
+            Ok(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+            Err(CoreError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+
+        if let Some(ref upload_id) = job.upload_id {
+            if let Ok(upload_prefix) = StorageKeys::upload_prefix(upload_id) {
+                match storage.delete_prefix_reclaimed_bytes(&upload_prefix).await {
+                    Ok(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+                    Err(CoreError::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        Ok(reclaimed)
+    }
+}

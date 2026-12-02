@@ -9,11 +9,12 @@ use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use stream_core::{
     new_id, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec, AuditEvent,
-    AuthPolicyState, Codec, CoreError, CoreResult, DatabaseConfig, DeploymentManifestRecord,
-    IdempotencyRecord, JobQueueSummary, ManifestMode, MetadataStore, Rendition,
-    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, UploadBacklogSummary,
-    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
-    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    AuthPolicyState, Codec, CoreError, CoreResult, DatabaseConfig, DeletionJobRecord,
+    DeletionJobStatus, DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary, ManifestMode,
+    MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord,
+    UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset,
+    VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent, WebhookOutboxEntry,
+    WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -318,7 +319,7 @@ impl MetadataStore for PostgresMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = $1
                       AND (created_at, id) < ($2, $3)
                     ORDER BY created_at DESC, id DESC
@@ -340,7 +341,7 @@ impl MetadataStore for PostgresMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                       AND (created_at, id) < ($1, $2)
                     ORDER BY created_at DESC, id DESC
                     LIMIT $3",
@@ -360,7 +361,7 @@ impl MetadataStore for PostgresMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = $1
                     ORDER BY created_at DESC, id DESC
                     LIMIT $2 OFFSET $3",
@@ -380,7 +381,7 @@ impl MetadataStore for PostgresMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                     ORDER BY created_at DESC, id DESC
                     LIMIT $1 OFFSET $2",
                 )
@@ -444,6 +445,7 @@ impl MetadataStore for PostgresMetadataStore {
             VideoStatus::Processing => None,
             VideoStatus::Ready => Some("ready"),
             VideoStatus::Failed => Some("failed"),
+            VideoStatus::Deleting => Some("deleting"),
             VideoStatus::Deleted => None,
         };
         let now = Utc::now();
@@ -1104,9 +1106,12 @@ impl MetadataStore for PostgresMetadataStore {
             INNER JOIN videos v ON v.id = u.video_id
             WHERE u.completed = FALSE
               AND v.status = 'uploading'
-              AND u.updated_at < $1
+              AND (
+                  (u.expires_at IS NOT NULL AND u.expires_at <= $2)
+                  OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) < $1)
+              )
               AND (u.in_flight_token IS NULL OR u.in_flight_expires_at <= $2)
-            ORDER BY u.updated_at ASC, u.id ASC
+            ORDER BY COALESCE(u.expires_at, u.last_activity_at, u.updated_at) ASC, u.id ASC
             LIMIT $3",
         )
         .bind(older_than)
@@ -1223,7 +1228,7 @@ impl MetadataStore for PostgresMetadataStore {
                 last_error = 'video deleted',
                 updated_at = $1
             WHERE status = 'pending'
-              AND video_id IN (SELECT id FROM videos WHERE status = 'deleted')",
+              AND video_id IN (SELECT id FROM videos WHERE status IN ('deleted', 'deleting'))",
         )
         .bind(now)
         .execute(&mut *tx)
@@ -1239,7 +1244,7 @@ impl MetadataStore for PostgresMetadataStore {
             INNER JOIN videos v ON v.id = w.video_id
             WHERE w.status = 'pending'
               AND w.next_attempt_at <= $1
-              AND v.status != 'deleted'
+              AND v.status NOT IN ('deleted', 'deleting')
             ORDER BY w.next_attempt_at ASC, w.created_at ASC, w.id ASC
             FOR UPDATE OF w SKIP LOCKED
             LIMIT $2",
@@ -2038,7 +2043,7 @@ impl MetadataStore for PostgresMetadataStore {
                  progress_pct = 0,
                  error_message = NULL,
                  updated_at = $1
-             WHERE id = $2 AND status NOT IN ('deleted', 'ready')",
+             WHERE id = $2 AND status NOT IN ('deleted', 'deleting', 'ready')",
         )
         .bind(now)
         .bind(&video_id)
@@ -2272,6 +2277,324 @@ impl MetadataStore for PostgresMetadataStore {
         .await
         .map_err(map_sqlx_err)?;
         pg_row_to_auth_policy_state(&row)
+    }
+
+    async fn save_upload_resumption_meta(&self, meta: &UploadResumptionMeta) -> CoreResult<()> {
+        let tenant_clean = meta
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fp_clean = meta
+            .upload_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        sqlx::query(
+            "UPDATE upload_sessions
+             SET tenant_id = $1,
+                 upload_fingerprint = $2,
+                 upload_strategy = $3,
+                 multipart_upload_id = $4,
+                 last_activity_at = $5,
+                 expires_at = $6
+             WHERE id = $7",
+        )
+        .bind(tenant_clean)
+        .bind(fp_clean)
+        .bind(meta.upload_strategy.trim())
+        .bind(meta.multipart_upload_id.as_deref())
+        .bind(meta.last_activity_at)
+        .bind(meta.expires_at)
+        .bind(&meta.upload_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn get_upload_resumption_meta(
+        &self,
+        upload_id: &str,
+    ) -> CoreResult<Option<UploadResumptionMeta>> {
+        let row = sqlx::query(
+            "SELECT
+                id, tenant_id, upload_fingerprint, upload_strategy, multipart_upload_id,
+                COALESCE(last_activity_at, updated_at) AS last_activity_at,
+                COALESCE(expires_at, updated_at) AS expires_at
+             FROM upload_sessions
+             WHERE id = $1",
+        )
+        .bind(upload_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(pg_row_to_upload_resumption_meta).transpose()
+    }
+
+    async fn find_resumable_upload(
+        &self,
+        tenant_id: &str,
+        upload_fingerprint: &str,
+        total_bytes: u64,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Option<UploadSession>> {
+        let fp = upload_fingerprint.trim();
+        if fp.is_empty() {
+            return Ok(None);
+        }
+        let tenant_norm = tenant_id.trim();
+        let total_i64 = u64_to_i64(total_bytes, "total_bytes")?;
+
+        let row = sqlx::query(
+            "SELECT
+                u.id, u.video_id, u.target_key, u.storage_upload_id, u.total_bytes,
+                u.received_bytes, u.completed, u.created_at, u.updated_at
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE COALESCE(u.tenant_id, '') = $1
+               AND u.upload_fingerprint = $2
+               AND u.total_bytes = $3
+               AND u.completed = FALSE
+               AND v.status = 'uploading'
+               AND (u.expires_at IS NULL OR u.expires_at > $4)
+             ORDER BY COALESCE(u.last_activity_at, u.updated_at) DESC, u.created_at DESC, u.id DESC
+             LIMIT 1",
+        )
+        .bind(tenant_norm)
+        .bind(fp)
+        .bind(total_i64)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_upload_session).transpose()
+    }
+
+    async fn touch_upload_activity(
+        &self,
+        upload_id: &str,
+        last_activity_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "UPDATE upload_sessions
+             SET last_activity_at = $1,
+                 expires_at = $2
+             WHERE id = $3",
+        )
+        .bind(last_activity_at)
+        .bind(expires_at)
+        .bind(upload_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn upsert_multipart_part(&self, part: &UploadPartRecord) -> CoreResult<()> {
+        let part_num = i32::try_from(part.part_number)
+            .map_err(|_| CoreError::Validation("part_number out of i32 range".into()))?;
+        let offset_i64 = u64_to_i64(part.offset_start, "offset_start")?;
+        let size_i64 = u64_to_i64(part.size_bytes, "size_bytes")?;
+
+        sqlx::query(
+            "INSERT INTO upload_parts (upload_id, part_number, storage_key, offset_start, size_bytes, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT(upload_id, part_number) DO UPDATE SET
+                 storage_key = EXCLUDED.storage_key,
+                 offset_start = EXCLUDED.offset_start,
+                 size_bytes = EXCLUDED.size_bytes",
+        )
+        .bind(&part.upload_id)
+        .bind(part_num)
+        .bind(&part.storage_key)
+        .bind(offset_i64)
+        .bind(size_i64)
+        .bind(Utc::now())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn enqueue_video_deletion(&self, job: &DeletionJobRecord) -> CoreResult<()> {
+        let mut tx = self.begin_tx().await?;
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM videos WHERE id = $1 FOR UPDATE",
+        )
+        .bind(&job.video_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(status) = status else {
+            return Err(CoreError::NotFound(format!("video '{}'", job.video_id)));
+        };
+        if status == "deleted" {
+            return Err(CoreError::NotFound(format!("video '{}'", job.video_id)));
+        }
+
+        let reclaimed_i64 = u64_to_i64(job.reclaimed_bytes, "reclaimed_bytes")?;
+        let attempts_i32 = i32::try_from(job.attempts).unwrap_or(i32::MAX);
+
+        sqlx::query(
+            "UPDATE videos
+             SET status = 'deleting',
+                 updated_at = $1
+             WHERE id = $2 AND status NOT IN ('deleted', 'deleting')",
+        )
+        .bind(job.updated_at)
+        .bind(&job.video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "UPDATE jobs
+             SET status = 'cancelled',
+                 claimed_by = NULL,
+                 lease_expires_at = NULL,
+                 last_error = COALESCE(last_error, 'video deleted'),
+                 updated_at = $1
+             WHERE video_id = $2 AND status IN ('pending', 'queued', 'leased', 'running')",
+        )
+        .bind(job.updated_at)
+        .bind(&job.video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "INSERT INTO deletion_jobs (
+                id, video_id, tenant_id, storage_location, upload_id, multipart_upload_id,
+                status, attempts, next_retry_at, last_error, reclaimed_bytes, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT(video_id) DO NOTHING",
+        )
+        .bind(&job.id)
+        .bind(&job.video_id)
+        .bind(job.tenant_id.as_deref())
+        .bind(&job.storage_location)
+        .bind(job.upload_id.as_deref())
+        .bind(job.multipart_upload_id.as_deref())
+        .bind(job.status.as_str())
+        .bind(attempts_i32)
+        .bind(job.next_retry_at)
+        .bind(job.last_error.as_deref())
+        .bind(reclaimed_i64)
+        .bind(job.created_at)
+        .bind(job.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn claim_next_deletion_job(
+        &self,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Option<DeletionJobRecord>> {
+        let stale_cutoff = now - chrono::Duration::seconds(300);
+        let row = sqlx::query(
+            "WITH candidate AS (
+                 SELECT id
+                 FROM deletion_jobs
+                 WHERE (status IN ('pending', 'failed') AND next_retry_at <= $1)
+                    OR (status = 'processing' AND updated_at <= $2)
+                 ORDER BY next_retry_at ASC, created_at ASC, id ASC
+                 FOR UPDATE SKIP LOCKED
+                 LIMIT 1
+             )
+             UPDATE deletion_jobs
+             SET status = 'processing',
+                 attempts = attempts + 1,
+                 updated_at = $1
+             FROM candidate
+             WHERE deletion_jobs.id = candidate.id
+             RETURNING deletion_jobs.id, deletion_jobs.video_id, deletion_jobs.tenant_id,
+                       deletion_jobs.storage_location, deletion_jobs.upload_id,
+                       deletion_jobs.multipart_upload_id, deletion_jobs.status,
+                       deletion_jobs.attempts, deletion_jobs.next_retry_at,
+                       deletion_jobs.last_error, deletion_jobs.reclaimed_bytes,
+                       deletion_jobs.created_at, deletion_jobs.updated_at",
+        )
+        .bind(now)
+        .bind(stale_cutoff)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref().map(pg_row_to_deletion_job).transpose()
+    }
+
+    async fn complete_deletion_job(
+        &self,
+        job_id: &str,
+        video_id: &str,
+        reclaimed_bytes: u64,
+        finished_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let mut tx = self.begin_tx().await?;
+        let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
+
+        sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'completed',
+                 reclaimed_bytes = $1,
+                 last_error = NULL,
+                 updated_at = $2
+             WHERE id = $3",
+        )
+        .bind(reclaimed_i64)
+        .bind(finished_at)
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "UPDATE videos
+             SET status = 'deleted',
+                 updated_at = $1
+             WHERE id = $2",
+        )
+        .bind(finished_at)
+        .bind(video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn fail_deletion_job(
+        &self,
+        job_id: &str,
+        error: &str,
+        next_retry_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'failed',
+                 last_error = $1,
+                 next_retry_at = $2,
+                 updated_at = $3
+             WHERE id = $4",
+        )
+        .bind(error)
+        .bind(next_retry_at)
+        .bind(updated_at)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
     }
 }
 
@@ -2695,6 +3018,40 @@ fn row_to_webhook_outbox(row: &PgRow) -> CoreResult<WebhookOutboxEntry> {
         next_attempt_at: row.try_get("next_attempt_at").map_err(map_sqlx_err)?,
         lease_token: row.try_get("lease_token").map_err(map_sqlx_err)?,
         last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
+}
+
+fn pg_row_to_upload_resumption_meta(row: &PgRow) -> CoreResult<UploadResumptionMeta> {
+    Ok(UploadResumptionMeta {
+        upload_id: row.try_get("id").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        upload_fingerprint: row.try_get("upload_fingerprint").map_err(map_sqlx_err)?,
+        upload_strategy: row.try_get("upload_strategy").map_err(map_sqlx_err)?,
+        multipart_upload_id: row.try_get("multipart_upload_id").map_err(map_sqlx_err)?,
+        last_activity_at: row.try_get("last_activity_at").map_err(map_sqlx_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_sqlx_err)?,
+    })
+}
+
+fn pg_row_to_deletion_job(row: &PgRow) -> CoreResult<DeletionJobRecord> {
+    let status_raw: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
+    let reclaimed_raw: i64 = row.try_get("reclaimed_bytes").map_err(map_sqlx_err)?;
+
+    Ok(DeletionJobRecord {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        storage_location: row.try_get("storage_location").map_err(map_sqlx_err)?,
+        upload_id: row.try_get("upload_id").map_err(map_sqlx_err)?,
+        multipart_upload_id: row.try_get("multipart_upload_id").map_err(map_sqlx_err)?,
+        status: DeletionJobStatus::from_str(&status_raw)?,
+        attempts: i32_to_u32(attempts_raw, "attempts")?,
+        next_retry_at: row.try_get("next_retry_at").map_err(map_sqlx_err)?,
+        last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        reclaimed_bytes: i64_to_u64(reclaimed_raw, "reclaimed_bytes")?,
         created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
         updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
     })

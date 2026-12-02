@@ -18,11 +18,12 @@ use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
     new_id, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec, AuditEvent,
     AuthIdpAttachmentSpec, AuthPolicyState, Codec, CoreError, CoreResult, DatabaseBackendKind,
-    DatabaseConfig, DeploymentManifestRecord, DispatchPolicySpec, IdempotencyRecord,
-    JobQueueSummary, ManifestMode, MediaDefaultsSpec, MetadataStore, Rendition,
-    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, UploadBacklogSummary,
-    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
-    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    DatabaseConfig, DeletionJobRecord, DeletionJobStatus, DeploymentManifestRecord,
+    DispatchPolicySpec, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaDefaultsSpec,
+    MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys,
+    StorageProfileRecord, UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta,
+    UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent,
+    WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -436,7 +437,7 @@ impl MetadataStore for SqliteMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = ?1
                       AND (created_at, id) < (?2, ?3)
                     ORDER BY created_at DESC, id DESC
@@ -458,7 +459,7 @@ impl MetadataStore for SqliteMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                       AND (created_at, id) < (?1, ?2)
                     ORDER BY created_at DESC, id DESC
                     LIMIT ?3",
@@ -478,7 +479,7 @@ impl MetadataStore for SqliteMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                       AND tenant_id = ?1
                     ORDER BY created_at DESC, id DESC
                     LIMIT ?2 OFFSET ?3",
@@ -498,7 +499,7 @@ impl MetadataStore for SqliteMetadataStore {
                         poster_key, storyboard_key, has_dash, duration_secs, source_width, source_height,
                         webhook_url, error_message, storage_location, created_at, updated_at
                     FROM videos
-                    WHERE status != 'deleted'
+                    WHERE status NOT IN ('deleted', 'deleting')
                     ORDER BY created_at DESC, id DESC
                     LIMIT ?1 OFFSET ?2",
                 )
@@ -563,6 +564,7 @@ impl MetadataStore for SqliteMetadataStore {
                 VideoStatus::Processing => None,
                 VideoStatus::Ready => Some("ready"),
                 VideoStatus::Failed => Some("failed"),
+                VideoStatus::Deleting => Some("deleting"),
                 VideoStatus::Deleted => None,
             };
             let now = to_sqlite_ts(Utc::now());
@@ -1279,9 +1281,12 @@ impl MetadataStore for SqliteMetadataStore {
             INNER JOIN videos v ON v.id = u.video_id
             WHERE u.completed = 0
               AND v.status = 'uploading'
-              AND u.updated_at < ?1
+              AND (
+                  (u.expires_at IS NOT NULL AND u.expires_at <= ?2)
+                  OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) < ?1)
+              )
               AND (u.in_flight_token IS NULL OR u.in_flight_expires_at <= ?2)
-            ORDER BY u.updated_at ASC, u.id ASC
+            ORDER BY COALESCE(u.expires_at, u.last_activity_at, u.updated_at) ASC, u.id ASC
             LIMIT ?3",
         )
         .bind(cutoff_ts)
@@ -1415,7 +1420,7 @@ impl MetadataStore for SqliteMetadataStore {
                     last_error = 'video deleted',
                     updated_at = ?1
                 WHERE status = 'pending'
-                  AND video_id IN (SELECT id FROM videos WHERE status = 'deleted')",
+                  AND video_id IN (SELECT id FROM videos WHERE status IN ('deleted', 'deleting'))",
             )
             .bind(&now_ts)
             .execute(tx.conn())
@@ -1431,7 +1436,7 @@ impl MetadataStore for SqliteMetadataStore {
                 INNER JOIN videos v ON v.id = w.video_id
                 WHERE w.status = 'pending'
                   AND w.next_attempt_at <= ?1
-                  AND v.status != 'deleted'
+                  AND v.status NOT IN ('deleted', 'deleting')
                 ORDER BY w.next_attempt_at ASC, w.created_at ASC, w.id ASC
                 LIMIT ?2",
             )
@@ -2278,7 +2283,7 @@ impl MetadataStore for SqliteMetadataStore {
                      progress_pct = 0,
                      error_message = NULL,
                      updated_at = ?1
-                 WHERE id = ?2 AND status NOT IN ('deleted', 'ready')",
+                 WHERE id = ?2 AND status NOT IN ('deleted', 'deleting', 'ready')",
             )
             .bind(&now_ts)
             .bind(&video_id)
@@ -2539,6 +2544,375 @@ impl MetadataStore for SqliteMetadataStore {
         .map_err(map_sqlx_err)?;
         row_to_auth_policy_state(&row)
     }
+
+    async fn save_upload_resumption_meta(&self, meta: &UploadResumptionMeta) -> CoreResult<()> {
+        let last_activity_ts = to_sqlite_ts(meta.last_activity_at);
+        let expires_ts = to_sqlite_ts(meta.expires_at);
+        let tenant_clean = meta
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fp_clean = meta
+            .upload_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        sqlx::query(
+            "UPDATE upload_sessions
+             SET tenant_id = ?1,
+                 upload_fingerprint = ?2,
+                 upload_strategy = ?3,
+                 multipart_upload_id = ?4,
+                 last_activity_at = ?5,
+                 expires_at = ?6
+             WHERE id = ?7",
+        )
+        .bind(tenant_clean)
+        .bind(fp_clean)
+        .bind(meta.upload_strategy.trim())
+        .bind(meta.multipart_upload_id.as_deref())
+        .bind(&last_activity_ts)
+        .bind(&expires_ts)
+        .bind(&meta.upload_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn get_upload_resumption_meta(
+        &self,
+        upload_id: &str,
+    ) -> CoreResult<Option<UploadResumptionMeta>> {
+        let row = sqlx::query(
+            "SELECT
+                id, tenant_id, upload_fingerprint, upload_strategy, multipart_upload_id,
+                COALESCE(last_activity_at, updated_at) AS last_activity_at,
+                COALESCE(expires_at, updated_at) AS expires_at
+             FROM upload_sessions
+             WHERE id = ?1",
+        )
+        .bind(upload_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_upload_resumption_meta).transpose()
+    }
+
+    async fn find_resumable_upload(
+        &self,
+        tenant_id: &str,
+        upload_fingerprint: &str,
+        total_bytes: u64,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Option<UploadSession>> {
+        let fp = upload_fingerprint.trim();
+        if fp.is_empty() {
+            return Ok(None);
+        }
+        let tenant_norm = tenant_id.trim();
+        let total_i64 = u64_to_i64(total_bytes, "total_bytes")?;
+        let now_ts = to_sqlite_ts(now);
+
+        let row = sqlx::query(
+            "SELECT
+                u.id, u.video_id, u.target_key, u.storage_upload_id, u.total_bytes,
+                u.received_bytes, u.completed, u.created_at, u.updated_at
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE COALESCE(u.tenant_id, '') = ?1
+               AND u.upload_fingerprint = ?2
+               AND u.total_bytes = ?3
+               AND u.completed = 0
+               AND v.status = 'uploading'
+               AND (u.expires_at IS NULL OR u.expires_at > ?4)
+             ORDER BY COALESCE(u.last_activity_at, u.updated_at) DESC, u.created_at DESC, u.id DESC
+             LIMIT 1",
+        )
+        .bind(tenant_norm)
+        .bind(fp)
+        .bind(total_i64)
+        .bind(&now_ts)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_upload_session).transpose()
+    }
+
+    async fn touch_upload_activity(
+        &self,
+        upload_id: &str,
+        last_activity_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let activity_ts = to_sqlite_ts(last_activity_at);
+        let expires_ts = to_sqlite_ts(expires_at);
+        sqlx::query(
+            "UPDATE upload_sessions
+             SET last_activity_at = ?1,
+                 expires_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(&activity_ts)
+        .bind(&expires_ts)
+        .bind(upload_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn upsert_multipart_part(&self, part: &UploadPartRecord) -> CoreResult<()> {
+        let now_ts = to_sqlite_ts(Utc::now());
+        let part_num = i64::from(part.part_number);
+        let offset_i64 = u64_to_i64(part.offset_start, "offset_start")?;
+        let size_i64 = u64_to_i64(part.size_bytes, "size_bytes")?;
+
+        sqlx::query(
+            "INSERT INTO upload_parts (upload_id, part_number, storage_key, offset_start, size_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(upload_id, part_number) DO UPDATE SET
+                 storage_key = excluded.storage_key,
+                 offset_start = excluded.offset_start,
+                 size_bytes = excluded.size_bytes",
+        )
+        .bind(&part.upload_id)
+        .bind(part_num)
+        .bind(&part.storage_key)
+        .bind(offset_i64)
+        .bind(size_i64)
+        .bind(&now_ts)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn enqueue_video_deletion(&self, job: &DeletionJobRecord) -> CoreResult<()> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM videos WHERE id = ?1",
+            )
+            .bind(&job.video_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let Some(status) = status else {
+                return Err(CoreError::NotFound(format!("video '{}'", job.video_id)));
+            };
+            if status == "deleted" {
+                return Err(CoreError::NotFound(format!("video '{}'", job.video_id)));
+            }
+
+            let created_ts = to_sqlite_ts(job.created_at);
+            let updated_ts = to_sqlite_ts(job.updated_at);
+            let next_retry_ts = to_sqlite_ts(job.next_retry_at);
+            let reclaimed_i64 = u64_to_i64(job.reclaimed_bytes, "reclaimed_bytes")?;
+            let attempts_i64 = i64::from(job.attempts);
+
+            sqlx::query(
+                "UPDATE videos
+                 SET status = 'deleting',
+                     updated_at = ?1
+                 WHERE id = ?2 AND status NOT IN ('deleted', 'deleting')",
+            )
+            .bind(&updated_ts)
+            .bind(&job.video_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "UPDATE jobs
+                 SET status = 'cancelled',
+                     claimed_by = NULL,
+                     lease_expires_at = NULL,
+                     last_error = COALESCE(last_error, 'video deleted'),
+                     updated_at = ?1
+                 WHERE video_id = ?2 AND status IN ('pending', 'queued', 'leased', 'running')",
+            )
+            .bind(&updated_ts)
+            .bind(&job.video_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "INSERT INTO deletion_jobs (
+                    id, video_id, tenant_id, storage_location, upload_id, multipart_upload_id,
+                    status, attempts, next_retry_at, last_error, reclaimed_bytes, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(video_id) DO NOTHING",
+            )
+            .bind(&job.id)
+            .bind(&job.video_id)
+            .bind(job.tenant_id.as_deref())
+            .bind(&job.storage_location)
+            .bind(job.upload_id.as_deref())
+            .bind(job.multipart_upload_id.as_deref())
+            .bind(job.status.as_str())
+            .bind(attempts_i64)
+            .bind(&next_retry_ts)
+            .bind(job.last_error.as_deref())
+            .bind(reclaimed_i64)
+            .bind(&created_ts)
+            .bind(&updated_ts)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => tx.commit().await,
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn claim_next_deletion_job(
+        &self,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Option<DeletionJobRecord>> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let now_ts = to_sqlite_ts(now);
+            let stale_ts = to_sqlite_ts(now - chrono::Duration::seconds(300));
+            let candidate_id: Option<String> = sqlx::query_scalar(
+                "SELECT id
+                 FROM deletion_jobs
+                 WHERE (status IN ('pending', 'failed') AND next_retry_at <= ?1)
+                    OR (status = 'processing' AND updated_at <= ?2)
+                 ORDER BY next_retry_at ASC, created_at ASC, id ASC
+                 LIMIT 1",
+            )
+            .bind(&now_ts)
+            .bind(&stale_ts)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let Some(job_id) = candidate_id else {
+                return Ok(None);
+            };
+
+            let row = sqlx::query(
+                "UPDATE deletion_jobs
+                 SET status = 'processing',
+                     attempts = attempts + 1,
+                     updated_at = ?1
+                 WHERE id = ?2
+                 RETURNING id, video_id, tenant_id, storage_location, upload_id, multipart_upload_id,
+                           status, attempts, next_retry_at, last_error, reclaimed_bytes, created_at, updated_at",
+            )
+            .bind(&now_ts)
+            .bind(&job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            row.as_ref().map(row_to_deletion_job).transpose()
+        }
+        .await;
+
+        match res {
+            Ok(job) => {
+                tx.commit().await?;
+                Ok(job)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn complete_deletion_job(
+        &self,
+        job_id: &str,
+        video_id: &str,
+        reclaimed_bytes: u64,
+        finished_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let ts = to_sqlite_ts(finished_at);
+            let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
+
+            sqlx::query(
+                "UPDATE deletion_jobs
+                 SET status = 'completed',
+                     reclaimed_bytes = ?1,
+                     last_error = NULL,
+                     updated_at = ?2
+                 WHERE id = ?3",
+            )
+            .bind(reclaimed_i64)
+            .bind(&ts)
+            .bind(job_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "UPDATE videos
+                 SET status = 'deleted',
+                     updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(&ts)
+            .bind(video_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => tx.commit().await,
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn fail_deletion_job(
+        &self,
+        job_id: &str,
+        error: &str,
+        next_retry_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let next_retry_ts = to_sqlite_ts(next_retry_at);
+        let updated_ts = to_sqlite_ts(updated_at);
+        sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'failed',
+                 last_error = ?1,
+                 next_retry_at = ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+        )
+        .bind(error)
+        .bind(&next_retry_ts)
+        .bind(&updated_ts)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
 }
 
 pub(crate) const DEFAULT_ADMIN_UPLOAD_EXPIRY_SECS: i64 = 86_400;
@@ -2590,7 +2964,7 @@ pub(crate) fn validate_admin_job_retry_preconditions(
     video_id: &str,
     video_status: &str,
 ) -> CoreResult<()> {
-    if matches!(video_status, "deleted" | "ready") {
+    if matches!(video_status, "deleted" | "deleting" | "ready") {
         return Err(CoreError::Conflict(format!(
             "cannot retry job '{job_id}' because parent video '{video_id}' is '{video_status}'"
         )));
@@ -3260,5 +3634,45 @@ fn row_to_webhook_outbox(row: &SqliteRow) -> CoreResult<WebhookOutboxEntry> {
         last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
         created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
+    })
+}
+
+fn row_to_upload_resumption_meta(row: &SqliteRow) -> CoreResult<UploadResumptionMeta> {
+    let last_activity_raw: String = row.try_get("last_activity_at").map_err(map_sqlx_err)?;
+    let expires_raw: String = row.try_get("expires_at").map_err(map_sqlx_err)?;
+
+    Ok(UploadResumptionMeta {
+        upload_id: row.try_get("id").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        upload_fingerprint: row.try_get("upload_fingerprint").map_err(map_sqlx_err)?,
+        upload_strategy: row.try_get("upload_strategy").map_err(map_sqlx_err)?,
+        multipart_upload_id: row.try_get("multipart_upload_id").map_err(map_sqlx_err)?,
+        last_activity_at: from_sqlite_ts(&last_activity_raw, "last_activity_at")?,
+        expires_at: from_sqlite_ts(&expires_raw, "expires_at")?,
+    })
+}
+
+fn row_to_deletion_job(row: &SqliteRow) -> CoreResult<DeletionJobRecord> {
+    let status_raw: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let attempts_raw: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+    let next_retry_raw: String = row.try_get("next_retry_at").map_err(map_sqlx_err)?;
+    let reclaimed_raw: i64 = row.try_get("reclaimed_bytes").map_err(map_sqlx_err)?;
+    let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let updated_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+
+    Ok(DeletionJobRecord {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        storage_location: row.try_get("storage_location").map_err(map_sqlx_err)?,
+        upload_id: row.try_get("upload_id").map_err(map_sqlx_err)?,
+        multipart_upload_id: row.try_get("multipart_upload_id").map_err(map_sqlx_err)?,
+        status: DeletionJobStatus::from_str(&status_raw)?,
+        attempts: i64_to_u32(attempts_raw, "attempts")?,
+        next_retry_at: from_sqlite_ts(&next_retry_raw, "next_retry_at")?,
+        last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        reclaimed_bytes: i64_to_u64(reclaimed_raw, "reclaimed_bytes")?,
+        created_at: from_sqlite_ts(&created_raw, "created_at")?,
+        updated_at: from_sqlite_ts(&updated_raw, "updated_at")?,
     })
 }

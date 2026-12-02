@@ -74,6 +74,10 @@ pub fn base_api_router(state: AppState) -> Router {
                 .put(uploads::put_upload),
         )
         .route(
+            "/v1/uploads/{upload_id}/parts",
+            post(uploads::presign_upload_parts),
+        )
+        .route(
             "/v1/uploads/{upload_id}/complete",
             post(uploads::complete_upload),
         )

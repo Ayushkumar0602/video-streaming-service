@@ -30,15 +30,15 @@ use sha2::{Digest, Sha256};
 #[cfg(any(feature = "azblob", feature = "gcs"))]
 use stream_core::StorageBackendKind;
 use stream_core::{
-    validate_webhook_target_url, CoreError, CoreResult, PresignedUploadTarget, StorageConfig,
-    StorageProfileInput,
+    validate_webhook_target_url, CompletedPartSpec, CoreError, CoreResult, PresignedUploadTarget,
+    SignedPartTarget, StorageConfig, StorageProfileInput,
 };
 use zeroize::Zeroize;
 
 #[cfg(any(feature = "azblob", feature = "gcs"))]
 use crate::map_opendal_err;
 #[cfg(any(feature = "azblob", feature = "gcs"))]
-use crate::ssrf::build_ssrf_safe_http_transporter;
+use crate::ssrf::{build_ssrf_safe_http_client, build_ssrf_safe_http_transporter};
 #[cfg(any(feature = "azblob", feature = "gcs"))]
 use crate::upload::UploadCoordinator;
 use crate::OpenDalStorage;
@@ -56,6 +56,44 @@ pub trait CustomObjectPresigner: Send + Sync + fmt::Debug {
     ) -> CoreResult<PresignedUploadTarget>;
 
     async fn presign_get(&self, key: &str, expires_in_secs: u64) -> CoreResult<String>;
+
+    async fn init_multipart_upload(
+        &self,
+        _key: &str,
+        _content_type: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn presign_upload_part(
+        &self,
+        _key: &str,
+        _multipart_upload_id: &str,
+        _part_number: u32,
+        _content_length: Option<u64>,
+        _expires_in_secs: u64,
+    ) -> CoreResult<Option<SignedPartTarget>> {
+        Ok(None)
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        _key: &str,
+        _multipart_upload_id: &str,
+        _parts: &[CompletedPartSpec],
+    ) -> CoreResult<()> {
+        Err(CoreError::Validation(
+            "multipart_presigned is not supported by this storage signer".into(),
+        ))
+    }
+
+    async fn abort_multipart_upload_by_key(
+        &self,
+        _key: &str,
+        _multipart_upload_id: &str,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Azure Blob Storage SharedKey SAS signer (`sv=2022-11-02`, HMAC-SHA256).
@@ -175,6 +213,73 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
 
     async fn presign_get(&self, key: &str, expires_in_secs: u64) -> CoreResult<String> {
         self.sign_sas(key, "r", Utc::now(), expires_in_secs)
+    }
+
+    async fn init_multipart_upload(
+        &self,
+        _key: &str,
+        _content_type: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        Ok(Some("azblob-block-list".to_string()))
+    }
+
+    async fn presign_upload_part(
+        &self,
+        key: &str,
+        _multipart_upload_id: &str,
+        part_number: u32,
+        content_length: Option<u64>,
+        expires_in_secs: u64,
+    ) -> CoreResult<Option<SignedPartTarget>> {
+        if part_number == 0 || part_number > 50_000 {
+            return Err(CoreError::Validation(format!(
+                "invalid Azure block part_number {part_number}"
+            )));
+        }
+        let ttl = expires_in_secs.max(1);
+        let sas_url = self.sign_sas(key, "cw", Utc::now(), ttl)?;
+        let block_id = BASE64_STANDARD.encode(format!("{part_number:06}"));
+        let url = format!("{sas_url}&comp=block&blockid={}", pct_encode(&block_id, true));
+        let mut headers = std::collections::BTreeMap::new();
+        if let Some(len) = content_length {
+            headers.insert("Content-Length".to_string(), len.to_string());
+        }
+        Ok(Some(SignedPartTarget {
+            part_number,
+            method: "PUT".to_string(),
+            url,
+            headers,
+            expires_in_secs: ttl,
+        }))
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        _multipart_upload_id: &str,
+        parts: &[CompletedPartSpec],
+    ) -> CoreResult<()> {
+        let xml = crate::multipart::build_azblob_block_list_xml(parts)?;
+        let sas_url = self.sign_sas(key, "cw", Utc::now(), 300)?;
+        let commit_url = format!("{sas_url}&comp=blocklist");
+        let allow_private = self.endpoint.starts_with("http://");
+        let client = build_ssrf_safe_http_client(None, allow_private)?;
+        let resp = client
+            .put(commit_url)
+            .header("Content-Type", "application/xml")
+            .body(xml)
+            .send()
+            .await
+            .map_err(|err| CoreError::Storage(format!("Azure PutBlockList failed: {err}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Storage(format!(
+                "Azure PutBlockList returned HTTP {}: {body}",
+                status.as_u16()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -530,6 +635,7 @@ impl OpenDalStorage {
             public_base_url: clean_public_base_url(public_base_url),
             upload,
             custom_presigner: Some(presigner),
+            s3_multipart: None,
         })
     }
 
@@ -598,6 +704,7 @@ impl OpenDalStorage {
             public_base_url: clean_public_base_url(public_base_url),
             upload,
             custom_presigner: Some(presigner),
+            s3_multipart: None,
         })
     }
 
@@ -638,7 +745,7 @@ fn form_urlencoded(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-fn pct_encode(input: &str, encode_slash: bool) -> String {
+pub(crate) fn pct_encode(input: &str, encode_slash: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         let unreserved = b.is_ascii_alphanumeric()

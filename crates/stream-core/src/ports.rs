@@ -17,11 +17,12 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec,
     AuditEvent, AuthPolicyState, Codec, ComputeDispatchReceipt, ComputeDispatchRequest, CoreError,
-    CoreResult, DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary, ManifestMode,
-    MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
+    CoreResult, DeletionJobRecord, DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary,
+    ManifestMode, MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
     RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
-    StorageProfileSummary, TranscodeJob, UploadBacklogSummary, UploadPartRecord, UploadSession,
-    VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
+    StorageProfileSummary, TranscodeJob, UploadBacklogSummary, UploadPartRecord,
+    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary,
+    VideoStatus, WebhookOutboxEntry,
 };
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
@@ -56,6 +57,24 @@ pub struct PresignedUploadTarget {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+}
+
+/// Signed direct-to-object-store part upload instruction for multipart browser uploads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPartTarget {
+    pub part_number: u32,
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub expires_in_secs: u64,
+}
+
+/// Completed part descriptor supplied when finalizing a vendor-neutral multipart upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedPartSpec {
+    pub part_number: u32,
+    pub etag: String,
 }
 
 /// Encryption configuration passed into transcoding/packaging stages.
@@ -353,8 +372,51 @@ pub trait StorageBackend: Send + Sync {
         None
     }
     async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()>;
+    /// Initializes a multipart upload session directly against an object store (S3/R2/MinIO/GCS/AzBlob).
+    async fn init_multipart_upload(
+        &self,
+        _key: &str,
+        _content_type: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
+    /// Generates a short-lived signed upload URL (or Azure SAS block URL) for a single part.
+    async fn presign_upload_part(
+        &self,
+        _key: &str,
+        _multipart_upload_id: &str,
+        _part_number: u32,
+        _content_length: Option<u64>,
+        _expires_in_secs: u64,
+    ) -> CoreResult<Option<SignedPartTarget>> {
+        Ok(None)
+    }
+    /// Completes a previously initialized multipart upload from uploaded `(part_number, etag)` pairs.
+    async fn complete_multipart_upload(
+        &self,
+        _key: &str,
+        _multipart_upload_id: &str,
+        _parts: &[CompletedPartSpec],
+    ) -> CoreResult<()> {
+        Err(CoreError::Validation(
+            "multipart_presigned is not supported by this storage backend".into(),
+        ))
+    }
+    /// Aborts a multipart upload by target object key + backend upload ID (for 48h GC / deletion).
+    async fn abort_multipart_upload_by_key(
+        &self,
+        _key: &str,
+        _multipart_upload_id: &str,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
     /// Reaps orphaned upload staging prefixes/objects older than `older_than_secs` on the backend.
     async fn cleanup_stale_staging(&self, _older_than_secs: u64) -> CoreResult<u64> {
+        Ok(0)
+    }
+    /// Deletes all objects matching `prefix` and returns total bytes reclaimed when measurable.
+    async fn delete_prefix_reclaimed_bytes(&self, prefix: &str) -> CoreResult<u64> {
+        self.delete_prefix(prefix).await?;
         Ok(0)
     }
     fn public_url(&self, key: &str) -> Option<String>;
@@ -746,6 +808,81 @@ pub trait MetadataStore: Send + Sync {
             "auth_policy_state is not supported on this metadata store".into(),
         ))
     }
+
+    /// Saves fingerprint/multipart/retention metadata for an upload session.
+    async fn save_upload_resumption_meta(&self, _meta: &UploadResumptionMeta) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Loads fingerprint/multipart/retention metadata attached to `upload_id`.
+    async fn get_upload_resumption_meta(
+        &self,
+        _upload_id: &str,
+    ) -> CoreResult<Option<UploadResumptionMeta>> {
+        Ok(None)
+    }
+
+    /// Finds the most recent active/resumable upload matching `(tenant_id, upload_fingerprint, total_bytes)`.
+    async fn find_resumable_upload(
+        &self,
+        _tenant_id: &str,
+        _upload_fingerprint: &str,
+        _total_bytes: u64,
+        _now: DateTime<Utc>,
+    ) -> CoreResult<Option<UploadSession>> {
+        Ok(None)
+    }
+
+    /// Extends upload chunk retention (`last_activity_at` + `expires_at`) on chunk progress.
+    async fn touch_upload_activity(
+        &self,
+        _upload_id: &str,
+        _last_activity_at: DateTime<Utc>,
+        _expires_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Upserts a completed multipart part record (`(upload_id, part_number)` idempotent).
+    async fn upsert_multipart_part(&self, _part: &UploadPartRecord) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Atomically tombstones the video as `deleting`, cancels active transcode jobs, and enqueues deletion outbox work.
+    async fn enqueue_video_deletion(&self, job: &DeletionJobRecord) -> CoreResult<()> {
+        self.transition_video_status(&job.video_id, VideoStatus::Deleting, None, None)
+            .await
+    }
+
+    /// Claims the next due deletion outbox job (`status IN ('pending', 'failed') AND next_retry_at <= now`).
+    async fn claim_next_deletion_job(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> CoreResult<Option<DeletionJobRecord>> {
+        Ok(None)
+    }
+
+    /// Marks a deletion job `completed`, records reclaimed bytes, and finalizes the video row to `deleted`.
+    async fn complete_deletion_job(
+        &self,
+        _job_id: &str,
+        _video_id: &str,
+        _reclaimed_bytes: u64,
+        _finished_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Schedules an asynchronous deletion job retry with backoff after a transient storage failure.
+    async fn fail_deletion_job(
+        &self,
+        _job_id: &str,
+        _error: &str,
+        _next_retry_at: DateTime<Utc>,
+        _updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -1073,6 +1210,9 @@ pub trait MetricsRecorder: Send + Sync {
     fn record_compute_dispatch(&self, _executor: &str, _outcome: &str) {}
     fn record_storage_error(&self, _op: &str) {}
     fn record_worker_staging_pressure(&self, _under_pressure: bool) {}
+    fn record_upload_resumed(&self, _bytes_saved: u64) {}
+    fn record_deletion_job(&self, _outcome: &str, _reclaimed_bytes: u64) {}
+    fn record_manifest_singleflight_coalesced(&self) {}
     fn render_prometheus(&self) -> String {
         String::new()
     }

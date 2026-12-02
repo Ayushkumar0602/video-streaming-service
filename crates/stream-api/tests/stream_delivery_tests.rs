@@ -175,6 +175,13 @@ async fn seed_video(
                 .await
                 .unwrap();
         }
+        VideoStatus::Deleting => {
+            state
+                .metadata
+                .transition_video_status(video_id, VideoStatus::Deleting, None, None)
+                .await
+                .unwrap();
+        }
         VideoStatus::Deleted => {
             state
                 .metadata

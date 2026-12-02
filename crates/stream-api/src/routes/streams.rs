@@ -576,7 +576,7 @@ async fn ensure_video_ready(
 
     let epoch = state.ready_cache.generation(id);
     let video = state.metadata.get_video(id).await?;
-    if video.status == VideoStatus::Deleted {
+    if matches!(video.status, VideoStatus::Deleted | VideoStatus::Deleting) {
         return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
     }
     if let Some(caller) = scope {
@@ -597,7 +597,9 @@ async fn ensure_video_ready(
                 (StatusCode::ACCEPTED, headers, Json(payload)).into_response()
             ))
         }
-        VideoStatus::Deleted => Err(ApiError(CoreError::NotFound(format!("video '{id}'")))),
+        VideoStatus::Deleted | VideoStatus::Deleting => {
+            Err(ApiError(CoreError::NotFound(format!("video '{id}'"))))
+        }
         VideoStatus::Failed => {
             let message = video
                 .error_message

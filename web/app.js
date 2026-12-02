@@ -2307,6 +2307,35 @@
     }
   }
 
+  async function computeFileFingerprint(file) {
+    const SLICE_BYTES = 4 * 1024 * 1024;
+    const head = await file.slice(0, Math.min(SLICE_BYTES, file.size)).arrayBuffer();
+    const tailStart = Math.max(0, file.size - SLICE_BYTES);
+    const tail = tailStart > 0 ? await file.slice(tailStart, file.size).arrayBuffer() : new ArrayBuffer(0);
+    const metaBytes = new TextEncoder().encode(`${file.name}:${file.size}:${file.lastModified || 0}:`);
+    const combined = new Uint8Array(metaBytes.length + head.byteLength + tail.byteLength);
+    combined.set(metaBytes, 0);
+    combined.set(new Uint8Array(head), metaBytes.length);
+    combined.set(new Uint8Array(tail), metaBytes.length + head.byteLength);
+
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      const digest = await crypto.subtle.digest('SHA-256', combined);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+    // Non-HTTPS fallback deterministic fingerprint using 2 independent 32-bit FNV-1a lanes.
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < combined.length; i++) {
+      h1 ^= combined[i];
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= combined[combined.length - 1 - i];
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    return `fnv-${file.size}-${h1.toString(16)}-${h2.toString(16)}`;
+  }
+
   async function startUpload() {
     const file = state.upload.file;
     if (!file) return;
@@ -2314,7 +2343,7 @@
     stopTranscodePolling();
     updateTranscodeProgress('waiting for upload', 0);
 
-    const payload = { filename: file.name };
+    const payload = { filename: file.name, size_bytes: file.size };
     const title = dom.uploadTitleInput.value.trim();
     const webhook = dom.uploadWebhookInput.value.trim();
     const storageTarget = dom.uploadStorageSelect ? dom.uploadStorageSelect.value : 'auto';
@@ -2327,18 +2356,23 @@
     const mode = dom.uploadModeSelect.value;
     if (mode === 'presigned') {
       payload.upload_strategy = 'presigned';
+    } else if (mode === 'multipart_presigned') {
+      payload.upload_strategy = 'multipart_presigned';
     }
     state.upload.paused = false;
     state.upload.inFlight = true;
     updateUploadButtons();
 
     try {
+      updateUploadProgress(0, file.size, 'Computing upload fingerprint for resumption…');
+      payload.upload_fingerprint = await computeFileFingerprint(file);
+
       updateUploadProgress(0, file.size, 'Creating video session (POST /v1/videos)…');
       const createHeaders = {
         'Content-Type': 'application/json',
         'Upload-Length': String(file.size),
       };
-      if (mode !== 'presigned') {
+      if (mode !== 'presigned' && mode !== 'multipart_presigned') {
         createHeaders['Tus-Resumable'] = TUS_VERSION;
       }
       const createRes = await apiFetch('/v1/videos', {
@@ -2356,14 +2390,25 @@
       state.upload.videoId = created.video_id;
       state.upload.uploadId = created.upload_id;
       state.upload.uploadUrl = created.upload_url || `/v1/uploads/${created.upload_id}`;
-      state.upload.offset = 0;
+      state.upload.offset = Number(created.upload_offset || 0);
       state.upload.totalBytes = file.size;
 
-      logEvent('ok', `Created video ${created.video_id} (upload ${created.upload_id}, method=${mode}, storage=${created.storage_location})`, 'network');
+      if (created.resumed) {
+        updateUploadProgress(
+          state.upload.offset,
+          file.size,
+          `Resuming interrupted upload from ${state.upload.offset} bytes…`
+        );
+        logEvent('ok', `Resumed upload ${created.upload_id} for video ${created.video_id} at ${state.upload.offset}/${file.size} bytes`, 'network');
+      } else {
+        logEvent('ok', `Created video ${created.video_id} (upload ${created.upload_id}, method=${created.upload_method || mode}, storage=${created.storage_location})`, 'network');
+      }
 
-      if (mode === 'presigned' && created.presigned_put) {
+      if (created.upload_method === 'multipart_presigned' && created.parts_url) {
+        await uploadViaMultipartPresigned(created, file);
+      } else if (mode === 'presigned' && created.presigned_put) {
         await uploadViaPresignedPut(created, file);
-      } else if (mode === 'put') {
+      } else if (mode === 'put' && !created.resumed) {
         await uploadViaSinglePut(state.upload.uploadUrl, file, created.video_id);
       } else {
         await runTusChunkLoop();
@@ -2379,6 +2424,73 @@
       state.upload.inFlight = false;
       updateUploadButtons();
     }
+  }
+
+  async function uploadViaMultipartPresigned(created, file) {
+    const PART_BYTES = 8 * 1024 * 1024;
+    const totalParts = Math.max(1, Math.ceil(file.size / PART_BYTES));
+    const completedSet = new Set(Array.isArray(created.uploaded_parts) ? created.uploaded_parts : []);
+    const partResults = [];
+    const missing = [];
+    for (let p = 1; p <= totalParts; p++) {
+      if (!completedSet.has(p)) missing.push(p);
+    }
+
+    let uploadedBytes = completedSet.size * PART_BYTES;
+    updateUploadProgress(Math.min(uploadedBytes, file.size), file.size, `Direct multipart upload (${completedSet.size}/${totalParts} parts cached)…`);
+
+    for (let i = 0; i < missing.length; i += 20) {
+      const batch = missing.slice(i, i + 20);
+      const partSizes = {};
+      for (const pn of batch) {
+        const start = (pn - 1) * PART_BYTES;
+        const end = Math.min(file.size, start + PART_BYTES);
+        partSizes[pn] = end - start;
+      }
+      const signRes = await apiFetch(created.parts_url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ part_numbers: batch, part_sizes: partSizes }),
+      });
+      if (!signRes.ok) {
+        const msg = await safeReadErrorMessage(signRes);
+        throw new Error(`POST parts failed (${signRes.status}): ${msg}`);
+      }
+      const signedPayload = await signRes.json();
+      for (const target of signedPayload.urls || []) {
+        const start = (target.part_number - 1) * PART_BYTES;
+        const end = Math.min(file.size, start + PART_BYTES);
+        const blob = file.slice(start, end);
+        const putRes = await fetch(target.url, {
+          method: target.method || 'PUT',
+          headers: target.headers || {},
+          body: blob,
+        });
+        if (!putRes.ok) {
+          throw new Error(`Part ${target.part_number} upload failed with HTTP ${putRes.status}`);
+        }
+        const etag = putRes.headers.get('etag') || putRes.headers.get('ETag') || `part-${target.part_number}`;
+        partResults.push({ part_number: target.part_number, etag, size_bytes: end - start });
+        uploadedBytes = Math.min(file.size, uploadedBytes + (end - start));
+        state.upload.offset = uploadedBytes;
+        updateUploadProgress(uploadedBytes, file.size, `Uploaded part ${target.part_number}/${totalParts}…`);
+      }
+    }
+
+    const completePath = created.complete_url || `/v1/uploads/${created.upload_id}/complete`;
+    const compRes = await apiFetch(completePath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parts: partResults }),
+    });
+    if (!compRes.ok) {
+      const msg = await safeReadErrorMessage(compRes);
+      throw new Error(`Complete multipart failed (${compRes.status}): ${msg}`);
+    }
+    state.upload.inFlight = false;
+    updateUploadButtons();
+    updateUploadProgress(file.size, file.size, 'Upload queued for processing');
+    beginTranscodeTracking(created.video_id);
   }
 
   function uploadViaPresignedPut(created, file) {

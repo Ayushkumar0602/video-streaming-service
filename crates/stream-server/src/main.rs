@@ -21,7 +21,7 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// Override server execution mode (all, api, worker, worker-once).
+    /// Override server execution mode (all, api, worker, worker-once, worker-http).
     #[arg(long, value_parser = parse_server_mode)]
     mode: Option<ServerMode>,
 

@@ -795,6 +795,11 @@ pub trait JobQueue: Send + Sync {
         error: &str,
         retry_after_secs: i64,
     ) -> CoreResult<()>;
+    /// Releases a claimed lease cleanly back to `pending` (for SIGTERM / Spot / disk deferral)
+    /// without consuming a retry attempt.
+    async fn release_lease(&self, _job_id: &str, _worker_id: &str) -> CoreResult<()> {
+        Ok(())
+    }
     /// Waits up to `max_wait` for a newly enqueued job signal (push wake via `LISTEN/NOTIFY` or fallback sleep).
     async fn wait_until_ready(&self, max_wait: Duration) {
         tokio::time::sleep(max_wait).await;

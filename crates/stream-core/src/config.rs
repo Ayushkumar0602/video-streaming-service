@@ -22,6 +22,8 @@ pub enum ServerMode {
     Worker,
     #[serde(rename = "worker-once")]
     WorkerOnce,
+    #[serde(rename = "worker-http")]
+    WorkerHttp,
 }
 
 impl ServerMode {
@@ -32,6 +34,7 @@ impl ServerMode {
             Self::Api => "api",
             Self::Worker => "worker",
             Self::WorkerOnce => "worker-once",
+            Self::WorkerHttp => "worker-http",
         }
     }
 }
@@ -51,11 +54,72 @@ impl FromStr for ServerMode {
             "api" => Ok(Self::Api),
             "worker" => Ok(Self::Worker),
             "worker-once" | "worker_once" => Ok(Self::WorkerOnce),
+            "worker-http" | "worker_http" => Ok(Self::WorkerHttp),
             other => Err(CoreError::Validation(format!(
                 "unknown server mode '{other}'"
             ))),
         }
     }
+}
+
+/// Deserializes either a JSON/TOML sequence (`["360p","720p"]`) or a comma-separated string (`"360p,720p"`).
+pub fn deserialize_string_or_seq<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrSeqVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StringOrSeqVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence of strings or comma-separated string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            if trimmed.starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) {
+                    return Ok(parsed
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect());
+                }
+            }
+            Ok(trimmed
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            self.visit_str(&v)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element::<String>()? {
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrSeqVisitor)
 }
 
 /// Object/file storage backend selection.
@@ -201,7 +265,11 @@ fn default_chunk_idle_timeout_secs() -> u64 {
 }
 
 fn default_upload_expiry_secs() -> u64 {
-    86_400
+    172_800
+}
+
+fn default_enable_upload_resumption() -> bool {
+    true
 }
 
 fn default_rate_limit_burst() -> u32 {
@@ -223,17 +291,20 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub mode: ServerMode,
+    #[serde(deserialize_with = "deserialize_string_or_seq")]
     pub cors_allowed_origins: Vec<String>,
     pub max_upload_bytes: u64,
     #[serde(default = "default_chunk_idle_timeout_secs")]
     pub chunk_idle_timeout_secs: u64,
     #[serde(default = "default_upload_expiry_secs")]
     pub upload_expiry_secs: u64,
+    #[serde(default = "default_enable_upload_resumption")]
+    pub enable_upload_resumption: bool,
     #[serde(default)]
     pub rate_limit_rps: u32,
     #[serde(default = "default_rate_limit_burst")]
     pub rate_limit_burst: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub trusted_proxies: Vec<String>,
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
@@ -251,6 +322,7 @@ impl Default for ServerConfig {
             max_upload_bytes: 5_368_709_120,
             chunk_idle_timeout_secs: default_chunk_idle_timeout_secs(),
             upload_expiry_secs: default_upload_expiry_secs(),
+            enable_upload_resumption: default_enable_upload_resumption(),
             rate_limit_rps: 0,
             rate_limit_burst: default_rate_limit_burst(),
             trusted_proxies: Vec::new(),
@@ -309,6 +381,8 @@ pub struct StorageConfig {
     pub edge_hmac_secret: Option<String>,
     pub cloudfront_key_pair_id: Option<String>,
     pub cloudfront_private_key_pem: Option<String>,
+    #[serde(default)]
+    pub allow_private_endpoints: bool,
 }
 
 impl fmt::Debug for StorageConfig {
@@ -359,6 +433,7 @@ impl Default for StorageConfig {
             edge_hmac_secret: None,
             cloudfront_key_pair_id: None,
             cloudfront_private_key_pem: None,
+            allow_private_endpoints: false,
         }
     }
 }
@@ -392,11 +467,19 @@ fn default_database_max_connections() -> u32 {
     16
 }
 
+fn default_database_worker_max_connections() -> u32 {
+    4
+}
+
 fn default_database_acquire_timeout_secs() -> u64 {
     5
 }
 
 fn default_database_statement_timeout_secs() -> u64 {
+    30
+}
+
+fn default_database_connect_retry_max_wait_secs() -> u64 {
     30
 }
 
@@ -407,10 +490,14 @@ pub struct DatabaseConfig {
     pub url: String,
     #[serde(default = "default_database_max_connections")]
     pub max_connections: u32,
+    #[serde(default)]
+    pub worker_max_connections: Option<u32>,
     #[serde(default = "default_database_acquire_timeout_secs")]
     pub acquire_timeout_secs: u64,
     #[serde(default = "default_database_statement_timeout_secs")]
     pub statement_timeout_secs: u64,
+    #[serde(default = "default_database_connect_retry_max_wait_secs")]
+    pub connect_retry_max_wait_secs: u64,
 }
 
 impl Default for DatabaseConfig {
@@ -418,13 +505,26 @@ impl Default for DatabaseConfig {
         Self {
             url: "sqlite://./data/stream.db?mode=rwc".to_string(),
             max_connections: default_database_max_connections(),
+            worker_max_connections: None,
             acquire_timeout_secs: default_database_acquire_timeout_secs(),
             statement_timeout_secs: default_database_statement_timeout_secs(),
+            connect_retry_max_wait_secs: default_database_connect_retry_max_wait_secs(),
         }
     }
 }
 
 impl DatabaseConfig {
+    /// Returns the mode-appropriate DB connection pool cap (compact pool for workers).
+    pub fn effective_max_connections(&self, mode: ServerMode) -> u32 {
+        match mode {
+            ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp => self
+                .worker_max_connections
+                .unwrap_or_else(default_database_worker_max_connections)
+                .max(1),
+            ServerMode::All | ServerMode::Api => self.max_connections.max(1),
+        }
+    }
+
     /// Detects the relational database backend implied by `url`.
     pub fn backend_kind(&self) -> CoreResult<DatabaseBackendKind> {
         let trimmed = self.url.trim();
@@ -507,6 +607,7 @@ pub struct TranscoderConfig {
     pub chunk_segment_secs: u32,
     #[serde(default = "default_chunk_max_parallel")]
     pub chunk_max_parallel: usize,
+    #[serde(deserialize_with = "deserialize_string_or_seq")]
     pub profiles: Vec<String>,
     pub raw_staging_dir: String,
     /// Minimum free filesystem bytes required on `raw_staging_dir` before claiming new jobs (`0` disables check).
@@ -738,6 +839,14 @@ fn default_public_expose_admin() -> bool {
     true
 }
 
+fn default_enable_hsts() -> bool {
+    true
+}
+
+fn default_hsts_max_age_secs() -> u64 {
+    31_536_000
+}
+
 /// Control-plane security, secret protection, and fail-closed hardening settings (`[security]`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -762,6 +871,18 @@ pub struct SecurityConfig {
     /// Controls whether admin control-plane routes and `/admin` UI are exposed on the public listener.
     #[serde(default = "default_public_expose_admin")]
     pub public_expose_admin: bool,
+    /// Allowed `Content-Security-Policy` `frame-ancestors` for `/watch/{id}` embeds (empty = `'self'`).
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
+    pub embed_frame_ancestors: Vec<String>,
+    /// Emits `Strict-Transport-Security` when serving over HTTPS or `X-Forwarded-Proto: https`.
+    #[serde(default = "default_enable_hsts")]
+    pub enable_hsts: bool,
+    /// `max-age` directive for `Strict-Transport-Security`.
+    #[serde(default = "default_hsts_max_age_secs")]
+    pub hsts_max_age_secs: u64,
+    /// Additional origin allowlist entries for `Content-Security-Policy` `media-src` and `connect-src`.
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
+    pub csp_extra_media_origins: Vec<String>,
 }
 
 impl fmt::Debug for SecurityConfig {
@@ -783,6 +904,10 @@ impl fmt::Debug for SecurityConfig {
             .field("hardened", &self.hardened)
             .field("admin_listen_addr", &self.admin_listen_addr)
             .field("public_expose_admin", &self.public_expose_admin)
+            .field("embed_frame_ancestors", &self.embed_frame_ancestors)
+            .field("enable_hsts", &self.enable_hsts)
+            .field("hsts_max_age_secs", &self.hsts_max_age_secs)
+            .field("csp_extra_media_origins", &self.csp_extra_media_origins)
             .finish()
     }
 }
@@ -797,6 +922,10 @@ impl Default for SecurityConfig {
             hardened: false,
             admin_listen_addr: None,
             public_expose_admin: default_public_expose_admin(),
+            embed_frame_ancestors: Vec::new(),
+            enable_hsts: default_enable_hsts(),
+            hsts_max_age_secs: default_hsts_max_age_secs(),
+            csp_extra_media_origins: Vec::new(),
         }
     }
 }
@@ -816,6 +945,11 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Returns whether private/internal storage endpoints are permitted (decoupled from webhooks with legacy fallback).
+    pub fn effective_allow_private_storage_endpoints(&self) -> bool {
+        self.storage.allow_private_endpoints || self.webhooks.allow_private_urls
+    }
+
     /// Loads configuration from built-in defaults, optional TOML file, and `STREAM_*` env vars.
     pub fn load(path: Option<&Path>) -> CoreResult<Self> {
         let mut figment = Figment::from(Serialized::defaults(Self::default()));
@@ -1691,6 +1825,11 @@ pub fn validate_webhook_target_url(
     let port = port_opt.unwrap_or(if is_https { 443 } else { 80 });
 
     if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_cloud_metadata_ip(ip) {
+            return Err(CoreError::Validation(format!(
+                "{field} points to a forbidden cloud metadata IP address: '{value}'"
+            )));
+        }
         if !allow_private_urls && is_forbidden_ssrf_ip(ip) {
             return Err(CoreError::Validation(format!(
                 "{field} points to a disallowed private/loopback/link-local IP address: '{value}'"
@@ -1710,6 +1849,12 @@ pub fn validate_webhook_target_url(
         )));
     }
 
+    if is_cloud_metadata_hostname(host) {
+        return Err(CoreError::Validation(format!(
+            "{field} points to a forbidden cloud metadata hostname: '{value}'"
+        )));
+    }
+
     if !allow_private_urls && is_internal_hostname(host) {
         return Err(CoreError::Validation(format!(
             "{field} points to a disallowed internal hostname: '{value}'"
@@ -1721,6 +1866,44 @@ pub fn validate_webhook_target_url(
         port,
         is_https,
     })
+}
+
+/// Validates external/internal object-storage endpoint URLs, blocking cloud metadata endpoints unconditionally.
+pub fn validate_storage_endpoint_url(
+    field: &str,
+    value: &str,
+    allow_private_endpoints: bool,
+) -> CoreResult<ParsedWebhookUrl> {
+    validate_webhook_target_url(field, value, allow_private_endpoints)
+}
+
+/// Returns `true` for link-local or vendor cloud metadata IPs across AWS, GCP, Azure, Oracle, DO, and Alibaba.
+pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // 169.254.0.0/16 (AWS/GCP/Azure/DO/OCI IMDS) or 100.100.100.200 (Alibaba IMDS)
+            v4.is_link_local() || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // Link-local fe80::/10 or AWS IPv6 IMDS fd00:ec2::254
+            (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254)
+        }
+    }
+}
+
+fn is_cloud_metadata_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "169.254.169.254"
+    ) || lower.ends_with(".metadata.google.internal")
 }
 
 fn split_authority_host_port(authority: &str) -> CoreResult<(&str, Option<u16>)> {
@@ -1876,7 +2059,7 @@ mod tests {
         assert_eq!(cfg.server.cors_allowed_origins, vec!["*"]);
         assert_eq!(cfg.server.max_upload_bytes, 5_368_709_120);
         assert_eq!(cfg.server.chunk_idle_timeout_secs, 30);
-        assert_eq!(cfg.server.upload_expiry_secs, 86_400);
+        assert_eq!(cfg.server.upload_expiry_secs, 172_800);
         assert_eq!(cfg.server.rate_limit_rps, 0);
         assert_eq!(cfg.server.rate_limit_burst, 60);
         assert!(cfg.server.trusted_proxies.is_empty());
@@ -2442,5 +2625,66 @@ audio_kbps = 128
         cfg.server.port = 8080;
         cfg.security.admin_listen_addr = Some("127.0.0.1:8080".into());
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn env_list_parses_both_json_and_csv() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::set(&[
+            ("STREAM_TRANSCODER__PROFILES", "360p, 720p"),
+            (
+                "STREAM_SERVER__CORS_ALLOWED_ORIGINS",
+                "https://app.example.com, https://cdn.example.com",
+            ),
+        ]);
+        let cfg = AppConfig::load(None).expect("CSV list env vars must deserialize cleanly");
+        assert_eq!(cfg.transcoder.profiles, vec!["360p", "720p"]);
+        assert_eq!(
+            cfg.server.cors_allowed_origins,
+            vec!["https://app.example.com", "https://cdn.example.com"]
+        );
+    }
+
+    #[test]
+    fn worker_mode_defaults_to_compact_pg_pool_and_48h_upload_retention() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.server.upload_expiry_secs, 172_800);
+        assert!(cfg.server.enable_upload_resumption);
+        assert_eq!(cfg.database.connect_retry_max_wait_secs, 30);
+        assert_eq!(cfg.database.effective_max_connections(ServerMode::Api), 16);
+        assert_eq!(cfg.database.effective_max_connections(ServerMode::All), 16);
+        assert_eq!(
+            cfg.database.effective_max_connections(ServerMode::Worker),
+            4
+        );
+        assert_eq!(
+            cfg.database
+                .effective_max_connections(ServerMode::WorkerOnce),
+            4
+        );
+        assert_eq!(ServerMode::WorkerHttp.as_str(), "worker-http");
+    }
+
+    #[test]
+    fn storage_endpoint_allows_internal_minio_when_private_enabled_but_blocks_imds() {
+        assert!(
+            validate_storage_endpoint_url("storage.endpoint", "http://stream-minio:9000", true)
+                .is_ok()
+        );
+        for imds in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://169.254.170.2/v2/credentials",
+            "http://100.100.100.200/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://[fe80::1]/meta",
+            "http://[fd00:ec2::254]/latest",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/",
+        ] {
+            assert!(
+                validate_storage_endpoint_url("storage.endpoint", imds, true).is_err(),
+                "expected metadata SSRF target '{imds}' to be rejected even with allow_private=true"
+            );
+        }
     }
 }

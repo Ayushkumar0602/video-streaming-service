@@ -27,7 +27,7 @@ use stream_core::{
 use stream_media::{
     detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
 };
-use stream_metadata::{connect_control_bus, connect_metadata_backend};
+use stream_metadata::{connect_control_bus, connect_metadata_backend_for_mode};
 use stream_queue::connect_job_queue;
 use stream_storage::cipher::generate_random_token;
 use stream_storage::{
@@ -157,7 +157,7 @@ pub async fn build_runtime_with_logs(
 
     let (capabilities, orchestrator) = match cfg.server.mode {
         ServerMode::Api => (MediaCapabilities::default(), None),
-        ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::All => {
+        ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp | ServerMode::All => {
             let capabilities =
                 detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
             let orchestrator = build_worker_orchestrator(&cfg, &core, &capabilities);
@@ -173,7 +173,7 @@ pub async fn build_runtime_with_logs(
         .is_some_and(|s| !s.is_empty());
 
     let (state, router, admin_router) = match cfg.server.mode {
-        ServerMode::Worker | ServerMode::WorkerOnce => (None, None, None),
+        ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp => (None, None, None),
         ServerMode::Api | ServerMode::All => {
             let state = build_api_state(
                 &cfg,
@@ -246,10 +246,15 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     let cipher = build_secret_cipher(cfg, &r2_config_path)?;
     validate_cipher_for_config(cfg, cipher.as_ref())?;
 
-    let db_backend = connect_metadata_backend(&cfg.database).await?;
+    let control_bus_shutdown = CancellationToken::new();
+    let db_backend = connect_metadata_backend_for_mode(
+        &cfg.database,
+        cfg.server.mode,
+        control_bus_shutdown.clone(),
+    )
+    .await?;
     let queue = connect_job_queue(&db_backend);
     let metadata = db_backend.store();
-    let control_bus_shutdown = CancellationToken::new();
     let control_bus = connect_control_bus(&db_backend, control_bus_shutdown.clone());
 
     let storage_resolver: Arc<dyn StorageResolver> = Arc::new(
@@ -260,7 +265,7 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
             Arc::clone(&cipher),
             Some(Arc::clone(&control_bus)),
             Some(r2_config_path),
-            cfg.webhooks.allow_private_urls,
+            cfg.effective_allow_private_storage_endpoints(),
             cfg.security.allow_plaintext_dev_secrets,
         )
         .await?,
@@ -499,6 +504,12 @@ pub async fn run_runtime_with_options(
             }
             Ok(())
         }
+        ServerMode::WorkerHttp => {
+            let orchestrator = runtime.orchestrator.ok_or_else(|| {
+                CoreError::External("worker orchestrator missing in ServerMode::WorkerHttp".into())
+            })?;
+            serve_worker_http_listener(&runtime.config, orchestrator, shutdown).await
+        }
         ServerMode::All => {
             let orchestrator = runtime.orchestrator.clone().ok_or_else(|| {
                 CoreError::External("worker orchestrator missing in ServerMode::All".into())
@@ -631,6 +642,54 @@ async fn serve_bound_listeners(
     first?;
     second?;
     Ok(())
+}
+
+async fn serve_worker_http_listener(
+    cfg: &AppConfig,
+    orchestrator: PipelineOrchestrator,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let listener = bind_addr(&addr).await?;
+    let local_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| addr.clone());
+    info!(address = %local_addr, "Worker HTTP serverless listener active");
+
+    struct OrchestratorHttpHandler {
+        orchestrator: Arc<PipelineOrchestrator>,
+    }
+
+    #[async_trait::async_trait]
+    impl stream_api::WorkerHttpHandler for OrchestratorHttpHandler {
+        async fn execute_job_id(&self, job_id: &str) -> CoreResult<String> {
+            let worker_id = format!("worker-http-{}", new_id());
+            let outcome = self.orchestrator.execute_single_job(&worker_id, job_id).await?;
+            Ok(format!("{outcome:?}"))
+        }
+    }
+
+    let signing_secret = std::env::var("STREAM_MASTER_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET").ok())
+        .or_else(|| cfg.auth.jwt_hs256_secret.clone());
+    let router = stream_api::build_worker_http_router(
+        Arc::new(OrchestratorHttpHandler {
+            orchestrator: Arc::new(orchestrator),
+        }),
+        signing_secret,
+    );
+
+    serve_http(
+        listener,
+        router,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        cfg.server.shutdown_grace_secs,
+    )
+    .await
 }
 
 async fn serve_http(

@@ -196,7 +196,7 @@ pub async fn dry_run_manifest(
         }
     };
 
-    let allow_priv = state.config.webhooks.allow_private_urls;
+    let allow_priv = state.config.effective_allow_private_storage_endpoints();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     match parsed.validate(allow_priv) {
@@ -749,6 +749,8 @@ async fn build_effective_redacted_manifest(
                 encryption_mode: state.config.transcoder.encryption_mode.clone(),
                 encode_preset: state.config.transcoder.encode_preset.clone(),
                 ffmpeg_threads: state.config.transcoder.ffmpeg_threads,
+                segment_duration_secs: state.config.transcoder.segment_duration_secs,
+                gop_size: state.config.transcoder.keyframe_interval_secs.saturating_mul(24).max(24),
             },
         },
     };

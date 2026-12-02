@@ -25,7 +25,7 @@ max_upload_bytes = 5368709120
 # Per-chunk idle read timeout in seconds before aborting stalled upload streams (must be > 0).
 chunk_idle_timeout_secs = 30
 # Maximum lifetime in seconds for incomplete upload sessions before reaping (must be > 0).
-upload_expiry_secs = 86400
+upload_expiry_secs = 172800
 # Control-plane token-bucket rate limit in requests/sec per tenant/IP (0 = disabled).
 rate_limit_rps = 0
 # Maximum token-bucket burst size on control-plane routes (must be > 0 when rate_limit_rps > 0).

@@ -242,6 +242,12 @@ impl JobQueue for BrokerBackedJobQueue {
             .await
     }
 
+    async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.durable.release_lease(job_id, worker_id).await?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
     async fn wait_until_ready(&self, max_wait: Duration) {
         tokio::select! {
             biased;

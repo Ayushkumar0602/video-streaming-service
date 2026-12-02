@@ -1174,6 +1174,8 @@ async fn run_ffmpeg_subprocess(
         })
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()

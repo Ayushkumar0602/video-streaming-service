@@ -67,10 +67,41 @@ pub struct ComputeAttachmentSpec {
     pub min_free_staging_gb: u64,
     pub k8s_namespace: Option<String>,
     pub k8s_api_endpoint: Option<String>,
+    pub k8s_ca_cert_pem: Option<String>,
+    pub k8s_bearer_token_secret_ref: Option<String>,
+    pub k8s_service_account: Option<String>,
+    #[serde(default)]
+    pub k8s_env_from_secrets: Vec<String>,
+    #[serde(default)]
+    pub k8s_env_from_configmaps: Vec<String>,
+    #[serde(default)]
+    pub k8s_image_pull_secrets: Vec<String>,
+    pub k8s_cpu_request: Option<String>,
+    pub k8s_cpu_limit: Option<String>,
+    pub k8s_memory_request: Option<String>,
+    pub k8s_memory_limit: Option<String>,
+    pub k8s_ephemeral_storage_request: Option<String>,
+    pub k8s_ephemeral_storage_limit: Option<String>,
+    pub k8s_scratch_size_limit: Option<String>,
+    #[serde(default)]
+    pub k8s_node_selector: BTreeMap<String, String>,
+    pub k8s_ttl_seconds_after_finished: Option<u32>,
     pub worker_image: Option<String>,
     pub ecs_cluster: Option<String>,
     pub ecs_task_definition: Option<String>,
+    pub ecs_region: Option<String>,
+    pub ecs_launch_type: Option<String>,
+    #[serde(default)]
+    pub ecs_subnets: Vec<String>,
+    #[serde(default)]
+    pub ecs_security_groups: Vec<String>,
+    #[serde(default)]
+    pub ecs_assign_public_ip: bool,
+    pub ecs_task_cpu: Option<String>,
+    pub ecs_task_memory: Option<String>,
+    pub ecs_ephemeral_storage_gib: Option<u32>,
     pub webhook_url: Option<String>,
+    pub webhook_envelope_mode: Option<String>,
     pub autoscaling_hints: BTreeMap<String, String>,
 }
 
@@ -84,10 +115,34 @@ impl Default for ComputeAttachmentSpec {
             min_free_staging_gb: 1,
             k8s_namespace: None,
             k8s_api_endpoint: None,
+            k8s_ca_cert_pem: None,
+            k8s_bearer_token_secret_ref: None,
+            k8s_service_account: None,
+            k8s_env_from_secrets: Vec::new(),
+            k8s_env_from_configmaps: Vec::new(),
+            k8s_image_pull_secrets: Vec::new(),
+            k8s_cpu_request: None,
+            k8s_cpu_limit: None,
+            k8s_memory_request: None,
+            k8s_memory_limit: None,
+            k8s_ephemeral_storage_request: None,
+            k8s_ephemeral_storage_limit: None,
+            k8s_scratch_size_limit: None,
+            k8s_node_selector: BTreeMap::new(),
+            k8s_ttl_seconds_after_finished: None,
             worker_image: None,
             ecs_cluster: None,
             ecs_task_definition: None,
+            ecs_region: None,
+            ecs_launch_type: None,
+            ecs_subnets: Vec::new(),
+            ecs_security_groups: Vec::new(),
+            ecs_assign_public_ip: false,
+            ecs_task_cpu: None,
+            ecs_task_memory: None,
+            ecs_ephemeral_storage_gib: None,
             webhook_url: None,
+            webhook_envelope_mode: None,
             autoscaling_hints: BTreeMap::new(),
         }
     }
@@ -235,6 +290,14 @@ impl Default for AuthIdpAttachmentSpec {
     }
 }
 
+fn default_segment_duration_secs() -> u32 {
+    4
+}
+
+fn default_gop_size() -> u32 {
+    96
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaDefaultsSpec {
@@ -243,6 +306,10 @@ pub struct MediaDefaultsSpec {
     pub encryption_mode: String,
     pub encode_preset: String,
     pub ffmpeg_threads: usize,
+    #[serde(default = "default_segment_duration_secs")]
+    pub segment_duration_secs: u32,
+    #[serde(default = "default_gop_size")]
+    pub gop_size: u32,
 }
 
 impl Default for MediaDefaultsSpec {
@@ -258,6 +325,140 @@ impl Default for MediaDefaultsSpec {
             encryption_mode: "none".to_string(),
             encode_preset: "veryfast".to_string(),
             ffmpeg_threads: 0,
+            segment_duration_secs: default_segment_duration_secs(),
+            gop_size: default_gop_size(),
+        }
+    }
+}
+
+fn default_upload_retention_secs() -> u64 {
+    172_800
+}
+fn default_recommended_chunk_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+fn default_deletion_batch_size() -> usize {
+    1000
+}
+fn default_deletion_max_retries() -> u32 {
+    12
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionPolicySpec {
+    #[serde(default = "default_upload_retention_secs")]
+    pub upload_retention_secs: u64,
+    #[serde(default = "default_true")]
+    pub enable_upload_resumption: bool,
+    #[serde(default = "default_recommended_chunk_bytes")]
+    pub recommended_chunk_bytes: u64,
+    #[serde(default = "default_deletion_batch_size")]
+    pub deletion_batch_size: usize,
+    #[serde(default = "default_deletion_max_retries")]
+    pub deletion_max_retries: u32,
+}
+
+impl Default for RetentionPolicySpec {
+    fn default() -> Self {
+        Self {
+            upload_retention_secs: default_upload_retention_secs(),
+            enable_upload_resumption: true,
+            recommended_chunk_bytes: default_recommended_chunk_bytes(),
+            deletion_batch_size: default_deletion_batch_size(),
+            deletion_max_retries: default_deletion_max_retries(),
+        }
+    }
+}
+
+fn default_abr_strategy() -> String {
+    "youtube_balanced".to_string()
+}
+fn default_bandwidth_bps() -> u64 {
+    8_000_000
+}
+fn default_min_payload_sample_bytes() -> u64 {
+    65_536
+}
+fn default_min_buffer_secs() -> u32 {
+    8
+}
+fn default_max_buffer_secs() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AbrPlayerPolicySpec {
+    #[serde(default = "default_abr_strategy")]
+    pub strategy: String,
+    #[serde(default = "default_bandwidth_bps")]
+    pub default_bandwidth_bps: u64,
+    #[serde(default = "default_min_payload_sample_bytes")]
+    pub min_payload_sample_bytes: u64,
+    #[serde(default = "default_min_buffer_secs")]
+    pub min_buffer_secs: u32,
+    #[serde(default = "default_max_buffer_secs")]
+    pub max_buffer_secs: u32,
+    #[serde(default)]
+    pub direct_segment_uris: bool,
+}
+
+impl Default for AbrPlayerPolicySpec {
+    fn default() -> Self {
+        Self {
+            strategy: default_abr_strategy(),
+            default_bandwidth_bps: default_bandwidth_bps(),
+            min_payload_sample_bytes: default_min_payload_sample_bytes(),
+            min_buffer_secs: default_min_buffer_secs(),
+            max_buffer_secs: default_max_buffer_secs(),
+            direct_segment_uris: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityPolicySpec {
+    #[serde(default)]
+    pub embed_frame_ancestors: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enable_hsts: bool,
+    #[serde(default)]
+    pub csp_extra_media_origins: Vec<String>,
+}
+
+impl Default for SecurityPolicySpec {
+    fn default() -> Self {
+        Self {
+            embed_frame_ancestors: Vec::new(),
+            enable_hsts: true,
+            csp_extra_media_origins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservabilitySpec {
+    #[serde(default = "default_true")]
+    pub prometheus_enabled: bool,
+    #[serde(default = "default_true")]
+    pub grafana_enabled: bool,
+    pub scrape_interval: String,
+    pub worker_metrics_listen_addr: Option<String>,
+}
+
+impl Default for ObservabilitySpec {
+    fn default() -> Self {
+        Self {
+            prometheus_enabled: true,
+            grafana_enabled: true,
+            scrape_interval: "15s".to_string(),
+            worker_metrics_listen_addr: None,
         }
     }
 }
@@ -289,6 +490,10 @@ impl Default for StorageProfileResource {
 pub struct RuntimePolicySpec {
     pub auth_idp: AuthIdpAttachmentSpec,
     pub media_defaults: MediaDefaultsSpec,
+    pub retention: RetentionPolicySpec,
+    pub abr_player: AbrPlayerPolicySpec,
+    pub security: SecurityPolicySpec,
+    pub observability: ObservabilitySpec,
 }
 
 /// Independent declarative `RuntimePolicy` manifest resource (`kind: "RuntimePolicy"`).
@@ -481,6 +686,24 @@ pub fn validate_compute_attachment(
                     ep,
                     allow_private_endpoints,
                 )?;
+                let trimmed = ep.trim();
+                let is_remote_https = trimmed.starts_with("https://")
+                    && !trimmed.contains("127.0.0.1")
+                    && !trimmed.contains("localhost")
+                    && !trimmed.contains("kubernetes.default.svc");
+                let has_ca_or_token = compute
+                    .k8s_ca_cert_pem
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || compute
+                        .k8s_bearer_token_secret_ref
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if is_remote_https && !has_ca_or_token {
+                    return Err(CoreError::Validation(
+                        "remote HTTPS spec.compute.k8s_api_endpoint requires k8s_ca_cert_pem or k8s_bearer_token_secret_ref".into(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -500,6 +723,17 @@ pub fn validate_compute_attachment(
             {
                 return Err(CoreError::Validation(
                     "spec.compute.ecs_cluster and ecs_task_definition are required for worker_executor = 'ecs_task'"
+                        .into(),
+                ));
+            }
+            if compute
+                .ecs_launch_type
+                .as_deref()
+                .is_some_and(|lt| lt.trim().eq_ignore_ascii_case("FARGATE"))
+                && compute.ecs_subnets.is_empty()
+            {
+                return Err(CoreError::Validation(
+                    "spec.compute.ecs_subnets must not be empty when ecs_launch_type = 'FARGATE'"
                         .into(),
                 ));
             }
@@ -1215,7 +1449,22 @@ spec:
 "#;
         let storage_res = parse_manifest_stream(ssrf_storage).unwrap();
         assert!(storage_res[0].validate(false).is_err());
-        assert!(storage_res[0].validate(true).is_ok());
+        // Cloud metadata endpoints must remain blocked even when allow_private_endpoints = true.
+        assert!(storage_res[0].validate(true).is_err());
+
+        let internal_minio = r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: internal-minio
+spec:
+  id: minio
+  provider: s3
+  endpoint: http://stream-minio:9000
+"#;
+        let minio_res = parse_manifest_stream(internal_minio).unwrap();
+        assert!(minio_res[0].validate(false).is_err());
+        assert!(minio_res[0].validate(true).is_ok());
 
         let ssrf_dispatch = r#"
 api_version: streamstudio.io/v1alpha1
@@ -1416,5 +1665,83 @@ spec:
             1,
             "expected exactly 1 warning for external secret_ref, got: {ext_warnings:?}"
         );
+    }
+
+    #[test]
+    fn runtime_policy_manifest_roundtrips_retention_abr_and_security_knobs() {
+        let yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: prod-policy
+spec:
+  media_defaults:
+    profiles: ["360p", "720p", "1080p"]
+    encode_preset: faster
+    ffmpeg_threads: 4
+    segment_duration_secs: 4
+    gop_size: 96
+  retention:
+    upload_retention_secs: 172800
+    enable_upload_resumption: true
+    recommended_chunk_bytes: 8388608
+    deletion_batch_size: 1000
+    deletion_max_retries: 12
+  abr_player:
+    strategy: youtube_balanced
+    default_bandwidth_bps: 8000000
+    min_payload_sample_bytes: 65536
+    min_buffer_secs: 8
+    max_buffer_secs: 30
+    direct_segment_uris: true
+  security:
+    embed_frame_ancestors: ["https://player.example.com"]
+    enable_hsts: true
+    csp_extra_media_origins: ["https://cdn.example.com"]
+"#;
+        let parsed = parse_manifest_stream(yaml).unwrap();
+        assert_eq!(parsed.len(), 1);
+        match &parsed[0] {
+            ManifestResource::RuntimePolicy(rp) => {
+                assert_eq!(rp.spec.media_defaults.segment_duration_secs, 4);
+                assert_eq!(rp.spec.media_defaults.gop_size, 96);
+                assert_eq!(rp.spec.retention.upload_retention_secs, 172_800);
+                assert!(rp.spec.retention.enable_upload_resumption);
+                assert_eq!(rp.spec.abr_player.strategy, "youtube_balanced");
+                assert!(rp.spec.abr_player.direct_segment_uris);
+                assert_eq!(
+                    rp.spec.security.embed_frame_ancestors,
+                    vec!["https://player.example.com"]
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preflight_validator_rejects_unsafe_ecs_and_remote_k8s_configs() {
+        let mut ecs_bad = ComputeAttachmentSpec {
+            topology: "ecs".into(),
+            worker_executor: "ecs_task".into(),
+            ecs_cluster: Some("prod".into()),
+            ecs_task_definition: Some("worker:1".into()),
+            ecs_launch_type: Some("FARGATE".into()),
+            ecs_subnets: vec![],
+            ..ComputeAttachmentSpec::default()
+        };
+        assert!(validate_compute_attachment(&ecs_bad, false).is_err());
+        ecs_bad.ecs_subnets = vec!["subnet-123".into()];
+        assert!(validate_compute_attachment(&ecs_bad, false).is_ok());
+
+        let k8s_remote_bad = ComputeAttachmentSpec {
+            topology: "eks".into(),
+            worker_executor: "kubernetes_job".into(),
+            worker_image: Some("ghcr.io/example/worker:v1".into()),
+            k8s_api_endpoint: Some("https://eks-remote.example.com:6443".into()),
+            k8s_ca_cert_pem: None,
+            k8s_bearer_token_secret_ref: None,
+            ..ComputeAttachmentSpec::default()
+        };
+        assert!(validate_compute_attachment(&k8s_remote_bad, false).is_err());
     }
 }

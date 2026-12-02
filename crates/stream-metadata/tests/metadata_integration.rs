@@ -1205,6 +1205,7 @@ async fn metadata_runtime_policy_upsert_get_and_active_video_count() {
         },
         version: 0,
         updated_at: Utc::now(),
+        ..Default::default()
     };
 
     let v1 = store.upsert_runtime_policy(&initial).await.unwrap();
@@ -1484,4 +1485,62 @@ async fn metadata_admin_overview_and_job_control_lifecycle() {
         store.cancel_admin_job("job_done", now).await,
         Err(CoreError::Conflict(_))
     ));
+}
+
+#[tokio::test]
+async fn db_startup_retry_bounds_wait_and_stops_on_cancel() {
+    let mut cfg = stream_core::DatabaseConfig {
+        url: "sqlite::memory:".into(),
+        max_connections: 16,
+        worker_max_connections: None,
+        acquire_timeout_secs: 5,
+        statement_timeout_secs: 30,
+        connect_retry_max_wait_secs: 2,
+    };
+
+    // Succeeds on 3rd attempt and passes worker_max_connections=4 for Worker mode.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let attempts_clone = std::sync::Arc::clone(&attempts);
+    let backend = stream_metadata::connect_metadata_backend_with_retry(
+        &cfg,
+        stream_core::ServerMode::Worker,
+        tokio_util::sync::CancellationToken::new(),
+        move |effective_cfg| {
+            let attempts = std::sync::Arc::clone(&attempts_clone);
+            async move {
+                assert_eq!(effective_cfg.max_connections, 4);
+                let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n < 3 {
+                    return Err(CoreError::Database("postgres starting up".into()));
+                }
+                let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:").await?;
+                Ok(stream_metadata::MetadataBackend::Sqlite(store))
+            }
+        },
+    )
+    .await
+    .expect("should succeed on retry #3");
+    assert!(matches!(backend, stream_metadata::MetadataBackend::Sqlite(_)));
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Stops immediately when shutdown token cancels during backoff.
+    cfg.connect_retry_max_wait_secs = 60;
+    let token = tokio_util::sync::CancellationToken::new();
+    let cancel_token = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancel_token.cancel();
+    });
+    let err = stream_metadata::connect_metadata_backend_with_retry(
+        &cfg,
+        stream_core::ServerMode::Api,
+        token,
+        |effective_cfg| async move {
+            assert_eq!(effective_cfg.max_connections, 16);
+            Err(CoreError::Database("still down".into()))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
 }

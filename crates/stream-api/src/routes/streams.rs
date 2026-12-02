@@ -84,7 +84,9 @@ pub async fn get_master_m3u8(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
+    let storage =
+        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+            .await?;
 
     let runtime_policy = state.runtime_policy.get().await;
     let delivery = resolve_effective_delivery(&state, &video.storage_location, &runtime_policy);
@@ -145,7 +147,9 @@ pub async fn get_manifest_mpd(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
+    let storage =
+        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+            .await?;
 
     if !video.has_dash {
         return Ok(json_error_response(
@@ -260,7 +264,9 @@ pub async fn get_stream_artifact(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage = resolve_storage_with_sync(&state, &video.storage_location, None).await?;
+    let storage =
+        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+            .await?;
 
     let is_storyboard_vtt = path == "storyboard.vtt" || path == "thumbnails/storyboard.vtt";
     let storage_key = if path == "poster.jpg" || path == "thumbnails/poster.jpg" {
@@ -1074,7 +1080,9 @@ async fn is_aes128_enabled_for_video(
     if stream_worker::is_aes128_encryption_mode(global_mode) {
         return Ok(true);
     }
-    let Ok(storage) = resolve_storage_with_sync(state, storage_location, None).await else {
+    let Ok(storage) =
+        resolve_storage_with_sync(state, storage_location, video.tenant_id.as_deref()).await
+    else {
         return Ok(false);
     };
     let Ok(master_key) = StorageKeys::cmaf_master_hls(&video.id) else {

@@ -2047,9 +2047,9 @@ mod tests {
 
     impl TempFileGuard {
         fn new(contents: &str) -> Self {
-            // nosemgrep: rust.lang.security.temp-dir.temp-dir (unit-test only, unique UUID v7 suffix + TempFileGuard drop cleanup)
-            let path =
-                std::env::temp_dir().join(format!("stream-core-config-{}.toml", crate::new_id()));
+            // nosemgrep: rust.lang.security.temp-dir.temp-dir
+            let base_dir = std::env::temp_dir();
+            let path = base_dir.join(format!("stream-core-config-{}.toml", crate::new_id()));
             fs::write(&path, contents).unwrap();
             Self { path }
         }

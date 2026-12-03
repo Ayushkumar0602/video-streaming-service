@@ -215,4 +215,54 @@ export class AdminApiClient {
   listAuditEvents(limit = 100) {
     return this.request('GET', `/v1/audit/events?limit=${limit}`);
   }
+
+  listUploads(status = '', limit = 100) {
+    const q = new URLSearchParams();
+    if (status) q.set('status', status);
+    q.set('limit', String(limit));
+    return this.request('GET', `/v1/admin/uploads?${q.toString()}`);
+  }
+  abortUpload(id) {
+    return this.request('POST', `/v1/admin/uploads/${encodeURIComponent(id)}/abort`, {});
+  }
+  listVideos(status = '', limit = 100) {
+    const q = new URLSearchParams();
+    if (status) q.set('status', status);
+    q.set('limit', String(limit));
+    return this.request('GET', `/v1/admin/videos?${q.toString()}`);
+  }
+  getVideoTimeline(id) {
+    return this.request('GET', `/v1/admin/videos/${encodeURIComponent(id)}/timeline`);
+  }
+  listWorkers(limit = 100) {
+    return this.request('GET', `/v1/admin/workers?limit=${encodeURIComponent(limit)}`);
+  }
+  listDeletions(status = '', limit = 100) {
+    const q = new URLSearchParams();
+    if (status) q.set('status', status);
+    q.set('limit', String(limit));
+    return this.request('GET', `/v1/admin/deletions?${q.toString()}`);
+  }
+  retryDeletion(id) {
+    return this.request('POST', `/v1/admin/deletions/${encodeURIComponent(id)}/retry`, {});
+  }
+  listOutbox(status = '', limit = 100) {
+    const q = new URLSearchParams();
+    if (status) q.set('status', status);
+    q.set('limit', String(limit));
+    return this.request('GET', `/v1/admin/webhooks/outbox?${q.toString()}`);
+  }
+  replayOutbox(id) {
+    return this.request('POST', `/v1/admin/webhooks/outbox/${encodeURIComponent(id)}/replay`, {});
+  }
+  getDiagnosticsLogs({ limit = 100, level = '', video_id = '', job_id = '', upload_id = '', worker_id = '' } = {}) {
+    const q = new URLSearchParams();
+    q.set('limit', String(limit));
+    if (level) q.set('level', level);
+    if (video_id) q.set('video_id', video_id);
+    if (job_id) q.set('job_id', job_id);
+    if (upload_id) q.set('upload_id', upload_id);
+    if (worker_id) q.set('worker_id', worker_id);
+    return this.request('GET', `/v1/diagnostics/logs?${q.toString()}`);
+  }
 }

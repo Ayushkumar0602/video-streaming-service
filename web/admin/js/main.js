@@ -6,14 +6,27 @@ import {
   normalizeBaseUrl,
   saveStoredSession,
 } from './api.js';
+import { bindTimelineDrawer } from './components/drawer.js';
 import { bindAccessView, refreshAccessData } from './views/access.js';
 import { bindComputeView, refreshCompute } from './views/compute.js';
+import { bindDiagnosticsView, refreshDiagnostics } from './views/diagnostics.js';
 import { bindJobsView, refreshJobs } from './views/jobs.js';
 import { bindManifestsView, refreshManifestsAndAudit } from './views/manifests.js';
 import { renderOverview } from './views/overview.js';
 import { bindStorageView, refreshStorage } from './views/storage.js';
+import { bindUploadsView, refreshUploads } from './views/uploads.js';
+import { bindVideosView, refreshVideos } from './views/videos.js';
+import { bindWorkersView, refreshWorkers } from './views/workers.js';
 
 const POLL_INTERVAL_MS = 5000;
+const AUTO_POLL_SECTIONS = new Set([
+  'overview',
+  'uploads',
+  'jobs',
+  'videos',
+  'workers',
+  'diagnostics',
+]);
 
 const state = {
   apiBase: window.location.origin,
@@ -26,6 +39,7 @@ const state = {
   whoami: null,
   overview: null,
   jobs: [],
+  uploads: [],
   storageStatus: null,
   storageProfiles: [],
   editingProfileId: null,
@@ -86,27 +100,69 @@ async function loadWhoamiAndPermissions() {
   return whoami;
 }
 
+function updateLivePulseBar(overview) {
+  const q = overview.queue || {};
+  const u = overview.uploads || {};
+  const workers = Number(overview.online_workers || 0);
+  const zombies = Number(overview.zombie_leases || 0);
+  const deadDel = Number(overview.deletion_dead_letter || 0);
+  const outFailed = Number(overview.outbox_failed || 0);
+
+  if (el('pulse-workers-val')) el('pulse-workers-val').textContent = String(workers);
+  if (el('pulse-uploads-val')) el('pulse-uploads-val').textContent = String(u.active_sessions ?? 0);
+  if (el('pulse-queue-val')) el('pulse-queue-val').textContent = `${q.queued ?? 0}q / ${q.running ?? 0}r`;
+  if (el('pulse-zombies-val')) el('pulse-zombies-val').textContent = String(zombies);
+  if (el('pulse-deletions-val')) el('pulse-deletions-val').textContent = String(deadDel);
+  if (el('pulse-outbox-val')) el('pulse-outbox-val').textContent = String(outFailed);
+
+  el('pulse-zombies-btn')?.classList.toggle('pulse-alert', zombies > 0);
+  el('pulse-deletions-btn')?.classList.toggle('pulse-alert', deadDel > 0);
+  el('pulse-outbox-btn')?.classList.toggle('pulse-alert', outFailed > 0);
+}
+
 async function refreshCoreTelemetry() {
-  const [overview, jobs, storageStatus] = await Promise.all([
+  const [overview, jobs, storageStatus, uploadsRes] = await Promise.allSettled([
     api.getOverview(),
-    api.listJobs('', 80),
+    api.listJobs('', 40),
     api.getStorageStatus(),
+    api.listUploads('active', 12),
   ]);
-  state.overview = overview;
-  state.jobs = jobs || [];
-  state.storageStatus = storageStatus;
+  if (overview.status !== 'fulfilled') {
+    throw overview.reason;
+  }
+  const ov = overview.value;
+  state.overview = ov;
+  if (jobs.status === 'fulfilled') state.jobs = jobs.value || [];
+  if (storageStatus.status === 'fulfilled') state.storageStatus = storageStatus.value;
+  if (uploadsRes.status === 'fulfilled') state.uploads = uploadsRes.value || [];
 
-  el('hdr-server-mode').textContent = `mode: ${overview.server_mode || '-'}`;
-  el('hdr-db-backend').textContent = `db: ${overview.database_backend || '-'}`;
-  el('hdr-default-storage').textContent = `storage: ${overview.active_default_storage || 'local'}`;
-  el('hdr-policy-version').textContent = `policy: ${overview.runtime_policy_version ? `v${overview.runtime_policy_version}` : 'default'}`;
+  el('hdr-server-mode').textContent = `mode: ${ov.server_mode || '-'}`;
+  el('hdr-db-backend').textContent = `db: ${ov.database_backend || '-'}`;
+  el('hdr-default-storage').textContent = `storage: ${ov.active_default_storage || 'local'}`;
+  el('hdr-policy-version').textContent = `policy: ${ov.runtime_policy_version ? `v${ov.runtime_policy_version}` : 'default'}`;
 
-  renderOverview(overview, state.jobs, storageStatus);
+  updateLivePulseBar(ov);
+  renderOverview(ctx, ov, state.jobs, state.uploads);
 }
 
 async function refreshActiveSection() {
   await refreshCoreTelemetry();
   switch (state.activeSection) {
+    case 'uploads':
+      await refreshUploads(ctx);
+      break;
+    case 'jobs':
+      await refreshJobs(ctx);
+      break;
+    case 'videos':
+      await refreshVideos(ctx);
+      break;
+    case 'workers':
+      await refreshWorkers(ctx);
+      break;
+    case 'diagnostics':
+      await refreshDiagnostics(ctx);
+      break;
     case 'access':
       await refreshAccessData(ctx);
       break;
@@ -115,9 +171,6 @@ async function refreshActiveSection() {
       break;
     case 'policy':
       await refreshCompute(ctx);
-      break;
-    case 'jobs':
-      await refreshJobs(ctx);
       break;
     case 'manifests':
       await refreshManifestsAndAudit(ctx);
@@ -154,10 +207,10 @@ async function signIn(apiBase, token, remember) {
 
 function signOut() {
   stopPolling();
+  clearStoredSession();
   state.authenticated = false;
   state.token = '';
   state.whoami = null;
-  clearStoredSession();
   el('admin-dashboard').classList.add('hidden');
   el('login-gate').classList.remove('hidden');
   el('login-token').value = '';
@@ -168,7 +221,7 @@ function startPolling() {
   if (!state.pollEnabled) return;
   state.pollTimerId = setInterval(() => {
     if (!state.authenticated || !state.pollEnabled) return;
-    if (state.activeSection === 'overview' || state.activeSection === 'jobs') {
+    if (AUTO_POLL_SECTIONS.has(state.activeSection)) {
       refreshActiveSection().catch(() => {});
     }
   }, POLL_INTERVAL_MS);
@@ -194,7 +247,9 @@ function bootstrap() {
   });
 
   el('hdr-signout-btn')?.addEventListener('click', signOut);
-  el('hdr-refresh-btn')?.addEventListener('click', () => refreshActiveSection());
+  el('hdr-refresh-btn')?.addEventListener('click', () => {
+    refreshActiveSection().catch((err) => showBanner('error', err?.message || 'Refresh failed'));
+  });
   el('hdr-poll-toggle')?.addEventListener('change', (ev) => {
     state.pollEnabled = Boolean(ev.target.checked);
     el('hdr-poll-status').textContent = state.pollEnabled ? 'Live 5s' : 'Paused';
@@ -204,6 +259,17 @@ function bootstrap() {
 
   document.querySelectorAll('.side-nav-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchSection(btn.getAttribute('data-section')));
+  });
+
+  document.querySelectorAll('.pulse-pill[data-jump-section]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-jump-section');
+      const jobFilter = btn.getAttribute('data-job-filter');
+      if (jobFilter !== null && el('jobs-filter-status')) {
+        el('jobs-filter-status').value = jobFilter;
+      }
+      switchSection(target);
+    });
   });
 
   el('confirm-modal-cancel')?.addEventListener('click', () => {
@@ -217,10 +283,15 @@ function bootstrap() {
     if (cb) await cb();
   });
 
+  bindTimelineDrawer();
+  bindUploadsView(ctx);
+  bindJobsView(ctx);
+  bindVideosView(ctx);
+  bindWorkersView(ctx);
+  bindDiagnosticsView(ctx);
   bindAccessView(ctx);
   bindStorageView(ctx);
   bindComputeView(ctx);
-  bindJobsView(ctx);
   bindManifestsView(ctx);
 
   const saved = loadStoredSession();

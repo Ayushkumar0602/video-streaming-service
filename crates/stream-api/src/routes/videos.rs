@@ -317,6 +317,25 @@ pub async fn delete_video(
     } else {
         None
     };
+    if let (Some(ref sess), Some(ref mp_id)) = (&session, &multipart_upload_id) {
+        if let Ok(storage) = state
+            .storage_resolver
+            .resolve_for_tenant(&asset.storage_location, asset.tenant_id.as_deref())
+        {
+            if let Err(err) = storage
+                .abort_multipart_upload_by_key(&sess.target_key, mp_id)
+                .await
+            {
+                tracing::debug!(
+                    video_id = %id,
+                    upload_id = %sess.id,
+                    multipart_upload_id = %mp_id,
+                    error = %err,
+                    "immediate best-effort multipart abort on delete deferred to deletion reaper"
+                );
+            }
+        }
+    }
     let now = Utc::now();
     state
         .metadata

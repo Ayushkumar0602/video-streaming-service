@@ -7,41 +7,88 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use stream_core::{
-    AdminJobRecord, AdminOverviewSnapshot, ClusterEvent, ComputeDispatchRequest,
-    CostOptimizationHint, StagingDiskProbe, StorageBackendKind, StorageProfileSummary, TenantScope,
+    new_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord, AdminVideoRecord,
+    AdminWorkerRecord, ClusterEvent, ComputeDispatchRequest, CoreError, CostOptimizationHint,
+    DeletionJobRecord, DeletionJobStatus, ExecutionLogEntry, ExecutionLogFilter, StagingDiskProbe,
+    StorageBackendKind, StorageKeys, StorageProfileSummary, TenantScope, UploadHandle, VideoStatus,
+    WebhookOutboxEntry,
 };
 use stream_worker::OsStagingDiskProbe;
 
 use crate::error::ApiError;
 use crate::state::{
     authorize_admin_or_request, record_control_audit_event, require_operator_access,
-    AuditRecordInput,
+    resolve_storage_with_sync, AuditRecordInput,
 };
 use crate::AppState;
 
 const DEFAULT_ADMIN_JOBS_LIMIT: u32 = 50;
 const MAX_ADMIN_JOBS_LIMIT: u32 = 200;
 
-/// Query parameters for `GET /v1/admin/jobs`.
+/// Query parameters for filtered admin list endpoints (`jobs`, `uploads`, `videos`, `deletions`, `outbox`).
 #[derive(Debug, Default, Deserialize)]
 pub struct ListAdminJobsQuery {
     pub status: Option<String>,
     pub limit: Option<u32>,
 }
 
-/// Registers `/v1/admin/overview`, `/v1/admin/jobs*`, and `/v1/admin/blueprints/{target}` endpoints on the control-plane router.
+#[derive(Debug, Serialize)]
+pub struct AdminUploadAbortResponse {
+    pub upload_id: String,
+    pub video_id: String,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminVideoTimelineResponse {
+    pub video: AdminVideoRecord,
+    pub stage_timings: serde_json::Value,
+    pub jobs: Vec<AdminJobRecord>,
+    pub logs: Vec<ExecutionLogEntry>,
+}
+
+/// Registers `/v1/admin/overview`, `/v1/admin/jobs*`, `/v1/admin/uploads*`,
+/// `/v1/admin/videos*`, `/v1/admin/workers`, `/v1/admin/deletions*`,
+/// `/v1/admin/webhooks/outbox*`, and `/v1/admin/blueprints/{target}` endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/admin/overview", get(get_admin_overview))
         .route("/v1/admin/jobs", get(list_admin_jobs))
         .route("/v1/admin/jobs/{id}/retry", post(retry_admin_job))
         .route("/v1/admin/jobs/{id}/cancel", post(cancel_admin_job))
+        .route("/v1/admin/uploads", get(list_admin_uploads))
+        .route("/v1/admin/uploads/{id}/abort", post(abort_admin_upload))
+        .route("/v1/admin/videos", get(list_admin_videos))
+        .route(
+            "/v1/admin/videos/{id}/timeline",
+            get(get_admin_video_timeline),
+        )
+        .route("/v1/admin/workers", get(list_admin_workers))
+        .route("/v1/admin/deletions", get(list_admin_deletions))
+        .route("/v1/admin/deletions/{id}/retry", post(retry_admin_deletion))
+        .route("/v1/admin/webhooks/outbox", get(list_admin_outbox))
+        .route(
+            "/v1/admin/webhooks/outbox/{id}/replay",
+            post(replay_admin_outbox),
+        )
         .route(
             "/v1/admin/blueprints/{target}",
             get(super::blueprints::get_blueprint),
         )
+}
+
+async fn authorize_admin_operator(
+    state: &AppState,
+    headers: &HeaderMap,
+    cached_scope: Option<&Extension<TenantScope>>,
+    action: &str,
+) -> Result<TenantScope, ApiError> {
+    let scope =
+        authorize_admin_or_request(state, headers, cached_scope.map(|Extension(s)| s)).await?;
+    require_operator_access(state, headers, &scope, action)?;
+    Ok(scope)
 }
 
 /// `GET /v1/admin/overview` returns bounded cluster queue, upload, video, staging, and cost telemetry.
@@ -50,13 +97,13 @@ pub async fn get_admin_overview(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<AdminOverviewSnapshot>, ApiError> {
-    let scope = authorize_admin_or_request(
+    let _scope = authorize_admin_operator(
         &state,
         &headers,
-        cached_scope.as_ref().map(|Extension(s)| s),
+        cached_scope.as_ref(),
+        "inspect admin cluster overview",
     )
     .await?;
-    require_operator_access(&state, &headers, &scope, "inspect admin cluster overview")?;
 
     let now = Utc::now();
     let mut snapshot = state.metadata.get_admin_overview(now).await?;
@@ -95,13 +142,13 @@ pub async fn list_admin_jobs(
     cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<ListAdminJobsQuery>,
 ) -> Result<Json<Vec<AdminJobRecord>>, ApiError> {
-    let scope = authorize_admin_or_request(
+    let _scope = authorize_admin_operator(
         &state,
         &headers,
-        cached_scope.as_ref().map(|Extension(s)| s),
+        cached_scope.as_ref(),
+        "list admin transcode jobs",
     )
     .await?;
-    require_operator_access(&state, &headers, &scope, "list admin transcode jobs")?;
 
     let limit = query
         .limit
@@ -124,13 +171,13 @@ pub async fn retry_admin_job(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<AdminJobRecord>, ApiError> {
-    let scope = authorize_admin_or_request(
+    let scope = authorize_admin_operator(
         &state,
         &headers,
-        cached_scope.as_ref().map(|Extension(s)| s),
+        cached_scope.as_ref(),
+        "retry transcode job",
     )
     .await?;
-    require_operator_access(&state, &headers, &scope, "retry transcode job")?;
 
     match state.metadata.retry_admin_job(&id, Utc::now()).await {
         Ok(updated) => {
@@ -197,13 +244,13 @@ pub async fn cancel_admin_job(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
 ) -> Result<Json<AdminJobRecord>, ApiError> {
-    let scope = authorize_admin_or_request(
+    let scope = authorize_admin_operator(
         &state,
         &headers,
-        cached_scope.as_ref().map(|Extension(s)| s),
+        cached_scope.as_ref(),
+        "cancel transcode job",
     )
     .await?;
-    require_operator_access(&state, &headers, &scope, "cancel transcode job")?;
 
     match state.metadata.cancel_admin_job(&id, Utc::now()).await {
         Ok(updated) => {
@@ -254,6 +301,386 @@ pub async fn cancel_admin_job(
             Err(ApiError(err))
         }
     }
+}
+
+/// `GET /v1/admin/uploads` returns active, stalled, expired, or completed upload sessions.
+pub async fn list_admin_uploads(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Query(query): Query<ListAdminJobsQuery>,
+) -> Result<Json<Vec<AdminUploadRecord>>, ApiError> {
+    let _scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "list admin upload sessions",
+    )
+    .await?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ADMIN_JOBS_LIMIT)
+        .clamp(1, MAX_ADMIN_JOBS_LIMIT);
+    let uploads = state
+        .metadata
+        .list_admin_uploads(query.status.as_deref(), limit, Utc::now())
+        .await?;
+    Ok(Json(uploads))
+}
+
+/// `POST /v1/admin/uploads/{id}/abort` aborts an active/stalled upload, cleans multipart/staged parts, and tombstones the asset.
+pub async fn abort_admin_upload(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<AdminUploadAbortResponse>, ApiError> {
+    let scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "abort upload session",
+    )
+    .await?;
+
+    let session = state.metadata.get_upload_session(&id).await?;
+    let video = state.metadata.get_video(&session.video_id).await?;
+    if matches!(
+        video.status,
+        VideoStatus::Ready | VideoStatus::Deleting | VideoStatus::Deleted
+    ) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "upload '{id}' belongs to video '{}' in terminal status '{}'",
+            video.id,
+            video.status.as_str()
+        ))));
+    }
+
+    let mp_id = state
+        .metadata
+        .get_upload_resumption_meta(&id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|m| m.multipart_upload_id);
+
+    if let Ok(storage) =
+        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref()).await
+    {
+        if let Some(ref mp) = mp_id {
+            let _ = storage
+                .abort_multipart_upload_by_key(&session.target_key, mp)
+                .await;
+        }
+        let _ = storage
+            .abort_upload(&UploadHandle {
+                upload_id: id.clone(),
+                target_key: session.target_key.clone(),
+                backend_upload_id: session.storage_upload_id.clone(),
+            })
+            .await;
+        if let Ok(prefix) = StorageKeys::upload_prefix(&id) {
+            let _ = storage.delete_prefix(&prefix).await;
+        }
+    }
+
+    let now = Utc::now();
+    state
+        .metadata
+        .enqueue_video_deletion(&DeletionJobRecord {
+            id: new_id(),
+            video_id: video.id.clone(),
+            tenant_id: video.tenant_id.clone(),
+            storage_location: video.storage_location.clone(),
+            upload_id: Some(id.clone()),
+            multipart_upload_id: mp_id,
+            status: DeletionJobStatus::Pending,
+            attempts: 0,
+            next_retry_at: now,
+            last_error: Some("upload aborted by admin".to_string()),
+            reclaimed_bytes: 0,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::VideoCancelled {
+            video_id: video.id.clone(),
+        })
+        .await;
+    let _ = state
+        .metadata
+        .append_execution_log(&ExecutionLogEntry {
+            id: new_id(),
+            occurred_at: now,
+            level: "WARN".to_string(),
+            component: "admin".to_string(),
+            target: "stream_api::admin_ops".to_string(),
+            video_id: Some(video.id.clone()),
+            job_id: None,
+            upload_id: Some(id.clone()),
+            worker_id: None,
+            stage: Some("upload_aborted".to_string()),
+            message: "upload session aborted and queued for cleanup by admin".to_string(),
+            details_json: None,
+        })
+        .await;
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "admin.upload.abort",
+            target_type: "upload",
+            target_id: Some(&id),
+            outcome: "ok",
+            metadata: serde_json::json!({ "video_id": video.id }),
+        },
+    )
+    .await;
+
+    Ok(Json(AdminUploadAbortResponse {
+        upload_id: id,
+        video_id: video.id,
+        status: "aborted",
+    }))
+}
+
+/// `GET /v1/admin/videos` returns operational video catalog rows with stage timings.
+pub async fn list_admin_videos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Query(query): Query<ListAdminJobsQuery>,
+) -> Result<Json<Vec<AdminVideoRecord>>, ApiError> {
+    let _scope =
+        authorize_admin_operator(&state, &headers, cached_scope.as_ref(), "list admin videos")
+            .await?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ADMIN_JOBS_LIMIT)
+        .clamp(1, MAX_ADMIN_JOBS_LIMIT);
+    let videos = state
+        .metadata
+        .list_admin_videos(query.status.as_deref(), limit)
+        .await?;
+    Ok(Json(videos))
+}
+
+/// `GET /v1/admin/videos/{id}/timeline` returns video details, parsed stage durations, jobs, and execution logs.
+pub async fn get_admin_video_timeline(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<AdminVideoTimelineResponse>, ApiError> {
+    let _scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "inspect admin video timeline",
+    )
+    .await?;
+
+    let asset = state.metadata.get_video(&id).await?;
+    let stage_timings_json = state
+        .metadata
+        .get_video_stage_timings(&id)
+        .await
+        .unwrap_or_else(|_| "{}".to_string());
+    let title = asset
+        .title
+        .clone()
+        .or_else(|| asset.original_filename.clone())
+        .unwrap_or_else(|| asset.id.clone());
+    let video = AdminVideoRecord {
+        id: asset.id.clone(),
+        title,
+        original_filename: asset.original_filename,
+        tenant_id: asset.tenant_id,
+        status: asset.status.as_str().to_string(),
+        progress_pct: asset.progress_pct,
+        stage_detail: asset.stage_detail,
+        storage_location: asset.storage_location,
+        encryption_mode: asset.encryption_mode,
+        duration_secs: asset.duration_secs,
+        source_width: asset.source_width,
+        source_height: asset.source_height,
+        has_dash: asset.has_dash,
+        error_message: asset.error_message,
+        stage_timings_json: stage_timings_json.clone(),
+        created_at: asset.created_at,
+        updated_at: asset.updated_at,
+    };
+
+    let stage_timings =
+        serde_json::from_str(&stage_timings_json).unwrap_or_else(|_| serde_json::json!({}));
+    let jobs = state.metadata.list_admin_jobs_for_video(&id, 100).await?;
+    let logs = state
+        .metadata
+        .list_execution_logs(&ExecutionLogFilter {
+            video_id: Some(id),
+            limit: 200,
+            ..Default::default()
+        })
+        .await?;
+
+    Ok(Json(AdminVideoTimelineResponse {
+        video,
+        stage_timings,
+        jobs,
+        logs,
+    }))
+}
+
+/// `GET /v1/admin/workers` lists active and recently stale worker nodes with staging disk metrics.
+pub async fn list_admin_workers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Query(query): Query<ListAdminJobsQuery>,
+) -> Result<Json<Vec<AdminWorkerRecord>>, ApiError> {
+    let _scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "list admin workers",
+    )
+    .await?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ADMIN_JOBS_LIMIT)
+        .clamp(1, MAX_ADMIN_JOBS_LIMIT);
+    let workers = state
+        .metadata
+        .list_active_workers(Utc::now(), 90, limit)
+        .await?;
+    Ok(Json(workers))
+}
+
+/// `GET /v1/admin/deletions` returns asynchronous deletion jobs and dead-letter failures.
+pub async fn list_admin_deletions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Query(query): Query<ListAdminJobsQuery>,
+) -> Result<Json<Vec<DeletionJobRecord>>, ApiError> {
+    let _scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "list admin deletion jobs",
+    )
+    .await?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ADMIN_JOBS_LIMIT)
+        .clamp(1, MAX_ADMIN_JOBS_LIMIT);
+    let deletions = state
+        .metadata
+        .list_admin_deletions(query.status.as_deref(), limit)
+        .await?;
+    Ok(Json(deletions))
+}
+
+/// `POST /v1/admin/deletions/{id}/retry` resets a `failed` or `dead_letter` deletion job to `pending`.
+pub async fn retry_admin_deletion(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<DeletionJobRecord>, ApiError> {
+    let scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "retry deletion job",
+    )
+    .await?;
+
+    let retried = state.metadata.retry_admin_deletion(&id, Utc::now()).await?;
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::VideoCancelled {
+            video_id: retried.video_id.clone(),
+        })
+        .await;
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "admin.deletion.retry",
+            target_type: "deletion",
+            target_id: Some(&id),
+            outcome: "ok",
+            metadata: serde_json::json!({ "video_id": retried.video_id }),
+        },
+    )
+    .await;
+    Ok(Json(retried))
+}
+
+/// `GET /v1/admin/webhooks/outbox` lists webhook delivery attempts, pending retries, and dead-letters.
+pub async fn list_admin_outbox(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Query(query): Query<ListAdminJobsQuery>,
+) -> Result<Json<Vec<WebhookOutboxEntry>>, ApiError> {
+    let _scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "list admin webhook outbox",
+    )
+    .await?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ADMIN_JOBS_LIMIT)
+        .clamp(1, MAX_ADMIN_JOBS_LIMIT);
+    let entries = state
+        .metadata
+        .list_admin_outbox(query.status.as_deref(), limit)
+        .await?;
+    Ok(Json(entries))
+}
+
+/// `POST /v1/admin/webhooks/outbox/{id}/replay` re-queues a `dead_letter` or `delivered` webhook outbox entry.
+pub async fn replay_admin_outbox(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<WebhookOutboxEntry>, ApiError> {
+    let scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "replay webhook outbox",
+    )
+    .await?;
+
+    let replayed = state.metadata.replay_admin_outbox(&id, Utc::now()).await?;
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "admin.outbox.replay",
+            target_type: "webhook_outbox",
+            target_id: Some(&id),
+            outcome: "ok",
+            metadata: serde_json::json!({
+                "video_id": replayed.video_id,
+                "event_type": replayed.event_type,
+            }),
+        },
+    )
+    .await;
+    Ok(Json(replayed))
 }
 
 fn is_staging_under_pressure(state: &AppState) -> bool {

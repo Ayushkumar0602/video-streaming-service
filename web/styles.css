@@ -1425,3 +1425,48 @@ pre,
     height: 140px;
   }
 }
+
+/* ---------- Pipeline Stepper & Dynamic Storage Polish ---------- */
+.pipeline-stepper {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.step-pill {
+  text-align: center;
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 5px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  transition: all .2s ease;
+}
+
+.step-pill.done {
+  color: var(--emerald);
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.step-pill.active {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.6);
+  background: rgba(56, 189, 248, 0.14);
+  font-weight: 600;
+}
+
+.step-pill.failed {
+  color: var(--rose);
+  border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(251, 113, 133, 0.14);
+}
+
+@media (max-width: 720px) {
+  .pipeline-stepper {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

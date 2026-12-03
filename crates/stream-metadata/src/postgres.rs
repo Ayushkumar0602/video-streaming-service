@@ -8,23 +8,26 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use stream_core::{
-    new_id, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec, AuditEvent,
-    AuthPolicyState, Codec, CoreError, CoreResult, DatabaseConfig, DeletionJobRecord,
-    DeletionJobStatus, DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary, ManifestMode,
-    MetadataStore, Rendition, RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord,
-    UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset,
-    VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent, WebhookOutboxEntry,
-    WebhookOutboxStatus,
+    new_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord, AdminVideoRecord,
+    AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState, Codec, CoreError,
+    CoreResult, DatabaseConfig, DeletionJobRecord, DeletionJobStatus, DeploymentManifestRecord,
+    ExecutionLogEntry, ExecutionLogFilter, IdempotencyRecord, JobQueueSummary,
+    MaintenanceLockGuard, ManifestMode, MetadataStore, Rendition, RuntimePolicySnapshot,
+    SourceType, StorageKeys, StorageProfileRecord, UploadBacklogSummary, UploadPartRecord,
+    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
+    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
 use crate::{
-    compute_oldest_queued_age_secs, deserialize_auth_policy_json, deserialize_roles_json,
-    deserialize_runtime_policy_parts, i64_to_u64, map_sqlx_err, normalize_admin_job_status,
-    parse_admin_job_status_filter, serialize_auth_policy_json, serialize_roles_json,
-    serialize_runtime_policy_parts, u64_to_i64, upload_expiry_cutoff,
-    validate_admin_job_cancel_preconditions, validate_admin_job_retry_preconditions,
-    validate_create_video_inputs, OUTBOX_LEASE_SECS,
+    compute_oldest_queued_age_secs, compute_upload_stalled_expired, deserialize_auth_policy_json,
+    deserialize_roles_json, deserialize_runtime_policy_parts, i64_to_u64, is_lease_expired_at,
+    map_sqlx_err, merge_stage_timing_json, normalize_admin_job_status,
+    normalize_admin_upload_status_filter, normalize_log_level, parse_admin_job_status_filter,
+    serialize_auth_policy_json, serialize_roles_json, serialize_runtime_policy_parts, u64_to_i64,
+    upload_expiry_cutoff, validate_admin_job_cancel_preconditions,
+    validate_admin_job_retry_preconditions, validate_create_video_inputs, validate_stage_key,
+    MAINTENANCE_LEASE_SECS, OUTBOX_LEASE_SECS,
 };
 
 static PG_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations_postgres");
@@ -1856,6 +1859,11 @@ impl MetadataStore for PostgresMetadataStore {
                       AND lease_expires_at IS NOT NULL
                       AND lease_expires_at > $1
                 ) AS active_leases,
+                COUNT(*) FILTER (
+                    WHERE status IN ('leased', 'running')
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at <= $1
+                ) AS zombie_leases,
                 MIN(created_at) FILTER (WHERE status IN ('pending', 'queued')) AS oldest_queued_created_at
              FROM jobs",
         )
@@ -1953,6 +1961,56 @@ impl MetadataStore for PostgresMetadataStore {
                 .await
                 .map_err(map_sqlx_err)?;
 
+        let zombie_leases = i64_to_u64(
+            job_row.try_get("zombie_leases").map_err(map_sqlx_err)?,
+            "zombie_leases",
+        )?;
+        let stale_worker_cutoff = now - chrono::Duration::seconds(90);
+        let online_workers = i64_to_u64(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM worker_heartbeats WHERE last_heartbeat_at >= $1",
+            )
+            .bind(stale_worker_cutoff)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?,
+            "online_workers",
+        )?;
+        let del_row = sqlx::query(
+            "SELECT
+                COUNT(*) FILTER (WHERE status IN ('pending', 'processing', 'failed')) AS pending,
+                COUNT(*) FILTER (WHERE status = 'dead_letter') AS dead_letter
+             FROM deletion_jobs",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        let deletion_pending = i64_to_u64(
+            del_row.try_get("pending").map_err(map_sqlx_err)?,
+            "deletion_pending",
+        )?;
+        let deletion_dead_letter = i64_to_u64(
+            del_row.try_get("dead_letter").map_err(map_sqlx_err)?,
+            "deletion_dead_letter",
+        )?;
+        let outbox_row = sqlx::query(
+            "SELECT
+                COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                COUNT(*) FILTER (WHERE status = 'dead_letter') AS failed
+             FROM webhook_outbox",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        let outbox_pending = i64_to_u64(
+            outbox_row.try_get("pending").map_err(map_sqlx_err)?,
+            "outbox_pending",
+        )?;
+        let outbox_failed = i64_to_u64(
+            outbox_row.try_get("failed").map_err(map_sqlx_err)?,
+            "outbox_failed",
+        )?;
+
         Ok(AdminOverviewSnapshot {
             generated_at: now,
             server_mode: String::new(),
@@ -1964,6 +2022,12 @@ impl MetadataStore for PostgresMetadataStore {
             staging_pressure_active: false,
             cost_hints: Vec::new(),
             runtime_policy_version,
+            zombie_leases,
+            online_workers,
+            deletion_pending,
+            deletion_dead_letter,
+            outbox_pending,
+            outbox_failed,
         })
     }
 
@@ -1974,6 +2038,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> CoreResult<Vec<AdminJobRecord>> {
         let canonical_filter = parse_admin_job_status_filter(status_filter)?;
         let clamped_limit = i64::from(limit.clamp(1, 200));
+        let now = Utc::now();
 
         let rows = sqlx::query(
             "SELECT
@@ -1994,6 +2059,7 @@ impl MetadataStore for PostgresMetadataStore {
              WHERE ($1::text IS NULL
                 OR ($1 = 'queued' AND j.status IN ('pending', 'queued'))
                 OR ($1 = 'running' AND j.status IN ('leased', 'running'))
+                OR ($1 = 'zombie' AND j.status IN ('leased', 'running') AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at <= $3)
                 OR ($1 = 'failed' AND j.status IN ('dead', 'failed'))
                 OR ($1 = 'completed' AND j.status = 'completed')
                 OR ($1 = 'cancelled' AND j.status = 'cancelled'))
@@ -2002,11 +2068,52 @@ impl MetadataStore for PostgresMetadataStore {
         )
         .bind(canonical_filter)
         .bind(clamped_limit)
+        .bind(now)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
 
-        rows.iter().map(pg_row_to_admin_job_record).collect()
+        rows.iter()
+            .map(|r| pg_row_to_admin_job_record(r, now))
+            .collect()
+    }
+
+    async fn list_admin_jobs_for_video(
+        &self,
+        video_id: &str,
+        limit: u32,
+    ) -> CoreResult<Vec<AdminJobRecord>> {
+        let clamped_limit = i64::from(limit.clamp(1, 200));
+        let now = Utc::now();
+        let rows = sqlx::query(
+            "SELECT
+                j.id AS job_id,
+                j.video_id,
+                j.status,
+                j.attempts,
+                j.max_attempts,
+                j.claimed_by,
+                j.lease_expires_at,
+                j.last_error,
+                v.stage_detail,
+                COALESCE(v.progress_pct, 0) AS progress_pct,
+                j.created_at,
+                j.updated_at
+             FROM jobs j
+             LEFT JOIN videos v ON v.id = j.video_id
+             WHERE j.video_id = $1
+             ORDER BY j.created_at DESC, j.id DESC
+             LIMIT $2",
+        )
+        .bind(video_id)
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter()
+            .map(|r| pg_row_to_admin_job_record(r, now))
+            .collect()
     }
 
     async fn retry_admin_job(
@@ -2119,6 +2226,7 @@ impl MetadataStore for PostgresMetadataStore {
             progress_pct: 0,
             created_at,
             updated_at: now,
+            is_lease_expired: false,
         })
     }
 
@@ -2222,6 +2330,7 @@ impl MetadataStore for PostgresMetadataStore {
             progress_pct: i32_to_u8(progress_raw, "progress_pct")?,
             created_at,
             updated_at: now,
+            is_lease_expired: false,
         })
     }
 
@@ -2689,27 +2798,609 @@ impl MetadataStore for PostgresMetadataStore {
         .await
         .map_err(map_sqlx_err)
     }
+
+    async fn upsert_worker_heartbeat(&self, worker: &AdminWorkerRecord) -> CoreResult<()> {
+        let active_jobs = i32::try_from(worker.active_jobs)
+            .map_err(|_| CoreError::Validation("active_jobs overflow".to_string()))?;
+        let max_jobs = i32::try_from(worker.max_concurrent_jobs)
+            .map_err(|_| CoreError::Validation("max_concurrent_jobs overflow".to_string()))?;
+        let free_bytes = u64_to_i64(worker.free_staging_bytes, "free_staging_bytes")?;
+        let total_bytes = u64_to_i64(worker.total_staging_bytes, "total_staging_bytes")?;
+
+        sqlx::query(
+            "INSERT INTO worker_heartbeats (
+                worker_id, hostname, server_mode, executor_kind, accel,
+                active_jobs, max_concurrent_jobs, free_staging_bytes, total_staging_bytes,
+                last_heartbeat_at, started_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10)
+            ON CONFLICT(worker_id) DO UPDATE SET
+                hostname = EXCLUDED.hostname,
+                server_mode = EXCLUDED.server_mode,
+                executor_kind = EXCLUDED.executor_kind,
+                accel = EXCLUDED.accel,
+                active_jobs = EXCLUDED.active_jobs,
+                max_concurrent_jobs = EXCLUDED.max_concurrent_jobs,
+                free_staging_bytes = EXCLUDED.free_staging_bytes,
+                total_staging_bytes = EXCLUDED.total_staging_bytes,
+                last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&worker.worker_id)
+        .bind(&worker.hostname)
+        .bind(&worker.server_mode)
+        .bind(&worker.executor_kind)
+        .bind(&worker.accel)
+        .bind(active_jobs)
+        .bind(max_jobs)
+        .bind(free_bytes)
+        .bind(total_bytes)
+        .bind(worker.last_heartbeat_at)
+        .bind(worker.started_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_active_workers(
+        &self,
+        now: DateTime<Utc>,
+        stale_after_secs: i64,
+        limit: u32,
+    ) -> CoreResult<Vec<AdminWorkerRecord>> {
+        let clamped_limit = i64::from(limit.clamp(1, 200));
+        let rows = sqlx::query(
+            "SELECT worker_id, hostname, server_mode, executor_kind, accel,
+                    active_jobs, max_concurrent_jobs, free_staging_bytes, total_staging_bytes,
+                    last_heartbeat_at, started_at
+             FROM worker_heartbeats
+             ORDER BY last_heartbeat_at DESC, worker_id ASC
+             LIMIT $1",
+        )
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let stale_threshold = stale_after_secs.max(1);
+        rows.iter()
+            .map(|row| pg_row_to_admin_worker_record(row, now, stale_threshold))
+            .collect()
+    }
+
+    async fn append_execution_log(&self, entry: &ExecutionLogEntry) -> CoreResult<()> {
+        let id = if entry.id.trim().is_empty() {
+            new_id()
+        } else {
+            entry.id.clone()
+        };
+        let level = normalize_log_level(&entry.level);
+        sqlx::query(
+            "INSERT INTO execution_logs (
+                id, occurred_at, level, component, target,
+                video_id, job_id, upload_id, worker_id, stage, message, details_json
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(&id)
+        .bind(entry.occurred_at)
+        .bind(&level)
+        .bind(&entry.component)
+        .bind(&entry.target)
+        .bind(&entry.video_id)
+        .bind(&entry.job_id)
+        .bind(&entry.upload_id)
+        .bind(&entry.worker_id)
+        .bind(&entry.stage)
+        .bind(&entry.message)
+        .bind(&entry.details_json)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_execution_logs(
+        &self,
+        filter: &ExecutionLogFilter,
+    ) -> CoreResult<Vec<ExecutionLogEntry>> {
+        let limit = if filter.limit == 0 {
+            100
+        } else {
+            i64::from(filter.limit.clamp(1, 500))
+        };
+        let level_filter = filter
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_log_level);
+
+        let rows = sqlx::query(
+            "SELECT id, occurred_at, level, component, target,
+                    video_id, job_id, upload_id, worker_id, stage, message, details_json
+             FROM execution_logs
+             WHERE ($1::text IS NULL OR video_id = $1)
+               AND ($2::text IS NULL OR job_id = $2)
+               AND ($3::text IS NULL OR upload_id = $3)
+               AND ($4::text IS NULL OR worker_id = $4)
+               AND ($5::text IS NULL OR level = $5)
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT $6",
+        )
+        .bind(filter.video_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .bind(filter.job_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .bind(filter.upload_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .bind(filter.worker_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .bind(level_filter)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(pg_row_to_execution_log).collect()
+    }
+
+    async fn prune_execution_logs(&self, cutoff: DateTime<Utc>) -> CoreResult<u64> {
+        let res = sqlx::query("DELETE FROM execution_logs WHERE occurred_at < $1")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    async fn record_video_stage_timing(
+        &self,
+        video_id: &str,
+        stage: &str,
+        duration_ms: u64,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let stage = validate_stage_key(stage)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT stage_timings_json FROM videos WHERE id = $1 FOR UPDATE")
+                .bind(video_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        if let Some(existing_json) = existing {
+            let merged = merge_stage_timing_json(&existing_json, stage, duration_ms)?;
+            sqlx::query("UPDATE videos SET stage_timings_json = $1, updated_at = $2 WHERE id = $3")
+                .bind(&merged)
+                .bind(updated_at)
+                .bind(video_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn get_video_stage_timings(&self, video_id: &str) -> CoreResult<String> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT stage_timings_json FROM videos WHERE id = $1")
+                .bind(video_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+        raw.ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))
+    }
+
+    async fn update_upload_client_progress(
+        &self,
+        upload_id: &str,
+        received_bytes: u64,
+        progress_pct: u8,
+        stage_detail: Option<&str>,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let received_i64 = u64_to_i64(received_bytes, "received_bytes")?;
+        let pct_i32 = i32::from(progress_pct.min(100));
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let updated = sqlx::query(
+            "UPDATE upload_sessions
+             SET received_bytes = LEAST(total_bytes, GREATEST(received_bytes, $1)),
+                 last_activity_at = $2,
+                 expires_at = $3,
+                 updated_at = $2
+             WHERE id = $4 AND completed = FALSE",
+        )
+        .bind(received_i64)
+        .bind(now)
+        .bind(expires_at)
+        .bind(upload_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if updated.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE videos
+                 SET progress_pct = GREATEST(COALESCE(progress_pct, 0), $1),
+                     stage_detail = COALESCE($2, stage_detail),
+                     updated_at = $3
+                 WHERE id = (SELECT video_id FROM upload_sessions WHERE id = $4)
+                   AND status = 'uploading'",
+            )
+            .bind(pct_i32)
+            .bind(stage_detail)
+            .bind(now)
+            .bind(upload_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_admin_uploads(
+        &self,
+        status_filter: Option<&str>,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Vec<AdminUploadRecord>> {
+        let clamped_limit = i64::from(limit.clamp(1, 200));
+        let filter = normalize_admin_upload_status_filter(status_filter);
+        let stale_cutoff = now - chrono::Duration::seconds(120);
+        let expiry_cutoff = upload_expiry_cutoff(now);
+
+        let rows = sqlx::query(
+            "SELECT
+                u.id AS upload_id,
+                u.video_id,
+                v.title,
+                v.original_filename,
+                COALESCE(u.tenant_id, v.tenant_id) AS tenant_id,
+                v.storage_location,
+                COALESCE(u.upload_strategy, 'direct_chunked') AS upload_strategy,
+                u.multipart_upload_id,
+                u.received_bytes,
+                u.total_bytes,
+                (SELECT COUNT(*) FROM upload_parts p WHERE p.upload_id = u.id) AS parts_completed,
+                u.completed,
+                COALESCE(v.progress_pct, 0) AS progress_pct,
+                u.last_activity_at,
+                u.expires_at,
+                u.created_at,
+                u.updated_at
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE v.status != 'deleted'
+               AND (
+                    $1::text IS NULL
+                 OR ($1 = 'completed' AND u.completed = TRUE)
+                 OR ($1 = 'expired' AND u.completed = FALSE AND (
+                      (u.expires_at IS NOT NULL AND u.expires_at <= $3)
+                      OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
+                    ))
+                 OR ($1 = 'stalled' AND u.completed = FALSE AND NOT (
+                      (u.expires_at IS NOT NULL AND u.expires_at <= $3)
+                      OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
+                    ) AND COALESCE(u.last_activity_at, u.updated_at) <= $4)
+                 OR ($1 = 'active' AND u.completed = FALSE AND NOT (
+                      (u.expires_at IS NOT NULL AND u.expires_at <= $3)
+                      OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
+                    ) AND COALESCE(u.last_activity_at, u.updated_at) > $4)
+               )
+             ORDER BY u.updated_at DESC, u.id DESC
+             LIMIT $2",
+        )
+        .bind(filter)
+        .bind(clamped_limit)
+        .bind(now)
+        .bind(stale_cutoff)
+        .bind(expiry_cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter()
+            .map(|row| pg_row_to_admin_upload_record(row, now))
+            .collect()
+    }
+
+    async fn list_admin_videos(
+        &self,
+        status_filter: Option<&str>,
+        limit: u32,
+    ) -> CoreResult<Vec<AdminVideoRecord>> {
+        let clamped_limit = i64::from(limit.clamp(1, 200));
+        let normalized_filter = status_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let rows = sqlx::query(
+            "SELECT
+                id, title, original_filename, tenant_id, status,
+                COALESCE(progress_pct, 0) AS progress_pct,
+                stage_detail, storage_location, encryption_mode,
+                duration_secs, source_width, source_height,
+                dash_manifest_key, error_message,
+                COALESCE(stage_timings_json, '{}') AS stage_timings_json,
+                created_at, updated_at
+             FROM videos
+             WHERE (($1::text IS NULL AND status != 'deleted') OR ($1::text IS NOT NULL AND status = $1))
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2",
+        )
+        .bind(normalized_filter)
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(pg_row_to_admin_video_record).collect()
+    }
+
+    async fn list_admin_deletions(
+        &self,
+        status_filter: Option<&str>,
+        limit: u32,
+    ) -> CoreResult<Vec<DeletionJobRecord>> {
+        let clamped_limit = i64::from(limit.clamp(1, 200));
+        let filter = status_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let rows = sqlx::query(
+            "SELECT id, video_id, tenant_id, storage_location, upload_id, multipart_upload_id,
+                    status, attempts, next_retry_at, last_error, reclaimed_bytes, created_at, updated_at
+             FROM deletion_jobs
+             WHERE ($1::text IS NULL OR status = $1)
+             ORDER BY updated_at DESC, id DESC
+             LIMIT $2",
+        )
+        .bind(filter)
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(pg_row_to_deletion_job).collect()
+    }
+
+    async fn retry_admin_deletion(
+        &self,
+        deletion_id: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<DeletionJobRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM deletion_jobs WHERE id = $1 FOR UPDATE")
+                .bind(deletion_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let Some(cur_status) = status else {
+            return Err(CoreError::NotFound(format!("deletion '{deletion_id}'")));
+        };
+        if cur_status != "failed" && cur_status != "dead_letter" {
+            return Err(CoreError::Conflict(format!(
+                "deletion '{deletion_id}' is '{cur_status}' and cannot be retried"
+            )));
+        }
+
+        let row = sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'pending',
+                 attempts = 0,
+                 next_retry_at = $1,
+                 last_error = NULL,
+                 updated_at = $1
+             WHERE id = $2
+             RETURNING id, video_id, tenant_id, storage_location, upload_id, multipart_upload_id,
+                       status, attempts, next_retry_at, last_error, reclaimed_bytes, created_at, updated_at",
+        )
+        .bind(now)
+        .bind(deletion_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        pg_row_to_deletion_job(&row)
+    }
+
+    async fn list_admin_outbox(
+        &self,
+        status_filter: Option<&str>,
+        limit: u32,
+    ) -> CoreResult<Vec<WebhookOutboxEntry>> {
+        let clamped_limit = i64::from(limit.clamp(1, 200));
+        let filter = status_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| match s.to_ascii_lowercase().as_str() {
+                "failed" => "dead_letter".to_string(),
+                other => other.to_string(),
+            });
+        let rows = sqlx::query(
+            "SELECT id, video_id, event_type, target_url, payload_json, status,
+                    attempts, max_attempts, next_attempt_at, lease_token, last_error,
+                    created_at, updated_at
+             FROM webhook_outbox
+             WHERE ($1::text IS NULL OR status = $1)
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2",
+        )
+        .bind(filter)
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_webhook_outbox).collect()
+    }
+
+    async fn replay_admin_outbox(
+        &self,
+        outbox_id: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<WebhookOutboxEntry> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM webhook_outbox WHERE id = $1 FOR UPDATE")
+                .bind(outbox_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let Some(cur_status) = status else {
+            return Err(CoreError::NotFound(format!("outbox '{outbox_id}'")));
+        };
+        if cur_status != "dead_letter" && cur_status != "delivered" {
+            return Err(CoreError::Conflict(format!(
+                "outbox '{outbox_id}' is '{cur_status}' and cannot be replayed"
+            )));
+        }
+
+        let row = sqlx::query(
+            "UPDATE webhook_outbox
+             SET status = 'pending',
+                 attempts = 0,
+                 next_attempt_at = $1,
+                 lease_token = NULL,
+                 last_error = NULL,
+                 updated_at = $1
+             WHERE id = $2
+             RETURNING id, video_id, event_type, target_url, payload_json, status,
+                       attempts, max_attempts, next_attempt_at, lease_token, last_error,
+                       created_at, updated_at",
+        )
+        .bind(now)
+        .bind(outbox_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row_to_webhook_outbox(&row)
+    }
+
+    async fn force_fail_exhausted_video(
+        &self,
+        video_id: &str,
+        error_message: &str,
+        updated_at: DateTime<Utc>,
+        outbox: Option<&WebhookOutboxEntry>,
+    ) -> CoreResult<()> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let updated = sqlx::query(
+            "UPDATE videos
+             SET status = 'failed',
+                 error_message = $1,
+                 stage_detail = 'dead_letter_lease_expired',
+                 updated_at = $2
+             WHERE id = $3 AND status NOT IN ('deleted', 'deleting', 'ready')",
+        )
+        .bind(error_message)
+        .bind(updated_at)
+        .bind(video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if updated.rows_affected() == 1 {
+            if let Some(entry) = outbox {
+                let exists: Option<i32> = sqlx::query_scalar(
+                    "SELECT 1 FROM webhook_outbox
+                     WHERE video_id = $1 AND event_type = $2
+                     LIMIT 1",
+                )
+                .bind(&entry.video_id)
+                .bind(&entry.event_type)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                if exists.is_none() {
+                    insert_webhook_outbox_pg(&mut tx, entry).await?;
+                }
+            }
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn try_acquire_maintenance_leader(
+        &self,
+        lock_key: i64,
+    ) -> CoreResult<Option<Box<dyn MaintenanceLockGuard>>> {
+        let now = Utc::now();
+        let expires_at = now + chrono::Duration::seconds(MAINTENANCE_LEASE_SECS);
+        let holder_id = new_id();
+        let res = sqlx::query(
+            "INSERT INTO maintenance_leases (lock_key, holder_id, lease_expires_at, updated_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (lock_key) DO UPDATE SET
+                 holder_id = EXCLUDED.holder_id,
+                 lease_expires_at = EXCLUDED.lease_expires_at,
+                 updated_at = EXCLUDED.updated_at
+             WHERE maintenance_leases.lease_expires_at <= $4",
+        )
+        .bind(lock_key)
+        .bind(&holder_id)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if res.rows_affected() == 1 {
+            Ok(Some(Box::new(PgMaintenanceLock {
+                pool: self.pool.clone(),
+                lock_key,
+                holder_id,
+            })))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
-fn pg_row_to_admin_job_record(row: &PgRow) -> CoreResult<AdminJobRecord> {
+struct PgMaintenanceLock {
+    pool: PgPool,
+    lock_key: i64,
+    holder_id: String,
+}
+
+#[async_trait]
+impl MaintenanceLockGuard for PgMaintenanceLock {
+    async fn release(self: Box<Self>) {
+        let _ =
+            sqlx::query("DELETE FROM maintenance_leases WHERE lock_key = $1 AND holder_id = $2")
+                .bind(self.lock_key)
+                .bind(&self.holder_id)
+                .execute(&self.pool)
+                .await;
+    }
+}
+
+fn pg_row_to_admin_job_record(row: &PgRow, now: DateTime<Utc>) -> CoreResult<AdminJobRecord> {
     let raw_status: String = row.try_get("status").map_err(map_sqlx_err)?;
     let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
     let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
     let progress_raw: i32 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
+    let status = normalize_admin_job_status(&raw_status);
+    let lease_expires_at: Option<DateTime<Utc>> =
+        row.try_get("lease_expires_at").map_err(map_sqlx_err)?;
+    let is_lease_expired = is_lease_expired_at(&status, lease_expires_at, now);
 
     Ok(AdminJobRecord {
         job_id: row.try_get("job_id").map_err(map_sqlx_err)?,
         video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
-        status: normalize_admin_job_status(&raw_status),
+        status,
         attempt: i32_to_u32(attempts_raw, "attempts")?,
         max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
         claimed_by: row.try_get("claimed_by").map_err(map_sqlx_err)?,
-        lease_expires_at: row.try_get("lease_expires_at").map_err(map_sqlx_err)?,
+        lease_expires_at,
         last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
         stage_detail: row.try_get("stage_detail").map_err(map_sqlx_err)?,
         progress_pct: i32_to_u8(progress_raw, "progress_pct")?,
         created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
         updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+        is_lease_expired,
     })
 }
 
@@ -3156,6 +3847,182 @@ fn pg_row_to_deletion_job(row: &PgRow) -> CoreResult<DeletionJobRecord> {
         next_retry_at: row.try_get("next_retry_at").map_err(map_sqlx_err)?,
         last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
         reclaimed_bytes: i64_to_u64(reclaimed_raw, "reclaimed_bytes")?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
+}
+
+async fn insert_webhook_outbox_pg(
+    conn: &mut PgConnection,
+    entry: &WebhookOutboxEntry,
+) -> CoreResult<()> {
+    sqlx::query(
+        "INSERT INTO webhook_outbox (
+            id, video_id, event_type, target_url, payload_json, status,
+            attempts, max_attempts, next_attempt_at, lease_token, last_error,
+            created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    )
+    .bind(&entry.id)
+    .bind(&entry.video_id)
+    .bind(&entry.event_type)
+    .bind(&entry.target_url)
+    .bind(&entry.payload_json)
+    .bind(entry.status.as_str())
+    .bind(i32::try_from(entry.attempts).unwrap_or(i32::MAX))
+    .bind(i32::try_from(entry.max_attempts).unwrap_or(i32::MAX))
+    .bind(entry.next_attempt_at)
+    .bind(&entry.lease_token)
+    .bind(&entry.last_error)
+    .bind(entry.created_at)
+    .bind(entry.updated_at)
+    .execute(conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+fn pg_row_to_admin_worker_record(
+    row: &PgRow,
+    now: DateTime<Utc>,
+    stale_after_secs: i64,
+) -> CoreResult<AdminWorkerRecord> {
+    let last_heartbeat_at: DateTime<Utc> =
+        row.try_get("last_heartbeat_at").map_err(map_sqlx_err)?;
+    let started_at: DateTime<Utc> = row.try_get("started_at").map_err(map_sqlx_err)?;
+    let is_stale = now.signed_duration_since(last_heartbeat_at).num_seconds() > stale_after_secs;
+    Ok(AdminWorkerRecord {
+        worker_id: row.try_get("worker_id").map_err(map_sqlx_err)?,
+        hostname: row.try_get("hostname").map_err(map_sqlx_err)?,
+        server_mode: row.try_get("server_mode").map_err(map_sqlx_err)?,
+        executor_kind: row.try_get("executor_kind").map_err(map_sqlx_err)?,
+        accel: row.try_get("accel").map_err(map_sqlx_err)?,
+        active_jobs: i32_to_u32(
+            row.try_get("active_jobs").map_err(map_sqlx_err)?,
+            "active_jobs",
+        )?,
+        max_concurrent_jobs: i32_to_u32(
+            row.try_get("max_concurrent_jobs").map_err(map_sqlx_err)?,
+            "max_concurrent_jobs",
+        )?,
+        free_staging_bytes: i64_to_u64(
+            row.try_get("free_staging_bytes").map_err(map_sqlx_err)?,
+            "free_staging_bytes",
+        )?,
+        total_staging_bytes: i64_to_u64(
+            row.try_get("total_staging_bytes").map_err(map_sqlx_err)?,
+            "total_staging_bytes",
+        )?,
+        last_heartbeat_at,
+        started_at,
+        is_stale,
+    })
+}
+
+fn pg_row_to_execution_log(row: &PgRow) -> CoreResult<ExecutionLogEntry> {
+    Ok(ExecutionLogEntry {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        occurred_at: row.try_get("occurred_at").map_err(map_sqlx_err)?,
+        level: row.try_get("level").map_err(map_sqlx_err)?,
+        component: row.try_get("component").map_err(map_sqlx_err)?,
+        target: row.try_get("target").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        job_id: row.try_get("job_id").map_err(map_sqlx_err)?,
+        upload_id: row.try_get("upload_id").map_err(map_sqlx_err)?,
+        worker_id: row.try_get("worker_id").map_err(map_sqlx_err)?,
+        stage: row.try_get("stage").map_err(map_sqlx_err)?,
+        message: row.try_get("message").map_err(map_sqlx_err)?,
+        details_json: row.try_get("details_json").map_err(map_sqlx_err)?,
+    })
+}
+
+fn pg_row_to_admin_upload_record(row: &PgRow, now: DateTime<Utc>) -> CoreResult<AdminUploadRecord> {
+    let received_bytes = i64_to_u64(
+        row.try_get("received_bytes").map_err(map_sqlx_err)?,
+        "received_bytes",
+    )?;
+    let total_bytes = i64_to_u64(
+        row.try_get("total_bytes").map_err(map_sqlx_err)?,
+        "total_bytes",
+    )?;
+    let parts_raw: i64 = row.try_get("parts_completed").map_err(map_sqlx_err)?;
+    let parts_completed = u32::try_from(parts_raw.max(0)).unwrap_or(u32::MAX);
+    let completed: bool = row.try_get("completed").map_err(map_sqlx_err)?;
+    let video_pct = i32_to_u8(
+        row.try_get("progress_pct").map_err(map_sqlx_err)?,
+        "progress_pct",
+    )?;
+    let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_sqlx_err)?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_sqlx_err)?;
+    let last_activity_at: Option<DateTime<Utc>> =
+        row.try_get("last_activity_at").map_err(map_sqlx_err)?;
+    let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at").map_err(map_sqlx_err)?;
+    let progress_pct = if completed {
+        100
+    } else if total_bytes > 0 && received_bytes > 0 {
+        ((received_bytes.saturating_mul(100)) / total_bytes).min(99) as u8
+    } else {
+        video_pct.min(99)
+    };
+    let (is_stalled, is_expired) = compute_upload_stalled_expired(
+        last_activity_at.unwrap_or(updated_at),
+        expires_at,
+        completed,
+        now,
+    );
+
+    Ok(AdminUploadRecord {
+        upload_id: row.try_get("upload_id").map_err(map_sqlx_err)?,
+        video_id: row.try_get("video_id").map_err(map_sqlx_err)?,
+        title: row.try_get("title").map_err(map_sqlx_err)?,
+        original_filename: row.try_get("original_filename").map_err(map_sqlx_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        storage_location: row.try_get("storage_location").map_err(map_sqlx_err)?,
+        upload_strategy: row.try_get("upload_strategy").map_err(map_sqlx_err)?,
+        multipart_upload_id: row.try_get("multipart_upload_id").map_err(map_sqlx_err)?,
+        received_bytes,
+        total_bytes,
+        parts_completed,
+        progress_pct,
+        completed,
+        is_stalled,
+        is_expired,
+        last_activity_at,
+        expires_at,
+        created_at,
+        updated_at,
+    })
+}
+
+fn pg_row_to_admin_video_record(row: &PgRow) -> CoreResult<AdminVideoRecord> {
+    let dash_key: Option<String> = row.try_get("dash_manifest_key").map_err(map_sqlx_err)?;
+    let w_raw: Option<i32> = row.try_get("source_width").map_err(map_sqlx_err)?;
+    let h_raw: Option<i32> = row.try_get("source_height").map_err(map_sqlx_err)?;
+    let original_filename: Option<String> =
+        row.try_get("original_filename").map_err(map_sqlx_err)?;
+    let title: String = row
+        .try_get::<Option<String>, _>("title")
+        .map_err(map_sqlx_err)?
+        .unwrap_or_else(|| original_filename.clone().unwrap_or_default());
+    Ok(AdminVideoRecord {
+        id: row.try_get("id").map_err(map_sqlx_err)?,
+        title,
+        original_filename,
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        status: row.try_get("status").map_err(map_sqlx_err)?,
+        progress_pct: i32_to_u8(
+            row.try_get("progress_pct").map_err(map_sqlx_err)?,
+            "progress_pct",
+        )?,
+        stage_detail: row.try_get("stage_detail").map_err(map_sqlx_err)?,
+        storage_location: row.try_get("storage_location").map_err(map_sqlx_err)?,
+        encryption_mode: row.try_get("encryption_mode").map_err(map_sqlx_err)?,
+        duration_secs: row.try_get("duration_secs").map_err(map_sqlx_err)?,
+        source_width: w_raw.map(|v| i32_to_u32(v, "source_width")).transpose()?,
+        source_height: h_raw.map(|v| i32_to_u32(v, "source_height")).transpose()?,
+        has_dash: dash_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        error_message: row.try_get("error_message").map_err(map_sqlx_err)?,
+        stage_timings_json: row.try_get("stage_timings_json").map_err(map_sqlx_err)?,
         created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
         updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
     })

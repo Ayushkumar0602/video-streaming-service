@@ -71,6 +71,36 @@ impl StagingDiskProbe for OsStagingDiskProbe {
             Ok(u64::MAX)
         }
     }
+
+    fn total_bytes(&self, path: &Path) -> CoreResult<u64> {
+        let probe_path = existing_ancestor(path);
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
+                CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
+            })?;
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+            if rc != 0 {
+                return Ok(0);
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let block_size = (stat.f_frsize as u64).max(stat.f_bsize as u64);
+            #[allow(clippy::unnecessary_cast)]
+            let total_blocks = stat.f_blocks as u64;
+            Ok(block_size.saturating_mul(total_blocks))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = probe_path;
+            Ok(0)
+        }
+    }
 }
 
 fn existing_ancestor(path: &Path) -> &Path {

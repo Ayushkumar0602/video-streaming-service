@@ -4069,3 +4069,177 @@ async fn orchestrator_and_deletion_resolve_tenant_byos_storage() {
     assert!(svc.process_next_job(now).await.unwrap().is_some());
     assert!(byos.get("videos/vid_byos_1/cmaf/master.m3u8").is_none());
 }
+
+#[tokio::test]
+async fn maintenance_coordinator_sweeps_zombies_and_records_logs_and_outbox() {
+    use stream_core::ExecutionLogFilter;
+    use stream_metadata::SqliteMetadataStore;
+    use stream_queue::SqliteJobQueue;
+    use stream_worker::MaintenanceCoordinator;
+
+    let meta = Arc::new(
+        SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    let queue = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+    let now = Utc::now();
+
+    let v = VideoAsset::new_vod("vid_maint_zombie", None, Some("z.mp4".into()), None);
+    let mut v_hook = v;
+    v_hook.webhook_url = Some("https://example.invalid/zombie-hook".into());
+    let up = UploadSession {
+        id: "up_maint_z".into(),
+        video_id: "vid_maint_zombie".into(),
+        target_key: StorageKeys::raw_source("vid_maint_zombie", "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 128,
+        received_bytes: 128,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    meta.create_video(&v_hook, &up).await.unwrap();
+    meta.transition_video_status("vid_maint_zombie", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_maint_zombie", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+
+    let job_id = queue.enqueue("vid_maint_zombie", 1).await.unwrap();
+    let _claimed = queue
+        .claim_job_by_id(&job_id, "oom-worker-9", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(InMemoryStorage::default());
+    let resolver: Arc<dyn stream_core::StorageResolver> =
+        Arc::new(stream_core::DefaultStorageResolver::new(storage, "local"));
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().to_string_lossy().into_owned();
+
+    let coordinator = MaintenanceCoordinator::new(
+        cfg,
+        meta.clone(),
+        queue.clone(),
+        resolver,
+        Arc::new(stream_core::NoopWebhookNotifier),
+        Arc::new(stream_core::NoopMetricsRecorder),
+    );
+    let swept = coordinator.run_zombie_lease_sweep().await.unwrap();
+    assert_eq!(swept, 1);
+
+    let updated = meta.get_video("vid_maint_zombie").await.unwrap();
+    assert_eq!(updated.status, VideoStatus::Failed);
+    let logs = meta
+        .list_execution_logs(&ExecutionLogFilter {
+            video_id: Some("vid_maint_zombie".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].level, "ERROR");
+    assert_eq!(logs[0].stage.as_deref(), Some("dead_letter"));
+    let outbox = meta.list_admin_outbox(None, 10).await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].event_type, "video.failed");
+}
+
+#[tokio::test]
+async fn orchestrator_persists_stage_timings_worker_heartbeat_and_execution_logs() {
+    use stream_core::ExecutionLogFilter;
+    use stream_metadata::SqliteMetadataStore;
+    use stream_queue::SqliteJobQueue;
+
+    let meta = Arc::new(
+        SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    let queue = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+    let now = Utc::now();
+    let source_key = StorageKeys::raw_source("vid_timings", "mp4").unwrap();
+    let video = VideoAsset::new_vod("vid_timings", None, Some("timings.mp4".into()), None);
+    let upload = UploadSession {
+        id: "up_timings".into(),
+        video_id: "vid_timings".into(),
+        target_key: source_key.clone(),
+        storage_upload_id: None,
+        total_bytes: 5,
+        received_bytes: 5,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    meta.create_video(&video, &upload).await.unwrap();
+    meta.transition_video_status("vid_timings", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+
+    let storage = Arc::new(InMemoryStorage::default());
+    storage
+        .put_bytes(&source_key, bytes::Bytes::from_static(b"video"))
+        .await
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = tmp.path().to_string_lossy().into_owned();
+
+    let orchestrator = PipelineOrchestrator::with_worker_config(
+        OrchestratorDeps {
+            storage: storage.clone(),
+            storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(storage, "local")),
+            metadata: meta.clone(),
+            queue: queue.clone(),
+            inspector: Arc::new(MockInspector::ok()),
+            transcoder: Arc::new(MockTranscoder {
+                behavior: TranscodeBehavior::EmitProgressAndFiles {
+                    progress_steps: vec![100],
+                    delay: Duration::ZERO,
+                },
+            }),
+            packager: Arc::new(MockPackager { has_dash: false }),
+            webhook: Arc::new(stream_core::NoopWebhookNotifier),
+            cancellation: Arc::new(CancellationRegistry::new()),
+            metrics: Arc::new(stream_core::NoopMetricsRecorder),
+        },
+        cfg,
+        WorkerConfig::default(),
+    );
+
+    let job_id = queue.enqueue("vid_timings", 2).await.unwrap();
+    assert!(orchestrator
+        .execute_single_job("wrk-timings-1", &job_id)
+        .await
+        .unwrap());
+
+    let timings_raw = meta.get_video_stage_timings("vid_timings").await.unwrap();
+    let timings: serde_json::Value = serde_json::from_str(&timings_raw).unwrap();
+    for stage in ["download", "probe", "transcode", "package", "upload"] {
+        assert!(
+            timings[stage].is_number(),
+            "missing timing for stage {stage}: {timings}"
+        );
+    }
+
+    let workers = meta.list_active_workers(Utc::now(), 90, 10).await.unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].worker_id, "wrk-timings-1");
+
+    let logs = meta
+        .list_execution_logs(&ExecutionLogFilter {
+            video_id: Some("vid_timings".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(logs.iter().any(|l| l.stage.as_deref() == Some("claim")));
+    assert!(logs.iter().any(|l| l.stage.as_deref() == Some("completed")));
+}

@@ -564,6 +564,12 @@ mod tests {
             staging_pressure_active: false,
             cost_hints: Vec::new(),
             runtime_policy_version: Some(1),
+            zombie_leases: 0,
+            online_workers: 0,
+            deletion_pending: 0,
+            deletion_dead_letter: 0,
+            outbox_pending: 0,
+            outbox_failed: 0,
         }))
     }
 

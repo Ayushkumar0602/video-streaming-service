@@ -78,11 +78,56 @@
         </div>
       </header>
 
+      <!-- Live System Pulse Strip -->
+      <div id="pulse-bar" class="pulse-bar" role="region" aria-label="Live System Pulse">
+        <button id="pulse-workers-btn" type="button" class="pulse-pill" data-jump-section="workers">
+          <span class="pulse-dot ok"></span><span class="pulse-label">Workers Online</span>
+          <strong class="mono" id="pulse-workers-val">0</strong>
+        </button>
+        <button id="pulse-uploads-btn" type="button" class="pulse-pill" data-jump-section="uploads">
+          <span class="pulse-dot info"></span><span class="pulse-label">Live Uploads</span>
+          <strong class="mono" id="pulse-uploads-val">0</strong>
+        </button>
+        <button id="pulse-queue-btn" type="button" class="pulse-pill" data-jump-section="jobs" data-job-filter="">
+          <span class="pulse-dot info"></span><span class="pulse-label">Queue / Running</span>
+          <strong class="mono" id="pulse-queue-val">0q / 0r</strong>
+        </button>
+        <button id="pulse-zombies-btn" type="button" class="pulse-pill" data-jump-section="jobs" data-job-filter="zombie">
+          <span class="pulse-dot warn"></span><span class="pulse-label">Zombie Leases</span>
+          <strong class="mono" id="pulse-zombies-val">0</strong>
+        </button>
+        <button id="pulse-deletions-btn" type="button" class="pulse-pill" data-jump-section="diagnostics">
+          <span class="pulse-dot err"></span><span class="pulse-label">Dead Deletions</span>
+          <strong class="mono" id="pulse-deletions-val">0</strong>
+        </button>
+        <button id="pulse-outbox-btn" type="button" class="pulse-pill" data-jump-section="diagnostics">
+          <span class="pulse-dot err"></span><span class="pulse-label">Outbox Failed</span>
+          <strong class="mono" id="pulse-outbox-val">0</strong>
+        </button>
+      </div>
+
       <div class="ops-body">
         <nav class="ops-sidebar" aria-label="Control Plane Sections">
+          <div class="sidebar-group-label">Operations</div>
           <button id="nav-overview" type="button" class="side-nav-btn active" data-section="overview">
-            <span class="nav-dot"></span><span>Overview</span>
+            <span class="nav-dot"></span><span>Mission Control</span>
           </button>
+          <button id="nav-uploads" type="button" class="side-nav-btn" data-section="uploads">
+            <span class="nav-dot"></span><span>Live Uploads</span>
+          </button>
+          <button id="nav-jobs" type="button" class="side-nav-btn" data-section="jobs">
+            <span class="nav-dot"></span><span>Jobs &amp; Pipeline</span>
+          </button>
+          <button id="nav-videos" type="button" class="side-nav-btn" data-section="videos">
+            <span class="nav-dot"></span><span>Media Library</span>
+          </button>
+          <button id="nav-workers" type="button" class="side-nav-btn" data-section="workers">
+            <span class="nav-dot"></span><span>Worker Fleet</span>
+          </button>
+          <button id="nav-diagnostics" type="button" class="side-nav-btn" data-section="diagnostics">
+            <span class="nav-dot"></span><span>Logs &amp; Recovery</span>
+          </button>
+          <div class="sidebar-group-label" style="margin-top:10px;">Platform</div>
           <button id="nav-access" type="button" class="side-nav-btn" data-section="access">
             <span class="nav-dot"></span><span>Access Control</span>
           </button>
@@ -90,13 +135,10 @@
             <span class="nav-dot"></span><span>Storage &amp; CORS</span>
           </button>
           <button id="nav-policy" type="button" class="side-nav-btn" data-section="policy">
-            <span class="nav-dot"></span><span>Compute &amp; Pipeline</span>
-          </button>
-          <button id="nav-jobs" type="button" class="side-nav-btn" data-section="jobs">
-            <span class="nav-dot"></span><span>Jobs &amp; Queue</span>
+            <span class="nav-dot"></span><span>Compute &amp; Policy</span>
           </button>
           <button id="nav-manifests" type="button" class="side-nav-btn" data-section="manifests">
-            <span class="nav-dot"></span><span>Manifests, Audit &amp; CLI</span>
+            <span class="nav-dot"></span><span>Manifests &amp; Audit</span>
           </button>
         </nav>
 
@@ -107,21 +149,24 @@
           <section id="section-overview" class="ops-section">
             <div class="section-head">
               <div>
-                <h2>Cluster Overview</h2>
-                <p class="muted">Live telemetry across queue depth, media library, active storage, and staging capacity.</p>
+                <h2>Mission Control</h2>
+                <p class="muted">Real-time operational health across client uploads, queue leases, worker fleet capacity, and webhook/deletion reliability.</p>
+              </div>
+              <div class="section-head-meta">
+                <span id="ov-updated-at" class="badge badge-neutral mono">Updated: —</span>
               </div>
             </div>
 
             <div class="kpi-grid">
               <div class="kpi-card">
-                <div class="kpi-label">Active Queue</div>
-                <div class="kpi-value" id="ov-kpi-queue">0</div>
-                <div class="kpi-sub muted" id="ov-kpi-queue-sub">—</div>
+                <div class="kpi-label">Ready Videos / Total</div>
+                <div class="kpi-value text-ok" id="ov-kpi-videos">0 / 0</div>
+                <div class="kpi-sub muted" id="ov-kpi-videos-sub">—</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-label">Ready Videos</div>
-                <div class="kpi-value text-ok" id="ov-kpi-videos">0</div>
-                <div class="kpi-sub muted" id="ov-kpi-videos-sub">—</div>
+                <div class="kpi-label">Online Workers</div>
+                <div class="kpi-value" id="ov-kpi-workers">0</div>
+                <div class="kpi-sub muted" id="ov-kpi-workers-sub">—</div>
               </div>
               <div class="kpi-card">
                 <div class="kpi-label">Active Uploads</div>
@@ -129,9 +174,28 @@
                 <div class="kpi-sub muted" id="ov-kpi-uploads-sub">—</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-label">Staging &amp; Default Storage</div>
-                <div class="kpi-value text-ok" id="ov-kpi-staging">Healthy</div>
-                <div class="kpi-sub muted" id="ov-kpi-staging-sub">—</div>
+                <div class="kpi-label">Anomalies (Zombies / Errors)</div>
+                <div class="kpi-value" id="ov-kpi-alerts">0</div>
+                <div class="kpi-sub muted" id="ov-kpi-alerts-sub">—</div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="panel">
+                <div class="panel-head">
+                  <h3>Pipeline Stage Distribution</h3>
+                </div>
+                <div id="ov-pipeline-funnel"></div>
+                <div id="ov-queue-summary-pills" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;"></div>
+              </div>
+              <div class="panel">
+                <div class="panel-head">
+                  <h3>Active Operations Snapshot</h3>
+                </div>
+                <div class="muted" style="font-size:11px;margin-bottom:6px;text-transform:uppercase;letter-spacing:.05em;">Live Uploads</div>
+                <div id="ov-live-uploads-list" class="mini-activity-list"></div>
+                <div class="muted" style="font-size:11px;margin:12px 0 6px;text-transform:uppercase;letter-spacing:.05em;">Recent / Active Jobs</div>
+                <div id="ov-live-jobs-list" class="mini-activity-list"></div>
               </div>
             </div>
 
@@ -141,23 +205,46 @@
               </div>
               <div id="ov-cost-hints" class="hints-grid"></div>
             </div>
+          </section>
 
-            <div class="panel">
-              <div class="panel-head">
-                <h3>Recent Transcode Jobs</h3>
+          <!-- ========== 1B. LIVE UPLOADS ========== -->
+          <section id="section-uploads" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Live Uploads &amp; Resumption Monitor</h2>
+                <p class="muted">Track client multipart/presigned/TUS progress in real time, inspect stalled sessions, or abort hung uploads.</p>
               </div>
+              <div class="section-head-meta">
+                <span class="badge badge-info mono">Active: <strong id="uploads-stat-active">0</strong></span>
+                <span class="badge badge-warn mono">Stalled: <strong id="uploads-stat-stalled">0</strong></span>
+                <span class="badge badge-err mono">Expired: <strong id="uploads-stat-expired">0</strong></span>
+                <span class="badge badge-ok mono">Completed: <strong id="uploads-stat-completed">0</strong></span>
+                <select id="uploads-status-filter" class="input-sm">
+                  <option value="">All Uploads</option>
+                  <option value="active">Active</option>
+                  <option value="stalled">Stalled (&gt;2m idle)</option>
+                  <option value="expired">Expired</option>
+                  <option value="completed">Completed</option>
+                </select>
+                <button id="uploads-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+              </div>
+            </div>
+            <div class="panel">
               <div class="table-wrap">
                 <table class="ops-table">
                   <thead>
                     <tr>
-                      <th>Job ID</th>
-                      <th>Video ID</th>
-                      <th>Status</th>
+                      <th>Asset / Upload ID</th>
+                      <th>State</th>
+                      <th>Strategy</th>
+                      <th>Storage</th>
                       <th>Progress</th>
-                      <th>Updated</th>
+                      <th>Last Activity</th>
+                      <th>Expires</th>
+                      <th class="right-cell">Action</th>
                     </tr>
                   </thead>
-                  <tbody id="ov-recent-jobs"></tbody>
+                  <tbody id="uploads-tbody"></tbody>
                 </table>
               </div>
             </div>
@@ -626,6 +713,7 @@
                   <option value="">All Statuses</option>
                   <option value="queued">queued</option>
                   <option value="running">running</option>
+                  <option value="zombie">zombie / expired lease</option>
                   <option value="completed">completed</option>
                   <option value="failed">failed</option>
                   <option value="cancelled">cancelled</option>
@@ -640,14 +728,162 @@
                     <tr>
                       <th>Job ID</th>
                       <th>Video ID</th>
-                      <th>Status / Stage</th>
-                      <th>Progress</th>
-                      <th>Attempt / Worker</th>
-                      <th>Details / Updated</th>
+                      <th>Status / Lease</th>
+                      <th>Attempt / Progress</th>
+                      <th>Worker / Updated</th>
+                      <th>Last Error</th>
                       <th class="right-cell">Action</th>
                     </tr>
                   </thead>
                   <tbody id="jobs-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== 5B. MEDIA LIBRARY ========== -->
+          <section id="section-videos" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Media Library &amp; Stage Breakdown</h2>
+                <p class="muted">Inspect every asset across storage backends, per-stage transcode timing bars, and execution logs.</p>
+              </div>
+              <div class="section-head-meta">
+                <input id="videos-search-input" type="search" class="input-sm" placeholder="Search title, ID, storage...">
+                <select id="videos-status-filter" class="input-sm">
+                  <option value="">All Non-Deleted</option>
+                  <option value="uploading">uploading</option>
+                  <option value="queued">queued</option>
+                  <option value="processing">processing</option>
+                  <option value="ready">ready</option>
+                  <option value="failed">failed</option>
+                  <option value="deleting">deleting</option>
+                </select>
+                <button id="videos-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="table-wrap">
+                <table class="ops-table">
+                  <thead>
+                    <tr>
+                      <th>Title / ID</th>
+                      <th>Status</th>
+                      <th>Storage / Packaging</th>
+                      <th>Geometry</th>
+                      <th>Per-Stage Timings</th>
+                      <th>Updated</th>
+                      <th class="right-cell">Inspect</th>
+                    </tr>
+                  </thead>
+                  <tbody id="videos-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- ========== 5C. WORKER FLEET ========== -->
+          <section id="section-workers" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Worker Fleet &amp; Staging Nodes</h2>
+                <p class="muted">Live heartbeats, slot occupancy, hardware acceleration capabilities, and staging disk capacity.</p>
+              </div>
+              <div class="section-head-meta">
+                <span class="badge badge-ok mono">Online: <strong id="workers-stat-online">0</strong></span>
+                <span class="badge badge-warn mono">Stale: <strong id="workers-stat-stale">0</strong></span>
+                <button id="workers-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+              </div>
+            </div>
+            <div id="workers-grid" class="grid-3"></div>
+          </section>
+
+          <!-- ========== 5D. DIAGNOSTICS, DELETIONS & OUTBOX ========== -->
+          <section id="section-diagnostics" class="ops-section hidden">
+            <div class="section-head">
+              <div>
+                <h2>Cross-Node Logs, Deletions &amp; Webhook Outbox</h2>
+                <p class="muted">Unified error diagnostics across API and worker pods plus manual recovery for dead-letter deletions and failed webhooks.</p>
+              </div>
+              <div class="section-head-meta">
+                <button id="diag-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+              </div>
+            </div>
+
+            <div class="tab-strip">
+              <button type="button" class="btn btn-secondary btn-sm active" data-diag-tab="logs">Execution &amp; System Logs</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-diag-tab="deletions">Deletion Queue &amp; Dead-Letters</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-diag-tab="outbox">Webhook Outbox</button>
+            </div>
+
+            <div id="diag-panel-logs" class="panel diag-tab-panel">
+              <div class="panel-head">
+                <h3>Cross-Node Log Stream (<code>/v1/diagnostics/logs</code>)</h3>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  <input id="diag-log-video" type="search" class="input-sm" placeholder="Filter by video_id...">
+                  <select id="diag-log-level" class="input-sm">
+                    <option value="">All Levels</option>
+                    <option value="ERROR">ERROR</option>
+                    <option value="WARN">WARN</option>
+                    <option value="INFO">INFO</option>
+                  </select>
+                </div>
+              </div>
+              <div id="diag-logs-list" class="exec-logs-list"></div>
+            </div>
+
+            <div id="diag-panel-deletions" class="panel diag-tab-panel hidden">
+              <div class="panel-head">
+                <h3>Asynchronous Deletion Queue</h3>
+                <select id="diag-del-status" class="input-sm">
+                  <option value="">All Statuses</option>
+                  <option value="pending">pending</option>
+                  <option value="processing">processing</option>
+                  <option value="failed">failed</option>
+                  <option value="dead_letter">dead_letter</option>
+                  <option value="completed">completed</option>
+                </select>
+              </div>
+              <div class="table-wrap">
+                <table class="ops-table">
+                  <thead>
+                    <tr>
+                      <th>Video / Deletion ID</th>
+                      <th>Status</th>
+                      <th>Storage / Attempts</th>
+                      <th>Reclaimed</th>
+                      <th>Error</th>
+                      <th class="right-cell">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="diag-deletions-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="diag-panel-outbox" class="panel diag-tab-panel hidden">
+              <div class="panel-head">
+                <h3>Transactional Webhook Outbox</h3>
+                <select id="diag-outbox-status" class="input-sm">
+                  <option value="">All Statuses</option>
+                  <option value="pending">pending</option>
+                  <option value="delivered">delivered</option>
+                  <option value="dead_letter">dead_letter</option>
+                </select>
+              </div>
+              <div class="table-wrap">
+                <table class="ops-table">
+                  <thead>
+                    <tr>
+                      <th>Event / Video ID</th>
+                      <th>Status</th>
+                      <th>Attempts</th>
+                      <th>Target URL</th>
+                      <th>Last Error</th>
+                      <th class="right-cell">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="diag-outbox-tbody"></tbody>
                 </table>
               </div>
             </div>
@@ -760,6 +996,20 @@
           <button id="reveal-key-close-btn" type="button" class="btn btn-secondary">Done</button>
         </div>
       </div>
+    </div>
+
+    <!-- ==================== TIMELINE & LOGS DRAWER ==================== -->
+    <div id="timeline-drawer-backdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-video-title">
+      <aside class="timeline-drawer">
+        <div class="drawer-header">
+          <div>
+            <h3 id="drawer-video-title" style="margin:0;">Video Timeline</h3>
+            <div id="drawer-video-sub" class="muted mono" style="font-size:11px;">—</div>
+          </div>
+          <button id="drawer-close-btn" type="button" class="btn btn-secondary btn-xs">Close</button>
+        </div>
+        <div id="timeline-drawer-body" class="drawer-body"></div>
+      </aside>
     </div>
 
     <!-- ==================== CONFIRM MODAL ==================== -->

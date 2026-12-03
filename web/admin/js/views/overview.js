@@ -1,69 +1,147 @@
 import { el, escapeHtml, fmtDate } from '../api.js';
+import { fmtBytes, renderPipelineFunnelSvg } from '../components/charts.mjs';
+import { openVideoTimelineDrawer } from '../components/drawer.js';
 
-export function renderOverview(overview, jobs, storageStatus) {
-  if (!overview) return;
-  const q = overview.queue || {};
-  const v = overview.videos || {};
-  const u = overview.uploads || {};
-  const hints = overview.cost_hints || [];
+export function renderOverview(ctx, snapshot, jobs = [], uploads = []) {
+  renderKpis(snapshot);
+  renderCharts(snapshot);
+  renderLiveActivity(uploads, jobs, ctx);
+  renderCostHints(snapshot.cost_hints || []);
+}
 
-  el('ov-kpi-queue').textContent = String((q.queued || 0) + (q.running || 0));
-  el('ov-kpi-queue-sub').textContent = `${q.queued || 0} queued · ${q.running || 0} running · ${q.failed || 0} failed`;
+function renderKpis(ov) {
+  const q = ov.queue || {};
+  const u = ov.uploads || {};
+  const v = ov.videos || {};
+  const zombies = Number(ov.zombie_leases || 0);
+  const deadDel = Number(ov.deletion_dead_letter || 0);
+  const outFailed = Number(ov.outbox_failed || 0);
+  const onlineWorkers = Number(ov.online_workers || 0);
 
-  el('ov-kpi-videos').textContent = String(v.ready || 0);
-  el('ov-kpi-videos-sub').textContent = `${v.total || 0} total · ${v.processing || 0} processing`;
+  if (el('ov-updated-at')) el('ov-updated-at').textContent = `Updated: ${fmtDate(ov.generated_at)}`;
+  if (el('ov-kpi-videos')) el('ov-kpi-videos').textContent = `${v.ready ?? 0} / ${v.total ?? 0}`;
+  if (el('ov-kpi-videos-sub')) {
+    el('ov-kpi-videos-sub').textContent = `${v.processing ?? 0} processing · ${v.failed ?? 0} failed`;
+  }
 
-  el('ov-kpi-uploads').textContent = String(u.active_sessions || 0);
-  el('ov-kpi-uploads-sub').textContent = `${u.expired_uncleaned || 0} expired uncleaned`;
+  if (el('ov-kpi-workers')) el('ov-kpi-workers').textContent = String(onlineWorkers);
+  if (el('ov-kpi-workers-sub')) {
+    el('ov-kpi-workers-sub').textContent = `${q.running ?? 0} running · ${q.active_leases ?? 0} healthy leases`;
+  }
 
-  const stagingOk = !overview.staging_pressure_active;
-  el('ov-kpi-staging').textContent = stagingOk ? 'Healthy' : 'Pressure';
-  el('ov-kpi-staging').className = `kpi-value ${stagingOk ? 'text-ok' : 'text-danger'}`;
-  el('ov-kpi-staging-sub').textContent = `Default storage: ${overview.active_default_storage || storageStatus?.active_upload_target || 'local'}`;
+  if (el('ov-kpi-uploads')) el('ov-kpi-uploads').textContent = String(u.active_sessions ?? 0);
+  if (el('ov-kpi-uploads-sub')) {
+    el('ov-kpi-uploads-sub').textContent = `${u.expired_uncleaned ?? 0} expired uncleaned`;
+  }
 
-  el('ov-cost-count').textContent = String(hints.length);
-  const hintsBox = el('ov-cost-hints');
+  const alerts = zombies + deadDel + outFailed;
+  if (el('ov-kpi-alerts')) {
+    el('ov-kpi-alerts').textContent = String(alerts);
+    el('ov-kpi-alerts').style.color = alerts > 0 ? '#f87171' : '#22c55e';
+  }
+  if (el('ov-kpi-alerts-sub')) {
+    el('ov-kpi-alerts-sub').textContent = `${zombies} zombie · ${deadDel} dead del · ${outFailed} outbox err`;
+  }
+}
+
+function renderCharts(ov) {
+  const funnel = el('ov-pipeline-funnel');
+  if (funnel) {
+    funnel.innerHTML = renderPipelineFunnelSvg(ov);
+  }
+  const q = ov.queue || {};
+  const queueMetrics = el('ov-queue-summary-pills');
+  if (queueMetrics) {
+    queueMetrics.innerHTML = `
+      <span class="badge badge-info mono">Queued: ${q.queued ?? 0}</span>
+      <span class="badge badge-ok mono">Completed: ${q.completed ?? 0}</span>
+      <span class="badge badge-err mono">Failed: ${q.failed ?? 0}</span>
+      <span class="badge badge-neutral mono">Oldest Wait: ${q.oldest_queued_age_secs != null ? `${q.oldest_queued_age_secs}s` : '0s'}</span>
+      <span class="badge ${ov.staging_pressure_active ? 'badge-err' : 'badge-ok'} mono">Staging: ${ov.staging_pressure_active ? 'PRESSURE' : 'Healthy'}</span>
+    `;
+  }
+}
+
+function renderLiveActivity(uploads, jobs, ctx) {
+  const upList = el('ov-live-uploads-list');
+  if (upList) {
+    if (!uploads.length) {
+      upList.innerHTML = '<div class="muted" style="font-size:12px;">No active uploads right now.</div>';
+    } else {
+      upList.innerHTML = uploads
+        .slice(0, 5)
+        .map(
+          (u) => `
+          <div class="mini-activity-row">
+            <div>
+              <div style="font-weight:600;">${escapeHtml(u.title || u.original_filename || u.video_id)}</div>
+              <div class="mono muted" style="font-size:11px;">${escapeHtml(u.upload_strategy)} · ${escapeHtml(u.storage_location)} · ${escapeHtml(fmtBytes(u.received_bytes))} / ${escapeHtml(fmtBytes(u.total_bytes))}</div>
+            </div>
+            <span class="badge badge-info mono">${u.progress_pct ?? 0}%</span>
+          </div>`,
+        )
+        .join('');
+    }
+  }
+
+  const jobList = el('ov-live-jobs-list');
+  if (jobList) {
+    if (!jobs.length) {
+      jobList.innerHTML = '<div class="muted" style="font-size:12px;">No recent transcode jobs.</div>';
+    } else {
+      jobList.innerHTML = jobs
+        .slice(0, 5)
+        .map(
+          (j) => `
+          <div class="mini-activity-row">
+            <div>
+              <div class="mono" style="font-weight:600;">${escapeHtml(j.video_id)}</div>
+              <div class="mono muted" style="font-size:11px;">${escapeHtml(j.stage_detail || j.status)} · ${escapeHtml(j.claimed_by || 'unclaimed')}</div>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <span class="badge ${j.is_lease_expired ? 'badge-warn' : j.status === 'completed' ? 'badge-ok' : j.status === 'failed' ? 'badge-err' : 'badge-info'} mono">
+                ${escapeHtml(j.is_lease_expired ? 'ZOMBIE' : j.status)}
+              </span>
+              <button type="button" class="btn btn-secondary btn-xs" data-ov-timeline="${escapeHtml(j.video_id)}">Logs</button>
+            </div>
+          </div>`,
+        )
+        .join('');
+
+      jobList.querySelectorAll('button[data-ov-timeline]').forEach((btn) => {
+        btn.addEventListener('click', () =>
+          openVideoTimelineDrawer(ctx, btn.getAttribute('data-ov-timeline')),
+        );
+      });
+    }
+  }
+}
+
+function renderCostHints(hints) {
+  const countBadge = el('ov-cost-count');
+  if (countBadge) countBadge.textContent = String(hints.length);
+  const container = el('ov-cost-hints');
+  if (!container) return;
   if (!hints.length) {
-    hintsBox.innerHTML = `<div class="empty-state">No cost or capacity warnings right now. Cluster looks well-tuned.</div>`;
-  } else {
-    hintsBox.innerHTML = hints
-      .map(
-        (h) => `
-      <div class="hint-card severity-${escapeHtml(h.severity || 'info')}">
-        <div class="hint-top">
-          <span class="badge badge-${h.severity === 'warning' ? 'warn' : 'info'} mono">${escapeHtml(h.code)}</span>
-          ${h.profile_id ? `<span class="badge badge-neutral mono">${escapeHtml(h.profile_id)}</span>` : ''}
-        </div>
-        <div class="hint-msg">${escapeHtml(h.message)}</div>
-        <div class="hint-rec muted">${escapeHtml(h.recommendation)}</div>
-      </div>`
-      )
-      .join('');
+    container.innerHTML = `
+      <div class="hint-card hint-ok">
+        <strong>Optimal Runtime Posture</strong>
+        <div class="muted">No uncleaned expired uploads, staging pressure, or duplicate proxy egress warnings detected.</div>
+      </div>`;
+    return;
   }
 
-  const recent = (jobs || []).slice(0, 6);
-  const recentEl = el('ov-recent-jobs');
-  if (!recent.length) {
-    recentEl.innerHTML = `<tr><td colspan="5" class="muted center-cell">No transcode jobs recorded yet.</td></tr>`;
-  } else {
-    recentEl.innerHTML = recent
-      .map((j) => {
-        const st = String(j.status || 'queued');
-        const cls = st === 'completed' ? 'ok' : st === 'failed' ? 'err' : st === 'running' ? 'info' : 'warn';
-        return `
-          <tr>
-            <td class="mono">${escapeHtml(j.job_id.slice(0, 12))}…</td>
-            <td class="mono">${escapeHtml(j.video_id.slice(0, 12))}…</td>
-            <td><span class="badge badge-${cls} mono">${escapeHtml(st)}</span></td>
-            <td>
-              <div class="progress-inline">
-                <div class="progress-track"><div class="progress-fill" style="width:${Number(j.progress_pct || 0)}%"></div></div>
-                <span class="mono">${Number(j.progress_pct || 0)}%</span>
-              </div>
-            </td>
-            <td class="muted">${escapeHtml(fmtDate(j.updated_at))}</td>
-          </tr>`;
-      })
-      .join('');
-  }
+  container.innerHTML = hints
+    .map(
+      (h) => `
+      <div class="hint-card hint-${h.severity === 'critical' ? 'critical' : 'warning'}">
+        <div class="panel-head">
+          <strong>${escapeHtml(h.code)}</strong>
+          <span class="badge ${h.severity === 'critical' ? 'badge-err' : 'badge-warn'} mono">${escapeHtml(h.severity)}</span>
+        </div>
+        <div>${escapeHtml(h.message)}</div>
+        <div class="muted" style="margin-top:6px;"><em>Recommendation:</em> ${escapeHtml(h.recommendation)}</div>
+      </div>`,
+    )
+    .join('');
 }

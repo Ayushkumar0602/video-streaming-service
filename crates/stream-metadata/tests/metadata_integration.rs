@@ -1963,3 +1963,431 @@ async fn commit_upload_chunk_upserts_duplicate_part_number() {
         "uploads/up_part_upsert/parts/00001_v2"
     );
 }
+
+#[tokio::test]
+async fn sqlite_ops_telemetry_execution_logs_workers_deletions_and_outbox_work() {
+    use stream_core::{
+        AdminWorkerRecord, DeletionJobRecord, DeletionJobStatus, ExecutionLogEntry,
+        ExecutionLogFilter, UploadResumptionMeta, VideoAsset, WebhookOutboxEntry,
+        WebhookOutboxStatus,
+    };
+
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+
+    // 1. Leader lock excludes second caller until released
+    let lock1 = store
+        .try_acquire_maintenance_leader(999_001)
+        .await
+        .unwrap()
+        .expect("first lock acquisition should succeed");
+    assert!(store
+        .try_acquire_maintenance_leader(999_001)
+        .await
+        .unwrap()
+        .is_none());
+    lock1.release().await;
+    let lock2 = store
+        .try_acquire_maintenance_leader(999_001)
+        .await
+        .unwrap()
+        .expect("lock acquisition should succeed after release");
+    lock2.release().await;
+
+    // 2. Worker heartbeats & stale detection
+    store
+        .upsert_worker_heartbeat(&AdminWorkerRecord {
+            worker_id: "wrk-fresh".into(),
+            hostname: "host-a".into(),
+            server_mode: "worker".into(),
+            executor_kind: "embedded".into(),
+            accel: "cpu".into(),
+            active_jobs: 1,
+            max_concurrent_jobs: 4,
+            free_staging_bytes: 5_000_000_000,
+            total_staging_bytes: 10_000_000_000,
+            last_heartbeat_at: now,
+            started_at: now - chrono::Duration::minutes(10),
+            is_stale: false,
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_worker_heartbeat(&AdminWorkerRecord {
+            worker_id: "wrk-stale".into(),
+            hostname: "host-b".into(),
+            server_mode: "worker".into(),
+            executor_kind: "embedded".into(),
+            accel: "cpu".into(),
+            active_jobs: 0,
+            max_concurrent_jobs: 2,
+            free_staging_bytes: 1_000_000_000,
+            total_staging_bytes: 10_000_000_000,
+            last_heartbeat_at: now - chrono::Duration::seconds(180),
+            started_at: now - chrono::Duration::hours(1),
+            is_stale: false,
+        })
+        .await
+        .unwrap();
+    let workers = store.list_active_workers(now, 90, 50).await.unwrap();
+    assert_eq!(workers.len(), 2);
+    assert_eq!(workers[0].worker_id, "wrk-fresh");
+    assert!(!workers[0].is_stale);
+    assert_eq!(workers[1].worker_id, "wrk-stale");
+    assert!(workers[1].is_stale);
+
+    // 3. Video + Upload progress + stage timings + admin listings
+    let video = VideoAsset::new_vod("vid_ops_1", Some("t1".into()), Some("4k.mp4".into()), None);
+    let upload = UploadSession {
+        id: "up_ops_1".into(),
+        video_id: "vid_ops_1".into(),
+        target_key: "videos/vid_ops_1/raw/source.mp4".into(),
+        storage_upload_id: Some("mp_ops_1".into()),
+        total_bytes: 1000,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_video(&video, &upload).await.unwrap();
+    store
+        .save_upload_resumption_meta(&UploadResumptionMeta {
+            upload_id: "up_ops_1".into(),
+            tenant_id: Some("t1".into()),
+            upload_fingerprint: Some("fp_1".into()),
+            upload_strategy: "multipart_presigned".into(),
+            multipart_upload_id: Some("mp_ops_1".into()),
+            last_activity_at: now,
+            expires_at: now + chrono::Duration::hours(24),
+        })
+        .await
+        .unwrap();
+    store
+        .update_upload_client_progress(
+            "up_ops_1",
+            450,
+            45,
+            Some("uploading_part_3"),
+            now,
+            now + chrono::Duration::hours(24),
+        )
+        .await
+        .unwrap();
+    let admin_uploads = store
+        .list_admin_uploads(Some("active"), 20, now)
+        .await
+        .unwrap();
+    assert_eq!(admin_uploads.len(), 1);
+    assert_eq!(admin_uploads[0].received_bytes, 450);
+    assert_eq!(admin_uploads[0].progress_pct, 45);
+    assert_eq!(admin_uploads[0].upload_strategy, "multipart_presigned");
+
+    store
+        .record_video_stage_timing("vid_ops_1", "download", 1250, now)
+        .await
+        .unwrap();
+    store
+        .record_video_stage_timing("vid_ops_1", "transcode", 8400, now)
+        .await
+        .unwrap();
+    let timings = store.get_video_stage_timings("vid_ops_1").await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&timings).unwrap();
+    assert_eq!(parsed["download"], 1250);
+    assert_eq!(parsed["transcode"], 8400);
+
+    let admin_videos = store.list_admin_videos(None, 20).await.unwrap();
+    assert_eq!(admin_videos.len(), 1);
+    assert_eq!(admin_videos[0].id, "vid_ops_1");
+
+    // 4. Execution logs append, filter, prune
+    store
+        .append_execution_log(&ExecutionLogEntry {
+            id: "log_1".into(),
+            occurred_at: now - chrono::Duration::days(10),
+            level: "warn".into(),
+            component: "worker".into(),
+            target: "stream_worker::orchestrator".into(),
+            video_id: Some("vid_ops_1".into()),
+            job_id: Some("job_ops_1".into()),
+            upload_id: None,
+            worker_id: Some("wrk-fresh".into()),
+            stage: Some("transcode".into()),
+            message: "old transient warning".into(),
+            details_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .append_execution_log(&ExecutionLogEntry {
+            id: "log_2".into(),
+            occurred_at: now,
+            level: "error".into(),
+            component: "worker".into(),
+            target: "stream_worker::ffmpeg".into(),
+            video_id: Some("vid_ops_1".into()),
+            job_id: Some("job_ops_1".into()),
+            upload_id: None,
+            worker_id: Some("wrk-fresh".into()),
+            stage: Some("transcode".into()),
+            message: "ffmpeg exited with status 1".into(),
+            details_json: Some("{\"code\":1}".into()),
+        })
+        .await
+        .unwrap();
+    let filtered = store
+        .list_execution_logs(&ExecutionLogFilter {
+            video_id: Some("vid_ops_1".into()),
+            level: Some("error".into()),
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "log_2");
+    assert_eq!(filtered[0].level, "ERROR");
+
+    let pruned = store
+        .prune_execution_logs(now - chrono::Duration::days(5))
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+
+    // 5. Deletions dead-letter + admin retry & webhook outbox failed + admin replay
+    let del = DeletionJobRecord {
+        id: "del_ops_1".into(),
+        video_id: "vid_ops_1".into(),
+        tenant_id: Some("t1".into()),
+        storage_location: "local".into(),
+        upload_id: Some("up_ops_1".into()),
+        multipart_upload_id: Some("mp_ops_1".into()),
+        status: DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.enqueue_video_deletion(&del).await.unwrap();
+    store
+        .dead_letter_deletion_job("del_ops_1", "s3 access denied", now)
+        .await
+        .unwrap();
+    let dels = store
+        .list_admin_deletions(Some("dead_letter"), 20)
+        .await
+        .unwrap();
+    assert_eq!(dels.len(), 1);
+    let retried_del = store.retry_admin_deletion("del_ops_1", now).await.unwrap();
+    assert_eq!(retried_del.status, DeletionJobStatus::Pending);
+    assert_eq!(retried_del.attempts, 0);
+
+    let out = WebhookOutboxEntry {
+        id: "out_ops_1".into(),
+        video_id: "vid_ops_1".into(),
+        event_type: "video.failed".into(),
+        target_url: "https://example.test/hook".into(),
+        payload_json: "{}".into(),
+        status: WebhookOutboxStatus::DeadLetter,
+        attempts: 5,
+        max_attempts: 5,
+        next_attempt_at: now,
+        lease_token: None,
+        last_error: Some("502 bad gateway".into()),
+        created_at: now,
+        updated_at: now,
+    };
+    store.enqueue_webhook_outbox(&out).await.unwrap();
+    let listed_out = store
+        .list_admin_outbox(Some("dead_letter"), 20)
+        .await
+        .unwrap();
+    assert_eq!(listed_out.len(), 1);
+    let replayed = store.replay_admin_outbox("out_ops_1", now).await.unwrap();
+    assert_eq!(replayed.status, WebhookOutboxStatus::Pending);
+    assert_eq!(replayed.attempts, 0);
+
+    // 6. Overview snapshot telemetry counters reflect live state
+    let ov = store.get_admin_overview(now).await.unwrap();
+    assert_eq!(ov.online_workers, 1);
+    assert_eq!(ov.deletion_pending, 1);
+    assert_eq!(ov.deletion_dead_letter, 0);
+    assert_eq!(ov.outbox_pending, 1);
+    assert_eq!(ov.outbox_failed, 0);
+}
+
+#[tokio::test]
+async fn sqlite_admin_video_null_title_upload_sql_filter_and_force_fail_guard() {
+    use stream_core::{UploadResumptionMeta, WebhookOutboxEntry, WebhookOutboxStatus};
+
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+
+    // 1. NULL title falls back to original_filename cleanly in list_admin_videos
+    let mut null_title_vid = VideoAsset::new_vod(
+        "vid_null_title",
+        None,
+        Some("raw-camera-clip.mp4".into()),
+        None,
+    );
+    null_title_vid.created_at = now;
+    null_title_vid.updated_at = now;
+    store
+        .create_video(
+            &null_title_vid,
+            &test_upload("up_null_title", "vid_null_title", 1000),
+        )
+        .await
+        .unwrap();
+
+    let vids = store.list_admin_videos(None, 20).await.unwrap();
+    let found = vids.iter().find(|v| v.id == "vid_null_title").unwrap();
+    assert_eq!(found.title, "raw-camera-clip.mp4");
+
+    // 2. Old stalled upload is found even when newer completed uploads exceed `limit`,
+    //    and an incomplete upload with received_bytes == total_bytes stays completed = false & <= 99%.
+    let stalled_vid =
+        VideoAsset::new_vod("vid_stalled_old", Some("Old Stalled".into()), None, None);
+    let mut stalled_up = test_upload("up_stalled_old", "vid_stalled_old", 1000);
+    stalled_up.received_bytes = 1000;
+    stalled_up.completed = false;
+    stalled_up.created_at = now - chrono::Duration::minutes(30);
+    stalled_up.updated_at = now - chrono::Duration::minutes(10);
+    store.create_video(&stalled_vid, &stalled_up).await.unwrap();
+    store
+        .save_upload_resumption_meta(&UploadResumptionMeta {
+            upload_id: "up_stalled_old".into(),
+            tenant_id: None,
+            upload_fingerprint: None,
+            upload_strategy: "multipart_presigned".into(),
+            multipart_upload_id: Some("mp_stalled".into()),
+            last_activity_at: now - chrono::Duration::minutes(10),
+            expires_at: now + chrono::Duration::hours(24),
+        })
+        .await
+        .unwrap();
+
+    for idx in 0..3 {
+        let vid_id = format!("vid_comp_{idx}");
+        let up_id = format!("up_comp_{idx}");
+        let v = VideoAsset::new_vod(&vid_id, Some(format!("Completed {idx}")), None, None);
+        let mut up = test_upload(&up_id, &vid_id, 1000);
+        up.received_bytes = 1000;
+        up.completed = true;
+        store.create_video(&v, &up).await.unwrap();
+    }
+
+    let stalled = store
+        .list_admin_uploads(Some("stalled"), 1, now)
+        .await
+        .unwrap();
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0].upload_id, "up_stalled_old");
+    assert!(!stalled[0].completed);
+    assert_eq!(stalled[0].progress_pct, 99);
+    assert!(stalled[0].is_stalled);
+
+    // 3. force_fail_exhausted_video skips ready/deleted videos & deduplicates outbox rows
+    store
+        .transition_video_status("vid_null_title", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_null_title", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+    let out = WebhookOutboxEntry {
+        id: "out_dup_guard".into(),
+        video_id: "vid_null_title".into(),
+        event_type: "video.failed".into(),
+        target_url: "https://example.test/hook".into(),
+        payload_json: "{}".into(),
+        status: WebhookOutboxStatus::Pending,
+        attempts: 0,
+        max_attempts: 5,
+        next_attempt_at: now,
+        lease_token: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store
+        .force_fail_exhausted_video("vid_null_title", "zombie first fail", now, Some(&out))
+        .await
+        .unwrap();
+    let mut out_dup = out.clone();
+    out_dup.id = "out_dup_guard_2".into();
+    store
+        .force_fail_exhausted_video("vid_null_title", "zombie second fail", now, Some(&out_dup))
+        .await
+        .unwrap();
+    let outbox_rows = store.list_admin_outbox(None, 20).await.unwrap();
+    let matching_out: Vec<_> = outbox_rows
+        .iter()
+        .filter(|o| o.video_id == "vid_null_title")
+        .collect();
+    assert_eq!(matching_out.len(), 1);
+
+    let mut ready_vid =
+        VideoAsset::new_vod("vid_ready_guard", Some("Ready Guard".into()), None, None);
+    ready_vid.created_at = now;
+    ready_vid.updated_at = now;
+    store
+        .create_video(
+            &ready_vid,
+            &test_upload("up_ready_guard", "vid_ready_guard", 1000),
+        )
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_ready_guard", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_ready_guard", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+    store
+        .transition_video_status("vid_ready_guard", VideoStatus::Ready, None, None)
+        .await
+        .unwrap();
+    let ready_out = WebhookOutboxEntry {
+        id: "out_ready_guard".into(),
+        video_id: "vid_ready_guard".into(),
+        ..out
+    };
+    store
+        .force_fail_exhausted_video(
+            "vid_ready_guard",
+            "should not fail ready",
+            now,
+            Some(&ready_out),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_video("vid_ready_guard").await.unwrap().status,
+        VideoStatus::Ready
+    );
+    assert!(store
+        .list_admin_outbox(None, 20)
+        .await
+        .unwrap()
+        .iter()
+        .all(|o| o.video_id != "vid_ready_guard"));
+
+    // 4. maintenance_leases table enforces exclusivity and re-acquires cleanly on release
+    let lock1 = store.try_acquire_maintenance_leader(4242).await.unwrap();
+    assert!(lock1.is_some());
+    let lock2 = store.try_acquire_maintenance_leader(4242).await.unwrap();
+    assert!(lock2.is_none());
+    lock1.unwrap().release().await;
+    let lock3 = store.try_acquire_maintenance_leader(4242).await.unwrap();
+    assert!(lock3.is_some());
+    lock3.unwrap().release().await;
+}

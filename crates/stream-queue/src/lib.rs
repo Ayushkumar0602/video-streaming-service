@@ -13,7 +13,10 @@ pub use postgres::PostgresJobQueue;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
-use stream_core::{CoreError, CoreResult, HeartbeatOutcome, JobQueue, TranscodeJob, VideoStatus};
+use stream_core::{
+    CoreError, CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, TranscodeJob,
+    VideoStatus,
+};
 use stream_metadata::MetadataBackend;
 use tracing::debug;
 
@@ -486,6 +489,15 @@ impl JobQueue for SqliteJobQueue {
         self.release_lease_with_delay(job_id, worker_id, delay)
             .await
     }
+
+    async fn reclaim_or_deadletter_expired_leases(
+        &self,
+        now: DateTime<Utc>,
+        retry_after_secs: i64,
+    ) -> CoreResult<ExpiredLeaseSweepReport> {
+        self.reclaim_or_deadletter_expired_leases_inner(now, retry_after_secs)
+            .await
+    }
 }
 
 impl SqliteJobQueue {
@@ -538,6 +550,175 @@ impl SqliteJobQueue {
             Ok(()) => {
                 tx.commit().await?;
                 Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn reclaim_or_deadletter_expired_leases_inner(
+        &self,
+        now: DateTime<Utc>,
+        retry_after_secs: i64,
+    ) -> CoreResult<ExpiredLeaseSweepReport> {
+        let now_ts = to_sqlite_ts(now);
+        let has_expired: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM jobs
+             WHERE status = 'leased'
+               AND lease_expires_at IS NOT NULL
+               AND lease_expires_at <= ?1
+             LIMIT 1",
+        )
+        .bind(&now_ts)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if has_expired.is_none() {
+            return Ok(ExpiredLeaseSweepReport::default());
+        }
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let expired_rows = sqlx::query(
+                "SELECT j.id, j.video_id, j.attempts, j.max_attempts, j.claimed_by, v.status AS video_status
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE j.status = 'leased'
+                   AND j.lease_expires_at IS NOT NULL
+                   AND j.lease_expires_at <= ?1
+                 ORDER BY j.lease_expires_at ASC, j.id ASC
+                 LIMIT 100",
+            )
+            .bind(&now_ts)
+            .fetch_all(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let mut report = ExpiredLeaseSweepReport::default();
+            let next_run_ts = to_sqlite_ts(compute_future_ts(now, retry_after_secs.max(0)));
+
+            for row in expired_rows {
+                let job_id: String = row.try_get("id").map_err(map_sqlx_err)?;
+                let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
+                let attempts: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+                let max_attempts: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+                let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
+                let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
+                let worker_label = claimed_by.as_deref().unwrap_or("unknown");
+
+                if matches!(video_status.as_str(), "deleted" | "deleting" | "ready" | "failed") {
+                    let terminal_job_status = match video_status.as_str() {
+                        "ready" => "completed",
+                        "failed" => "dead",
+                        _ => "cancelled",
+                    };
+                    sqlx::query(
+                        "UPDATE jobs
+                         SET status = ?1,
+                             claimed_by = NULL,
+                             lease_expires_at = NULL,
+                             updated_at = ?2
+                         WHERE id = ?3 AND status = 'leased'",
+                    )
+                    .bind(terminal_job_status)
+                    .bind(&now_ts)
+                    .bind(&job_id)
+                    .execute(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    continue;
+                }
+
+                if attempts < max_attempts {
+                    let requeue_msg = format!(
+                        "worker '{worker_label}' lease expired (attempt {attempts}/{max_attempts}); re-queued"
+                    );
+                    let updated = sqlx::query(
+                        "UPDATE jobs
+                         SET status = 'pending',
+                             claimed_by = NULL,
+                             lease_expires_at = NULL,
+                             next_run_at = ?1,
+                             last_error = COALESCE(NULLIF(last_error, ''), ?2),
+                             updated_at = ?3
+                         WHERE id = ?4 AND status = 'leased'",
+                    )
+                    .bind(&next_run_ts)
+                    .bind(&requeue_msg)
+                    .bind(&now_ts)
+                    .bind(&job_id)
+                    .execute(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                    if updated.rows_affected() == 1 {
+                        sqlx::query(
+                            "UPDATE videos
+                             SET status = 'queued',
+                                 stage_detail = 'worker lease expired; re-queued',
+                                 updated_at = ?1
+                             WHERE id = ?2 AND status IN ('processing', 'uploading')",
+                        )
+                        .bind(&now_ts)
+                        .bind(&video_id)
+                        .execute(tx.conn())
+                        .await
+                        .map_err(map_sqlx_err)?;
+                        report.requeued.push((job_id, video_id));
+                    }
+                } else {
+                    let dead_msg = format!(
+                        "worker '{worker_label}' lease expired after {attempts}/{max_attempts} attempts (possible OOM/SIGKILL)"
+                    );
+                    let updated = sqlx::query(
+                        "UPDATE jobs
+                         SET status = 'dead',
+                             claimed_by = NULL,
+                             lease_expires_at = NULL,
+                             last_error = ?1,
+                             updated_at = ?2
+                         WHERE id = ?3 AND status = 'leased'",
+                    )
+                    .bind(&dead_msg)
+                    .bind(&now_ts)
+                    .bind(&job_id)
+                    .execute(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                    if updated.rows_affected() == 1 {
+                        let vid_updated = sqlx::query(
+                            "UPDATE videos
+                             SET status = 'failed',
+                                 error_message = ?1,
+                                 stage_detail = 'dead_letter_lease_expired',
+                                 updated_at = ?2
+                             WHERE id = ?3 AND status NOT IN ('deleted', 'deleting', 'ready', 'failed')",
+                        )
+                        .bind(&dead_msg)
+                        .bind(&now_ts)
+                        .bind(&video_id)
+                        .execute(tx.conn())
+                        .await
+                        .map_err(map_sqlx_err)?;
+                        if vid_updated.rows_affected() == 1 {
+                            report.dead_lettered.push((job_id, video_id, dead_msg));
+                        }
+                    }
+                }
+            }
+
+            Ok(report)
+        }
+        .await;
+
+        match res {
+            Ok(report) => {
+                tx.commit().await?;
+                Ok(report)
             }
             Err(err) => {
                 tx.rollback().await;

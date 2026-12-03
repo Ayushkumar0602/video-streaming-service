@@ -15,15 +15,22 @@ use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, ApiKeyRecord, AudioCodec,
-    AuditEvent, AuthPolicyState, Codec, ComputeDispatchReceipt, ComputeDispatchRequest, CoreError,
-    CoreResult, DeletionJobRecord, DeploymentManifestRecord, IdempotencyRecord, JobQueueSummary,
-    ManifestMode, MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
-    RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
-    StorageProfileSummary, TranscodeJob, UploadBacklogSummary, UploadPartRecord,
-    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
-    WebhookOutboxEntry,
+    AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord,
+    AdminVideoRecord, AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState,
+    Codec, ComputeDispatchReceipt, ComputeDispatchRequest, CoreError, CoreResult,
+    DeletionJobRecord, DeploymentManifestRecord, ExecutionLogEntry, ExecutionLogFilter,
+    ExpiredLeaseSweepReport, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaEncryptionKey,
+    MediaProbe, PackagerMode, PackagingLayout, Rendition, RuntimePolicySnapshot,
+    StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch, StorageProfileSummary,
+    TranscodeJob, UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta, UploadSession,
+    VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
 };
+
+/// Exclusive lease guard protecting periodic distributed maintenance sweeps.
+#[async_trait]
+pub trait MaintenanceLockGuard: Send + Sync {
+    async fn release(self: Box<Self>);
+}
 
 /// Object-safe boxed asynchronous reader used for streaming uploads into storage backends.
 pub type BoxAsyncRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -769,6 +776,12 @@ pub trait MetadataStore: Send + Sync {
             staging_pressure_active: false,
             cost_hints: Vec::new(),
             runtime_policy_version: None,
+            zombie_leases: 0,
+            online_workers: 0,
+            deletion_pending: 0,
+            deletion_dead_letter: 0,
+            outbox_pending: 0,
+            outbox_failed: 0,
         })
     }
 
@@ -779,6 +792,19 @@ pub trait MetadataStore: Send + Sync {
         _limit: u32,
     ) -> CoreResult<Vec<AdminJobRecord>> {
         Ok(Vec::new())
+    }
+
+    /// Lists up to `limit` transcode jobs belonging directly to `video_id` newest-first.
+    async fn list_admin_jobs_for_video(
+        &self,
+        video_id: &str,
+        limit: u32,
+    ) -> CoreResult<Vec<AdminJobRecord>> {
+        let jobs = self.list_admin_jobs(None, limit.max(200)).await?;
+        Ok(jobs
+            .into_iter()
+            .filter(|j| j.video_id == video_id)
+            .collect())
     }
 
     /// Resets a `failed` or `cancelled` job back to `queued` and its parent video to `processing` (`queued_for_retry`).
@@ -936,6 +962,149 @@ pub trait MetadataStore: Send + Sync {
     ) -> CoreResult<Vec<String>> {
         Ok(Vec::new())
     }
+
+    /// Upserts a live worker heartbeat snapshot for `/v1/admin/workers` and fleet telemetry.
+    async fn upsert_worker_heartbeat(&self, _worker: &AdminWorkerRecord) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Lists worker heartbeats ordered newest-first, flagging entries older than `stale_after_secs`.
+    async fn list_active_workers(
+        &self,
+        _now: DateTime<Utc>,
+        _stale_after_secs: i64,
+        _limit: u32,
+    ) -> CoreResult<Vec<AdminWorkerRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Persists a cross-node execution/error log entry into `execution_logs`.
+    async fn append_execution_log(&self, _entry: &ExecutionLogEntry) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Queries persisted `execution_logs` ordered newest-first matching optional filters.
+    async fn list_execution_logs(
+        &self,
+        _filter: &ExecutionLogFilter,
+    ) -> CoreResult<Vec<ExecutionLogEntry>> {
+        Ok(Vec::new())
+    }
+
+    /// Deletes persisted `execution_logs` older than `cutoff`, returning rows deleted.
+    async fn prune_execution_logs(&self, _cutoff: DateTime<Utc>) -> CoreResult<u64> {
+        Ok(0)
+    }
+
+    /// Merges a stage duration (`stage -> duration_ms`) into `videos.stage_timings_json`.
+    async fn record_video_stage_timing(
+        &self,
+        _video_id: &str,
+        _stage: &str,
+        _duration_ms: u64,
+        _updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Returns serialized `videos.stage_timings_json` for a video.
+    async fn get_video_stage_timings(&self, _video_id: &str) -> CoreResult<String> {
+        Ok("{}".to_string())
+    }
+
+    /// Updates client-reported upload progress (`received_bytes`, `progress_pct`) for live tracking.
+    async fn update_upload_client_progress(
+        &self,
+        _upload_id: &str,
+        _received_bytes: u64,
+        _progress_pct: u8,
+        _stage_detail: Option<&str>,
+        _now: DateTime<Utc>,
+        _expires_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Lists upload sessions with progress/stall/expiry indicators for `/v1/admin/uploads`.
+    async fn list_admin_uploads(
+        &self,
+        _status_filter: Option<&str>,
+        _limit: u32,
+        _now: DateTime<Utc>,
+    ) -> CoreResult<Vec<AdminUploadRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Lists video assets with operational telemetry and stage timings for `/v1/admin/videos`.
+    async fn list_admin_videos(
+        &self,
+        _status_filter: Option<&str>,
+        _limit: u32,
+    ) -> CoreResult<Vec<AdminVideoRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Lists deletion outbox jobs newest-first for `/v1/admin/deletions`.
+    async fn list_admin_deletions(
+        &self,
+        _status_filter: Option<&str>,
+        _limit: u32,
+    ) -> CoreResult<Vec<DeletionJobRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Re-queues a `failed` or `dead_letter` deletion job immediately for `/v1/admin/deletions/{id}/retry`.
+    async fn retry_admin_deletion(
+        &self,
+        deletion_id: &str,
+        _now: DateTime<Utc>,
+    ) -> CoreResult<DeletionJobRecord> {
+        Err(CoreError::NotFound(format!("deletion '{deletion_id}'")))
+    }
+
+    /// Lists webhook outbox entries newest-first for `/v1/admin/webhooks/outbox`.
+    async fn list_admin_outbox(
+        &self,
+        _status_filter: Option<&str>,
+        _limit: u32,
+    ) -> CoreResult<Vec<WebhookOutboxEntry>> {
+        Ok(Vec::new())
+    }
+
+    /// Re-queues a `failed` or `delivered` webhook outbox entry for replay.
+    async fn replay_admin_outbox(
+        &self,
+        outbox_id: &str,
+        _now: DateTime<Utc>,
+    ) -> CoreResult<WebhookOutboxEntry> {
+        Err(CoreError::NotFound(format!("outbox '{outbox_id}'")))
+    }
+
+    /// Marks an exhausted zombie video as `failed` and enqueues an optional `video.failed` webhook.
+    async fn force_fail_exhausted_video(
+        &self,
+        video_id: &str,
+        error_message: &str,
+        _updated_at: DateTime<Utc>,
+        outbox: Option<&WebhookOutboxEntry>,
+    ) -> CoreResult<()> {
+        self.transition_video_status_with_outbox(
+            video_id,
+            VideoStatus::Failed,
+            None,
+            Some(error_message),
+            outbox,
+        )
+        .await
+    }
+
+    /// Acquires a distributed or process-local maintenance leader lock (returns `None` when busy).
+    async fn try_acquire_maintenance_leader(
+        &self,
+        _lock_key: i64,
+    ) -> CoreResult<Option<Box<dyn MaintenanceLockGuard>>> {
+        Ok(None)
+    }
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -1002,6 +1171,15 @@ pub trait JobQueue: Send + Sync {
     /// Waits up to `max_wait` for a newly enqueued job signal (push wake via `LISTEN/NOTIFY` or fallback sleep).
     async fn wait_until_ready(&self, max_wait: Duration) {
         tokio::time::sleep(max_wait).await;
+    }
+
+    /// Sweeps expired `leased` jobs: re-queues those with remaining attempts and dead-letters exhausted ones.
+    async fn reclaim_or_deadletter_expired_leases(
+        &self,
+        _now: DateTime<Utc>,
+        _retry_after_secs: i64,
+    ) -> CoreResult<ExpiredLeaseSweepReport> {
+        Ok(ExpiredLeaseSweepReport::default())
     }
 }
 
@@ -1583,6 +1761,9 @@ impl ClusterControlBus for InProcessControlBus {
 /// Port for querying available staging disk capacity before claiming worker transcode jobs.
 pub trait StagingDiskProbe: Send + Sync {
     fn free_bytes(&self, path: &Path) -> CoreResult<u64>;
+    fn total_bytes(&self, _path: &Path) -> CoreResult<u64> {
+        Ok(0)
+    }
 }
 
 /// Strategy port for dispatching transcode execution onto Embedded workers, EKS K8s Jobs, ECS Tasks, or webhooks.

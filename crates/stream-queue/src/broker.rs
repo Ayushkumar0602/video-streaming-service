@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "redis-queue", feature = "sqs"))]
 use stream_core::CoreError;
-use stream_core::{CoreResult, HeartbeatOutcome, JobQueue, TranscodeJob};
+use stream_core::{CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, TranscodeJob};
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +293,35 @@ impl JobQueue for BrokerBackedJobQueue {
             _ = self.wake.notified() => {}
             _ = self.durable.wait_until_ready(max_wait) => {}
         }
+    }
+
+    async fn reclaim_or_deadletter_expired_leases(
+        &self,
+        now: DateTime<Utc>,
+        retry_after_secs: i64,
+    ) -> CoreResult<ExpiredLeaseSweepReport> {
+        let report = self
+            .durable
+            .reclaim_or_deadletter_expired_leases(now, retry_after_secs)
+            .await?;
+        for (job_id, video_id) in &report.requeued {
+            let msg = BrokerJobMessage {
+                job_id: job_id.clone(),
+                video_id: video_id.clone(),
+            };
+            if let Err(err) = self.broker.publish_job(&msg).await {
+                tracing::warn!(
+                    broker = self.broker.broker_name(),
+                    job_id = %job_id,
+                    error = %err,
+                    "failed broker re-publish for reclaimed lease; SQL polling fallback intact"
+                );
+            }
+        }
+        if !report.requeued.is_empty() {
+            self.wake.notify_waiters();
+        }
+        Ok(report)
     }
 }
 

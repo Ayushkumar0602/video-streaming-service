@@ -546,7 +546,10 @@
       if (!res.ok) {
         if (manual) {
           const msg = await safeReadErrorMessage(res);
-          logEvent('warn', `GET /v1/diagnostics/logs -> ${res.status}: ${msg}`, 'network');
+          const hint = res.status === 404
+            ? ' (admin diagnostics logs are isolated to :9090/admin/ on dual-port deployments)'
+            : '';
+          logEvent('warn', `GET /v1/diagnostics/logs -> ${res.status}: ${msg}${hint}`, 'network');
         }
         return;
       }
@@ -676,11 +679,9 @@
       'start-upload-btn',
       'pause-upload-btn', 'resume-upload-btn', 'reset-upload-btn', 'upload-stage-label',
       'upload-bytes-label', 'upload-progress-bar', 'transcode-stage-label',
-      'transcode-pct-label', 'transcode-progress-bar', 'library-count',
-      'library-storage-filters', 'lib-filter-count-all', 'lib-filter-count-local',
-      'lib-filter-count-r2', 'video-library-list',
-      'watch-layout', 'watch-storage-filters', 'watch-filter-count-all',
-      'watch-filter-count-local', 'watch-filter-count-r2',
+      'transcode-pct-label', 'transcode-progress-bar', 'pipeline-stepper', 'library-count',
+      'library-storage-filters', 'video-library-list',
+      'watch-layout', 'watch-storage-filters',
       'watch-queue-list', 'watch-mini-log',
       'jump-to-upload-btn', 'jump-to-lab-btn',
       'active-video-title', 'active-video-summary', 'selected-video-links',
@@ -722,34 +723,27 @@
   }
 
   function normalizeStorageLocation(raw) {
-    const val = String(raw || '').trim().toLowerCase();
-    return val || 'local';
+    return window.StreamUploadManager
+      ? window.StreamUploadManager.normalizeStorageLocation(raw)
+      : (String(raw || '').trim().toLowerCase() || 'local');
   }
 
   function storageBadgeInfo(raw) {
+    if (window.StreamUploadManager) {
+      return window.StreamUploadManager.storageBadgeInfo(raw);
+    }
     const loc = normalizeStorageLocation(raw);
-    if (loc === 'r2') {
-      return { loc, label: 'Cloudflare R2', shortLabel: 'R2', className: 'storage-r2' };
-    }
-    if (loc === 's3') {
-      return { loc, label: 'S3 Storage', shortLabel: 'S3', className: 'storage-s3' };
-    }
-    if (loc === 'local') {
-      return { loc, label: 'EC2 Local', shortLabel: 'EC2 Local', className: 'storage-local' };
-    }
-    const display = String(raw || loc).trim() || loc;
-    return { loc, label: display, shortLabel: display, className: 'storage-s3' };
+    return { loc, label: loc, shortLabel: loc, className: 'storage-s3' };
   }
 
   function videoMatchesStorageFilter(video) {
     if (state.storageFilter === 'all') return true;
     const loc = normalizeStorageLocation(video?.storage_location);
-    if (state.storageFilter === 'r2') return loc === 'r2';
     return loc === state.storageFilter;
   }
 
   function setStorageFilter(filter) {
-    const normalized = (filter === 'local' || filter === 'r2') ? filter : 'all';
+    const normalized = String(filter || '').trim().toLowerCase() || 'all';
     state.storageFilter = normalized;
     for (const container of [dom.libraryStorageFilters, dom.watchStorageFilters]) {
       if (!container) continue;
@@ -761,11 +755,36 @@
     renderWatchQueue(state.videos);
   }
 
+  function renderStorageTargetDropdown(health, profiles, status, videos) {
+    if (!dom.uploadStorageSelect) return;
+    const mgr = window.StreamUploadManager;
+    const options = mgr
+      ? mgr.buildStorageTargetOptions({
+          healthBackend: health?.storage_backend || 'local',
+          profiles,
+          status,
+          videos,
+        })
+      : [{ value: 'auto', label: 'Default (Active Destination)' }];
+    const prevValue = dom.uploadStorageSelect.value || 'auto';
+    const optionEls = options.map((opt) => {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      return o;
+    });
+    dom.uploadStorageSelect.replaceChildren(...optionEls);
+    const hasPrev = options.some((opt) => opt.value === prevValue);
+    dom.uploadStorageSelect.value = hasPrev ? prevValue : 'auto';
+  }
+
   async function pollSystemState(manual = false) {
     try {
-      const [healthRes, videosRes] = await Promise.all([
+      const [healthRes, videosRes, profilesRes, statusRes] = await Promise.all([
         apiFetch('/healthz'),
         apiFetch('/v1/videos?limit=50&offset=0'),
+        apiFetch('/v1/storage/profiles').catch(() => null),
+        apiFetch('/v1/storage/status').catch(() => null),
       ]);
 
       if (!healthRes.ok) {
@@ -775,14 +794,25 @@
       state.health = health;
       renderHealth(health);
 
+      const profiles = (profilesRes && profilesRes.ok)
+        ? await profilesRes.json().catch(() => [])
+        : [];
+      const storageStatus = (statusRes && statusRes.ok)
+        ? await statusRes.json().catch(() => null)
+        : null;
+      state.storageProfiles = Array.isArray(profiles) ? profiles : [];
+      state.storageStatus = storageStatus;
+
       if (videosRes.ok) {
         const data = await videosRes.json();
         state.videos = Array.isArray(data.videos) ? data.videos : [];
+        renderStorageTargetDropdown(health, state.storageProfiles, state.storageStatus, state.videos);
         renderCounts(state.videos);
         renderVideoLibrary(state.videos);
         renderWatchQueue(state.videos);
         syncSelectedVideoFromList();
       } else {
+        renderStorageTargetDropdown(health, state.storageProfiles, state.storageStatus, state.videos || []);
         const errText = await safeReadErrorMessage(videosRes);
         logEvent('warn', `GET /v1/videos -> ${videosRes.status}: ${errText}`, 'network');
       }
@@ -841,15 +871,10 @@
 
   function renderCounts(videos) {
     const counts = { uploading: 0, queued: 0, processing: 0, ready: 0, failed: 0 };
-    let localCount = 0;
-    let r2Count = 0;
     for (const v of videos) {
       if (Object.prototype.hasOwnProperty.call(counts, v.status)) {
         counts[v.status] += 1;
       }
-      const loc = normalizeStorageLocation(v.storage_location);
-      if (loc === 'r2') r2Count += 1;
-      else localCount += 1;
     }
     dom.countUploading.textContent = String(counts.uploading);
     dom.countQueued.textContent = String(counts.queued);
@@ -857,12 +882,35 @@
     dom.countReady.textContent = String(counts.ready);
     dom.countFailed.textContent = String(counts.failed);
 
-    if (dom.watchFilterCountAll) dom.watchFilterCountAll.textContent = String(videos.length);
-    if (dom.watchFilterCountLocal) dom.watchFilterCountLocal.textContent = String(localCount);
-    if (dom.watchFilterCountR2) dom.watchFilterCountR2.textContent = String(r2Count);
-    if (dom.libFilterCountAll) dom.libFilterCountAll.textContent = String(videos.length);
-    if (dom.libFilterCountLocal) dom.libFilterCountLocal.textContent = String(localCount);
-    if (dom.libFilterCountR2) dom.libFilterCountR2.textContent = String(r2Count);
+    const knownTargets = [];
+    if (state.health && state.health.storage_backend) {
+      knownTargets.push(state.health.storage_backend);
+    }
+    if (Array.isArray(state.storageProfiles)) {
+      for (const p of state.storageProfiles) {
+        if (p && p.enabled !== false && p.id) knownTargets.push(p.id);
+      }
+    }
+    const filterItems = window.StreamUploadManager
+      ? window.StreamUploadManager.buildStorageFilterItems(videos, knownTargets)
+      : [{ value: 'all', label: 'All', count: videos.length }];
+
+    if (!filterItems.some((item) => item.value === state.storageFilter)) {
+      state.storageFilter = 'all';
+    }
+
+    for (const container of [dom.watchStorageFilters, dom.libraryStorageFilters]) {
+      if (!container) continue;
+      const pills = filterItems.map((item) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `filter-pill${state.storageFilter === item.value ? ' active' : ''}`;
+        btn.dataset.storageFilter = item.value;
+        btn.textContent = `${item.label} (${item.count})`;
+        return btn;
+      });
+      container.replaceChildren(...pills);
+    }
 
     if (dom.navLibraryBadge) {
       const inFlight = counts.uploading + counts.queued + counts.processing;
@@ -882,8 +930,9 @@
       return;
     }
     if (filtered.length === 0) {
+      const activeLabel = storageBadgeInfo(state.storageFilter).label;
       dom.watchQueueList.replaceChildren(
-        el('p', 'empty-state', `No videos stored on ${state.storageFilter === 'r2' ? 'Cloudflare R2' : 'EC2 Local'} yet.`),
+        el('p', 'empty-state', `No videos stored on ${activeLabel} yet.`),
       );
       return;
     }
@@ -944,8 +993,9 @@
       return;
     }
     if (filtered.length === 0) {
+      const activeLabel = storageBadgeInfo(state.storageFilter).label;
       dom.videoLibraryList.replaceChildren(
-        el('p', 'empty-state', `No videos cataloged under ${state.storageFilter === 'r2' ? 'Cloudflare R2' : 'EC2 Local'}.`),
+        el('p', 'empty-state', `No videos cataloged under ${activeLabel}.`),
       );
       return;
     }
@@ -2318,11 +2368,31 @@
     dom.uploadProgressBar.style.width = `${pct}%`;
   }
 
-  function updateTranscodeProgress(stageText, pct) {
+  function updateTranscodeProgress(stageText, pct, status = '') {
     const safePct = Math.max(0, Math.min(100, Math.round(pct || 0)));
     dom.transcodeStageLabel.textContent = `Transcode Pipeline: ${stageText}`;
     dom.transcodePctLabel.textContent = `${safePct}%`;
     dom.transcodeProgressBar.style.width = `${safePct}%`;
+
+    if (dom.pipelineStepper && window.StreamUploadManager) {
+      const activeIdx = window.StreamUploadManager.computePipelineStepIndex(
+        status || (safePct >= 100 ? 'ready' : 'processing'),
+        stageText,
+        safePct,
+      );
+      const isFailed = String(status || stageText).toLowerCase().includes('fail');
+      dom.pipelineStepper.querySelectorAll('.step-pill').forEach((pill) => {
+        const idx = Number(pill.dataset.step);
+        pill.classList.remove('done', 'active', 'failed');
+        if (isFailed && idx === activeIdx) {
+          pill.classList.add('failed');
+        } else if (idx < activeIdx || (activeIdx === 5 && idx === 5 && safePct >= 100)) {
+          pill.classList.add('done');
+        } else if (idx === activeIdx) {
+          pill.classList.add('active');
+        }
+      });
+    }
   }
 
   function updateUploadButtons() {
@@ -2464,62 +2534,48 @@
     }
   }
 
+  async function reportClientUploadProgress(uploadId, receivedBytes, progressPct, stageDetail) {
+    if (!uploadId) return;
+    await apiFetch(`/v1/uploads/${encodeURIComponent(uploadId)}/progress`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        received_bytes: receivedBytes,
+        progress_pct: progressPct,
+        stage_detail: stageDetail,
+      }),
+    });
+  }
+
   async function uploadViaMultipartPresigned(created, file) {
-    const PART_BYTES = 8 * 1024 * 1024;
-    const totalParts = Math.max(1, Math.ceil(file.size / PART_BYTES));
-    const completedSet = new Set(Array.isArray(created.uploaded_parts) ? created.uploaded_parts : []);
-    const partResults = [];
-    const missing = [];
-    for (let p = 1; p <= totalParts; p++) {
-      if (!completedSet.has(p)) missing.push(p);
-    }
-
-    let uploadedBytes = completedSet.size * PART_BYTES;
-    updateUploadProgress(Math.min(uploadedBytes, file.size), file.size, `Direct multipart upload (${completedSet.size}/${totalParts} parts cached)…`);
-
-    for (let i = 0; i < missing.length; i += 5) {
-      const batch = missing.slice(i, i + 5);
-      const partSizes = {};
-      for (const pn of batch) {
-        const start = (pn - 1) * PART_BYTES;
-        const end = Math.min(file.size, start + PART_BYTES);
-        partSizes[pn] = end - start;
-      }
-      const signRes = await apiFetch(created.parts_url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ part_numbers: batch, part_sizes: partSizes }),
-      });
-      if (!signRes.ok) {
-        const msg = await safeReadErrorMessage(signRes);
-        throw new Error(`POST parts failed (${signRes.status}): ${msg}`);
-      }
-      const signedPayload = await signRes.json();
-      for (const target of signedPayload.urls || []) {
-        const start = (target.part_number - 1) * PART_BYTES;
-        const end = Math.min(file.size, start + PART_BYTES);
-        const blob = file.slice(start, end);
-        const putRes = await fetch(target.url, {
-          method: target.method || 'PUT',
-          headers: target.headers || {},
-          body: blob,
-        });
-        if (!putRes.ok) {
-          throw new Error(`Part ${target.part_number} upload failed with HTTP ${putRes.status}`);
-        }
-        const etag = putRes.headers.get('etag') || putRes.headers.get('ETag') || `part-${target.part_number}`;
-        partResults.push({ part_number: target.part_number, etag, size_bytes: end - start });
-        uploadedBytes = Math.min(file.size, uploadedBytes + (end - start));
+    const selectedChunk = Number(dom.chunkSizeSelect?.value || (8 * 1024 * 1024));
+    const PART_BYTES = Math.max(5 * 1024 * 1024, selectedChunk);
+    const result = await window.StreamUploadManager.uploadMultipartPartsConcurrently({
+      file,
+      created,
+      partBytes: PART_BYTES,
+      concurrency: 4,
+      maxAttemptsPerPart: 3,
+      apiFetchFn: apiFetch,
+      putPartFn: (target, blob) => fetch(target.url, {
+        method: target.method || 'PUT',
+        headers: target.headers || {},
+        body: blob,
+      }),
+      onProgress: (uploadedBytes, totalBytes, label) => {
         state.upload.offset = uploadedBytes;
-        updateUploadProgress(uploadedBytes, file.size, `Uploaded part ${target.part_number}/${totalParts}…`);
-      }
-    }
+        updateUploadProgress(uploadedBytes, totalBytes, label);
+      },
+      reportProgressFn: (bytes, pct, stage) =>
+        reportClientUploadProgress(created.upload_id, bytes, pct, stage),
+      isPausedFn: () => Boolean(state.upload.paused),
+    });
 
     const completePath = created.complete_url || `/v1/uploads/${created.upload_id}/complete`;
     const compRes = await apiFetch(completePath, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ parts: partResults }),
+      body: JSON.stringify({ parts: result.parts }),
     });
     if (!compRes.ok) {
       const msg = await safeReadErrorMessage(compRes);
@@ -2528,6 +2584,7 @@
     state.upload.inFlight = false;
     updateUploadButtons();
     updateUploadProgress(file.size, file.size, 'Upload queued for processing');
+    logEvent('ok', `Multipart presigned upload (${result.totalParts} parts, 4x parallel) completed for ${created.video_id}`, 'network');
     beginTranscodeTracking(created.video_id);
   }
 
@@ -2535,6 +2592,8 @@
     return new Promise((resolve, reject) => {
       const target = created.presigned_put;
       const xhr = new XMLHttpRequest();
+      let lastReportAt = 0;
+      let lastReportedPct = -10;
       state.upload.xhr = xhr;
       xhr.open(target.method || 'PUT', target.url, true);
       if (target.headers && typeof target.headers === 'object') {
@@ -2548,6 +2607,13 @@
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable) {
           updateUploadProgress(evt.loaded, evt.total, 'Direct presigned PUT to bucket…');
+          const pct = evt.total > 0 ? Math.min(100, Math.round((evt.loaded / evt.total) * 100)) : 0;
+          const now = Date.now();
+          if ((now - lastReportAt) >= 1500 || (pct - lastReportedPct) >= 5) {
+            lastReportAt = now;
+            lastReportedPct = pct;
+            reportClientUploadProgress(created.upload_id, evt.loaded, pct, 'presigned_put').catch(() => {});
+          }
         }
       };
 
@@ -2801,14 +2867,14 @@
           const retryAfter = streamRes.headers.get('retry-after') || '2';
           const pct = accepted.progress_pct ?? 0;
           const stageLabel = accepted.stage_detail ? `${accepted.status || 'processing'}: ${accepted.stage_detail}` : (accepted.status || 'processing');
-          updateTranscodeProgress(`${stageLabel} (202 Retry-After: ${retryAfter}s)`, pct);
+          updateTranscodeProgress(`${stageLabel} (202 Retry-After: ${retryAfter}s)`, pct, accepted.status || 'processing');
           logEvent('info', `GET /streams/${videoId}/master.m3u8 -> 202 (${stageLabel}, ${pct}%)`, 'network');
         }
 
         if (metaRes.ok) {
           const video = await metaRes.json();
           if (video.status === 'ready') {
-            updateTranscodeProgress('ready', 100);
+            updateTranscodeProgress('ready', 100, 'ready');
             logEvent('ok', `Video ${videoId} is READY — loading player`, 'general');
             await pollSystemState(false);
             switchTab('watch');
@@ -2816,13 +2882,13 @@
             return;
           }
           if (video.status === 'failed') {
-            updateTranscodeProgress(`failed: ${video.error_message || 'unknown error'}`, video.progress_pct);
+            updateTranscodeProgress(`failed: ${video.error_message || 'unknown error'}`, video.progress_pct, 'failed');
             logEvent('err', `Video ${videoId} transcode FAILED: ${video.error_message || 'unknown'}`, 'error');
             await pollSystemState(false);
             return;
           }
           const stageText = video.stage_detail ? `${video.status}: ${video.stage_detail}` : video.status;
-          updateTranscodeProgress(stageText, video.progress_pct);
+          updateTranscodeProgress(stageText, video.progress_pct, video.status);
         } else if (metaRes.status === 404) {
           updateTranscodeProgress('deleted / cancelled', 0);
           return;

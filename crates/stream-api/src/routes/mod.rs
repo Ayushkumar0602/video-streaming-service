@@ -95,6 +95,10 @@ pub fn base_api_router(state: AppState) -> Router {
             post(uploads::presign_upload_parts),
         )
         .route(
+            "/v1/uploads/{upload_id}/progress",
+            post(uploads::report_upload_progress),
+        )
+        .route(
             "/v1/uploads/{upload_id}/complete",
             post(uploads::complete_upload),
         )

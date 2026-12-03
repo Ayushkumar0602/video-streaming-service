@@ -504,3 +504,153 @@ async fn postgres_job_queue_skip_locked_and_listen_notify_contract_suite() {
         "expected LISTEN/NOTIFY wakeup, waited {waited:?}"
     );
 }
+
+#[tokio::test]
+async fn sqlite_reclaim_or_deadletter_expired_leases_recovers_and_deadletters_zombies() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    // Case 1: attempts < max_attempts -> lease expires -> swept back to pending + queued
+    let v1 = VideoAsset::new_vod("vid_z_requeue", None, Some("z1.mp4".into()), None);
+    meta.create_video(&v1, &test_upload("up_z1", "vid_z_requeue", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_requeue", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_requeue", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+    let j1 = queue.enqueue("vid_z_requeue", 3).await.unwrap();
+    let claimed1 = queue
+        .claim_job_by_id(&j1, "worker-crash-1", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed1.id, j1);
+    assert_eq!(claimed1.attempts, 1);
+
+    // Case 2: attempts == max_attempts -> worker SIGKILLs and lease expires -> dead + video failed
+    let v2 = VideoAsset::new_vod("vid_z_dead", None, Some("z2.mp4".into()), None);
+    meta.create_video(&v2, &test_upload("up_z2", "vid_z_dead", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_dead", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_dead", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+    let j2 = queue.enqueue("vid_z_dead", 1).await.unwrap();
+    let claimed2 = queue
+        .claim_job_by_id(&j2, "worker-oom-2", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed2.id, j2);
+    assert_eq!(claimed2.attempts, 1);
+
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let sweep_at = Utc::now();
+    let report = queue
+        .reclaim_or_deadletter_expired_leases(sweep_at, 0)
+        .await
+        .unwrap();
+
+    assert_eq!(report.requeued.len(), 1);
+    assert_eq!(
+        report.requeued[0],
+        (j1.clone(), "vid_z_requeue".to_string())
+    );
+    assert_eq!(report.dead_lettered.len(), 1);
+    assert_eq!(report.dead_lettered[0].0, j2);
+    assert_eq!(report.dead_lettered[0].1, "vid_z_dead");
+    assert!(report.dead_lettered[0].2.contains("OOM/SIGKILL"));
+
+    // v1 can be claimed cleanly now, v2 is permanently failed/dead
+    let row_v1 = meta.get_video("vid_z_requeue").await.unwrap();
+    assert_eq!(row_v1.status, VideoStatus::Queued);
+    let reclaimed = queue
+        .claim_next("worker-healthy", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.id, j1);
+    assert_eq!(reclaimed.attempts, 2);
+
+    let row_v2 = meta.get_video("vid_z_dead").await.unwrap();
+    assert_eq!(row_v2.status, VideoStatus::Failed);
+    let j2_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?1")
+        .bind(&j2)
+        .fetch_one(meta.pool())
+        .await
+        .unwrap();
+    assert_eq!(j2_status, "dead");
+
+    // Case 3 & 4: Expired leases on `deleted` and `ready` videos cancel/complete cleanly without dead_lettered/requeued
+    let v_del = VideoAsset::new_vod("vid_z_deleted", None, Some("z_del.mp4".into()), None);
+    meta.create_video(&v_del, &test_upload("up_zd", "vid_z_deleted", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_deleted", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_deleted", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+    let j_del = queue.enqueue("vid_z_deleted", 3).await.unwrap();
+    assert!(queue
+        .claim_job_by_id(&j_del, "worker-stale-del", 0)
+        .await
+        .unwrap()
+        .is_some());
+    meta.transition_video_status("vid_z_deleted", VideoStatus::Deleting, None, None)
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_deleted", VideoStatus::Deleted, None, None)
+        .await
+        .unwrap();
+
+    let v_ready = VideoAsset::new_vod("vid_z_ready", None, Some("z_rdy.mp4".into()), None);
+    meta.create_video(&v_ready, &test_upload("up_zr", "vid_z_ready", 10))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_ready", VideoStatus::Queued, None, None)
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_z_ready", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+    let j_ready = queue.enqueue("vid_z_ready", 3).await.unwrap();
+    assert!(queue
+        .claim_job_by_id(&j_ready, "worker-stale-ready", 0)
+        .await
+        .unwrap()
+        .is_some());
+    meta.transition_video_status("vid_z_ready", VideoStatus::Ready, None, None)
+        .await
+        .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let cleanup_report = queue
+        .reclaim_or_deadletter_expired_leases(Utc::now(), 0)
+        .await
+        .unwrap();
+    assert!(cleanup_report.requeued.is_empty());
+    assert!(cleanup_report.dead_lettered.is_empty());
+
+    let j_del_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?1")
+        .bind(&j_del)
+        .fetch_one(meta.pool())
+        .await
+        .unwrap();
+    assert_eq!(j_del_status, "cancelled");
+    let j_ready_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?1")
+        .bind(&j_ready)
+        .fetch_one(meta.pool())
+        .await
+        .unwrap();
+    assert_eq!(j_ready_status, "completed");
+}

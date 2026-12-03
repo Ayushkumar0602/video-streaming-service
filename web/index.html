@@ -7,8 +7,9 @@
   <link rel="stylesheet" href="styles.css?v=20261130p3">
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.min.js" defer></script>
-  <script src="abr-engine.js?v=20261202p3" defer></script>
-  <script src="app.js?v=20261202p3" defer></script>
+  <script src="abr-engine.js?v=20261203p1" defer></script>
+  <script src="upload-manager.js?v=20261203p1" defer></script>
+  <script src="app.js?v=20261203p1" defer></script>
 </head>
 <body>
   <header class="studio-header">
@@ -211,9 +212,7 @@
               <button id="jump-to-upload-btn" class="btn btn-primary btn-sm" type="button">+ Upload</button>
             </div>
             <div id="watch-storage-filters" class="filter-pills" role="group" aria-label="Filter queue by storage location">
-              <button class="filter-pill active" type="button" data-storage-filter="all">All (<span id="watch-filter-count-all">0</span>)</button>
-              <button class="filter-pill" type="button" data-storage-filter="local">EC2 Local (<span id="watch-filter-count-local">0</span>)</button>
-              <button class="filter-pill" type="button" data-storage-filter="r2">Cloudflare R2 (<span id="watch-filter-count-r2">0</span>)</button>
+              <button class="filter-pill active" type="button" data-storage-filter="all">All (0)</button>
             </div>
             <div id="watch-queue-list" class="queue-list">
               <p class="empty-state">No videos loaded yet.</p>
@@ -335,12 +334,13 @@
               <span>Upload Mode</span>
               <select id="upload-mode-select">
                 <option value="tus" selected>tus v1.0.0 Resumable Chunks</option>
+                <option value="multipart_presigned">Multipart Direct Presigned (4x Parallel S3/R2)</option>
+                <option value="presigned">Direct Presigned PUT (Single File)</option>
                 <option value="put">Single PUT Shortcut</option>
-                <option value="presigned">Direct Presigned PUT (S3/R2)</option>
               </select>
             </label>
             <label id="chunk-size-field" class="field">
-              <span>Chunk Size</span>
+              <span>Chunk / Part Size</span>
               <select id="chunk-size-select">
                 <option value="524288">512 KiB</option>
                 <option value="2097152">2 MiB</option>
@@ -354,8 +354,6 @@
               <span>Storage Destination</span>
               <select id="upload-storage-select">
                 <option value="auto" selected>Default (Active Destination)</option>
-                <option value="local">EC2 Local Disk (local)</option>
-                <option value="r2">Cloudflare R2 (r2)</option>
               </select>
             </label>
           </div>
@@ -383,6 +381,15 @@
             <div class="progress-track">
               <div id="transcode-progress-bar" class="progress-fill progress-fill-transcode" style="width: 0%"></div>
             </div>
+
+            <div id="pipeline-stepper" class="pipeline-stepper" aria-label="Asset pipeline stage tracker">
+              <span class="step-pill" data-step="0">1. Upload</span>
+              <span class="step-pill" data-step="1">2. Queued</span>
+              <span class="step-pill" data-step="2">3. Probe</span>
+              <span class="step-pill" data-step="3">4. Transcode</span>
+              <span class="step-pill" data-step="4">5. Package</span>
+              <span class="step-pill" data-step="5">6. Ready</span>
+            </div>
           </div>
         </section>
 
@@ -397,9 +404,7 @@
           </div>
 
           <div id="library-storage-filters" class="filter-pills" role="group" aria-label="Filter library by storage location">
-            <button class="filter-pill active" type="button" data-storage-filter="all">All (<span id="lib-filter-count-all">0</span>)</button>
-            <button class="filter-pill" type="button" data-storage-filter="local">EC2 Local (<span id="lib-filter-count-local">0</span>)</button>
-            <button class="filter-pill" type="button" data-storage-filter="r2">Cloudflare R2 (<span id="lib-filter-count-r2">0</span>)</button>
+            <button class="filter-pill active" type="button" data-storage-filter="all">All (0)</button>
           </div>
 
           <div id="video-library-list" class="video-list">

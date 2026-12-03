@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stream_core::{
     enforce_tenant_isolation, new_id, validate_webhook_target_url, BoxAsyncRead, CompletedPartSpec,
-    ComputeDispatchRequest, CoreError, IdempotencyRecord, MetadataStore, PresignedUploadTarget,
-    SignedPartTarget, StorageKeys, TenantScope, UploadHandle, UploadPartRecord,
-    UploadResumptionMeta, UploadSession, VideoAsset, VideoStatus,
+    ComputeDispatchRequest, CoreError, ExecutionLogEntry, IdempotencyRecord, MetadataStore,
+    PresignedUploadTarget, SignedPartTarget, StorageKeys, TenantScope, UploadHandle,
+    UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset, VideoStatus,
 };
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
@@ -1135,6 +1135,85 @@ pub async fn put_upload(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ReportUploadProgressRequest {
+    received_bytes: u64,
+    #[serde(default)]
+    progress_pct: Option<u8>,
+    #[serde(default)]
+    stage_detail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportUploadProgressResponse {
+    upload_id: String,
+    video_id: String,
+    received_bytes: u64,
+    progress_pct: u8,
+}
+
+/// `POST /v1/uploads/{upload_id}/progress` reports client-side multipart/direct upload progress
+/// and refreshes sliding upload retention so `/admin` displays real-time upload progress bars.
+pub async fn report_upload_progress(
+    State(state): State<AppState>,
+    AxumPath(upload_id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Json(req): Json<ReportUploadProgressRequest>,
+) -> Result<Json<ReportUploadProgressResponse>, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    require_write_access(&state, &scope, "report upload progress")?;
+
+    let (session, _video) = load_active_upload_session(&state, &scope, &upload_id, false).await?;
+    let clamped_bytes = if session.total_bytes > 0 {
+        req.received_bytes.min(session.total_bytes)
+    } else {
+        req.received_bytes
+    };
+    let progress_pct = req
+        .progress_pct
+        .unwrap_or_else(|| {
+            clamped_bytes
+                .saturating_mul(100)
+                .checked_div(session.total_bytes)
+                .unwrap_or(0)
+                .min(100) as u8
+        })
+        .min(100);
+    let stage_clean = req
+        .stage_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string);
+
+    let now = Utc::now();
+    let retention_secs = effective_upload_retention_secs(&state).await;
+    state
+        .metadata
+        .update_upload_client_progress(
+            &upload_id,
+            clamped_bytes,
+            progress_pct,
+            stage_clean.as_deref(),
+            now,
+            now + ChronoDuration::seconds(retention_secs),
+        )
+        .await?;
+
+    Ok(Json(ReportUploadProgressResponse {
+        upload_id,
+        video_id: session.video_id,
+        received_bytes: clamped_bytes,
+        progress_pct,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct PresignUploadPartsRequest {
     pub part_numbers: Vec<u32>,
     #[serde(default)]
@@ -1396,12 +1475,32 @@ pub async fn complete_upload(
         let final_meta = match storage.stat(&session.target_key).await {
             Ok(meta) => meta,
             Err(CoreError::NotFound(_)) => {
-                if let Err(err) = storage
+                match storage
                     .complete_multipart_upload(&session.target_key, mp_id, &specs)
                     .await
                 {
-                    writer_lease.release().await;
-                    return Err(ApiError(err));
+                    Ok(()) => {}
+                    Err(err) => {
+                        let _ = state
+                            .metadata
+                            .append_execution_log(&ExecutionLogEntry {
+                                id: new_id(),
+                                occurred_at: Utc::now(),
+                                level: "ERROR".to_string(),
+                                component: "upload".to_string(),
+                                target: "stream_api::uploads".to_string(),
+                                video_id: Some(session.video_id.clone()),
+                                job_id: None,
+                                upload_id: Some(upload_id.clone()),
+                                worker_id: None,
+                                stage: Some("complete_multipart".to_string()),
+                                message: format!("multipart completion failed: {err}"),
+                                details_json: None,
+                            })
+                            .await;
+                        writer_lease.release().await;
+                        return Err(ApiError(err));
+                    }
                 }
                 match storage.stat(&session.target_key).await {
                     Ok(meta) => meta,

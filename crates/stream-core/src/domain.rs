@@ -1166,6 +1166,18 @@ pub struct AdminOverviewSnapshot {
     pub staging_pressure_active: bool,
     pub cost_hints: Vec<CostOptimizationHint>,
     pub runtime_policy_version: Option<i64>,
+    #[serde(default)]
+    pub zombie_leases: u64,
+    #[serde(default)]
+    pub online_workers: u64,
+    #[serde(default)]
+    pub deletion_pending: u64,
+    #[serde(default)]
+    pub deletion_dead_letter: u64,
+    #[serde(default)]
+    pub outbox_pending: u64,
+    #[serde(default)]
+    pub outbox_failed: u64,
 }
 
 /// Summary DTO describing a transcode job joined with parent video progress for `/v1/admin/jobs`.
@@ -1183,6 +1195,110 @@ pub struct AdminJobRecord {
     pub progress_pct: u8,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub is_lease_expired: bool,
+}
+
+/// Live upload session visibility record returned by `GET /v1/admin/uploads`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminUploadRecord {
+    pub upload_id: String,
+    pub video_id: String,
+    pub title: Option<String>,
+    pub original_filename: Option<String>,
+    pub tenant_id: Option<String>,
+    pub storage_location: String,
+    pub upload_strategy: String,
+    pub multipart_upload_id: Option<String>,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub parts_completed: u32,
+    pub progress_pct: u8,
+    #[serde(default)]
+    pub completed: bool,
+    pub is_stalled: bool,
+    pub is_expired: bool,
+    pub last_activity_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Complete video operational record returned by `GET /v1/admin/videos`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminVideoRecord {
+    pub id: String,
+    pub title: String,
+    pub original_filename: Option<String>,
+    pub tenant_id: Option<String>,
+    pub status: String,
+    pub progress_pct: u8,
+    pub stage_detail: Option<String>,
+    pub storage_location: String,
+    pub encryption_mode: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+    pub has_dash: bool,
+    pub error_message: Option<String>,
+    pub stage_timings_json: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Live worker node heartbeat snapshot returned by `GET /v1/admin/workers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminWorkerRecord {
+    pub worker_id: String,
+    pub hostname: String,
+    pub server_mode: String,
+    pub executor_kind: String,
+    pub accel: String,
+    pub active_jobs: u32,
+    pub max_concurrent_jobs: u32,
+    pub free_staging_bytes: u64,
+    pub total_staging_bytes: u64,
+    pub last_heartbeat_at: DateTime<Utc>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub is_stale: bool,
+}
+
+/// Persistent cross-node execution / error log entry (`execution_logs` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionLogEntry {
+    pub id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub level: String,
+    pub component: String,
+    pub target: String,
+    pub video_id: Option<String>,
+    pub job_id: Option<String>,
+    pub upload_id: Option<String>,
+    pub worker_id: Option<String>,
+    pub stage: Option<String>,
+    pub message: String,
+    pub details_json: Option<String>,
+}
+
+/// Filter parameters for querying persisted `execution_logs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionLogFilter {
+    pub video_id: Option<String>,
+    pub job_id: Option<String>,
+    pub upload_id: Option<String>,
+    pub worker_id: Option<String>,
+    pub level: Option<String>,
+    pub limit: u32,
+}
+
+/// Outcome of sweeping expired job leases (`reclaim_or_deadletter_expired_leases`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpiredLeaseSweepReport {
+    /// `(job_id, video_id)` reset from expired `leased` -> `pending` for re-claim/dispatch.
+    pub requeued: Vec<(String, String)>,
+    /// `(job_id, video_id, reason)` transitioned to `dead` because `attempts >= max_attempts`.
+    pub dead_lettered: Vec<(String, String, String)>,
 }
 
 /// Diagnostic report returned by `POST /v1/storage/profiles/{id}/verify-playback`.

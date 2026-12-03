@@ -11,7 +11,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stream_core::{MetricsRecorder, ServerMode, TenantScope};
+use stream_core::{
+    DiagnosticLogEntry, ExecutionLogEntry, ExecutionLogFilter, MetricsRecorder, ServerMode,
+    TenantScope,
+};
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
@@ -40,12 +43,19 @@ pub struct HealthResponse {
 #[derive(Debug, Default, Deserialize)]
 pub struct DiagnosticsLogsQuery {
     pub limit: Option<usize>,
+    pub video_id: Option<String>,
+    pub job_id: Option<String>,
+    pub upload_id: Option<String>,
+    pub worker_id: Option<String>,
+    pub level: Option<String>,
 }
 
 /// Response payload returned by `GET /v1/diagnostics/logs` (ordered newest-first).
 #[derive(Debug, Serialize)]
 pub struct DiagnosticsLogsResponse {
-    pub logs: Vec<stream_core::DiagnosticLogEntry>,
+    pub logs: Vec<DiagnosticLogEntry>,
+    #[serde(default)]
+    pub execution_logs: Vec<ExecutionLogEntry>,
 }
 
 /// Response payload returned by `GET /healthz/live`.
@@ -231,7 +241,65 @@ pub async fn diagnostics_logs(
         .limit
         .unwrap_or(DEFAULT_DIAGNOSTICS_LOGS_LIMIT)
         .clamp(1, MAX_DIAGNOSTICS_LOGS_LIMIT);
-    let logs = state.diagnostics_logs.recent(limit);
 
-    Ok(Json(DiagnosticsLogsResponse { logs }))
+    let execution_logs = state
+        .metadata
+        .list_execution_logs(&ExecutionLogFilter {
+            video_id: query.video_id.clone(),
+            job_id: query.job_id.clone(),
+            upload_id: query.upload_id.clone(),
+            worker_id: query.worker_id.clone(),
+            level: query.level.clone(),
+            limit: limit as u32,
+        })
+        .await
+        .unwrap_or_default();
+
+    let has_entity_filter = [
+        &query.video_id,
+        &query.job_id,
+        &query.upload_id,
+        &query.worker_id,
+    ]
+    .iter()
+    .any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty()));
+
+    let mut logs: Vec<DiagnosticLogEntry> = execution_logs
+        .iter()
+        .map(|e| DiagnosticLogEntry {
+            timestamp: e.occurred_at,
+            level: e.level.clone(),
+            target: e.target.clone(),
+            message: match (&e.stage, &e.video_id) {
+                (Some(stage), Some(vid)) => format!("[{stage} video={vid}] {}", e.message),
+                (Some(stage), None) => format!("[{stage}] {}", e.message),
+                (None, Some(vid)) => format!("[video={vid}] {}", e.message),
+                (None, None) => e.message.clone(),
+            },
+        })
+        .collect();
+
+    if !has_entity_filter {
+        let level_filter = query
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        for entry in state.diagnostics_logs.recent(limit) {
+            if let Some(ref lvl) = level_filter {
+                if !entry.level.eq_ignore_ascii_case(lvl) {
+                    continue;
+                }
+            }
+            logs.push(entry);
+        }
+        logs.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+        logs.truncate(limit);
+    }
+
+    Ok(Json(DiagnosticsLogsResponse {
+        logs,
+        execution_logs,
+    }))
 }

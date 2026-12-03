@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use stream_core::{
-    new_id, AuditEvent, CoreError, CoreResult, DeletionJobRecord, MetadataStore, MetricsRecorder,
-    StorageKeys, StorageResolver,
+    new_id, AuditEvent, CoreError, CoreResult, DeletionJobRecord, ExecutionLogEntry, MetadataStore,
+    MetricsRecorder, StorageKeys, StorageResolver,
 };
 use tracing::{info, warn};
 
@@ -98,6 +98,25 @@ impl VideoDeletionSubService {
                     reclaimed_bytes,
                     "video deletion subservice purged artifacts cleanly"
                 );
+                let _ = self
+                    .metadata
+                    .append_execution_log(&ExecutionLogEntry {
+                        id: new_id(),
+                        occurred_at: now,
+                        level: "INFO".to_string(),
+                        component: "deletion".to_string(),
+                        target: "stream_worker::deletion".to_string(),
+                        video_id: Some(job.video_id.clone()),
+                        job_id: Some(job.id.clone()),
+                        upload_id: job.upload_id.clone(),
+                        worker_id: None,
+                        stage: Some("deletion".to_string()),
+                        message: format!(
+                            "purged video storage artifacts cleanly (reclaimed {reclaimed_bytes} bytes)"
+                        ),
+                        details_json: None,
+                    })
+                    .await;
             }
             Err(err) => {
                 let err_msg = err.to_string();
@@ -114,6 +133,26 @@ impl VideoDeletionSubService {
                         .dead_letter_deletion_job(&job.id, &err_msg, now)
                         .await?;
                     self.metrics.record_deletion_job("dead_letter", 0);
+                    let _ = self
+                        .metadata
+                        .append_execution_log(&ExecutionLogEntry {
+                            id: new_id(),
+                            occurred_at: now,
+                            level: "ERROR".to_string(),
+                            component: "deletion".to_string(),
+                            target: "stream_worker::deletion".to_string(),
+                            video_id: Some(job.video_id.clone()),
+                            job_id: Some(job.id.clone()),
+                            upload_id: job.upload_id.clone(),
+                            worker_id: None,
+                            stage: Some("deletion_dead_letter".to_string()),
+                            message: format!(
+                                "deletion dead-lettered after {} attempts: {err_msg}",
+                                job.attempts
+                            ),
+                            details_json: None,
+                        })
+                        .await;
                     let _ = self
                         .metadata
                         .record_audit_event(&AuditEvent {
@@ -155,6 +194,26 @@ impl VideoDeletionSubService {
                         .fail_deletion_job(&job.id, &err_msg, next_retry, now)
                         .await?;
                     self.metrics.record_deletion_job("failed", 0);
+                    let _ = self
+                        .metadata
+                        .append_execution_log(&ExecutionLogEntry {
+                            id: new_id(),
+                            occurred_at: now,
+                            level: "WARN".to_string(),
+                            component: "deletion".to_string(),
+                            target: "stream_worker::deletion".to_string(),
+                            video_id: Some(job.video_id.clone()),
+                            job_id: Some(job.id.clone()),
+                            upload_id: job.upload_id.clone(),
+                            worker_id: None,
+                            stage: Some("deletion_retry".to_string()),
+                            message: format!(
+                                "deletion attempt {} failed; retry in {delay_secs}s: {err_msg}",
+                                job.attempts
+                            ),
+                            details_json: None,
+                        })
+                        .await;
                 }
             }
         }

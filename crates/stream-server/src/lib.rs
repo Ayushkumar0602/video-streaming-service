@@ -38,7 +38,7 @@ use stream_storage::{
 };
 use stream_worker::{
     is_aes128_encryption_mode, CancellationRegistry, ComputeDispatchBridge, HttpWebhookNotifier,
-    OrchestratorDeps, PipelineOrchestrator, StaticAes128KeyProvider,
+    MaintenanceCoordinator, OrchestratorDeps, PipelineOrchestrator, StaticAes128KeyProvider,
 };
 pub use telemetry::{init_tracing, OtelGuard};
 use tokio::net::TcpListener;
@@ -52,6 +52,7 @@ pub struct ServerRuntime {
     pub router: Option<Router>,
     pub admin_router: Option<Router>,
     pub orchestrator: Option<PipelineOrchestrator>,
+    pub maintenance: Option<MaintenanceCoordinator>,
     pub metrics: Arc<dyn MetricsRecorder>,
     pub capabilities: MediaCapabilities,
     pub shutting_down: Arc<AtomicBool>,
@@ -193,12 +194,34 @@ pub async fn build_runtime_with_logs(
         }
     };
 
+    let maintenance = match cfg.server.mode {
+        ServerMode::Api | ServerMode::Worker | ServerMode::All => {
+            let webhook: Arc<dyn WebhookNotifier> =
+                Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
+            let mut m = MaintenanceCoordinator::new(
+                cfg.clone(),
+                Arc::clone(&core.metadata),
+                Arc::clone(&core.queue),
+                Arc::clone(&core.storage_resolver),
+                webhook,
+                Arc::clone(&core.metrics),
+            )
+            .with_control_bus(Arc::clone(&core.control_bus));
+            if let Some(ref s) = state {
+                m = m.with_dispatch_bridge(Arc::clone(&s.dispatch_bridge));
+            }
+            Some(m)
+        }
+        ServerMode::WorkerOnce | ServerMode::WorkerHttp => None,
+    };
+
     Ok(ServerRuntime {
         config: cfg,
         state,
         router,
         admin_router,
         orchestrator,
+        maintenance,
         metrics: core.metrics,
         capabilities,
         shutting_down: core.shutting_down,
@@ -486,11 +509,18 @@ pub async fn run_runtime_with_options(
                 .state
                 .as_ref()
                 .map(|s| spawn_api_stale_job_watchdog(s, shutdown.clone()));
+            let maint_task = runtime.maintenance.map(|m| {
+                let tok = shutdown.clone();
+                tokio::spawn(async move { m.run_loop(tok).await })
+            });
             let serve_res = serve_bound_listeners(bound, shutdown, shutting_down, grace_secs).await;
             if let Some(h) = bus_listener {
                 let _ = h.await;
             }
             if let Some(h) = watchdog {
+                let _ = h.await;
+            }
+            if let Some(h) = maint_task {
                 let _ = h.await;
             }
             serve_res
@@ -537,8 +567,15 @@ pub async fn run_runtime_with_options(
             } else {
                 None
             };
+            let maint_task = runtime.maintenance.map(|m| {
+                let tok = shutdown.clone();
+                tokio::spawn(async move { m.run_loop(tok).await })
+            });
             let worker_id = format!("worker-{}", new_id());
             orchestrator.run_worker_loop(worker_id, shutdown).await;
+            if let Some(h) = maint_task {
+                let _ = h.await;
+            }
             if let Some(handle) = metrics_task {
                 match handle.await {
                     Ok(Ok(())) => {}
@@ -591,6 +628,10 @@ pub async fn run_runtime_with_options(
                 .state
                 .as_ref()
                 .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
+            let maint_task = runtime.maintenance.map(|m| {
+                let tok = shutdown.clone();
+                tokio::spawn(async move { m.run_loop(tok).await })
+            });
             let worker_id = format!("worker-{}", new_id());
             let worker_shutdown = shutdown.clone();
             let worker_handle = tokio::spawn(async move {
@@ -604,6 +645,9 @@ pub async fn run_runtime_with_options(
             shutdown.cancel();
             let _ = worker_handle.await;
             if let Some(h) = bus_listener {
+                let _ = h.await;
+            }
+            if let Some(h) = maint_task {
                 let _ = h.await;
             }
             api_res

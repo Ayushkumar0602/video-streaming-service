@@ -1024,6 +1024,11 @@ fn render_k8s_scaledjob(ctx: &BlueprintContext) -> Result<String, ApiError> {
                 },
                 "spec": {
                     "restartPolicy": "Never",
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "fsGroup": 10001
+                    },
                     "containers": [{
                         "name": "worker",
                         "image": ctx.worker_image,
@@ -1032,6 +1037,24 @@ fn render_k8s_scaledjob(ctx: &BlueprintContext) -> Result<String, ApiError> {
                     }]
                 }
             });
+
+            if ctx.db == "postgres" {
+                docs.push(json!({
+                    "apiVersion": "keda.sh/v1alpha1",
+                    "kind": "TriggerAuthentication",
+                    "metadata": {
+                        "name": "stream-keda-pg-auth",
+                        "annotations": annotations.clone()
+                    },
+                    "spec": {
+                        "secretTargetRef": [{
+                            "parameter": "connection",
+                            "name": "stream-secrets",
+                            "key": "database-url"
+                        }]
+                    }
+                }));
+            }
 
             let trigger = if ctx.db == "postgres" {
                 json!({

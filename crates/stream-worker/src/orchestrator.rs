@@ -6,16 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use stream_core::{
-    new_id, resolve_effective_packaging_layout, AbrProfile, AppConfig, BoxAsyncRead,
-    ClusterControlBus, ClusterEvent, CoreError, CoreResult, EncryptionKeyProvider, EncryptionSpec,
-    HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe, MetadataStore, MetricsRecorder,
-    PackageArtifacts, PackageRequest, Packager, ProgressSink, StagingDiskProbe, StorageBackend,
-    StorageKeys, StorageResolver, TranscodeArtifacts, TranscodeEngine, TranscodeJob,
-    TranscodeRequest, TranscoderConfig, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier,
-    WebhookOutboxEntry, WebhookOutboxStatus,
+    new_id, resolve_effective_packaging_layout, AbrProfile, AdminWorkerRecord, AppConfig,
+    BoxAsyncRead, ClusterControlBus, ClusterEvent, CoreError, CoreResult, EncryptionKeyProvider,
+    EncryptionSpec, ExecutionLogEntry, HeartbeatOutcome, JobQueue, MediaInspector, MediaProbe,
+    MetadataStore, MetricsRecorder, PackageArtifacts, PackageRequest, Packager, ProgressSink,
+    StagingDiskProbe, StorageBackend, StorageKeys, StorageResolver, TranscodeArtifacts,
+    TranscodeEngine, TranscodeJob, TranscodeRequest, TranscoderConfig, VideoStatus, WebhookEvent,
+    WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use stream_media::AbrLadderPlanner;
 use tokio::io::AsyncWriteExt;
@@ -35,7 +35,7 @@ const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
 const DEFAULT_RETRY_AFTER_SECS: i64 = 10;
 const DEFAULT_PROGRESS_STEP_PCT: u8 = 5;
 const DEFAULT_EXPIRED_UPLOAD_SWEEP_INTERVAL_SECS: u64 = 300;
-const DEFAULT_EXPIRED_UPLOAD_BATCH_LIMIT: u32 = 50;
+pub(crate) const DEFAULT_EXPIRED_UPLOAD_BATCH_LIMIT: u32 = 50;
 
 /// Runtime tuning parameters for [`PipelineOrchestrator`] lease renewal, polling, and retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,10 +163,18 @@ impl PipelineOrchestrator {
         worker_id: &str,
         shutdown: CancellationToken,
     ) -> CoreResult<String> {
+        let started_at = Utc::now();
+        let max_concurrent = self.config.transcoder.max_concurrent_jobs.max(1) as u32;
+        self.record_worker_heartbeat(worker_id, 1, max_concurrent, started_at)
+            .await;
         let job_id = job.id.clone();
-        self.process_job_with_worker_and_shutdown(job, worker_id.to_string(), shutdown)
-            .await?;
+        let res = self
+            .process_job_with_worker_and_shutdown(job, worker_id.to_string(), shutdown)
+            .await;
+        self.record_worker_heartbeat(worker_id, 0, max_concurrent, started_at)
+            .await;
         let _ = self.outbox.dispatch_due_once().await;
+        res?;
         Ok(job_id)
     }
 
@@ -272,269 +280,22 @@ impl PipelineOrchestrator {
     /// (falling back to `server.upload_expiry_secs`), aborts staged storage uploads, deletes orphan
     /// prefixes safely excluding active sessions, and marks expired videos failed.
     pub async fn cleanup_expired_uploads(&self) -> CoreResult<u64> {
-        let retention_secs = match self.deps.metadata.get_runtime_policy().await {
-            Ok(Some(policy)) => policy.retention.upload_retention_secs.max(60),
-            _ => self.config.server.upload_expiry_secs,
+        let dispatcher_opt = if !self.worker_loop_active.load(Ordering::Acquire) {
+            Some(&self.outbox)
+        } else {
+            None
         };
-        let expiry_secs = i64::try_from(retention_secs).unwrap_or(i64::MAX);
-        let now_ts = chrono::Utc::now();
-        let cutoff = now_ts - chrono::Duration::seconds(expiry_secs);
-        let expired = self
-            .deps
-            .metadata
-            .find_expired_uploads(cutoff, DEFAULT_EXPIRED_UPLOAD_BATCH_LIMIT)
-            .await?;
-
-        let mut cleaned: u64 = 0;
-        for session in expired {
-            let reaper_token = new_id();
-            match self
-                .deps
-                .metadata
-                .acquire_upload_writer(&session.id, session.received_bytes, &reaper_token, 60)
-                .await
-            {
-                Ok(()) => {}
-                Err(CoreError::Conflict(_) | CoreError::NotFound(_)) => continue,
-                Err(err) => {
-                    warn!(
-                        upload_id = %session.id,
-                        video_id = %session.video_id,
-                        error = %err,
-                        "failed to lock expired upload session for reaping"
-                    );
-                    continue;
-                }
-            }
-
-            let video = match self.deps.metadata.get_video(&session.video_id).await {
-                Ok(v) => v,
-                Err(CoreError::NotFound(_)) => {
-                    let _ = self
-                        .deps
-                        .metadata
-                        .release_upload_writer(&session.id, &reaper_token)
-                        .await;
-                    continue;
-                }
-                Err(err) => {
-                    warn!(
-                        upload_id = %session.id,
-                        video_id = %session.video_id,
-                        error = %err,
-                        "failed to load video for expired upload session"
-                    );
-                    let _ = self
-                        .deps
-                        .metadata
-                        .release_upload_writer(&session.id, &reaper_token)
-                        .await;
-                    continue;
-                }
-            };
-
-            if video.status != VideoStatus::Uploading {
-                let _ = self
-                    .deps
-                    .metadata
-                    .release_upload_writer(&session.id, &reaper_token)
-                    .await;
-                continue;
-            }
-
-            let storage = match self
-                .deps
-                .storage_resolver
-                .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
-            {
-                Ok(storage) => storage,
-                Err(err) => {
-                    warn!(
-                        upload_id = %session.id,
-                        video_id = %session.video_id,
-                        storage_location = %video.storage_location,
-                        error = %err,
-                        "failed to resolve storage backend for expired upload cleanup"
-                    );
-                    let _ = self
-                        .deps
-                        .metadata
-                        .release_upload_writer(&session.id, &reaper_token)
-                        .await;
-                    continue;
-                }
-            };
-
-            // Clean storage BEFORE closing the upload session / marking Failed so any transient
-            // storage deletion error leaves the session eligible for retry on the next sweep.
-            let handle = UploadHandle {
-                upload_id: session.id.clone(),
-                target_key: session.target_key.clone(),
-                backend_upload_id: session.storage_upload_id.clone(),
-            };
-            let mut storage_ok = true;
-            if let Ok(Some(meta)) = self
-                .deps
-                .metadata
-                .get_upload_resumption_meta(&session.id)
-                .await
-            {
-                if let Some(ref mp_id) = meta.multipart_upload_id {
-                    if let Err(err) = storage
-                        .abort_multipart_upload_by_key(&session.target_key, mp_id)
-                        .await
-                    {
-                        if !matches!(err, CoreError::NotFound(_)) {
-                            warn!(
-                                upload_id = %session.id,
-                                multipart_upload_id = %mp_id,
-                                error = %err,
-                                "failed to abort expired multipart upload; will retry on next sweep"
-                            );
-                            storage_ok = false;
-                        }
-                    }
-                }
-            }
-            if storage_ok {
-                if let Err(err) = storage.abort_upload(&handle).await {
-                    if !matches!(err, CoreError::NotFound(_)) {
-                        warn!(
-                            upload_id = %session.id,
-                            video_id = %session.video_id,
-                            error = %err,
-                            "failed to abort expired upload storage handle; will retry on next sweep"
-                        );
-                        storage_ok = false;
-                    }
-                }
-            }
-            if storage_ok {
-                if let Ok(upload_prefix) = StorageKeys::upload_prefix(&session.id) {
-                    if let Err(err) = storage.delete_prefix(&upload_prefix).await {
-                        if !matches!(err, CoreError::NotFound(_)) {
-                            warn!(
-                                upload_id = %session.id,
-                                prefix = %upload_prefix,
-                                error = %err,
-                                "failed to delete expired upload staging prefix; will retry on next sweep"
-                            );
-                            storage_ok = false;
-                        }
-                    }
-                }
-            }
-            if storage_ok {
-                if let Ok(video_root) = StorageKeys::video_root(&session.video_id) {
-                    if let Err(err) = storage.delete_prefix(&video_root).await {
-                        if !matches!(err, CoreError::NotFound(_)) {
-                            warn!(
-                                video_id = %session.video_id,
-                                prefix = %video_root,
-                                error = %err,
-                                "failed to delete expired upload video root prefix; will retry on next sweep"
-                            );
-                            storage_ok = false;
-                        }
-                    }
-                }
-            }
-
-            if !storage_ok {
-                let _ = self
-                    .deps
-                    .metadata
-                    .release_upload_writer(&session.id, &reaper_token)
-                    .await;
-                continue;
-            }
-
-            match self
-                .deps
-                .metadata
-                .mark_upload_expired(&session.id, &reaper_token)
-                .await
-            {
-                Ok(()) => {
-                    cleaned += 1;
-                    self.deps.metrics.record_expired_upload_reaped();
-                    info!(
-                        upload_id = %session.id,
-                        video_id = %session.video_id,
-                        "reaped expired incomplete upload"
-                    );
-                }
-                Err(
-                    CoreError::InvalidState { .. }
-                    | CoreError::NotFound(_)
-                    | CoreError::Conflict(_),
-                ) => {
-                    let _ = self
-                        .deps
-                        .metadata
-                        .release_upload_writer(&session.id, &reaper_token)
-                        .await;
-                }
-                Err(err) => {
-                    warn!(
-                        upload_id = %session.id,
-                        video_id = %session.video_id,
-                        error = %err,
-                        "failed to mark expired upload session failed"
-                    );
-                    let _ = self
-                        .deps
-                        .metadata
-                        .release_upload_writer(&session.id, &reaper_token)
-                        .await;
-                }
-            }
-        }
-
-        if cleaned > 0 {
+        let cleaned = crate::maintenance::cleanup_expired_uploads_with(
+            &self.config,
+            &*self.deps.metadata,
+            &*self.deps.storage_resolver,
+            &*self.deps.metrics,
+            dispatcher_opt,
+        )
+        .await?;
+        if cleaned > 0 && dispatcher_opt.is_none() {
             self.dispatch_or_wake_outbox().await;
         }
-
-        // Sweep un-tracked orphan staged objects/prefixes older than upload retention, excluding active uploads.
-        let stale_secs = match self.deps.metadata.get_runtime_policy().await {
-            Ok(Some(policy)) => policy.retention.upload_retention_secs.max(60),
-            _ => self.config.server.upload_expiry_secs.max(60),
-        };
-        const ACTIVE_UPLOAD_GUARD_LIMIT: u32 = 10_000;
-        let active_cutoff = chrono::Utc::now()
-            - chrono::Duration::seconds(i64::try_from(stale_secs).unwrap_or(i64::MAX));
-        match self
-            .deps
-            .metadata
-            .list_active_upload_ids(active_cutoff, chrono::Utc::now(), ACTIVE_UPLOAD_GUARD_LIMIT)
-            .await
-        {
-            Ok(active_ids) if active_ids.len() < ACTIVE_UPLOAD_GUARD_LIMIT as usize => {
-                let protected_prefixes: Vec<String> = active_ids
-                    .iter()
-                    .filter_map(|id| StorageKeys::upload_prefix(id).ok())
-                    .collect();
-                for target in self.deps.storage_resolver.status().available_targets {
-                    if let Ok(storage) = self.deps.storage_resolver.resolve_internal(&target) {
-                        if let Ok(extra) = storage
-                            .cleanup_stale_staging_excluding(stale_secs, &protected_prefixes)
-                            .await
-                        {
-                            cleaned = cleaned.saturating_add(extra);
-                        }
-                    }
-                }
-            }
-            Ok(_) => {
-                warn!(
-                    "active upload guard saturated (>= 10000); skipping stale upload prefix sweep"
-                );
-            }
-            Err(err) => {
-                warn!(error = %err, "failed listing active uploads; skipping stale upload prefix sweep");
-            }
-        }
-
         Ok(cleaned)
     }
 
@@ -657,6 +418,38 @@ impl PipelineOrchestrator {
 
         let max_concurrent = self.config.transcoder.max_concurrent_jobs.max(1);
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
+        let worker_started_at = Utc::now();
+        self.record_worker_heartbeat(&worker_id, 0, max_concurrent as u32, worker_started_at)
+            .await;
+
+        let hb_shutdown = CancellationToken::new();
+        let hb_task = tokio::spawn({
+            let orch = self.clone();
+            let hb_worker_id = worker_id.clone();
+            let hb_sem = Arc::clone(&semaphore);
+            let hb_token = hb_shutdown.clone();
+            async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(20));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = hb_token.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let active = max_concurrent.saturating_sub(hb_sem.available_permits()) as u32;
+                            orch.record_worker_heartbeat(
+                                &hb_worker_id,
+                                active,
+                                max_concurrent as u32,
+                                worker_started_at,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+
         let mut tasks = JoinSet::new();
         let sweep_interval = Duration::from_secs(DEFAULT_EXPIRED_UPLOAD_SWEEP_INTERVAL_SECS);
         let sync_interval = Duration::from_secs(30);
@@ -805,6 +598,10 @@ impl PipelineOrchestrator {
 
         outbox_shutdown.cancel();
         let _ = outbox_task.await;
+        hb_shutdown.cancel();
+        let _ = hb_task.await;
+        self.record_worker_heartbeat(&worker_id, 0, max_concurrent as u32, worker_started_at)
+            .await;
         if let Some(bt) = bus_task {
             let _ = bt.await;
         }
@@ -840,6 +637,18 @@ impl PipelineOrchestrator {
         let job_started = std::time::Instant::now();
         validate_path_segment(&job.id, "job.id")?;
         StorageKeys::cmaf_master_hls(&job.video_id)?;
+
+        self.record_job_log(
+            &job,
+            &worker_id,
+            "INFO",
+            "claim",
+            format!(
+                "worker '{}' claimed transcode job (attempt {}/{})",
+                worker_id, job.attempts, job.max_attempts
+            ),
+        )
+        .await;
 
         let cancel = self.deps.cancellation.register(&job.video_id);
         let _cancel_guard = CancelRegistrationGuard {
@@ -895,6 +704,17 @@ impl PipelineOrchestrator {
                 if has_outbox_event {
                     self.dispatch_or_wake_outbox().await;
                 }
+                self.record_job_log(
+                    &job,
+                    &worker_id,
+                    "INFO",
+                    "completed",
+                    format!(
+                        "transcode pipeline completed cleanly in {:.2}s",
+                        job_started.elapsed().as_secs_f64()
+                    ),
+                )
+                .await;
                 Ok(())
             }
             Err(failure) => {
@@ -1066,6 +886,7 @@ impl PipelineOrchestrator {
         let input_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
         let input_path = staging_dir.join(format!("input.{input_ext}"));
 
+        let download_started = std::time::Instant::now();
         self.stage_source(
             &job_storage,
             &job.video_id,
@@ -1075,6 +896,8 @@ impl PipelineOrchestrator {
         )
         .await
         .map_err(&wrap_err)?;
+        self.record_stage_timing(&job.video_id, "download", download_started.elapsed())
+            .await;
         if matches!(
             self.check_active_state(job, worker_id, cancel, heartbeat)
                 .await
@@ -1086,11 +909,14 @@ impl PipelineOrchestrator {
 
         let _ =
             persist_stage_progress(&*self.deps.metadata, &job.video_id, 12, Some("probing")).await;
+        let probe_started = std::time::Instant::now();
         let probe = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(wrap_err(CoreError::Cancelled)),
             res = self.deps.inspector.probe(&input_path) => res.map_err(&wrap_err)?,
         };
+        self.record_stage_timing(&job.video_id, "probe", probe_started.elapsed())
+            .await;
 
         let effective_transcoder = self
             .resolve_effective_transcoder_config(&job.id, Some(probe.fps))
@@ -1106,6 +932,7 @@ impl PipelineOrchestrator {
             persist_stage_progress(&*self.deps.metadata, &job.video_id, 15, Some("transcoding"))
                 .await;
         let transcode_dir = staging_dir.join("transcoded");
+        let transcode_started = std::time::Instant::now();
         let transcode_artifacts = self
             .run_transcode_with_progress(
                 TranscodeRequest {
@@ -1130,6 +957,8 @@ impl PipelineOrchestrator {
             )
             .await
             .map_err(&wrap_err)?;
+        self.record_stage_timing(&job.video_id, "transcode", transcode_started.elapsed())
+            .await;
 
         if matches!(
             self.check_active_state(job, worker_id, cancel, heartbeat)
@@ -1163,6 +992,7 @@ impl PipelineOrchestrator {
         };
         let is_encrypted = encryption.is_some();
         let cmaf_dir = staging_dir.join("cmaf");
+        let package_started = std::time::Instant::now();
         let pkg_artifacts = self
             .deps
             .packager
@@ -1184,6 +1014,8 @@ impl PipelineOrchestrator {
             )
             .await
             .map_err(&wrap_err)?;
+        self.record_stage_timing(&job.video_id, "package", package_started.elapsed())
+            .await;
 
         if matches!(
             self.check_active_state(job, worker_id, cancel, heartbeat)
@@ -1200,6 +1032,7 @@ impl PipelineOrchestrator {
             let _ = job_storage.delete_prefix(&cmaf_prefix).await;
         }
 
+        let upload_started_inst = std::time::Instant::now();
         let uploaded_storyboard_key = self
             .upload_artifacts(
                 &job_storage,
@@ -1212,6 +1045,8 @@ impl PipelineOrchestrator {
             )
             .await
             .map_err(&wrap_err)?;
+        self.record_stage_timing(&job.video_id, "upload", upload_started_inst.elapsed())
+            .await;
 
         if matches!(
             self.check_active_state(job, worker_id, cancel, heartbeat)
@@ -1894,6 +1729,14 @@ impl PipelineOrchestrator {
                     "failed releasing lease; fallback expiry reaper will recover"
                 );
             }
+            self.record_job_log(
+                job,
+                worker_id,
+                "WARN",
+                "lease_released",
+                "released job lease back to pending queue (shutdown or staging deferral)",
+            )
+            .await;
             return Err(CoreError::Cancelled);
         }
 
@@ -1909,10 +1752,33 @@ impl PipelineOrchestrator {
                     "failed to complete cancelled job"
                 );
             }
+            self.record_job_log(
+                job,
+                worker_id,
+                "WARN",
+                "cancelled",
+                "job cancelled or parent video deleted",
+            )
+            .await;
             return Err(CoreError::Cancelled);
         }
 
         let err_msg = failure.err.to_string();
+        self.record_job_log(
+            job,
+            worker_id,
+            "ERROR",
+            if job.attempts >= job.max_attempts {
+                "dead_letter"
+            } else {
+                "retry_scheduled"
+            },
+            format!(
+                "pipeline attempt {}/{} failed: {err_msg}",
+                job.attempts, job.max_attempts
+            ),
+        )
+        .await;
         if let Err(q_err) = self
             .deps
             .queue
@@ -1974,6 +1840,83 @@ impl PipelineOrchestrator {
         }
 
         Err(failure.err)
+    }
+
+    async fn record_stage_timing(&self, video_id: &str, stage: &str, elapsed: Duration) {
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if let Err(err) = self
+            .deps
+            .metadata
+            .record_video_stage_timing(video_id, stage, ms, Utc::now())
+            .await
+        {
+            debug!(video_id = %video_id, stage, error = %err, "failed persisting video stage timing");
+        }
+    }
+
+    async fn record_job_log(
+        &self,
+        job: &TranscodeJob,
+        worker_id: &str,
+        level: &str,
+        stage: &str,
+        message: impl Into<String>,
+    ) {
+        let _ = self
+            .deps
+            .metadata
+            .append_execution_log(&ExecutionLogEntry {
+                id: new_id(),
+                occurred_at: Utc::now(),
+                level: level.to_string(),
+                component: "worker".to_string(),
+                target: "stream_worker::orchestrator".to_string(),
+                video_id: Some(job.video_id.clone()),
+                job_id: Some(job.id.clone()),
+                upload_id: None,
+                worker_id: Some(worker_id.to_string()),
+                stage: Some(stage.to_string()),
+                message: message.into(),
+                details_json: None,
+            })
+            .await;
+    }
+
+    async fn record_worker_heartbeat(
+        &self,
+        worker_id: &str,
+        active_jobs: u32,
+        max_concurrent_jobs: u32,
+        started_at: DateTime<Utc>,
+    ) {
+        let staging_path = Path::new(&self.config.transcoder.raw_staging_dir);
+        let free_staging_bytes = self.disk_probe.free_bytes(staging_path).unwrap_or(0);
+        let total_staging_bytes = self.disk_probe.total_bytes(staging_path).unwrap_or(0);
+        let hostname = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local".to_string());
+        if let Err(err) = self
+            .deps
+            .metadata
+            .upsert_worker_heartbeat(&AdminWorkerRecord {
+                worker_id: worker_id.to_string(),
+                hostname,
+                server_mode: self.config.server.mode.as_str().to_string(),
+                executor_kind: "embedded".to_string(),
+                accel: self.config.transcoder.accel.as_str().to_string(),
+                active_jobs,
+                max_concurrent_jobs,
+                free_staging_bytes,
+                total_staging_bytes,
+                last_heartbeat_at: Utc::now(),
+                started_at,
+                is_stale: false,
+            })
+            .await
+        {
+            debug!(worker_id = %worker_id, error = %err, "failed upserting worker heartbeat");
+        }
     }
 }
 
@@ -2175,7 +2118,10 @@ async fn persist_stage_progress(
     }
 }
 
-fn build_webhook_outbox_entry(cfg: &AppConfig, event: WebhookEvent) -> Option<WebhookOutboxEntry> {
+pub(crate) fn build_webhook_outbox_entry(
+    cfg: &AppConfig,
+    event: WebhookEvent,
+) -> Option<WebhookOutboxEntry> {
     let target_url = event
         .override_url
         .as_deref()

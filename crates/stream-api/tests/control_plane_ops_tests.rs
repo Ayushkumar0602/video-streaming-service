@@ -2051,6 +2051,34 @@ async fn blueprints_generate_valid_zero_secret_manifests_across_all_five_targets
             .collect()
     };
     assert_eq!(worker_args, vec!["--mode", "worker-once", "--claim-next"]);
+    let worker_sc = &scaled_doc["spec"]["jobTargetRef"]["template"]["spec"]["securityContext"];
+    assert_eq!(worker_sc["runAsNonRoot"].as_bool(), Some(true));
+    assert_eq!(worker_sc["runAsUser"].as_u64(), Some(10001));
+
+    // Verify k8s-scaledjob?db=postgres includes TriggerAuthentication for KEDA.
+    let k8s_pg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/k8s-scaledjob?db=postgres")
+                .header(header::AUTHORIZATION, admin_bearer.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k8s_pg_resp.status(), StatusCode::OK);
+    let k8s_pg_json: Value =
+        serde_json::from_slice(&k8s_pg_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let pg_docs: Vec<serde_yaml::Value> =
+        serde_yaml::Deserializer::from_str(k8s_pg_json["content"].as_str().unwrap())
+            .map(|doc| serde::Deserialize::deserialize(doc).expect("valid PG k8s YAML doc"))
+            .collect();
+    assert!(
+        pg_docs.iter().any(|d| d["kind"].as_str() == Some("TriggerAuthentication") && d["metadata"]["name"].as_str() == Some("stream-keda-pg-auth")),
+        "expected postgres k8s-scaledjob blueprint to emit TriggerAuthentication stream-keda-pg-auth"
+    );
 
     // 4. ecs-fargate target (defaults to worker-once + valid JSON)
     let ecs_resp = app
@@ -2411,12 +2439,28 @@ async fn public_vs_admin_ui_route_isolation() {
         .await
         .unwrap();
     assert_eq!(hidden_root.status(), StatusCode::OK);
+    assert_eq!(
+        hidden_root
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, must-revalidate")
+    );
 
     for (method, blocked_uri) in [
         (Method::GET, "/admin"),
         (Method::GET, "/admin/"),
         (Method::GET, "/admin/index.html"),
         (Method::GET, "/v1/admin/overview"),
+        (Method::GET, "/v1/admin/uploads"),
+        (Method::POST, "/v1/admin/uploads/up-1/abort"),
+        (Method::GET, "/v1/admin/videos"),
+        (Method::GET, "/v1/admin/videos/vid-1/timeline"),
+        (Method::GET, "/v1/admin/workers"),
+        (Method::GET, "/v1/admin/deletions"),
+        (Method::POST, "/v1/admin/deletions/del-1/retry"),
+        (Method::GET, "/v1/admin/webhooks/outbox"),
+        (Method::POST, "/v1/admin/webhooks/outbox/out-1/replay"),
         (Method::POST, "/v1/admin/jobs/job-1/retry"),
         (Method::GET, "/v1/storage/profiles"),
         (Method::PUT, "/v1/storage/r2"),
@@ -2629,4 +2673,323 @@ async fn test_saved_storage_profile_enforces_403_cross_tenant_and_allows_owner()
         mock_state.objects.lock().unwrap().is_empty(),
         "roundtrip probe object must be deleted after test"
     );
+}
+
+#[tokio::test]
+async fn test_admin_monitoring_endpoints_and_upload_progress_tracking() {
+    use stream_core::{
+        AdminWorkerRecord, DeletionJobRecord, DeletionJobStatus, ExecutionLogEntry,
+        UploadResumptionMeta, UploadSession, VideoAsset, WebhookOutboxEntry, WebhookOutboxStatus,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![
+        ApiKeyEntry {
+            key: "adm_mon_key_123456".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        },
+        ApiKeyEntry {
+            key: "wr_mon_key_123456".into(),
+            tenant_id: Some("tenant-a".into()),
+            roles: vec!["writer".into()],
+        },
+    ];
+    let (state, meta, _) = setup_ops_state(&dir, cfg).await;
+    let app = build_router(state.clone(), None);
+    let admin_app = build_admin_router(state, None);
+
+    let now = Utc::now();
+    let mut video = VideoAsset::new_vod(
+        "vid_api_mon",
+        Some("4K Demo".into()),
+        Some("4k-demo.mp4".into()),
+        None,
+    );
+    video.tenant_id = Some("tenant-a".into());
+    let upload = UploadSession {
+        id: "up_api_mon".into(),
+        video_id: "vid_api_mon".into(),
+        target_key: "videos/vid_api_mon/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 10_000,
+        received_bytes: 0,
+        completed: false,
+        created_at: now,
+        updated_at: now,
+    };
+    meta.create_video(&video, &upload).await.unwrap();
+    meta.save_upload_resumption_meta(&UploadResumptionMeta {
+        upload_id: "up_api_mon".into(),
+        tenant_id: Some("tenant-a".into()),
+        upload_fingerprint: Some("fp_mon".into()),
+        upload_strategy: "multipart_presigned".into(),
+        multipart_upload_id: Some("mp_mon_1".into()),
+        last_activity_at: now,
+        expires_at: now + chrono::Duration::hours(24),
+    })
+    .await
+    .unwrap();
+
+    // 1. Report upload progress via public endpoint
+    let prog_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/uploads/up_api_mon/progress")
+                .header("x-api-key", "wr_mon_key_123456")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "received_bytes": 4200,
+                        "stage_detail": "uploading_part_2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prog_status = prog_resp.status();
+    let prog_bytes = prog_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        prog_status,
+        StatusCode::OK,
+        "unexpected progress status: {}",
+        String::from_utf8_lossy(&prog_bytes)
+    );
+    let prog_json: Value = serde_json::from_slice(&prog_bytes).unwrap();
+    assert_eq!(prog_json["received_bytes"], 4200);
+    assert_eq!(prog_json["progress_pct"], 42);
+
+    // 2. Seed stage timing, worker heartbeat, execution log, deletion dead-letter, and failed outbox
+    meta.record_video_stage_timing("vid_api_mon", "transcode", 4321, now)
+        .await
+        .unwrap();
+    meta.upsert_worker_heartbeat(&AdminWorkerRecord {
+        worker_id: "wrk-api-mon".into(),
+        hostname: "node-1".into(),
+        server_mode: "worker".into(),
+        executor_kind: "embedded".into(),
+        accel: "cpu".into(),
+        active_jobs: 1,
+        max_concurrent_jobs: 4,
+        free_staging_bytes: 20_000_000,
+        total_staging_bytes: 40_000_000,
+        last_heartbeat_at: now,
+        started_at: now - chrono::Duration::minutes(5),
+        is_stale: false,
+    })
+    .await
+    .unwrap();
+    meta.append_execution_log(&ExecutionLogEntry {
+        id: "log_api_mon".into(),
+        occurred_at: now,
+        level: "ERROR".into(),
+        component: "worker".into(),
+        target: "stream_worker::transcoder".into(),
+        video_id: Some("vid_api_mon".into()),
+        job_id: None,
+        upload_id: Some("up_api_mon".into()),
+        worker_id: Some("wrk-api-mon".into()),
+        stage: Some("transcode".into()),
+        message: "simulated worker error".into(),
+        details_json: None,
+    })
+    .await
+    .unwrap();
+
+    // Seed deletion & outbox on a second video so we don't mutate vid_api_mon yet
+    let mut video2 = VideoAsset::new_vod("vid_api_del", Some("Del Demo".into()), None, None);
+    video2.tenant_id = Some("tenant-a".into());
+    let upload2 = UploadSession {
+        id: "up_api_del".into(),
+        video_id: "vid_api_del".into(),
+        target_key: "videos/vid_api_del/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 500,
+        received_bytes: 500,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    meta.create_video(&video2, &upload2).await.unwrap();
+    meta.enqueue_video_deletion(&DeletionJobRecord {
+        id: "del_api_mon".into(),
+        video_id: "vid_api_del".into(),
+        tenant_id: Some("tenant-a".into()),
+        storage_location: "local".into(),
+        upload_id: None,
+        multipart_upload_id: None,
+        status: DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    meta.dead_letter_deletion_job("del_api_mon", "boom", now)
+        .await
+        .unwrap();
+    meta.enqueue_webhook_outbox(&WebhookOutboxEntry {
+        id: "out_api_mon".into(),
+        video_id: "vid_api_del".into(),
+        event_type: "video.failed".into(),
+        target_url: "https://example.test/wh".into(),
+        payload_json: "{}".into(),
+        status: WebhookOutboxStatus::DeadLetter,
+        attempts: 8,
+        max_attempts: 8,
+        next_attempt_at: now,
+        lease_token: None,
+        last_error: Some("500".into()),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // 3. Query all admin inspection routes
+    let get_json = |uri: &'static str| {
+        let router = admin_app.clone();
+        async move {
+            let r = router
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-api-key", "adm_mon_key_123456")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "GET {uri}");
+            serde_json::from_slice::<Value>(&r.into_body().collect().await.unwrap().to_bytes())
+                .unwrap()
+        }
+    };
+
+    let uploads_j = get_json("/v1/admin/uploads?status=active").await;
+    assert_eq!(uploads_j.as_array().unwrap().len(), 1);
+    assert_eq!(uploads_j[0]["progress_pct"], 42);
+
+    let videos_j = get_json("/v1/admin/videos").await;
+    assert!(videos_j
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["id"] == "vid_api_mon"));
+
+    let timeline_j = get_json("/v1/admin/videos/vid_api_mon/timeline").await;
+    assert_eq!(timeline_j["stage_timings"]["transcode"], 4321);
+    assert_eq!(timeline_j["logs"].as_array().unwrap().len(), 1);
+
+    let workers_j = get_json("/v1/admin/workers").await;
+    assert_eq!(workers_j[0]["worker_id"], "wrk-api-mon");
+
+    let dels_j = get_json("/v1/admin/deletions?status=dead_letter").await;
+    assert_eq!(dels_j[0]["id"], "del_api_mon");
+
+    let outbox_j = get_json("/v1/admin/webhooks/outbox?status=failed").await;
+    assert_eq!(outbox_j[0]["id"], "out_api_mon");
+
+    let diag_j = get_json("/v1/diagnostics/logs?video_id=vid_api_mon&level=error").await;
+    assert_eq!(diag_j["execution_logs"].as_array().unwrap().len(), 1);
+    assert!(diag_j["logs"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("simulated worker error"));
+
+    // 3b. RBAC enforcement: non-admin writer gets 403 and unauthenticated gets 401 across ALL 6 new admin GET endpoints
+    for guarded_uri in [
+        "/v1/admin/uploads",
+        "/v1/admin/videos",
+        "/v1/admin/videos/vid_api_mon/timeline",
+        "/v1/admin/workers",
+        "/v1/admin/deletions",
+        "/v1/admin/webhooks/outbox",
+    ] {
+        let forbidden = admin_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(guarded_uri)
+                    .header("x-api-key", "wr_mon_key_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            forbidden.status(),
+            StatusCode::FORBIDDEN,
+            "writer should be denied GET {guarded_uri}"
+        );
+
+        let unauth = admin_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(guarded_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated should be denied GET {guarded_uri}"
+        );
+    }
+
+    // 4. Operator actions: retry deletion, replay outbox, abort upload
+    let retry_del = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/deletions/del_api_mon/retry")
+                .header("x-api-key", "adm_mon_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_del.status(), StatusCode::OK);
+
+    let replay_out = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/webhooks/outbox/out_api_mon/replay")
+                .header("x-api-key", "adm_mon_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_out.status(), StatusCode::OK);
+
+    let abort_up = admin_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/uploads/up_api_mon/abort")
+                .header("x-api-key", "adm_mon_key_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abort_up.status(), StatusCode::OK);
+    let aborted_video = meta.get_video("vid_api_mon").await.unwrap();
+    assert_eq!(aborted_video.status, stream_core::VideoStatus::Deleting);
 }

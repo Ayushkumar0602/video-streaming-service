@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hw::{has_encoder, probe_encoder_usable_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY};
 use crate::process::{
-    harden_ffmpeg_input_args, run_sandboxed_command, StdoutLineCallback, SubprocessLimits,
-    DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT, FILE_PIPE_PROTOCOL_WHITELIST,
+    harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
+    StdoutLineCallback, SubprocessLimits, DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT,
+    FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
 };
 use crate::splitter::{
     build_audio_extract_args, build_chunk_video_args_with_options, build_concat_args,
@@ -436,6 +437,7 @@ async fn chunk_has_video_packets(
     probe_timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<bool> {
+    validate_local_media_input_path(path)?;
     let mut args = vec![
         "-v".to_string(),
         "error".to_string(),
@@ -449,7 +451,7 @@ async fn chunk_has_video_packets(
         "-i".to_string(),
         path.to_string_lossy().into_owned(),
     ];
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
 
     let mut cmd = Command::new("ffprobe");
     cmd.args(&args);
@@ -506,6 +508,7 @@ impl TranscodeEngine for FfmpegTranscoder {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
+        validate_local_media_input_path(&req.input_path)?;
 
         let plan = AbrLadderPlanner::plan_from_params(
             &req.probe,
@@ -683,7 +686,7 @@ pub fn build_remux_copy_args(
             output_dir.join("audio.m4a").to_string_lossy().into_owned(),
         ]);
     }
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
     args
 }
 
@@ -768,6 +771,8 @@ pub fn build_video_ladder_args(
         "-y".to_string(),
         "-protocol_whitelist".to_string(),
         FILE_PIPE_PROTOCOL_WHITELIST.to_string(),
+        "-format_whitelist".to_string(),
+        USER_MEDIA_FORMAT_WHITELIST.to_string(),
     ]);
     if threads > 0 {
         args.extend(["-threads".to_string(), threads.to_string()]);
@@ -848,7 +853,7 @@ pub fn build_video_ladder_args(
         ]);
     }
 
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
     args
 }
 
@@ -878,7 +883,7 @@ pub fn build_thumbnail_args(
         "3".to_string(),
         output_path.to_string_lossy().into_owned(),
     ];
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
     args
 }
 
@@ -936,7 +941,7 @@ pub fn build_storyboard_args(
         "5".to_string(),
         sprite_path.to_string_lossy().into_owned(),
     ];
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
     args
 }
 

@@ -2,6 +2,7 @@
 //! bounded stdout/stderr capture, wall-clock timeouts, and FFmpeg protocol whitelisting.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -29,6 +30,11 @@ pub const MAX_LINE_BYTES: usize = 8 * 1024;
 pub const FILE_PIPE_PROTOCOL_WHITELIST: &str = "file,pipe";
 /// Whitelist permitting local filesystem paths, standard pipes, and `lavfi` synthetic probes.
 pub const FILE_PIPE_LAVFI_PROTOCOL_WHITELIST: &str = "file,pipe,lavfi";
+/// Safe FFmpeg demuxer whitelist for user-supplied media files (excludes `hls`, `dash`, `concat`, `rtp`, `rtsp`, `sdp`, `tty`, `image2`).
+pub const USER_MEDIA_FORMAT_WHITELIST: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,avi,flv,ogg,wav,aac,mp3,flac";
+/// Restricted FFmpeg demuxer whitelist for internal `concat` stitching of encoded MP4 rungs.
+pub const CONCAT_FORMAT_WHITELIST: &str = "concat,mov,mp4,m4a,3gp,3g2,mj2";
 
 const IO_CHUNK_BYTES: usize = 8 * 1024;
 
@@ -94,27 +100,115 @@ impl SandboxedOutput {
     }
 }
 
+/// Validates that `path` is a safe local filesystem path (not a URI or FFmpeg protocol
+/// specifier, control character, or non-regular file such as a directory/FIFO/socket)
+/// before passing it to `ffprobe` or `ffmpeg`.
+pub fn validate_local_media_input_path(path: &Path) -> CoreResult<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(CoreError::Validation(
+            "media input path must not be empty".to_string(),
+        ));
+    }
+    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err(CoreError::Validation(
+            "media input path contains unsupported control character".to_string(),
+        ));
+    }
+    if has_uri_or_ffmpeg_protocol_scheme(&raw) {
+        return Err(CoreError::Validation(format!(
+            "media input path must be a local filesystem path without a URI or protocol scheme: '{}'",
+            path.display()
+        )));
+    }
+
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return Err(CoreError::Validation(format!(
+                "media input path is not a regular file: '{}'",
+                path.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn has_uri_or_ffmpeg_protocol_scheme(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if trimmed.contains("://") {
+        return true;
+    }
+    // Reject FFmpeg pseudo-protocol prefixes before any path separator (`file:...`, `pipe:...`,
+    // `concat:...`, `subfile,...:...`, `data:...`, etc.), while permitting Windows drive letters (`C:\`).
+    let first_segment = trimmed.split(['/', '\\']).next().unwrap_or(trimmed);
+    if let Some((prefix, _)) = first_segment.split_once(':') {
+        let is_windows_drive = prefix.len() == 1 && prefix.bytes().all(|b| b.is_ascii_alphabetic());
+        if !is_windows_drive
+            && prefix.len() >= 2
+            && prefix.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b','))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Inserts `["-protocol_whitelist", "file,pipe"]` before every `-i` input argument
 /// unless `-protocol_whitelist` is already configured for that input.
 pub fn harden_ffmpeg_input_args(args: &mut Vec<String>) {
-    harden_ffmpeg_input_args_with_whitelist(args, FILE_PIPE_PROTOCOL_WHITELIST);
+    harden_ffmpeg_input_args_with_whitelists(args, FILE_PIPE_PROTOCOL_WHITELIST, None);
+}
+
+/// Inserts `["-protocol_whitelist", "file,pipe"]` and `["-format_whitelist", USER_MEDIA_FORMAT_WHITELIST]`
+/// before every `-i` input argument unless already configured for that input.
+pub fn harden_user_media_input_args(args: &mut Vec<String>) {
+    harden_ffmpeg_input_args_with_whitelists(
+        args,
+        FILE_PIPE_PROTOCOL_WHITELIST,
+        Some(USER_MEDIA_FORMAT_WHITELIST),
+    );
 }
 
 /// Inserts `["-protocol_whitelist", whitelist]` before every `-i` input argument
 /// unless `-protocol_whitelist` is already present in that input's option slice.
 pub fn harden_ffmpeg_input_args_with_whitelist(args: &mut Vec<String>, whitelist: &str) {
+    harden_ffmpeg_input_args_with_whitelists(args, whitelist, None);
+}
+
+/// Inserts `["-protocol_whitelist", protocol_whitelist]` and optional
+/// `["-format_whitelist", format_whitelist]` before every `-i` input argument
+/// unless already present in that input's option slice.
+pub fn harden_ffmpeg_input_args_with_whitelists(
+    args: &mut Vec<String>,
+    protocol_whitelist: &str,
+    format_whitelist: Option<&str>,
+) {
     let mut idx = 0usize;
     let mut segment_start = 0usize;
 
     while idx < args.len() {
         if args[idx] == "-i" {
-            let has_whitelist = args[segment_start..idx]
+            let has_proto = args[segment_start..idx]
                 .iter()
                 .any(|arg| arg == "-protocol_whitelist");
-            if !has_whitelist {
-                args.insert(idx, whitelist.to_string());
+            if !has_proto {
+                args.insert(idx, protocol_whitelist.to_string());
                 args.insert(idx, "-protocol_whitelist".to_string());
                 idx += 2;
+            }
+            if let Some(fmt_whitelist) = format_whitelist {
+                let has_fmt = args[segment_start..idx]
+                    .iter()
+                    .any(|arg| arg == "-format_whitelist");
+                if !has_fmt {
+                    args.insert(idx, fmt_whitelist.to_string());
+                    args.insert(idx, "-format_whitelist".to_string());
+                    idx += 2;
+                }
             }
             // Advance past `-i` and its input operand so each input has independent options.
             idx = (idx + 2).min(args.len());
@@ -311,6 +405,7 @@ impl<T> Drop for AbortOnDrop<T> {
 struct BoundedLineBuffer {
     max_line_bytes: usize,
     buf: Vec<u8>,
+    line_truncated: bool,
 }
 
 impl BoundedLineBuffer {
@@ -318,6 +413,7 @@ impl BoundedLineBuffer {
         Self {
             max_line_bytes,
             buf: Vec::new(),
+            line_truncated: false,
         }
     }
 
@@ -341,6 +437,9 @@ impl BoundedLineBuffer {
         if remaining > 0 {
             let take_len = remaining.min(segment.len());
             self.buf.extend_from_slice(&segment[..take_len]);
+        }
+        if segment.len() > remaining {
+            self.line_truncated = true;
         }
     }
 
@@ -396,40 +495,56 @@ async fn read_bounded_stderr<R: AsyncRead + Unpin>(
     max_bytes: usize,
     max_tail_lines: usize,
 ) -> (Vec<String>, bool) {
-    let mut tail = VecDeque::with_capacity(max_tail_lines.min(128));
-
-    if max_bytes > 0 && max_tail_lines > 0 {
-        let mut limited = (&mut reader).take(max_bytes as u64);
-        let mut line_buf = BoundedLineBuffer::new(MAX_LINE_BYTES);
-        let mut chunk = [0u8; IO_CHUNK_BYTES];
-
-        loop {
-            match limited.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    line_buf.feed(&chunk[..n], |line| push_tail(&mut tail, max_tail_lines, line));
-                }
-                Err(_) => break,
-            }
-        }
-        line_buf.finish(|line| push_tail(&mut tail, max_tail_lines, line));
-    } else if max_bytes > 0 {
-        let mut limited = (&mut reader).take(max_bytes as u64);
-        let _ = drain_to_eof(&mut limited).await;
+    if max_tail_lines == 0 {
+        let drained_any = drain_to_eof(&mut reader).await;
+        return (Vec::new(), drained_any);
     }
 
-    let truncated = drain_to_eof(&mut reader).await;
+    let mut tail = VecDeque::with_capacity(max_tail_lines.min(128));
+    let mut line_buf = BoundedLineBuffer::new(MAX_LINE_BYTES);
+    let mut chunk = [0u8; IO_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+    let mut lines_evicted = false;
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
+                line_buf.feed(&chunk[..n], |line| {
+                    if push_tail(&mut tail, max_tail_lines, line) {
+                        lines_evicted = true;
+                    }
+                });
+            }
+            Err(_) => break,
+        }
+    }
+
+    line_buf.finish(|line| {
+        if push_tail(&mut tail, max_tail_lines, line) {
+            lines_evicted = true;
+        }
+    });
+
+    let truncated = lines_evicted
+        || line_buf.line_truncated
+        || (max_bytes > 0 && total_bytes > max_bytes as u64);
     (tail.into_iter().collect(), truncated)
 }
 
-fn push_tail(tail: &mut VecDeque<String>, max_tail_lines: usize, line: &str) {
+fn push_tail(tail: &mut VecDeque<String>, max_tail_lines: usize, line: &str) -> bool {
     if max_tail_lines == 0 {
-        return;
+        return false;
     }
-    if tail.len() == max_tail_lines {
+    let evicted = if tail.len() == max_tail_lines {
         tail.pop_front();
-    }
+        true
+    } else {
+        false
+    };
     tail.push_back(line.to_string());
+    evicted
 }
 
 async fn drain_to_eof<R: AsyncRead + Unpin>(reader: &mut R) -> bool {
@@ -544,5 +659,54 @@ mod tests {
 
         let transcode = SubprocessLimits::for_transcode(Duration::ZERO);
         assert_eq!(transcode.timeout, Duration::from_secs(7200));
+    }
+
+    #[test]
+    fn validate_local_media_input_path_rejects_schemes_control_chars_and_directories() {
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "http://127.0.0.1/test.mp4",
+            "https://example.com/a.mp4",
+            "pipe:0",
+            "concat:/etc/passwd",
+            "subfile,,start,0,end,100,,:/etc/passwd",
+            "/tmp/bad\nfile.mp4",
+            "/tmp/bad\0file.mp4",
+        ] {
+            assert!(
+                validate_local_media_input_path(Path::new(bad)).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_local_media_input_path(dir.path()).is_err());
+
+        assert!(validate_local_media_input_path(Path::new("/nonexistent/local/in.mp4")).is_ok());
+        assert!(validate_local_media_input_path(Path::new("./rel dir/12:30.mp4")).is_ok());
+        assert!(validate_local_media_input_path(Path::new("12:30.mp4")).is_ok());
+    }
+
+    #[test]
+    fn harden_user_media_input_args_adds_protocol_and_format_whitelists_idempotently() {
+        let mut args = vec!["-y".into(), "-i".into(), "in.mp4".into(), "out.mp4".into()];
+        harden_user_media_input_args(&mut args);
+        harden_user_media_input_args(&mut args);
+        assert_eq!(
+            args,
+            vec![
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-format_whitelist",
+                USER_MEDIA_FORMAT_WHITELIST,
+                "-i",
+                "in.mp4",
+                "out.mp4",
+            ]
+        );
     }
 }

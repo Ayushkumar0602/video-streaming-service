@@ -12,7 +12,8 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{
-    harden_ffmpeg_input_args, run_sandboxed_command, SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
+    harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
+    SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
 };
 
 /// Inspects source media files via `ffprobe` JSON output.
@@ -43,7 +44,8 @@ impl FfprobeInspector {
         self
     }
 
-    /// Builds hardened `ffprobe` arguments restricting input protocols to `file,pipe`.
+    /// Builds hardened `ffprobe` arguments restricting input protocols to `file,pipe`
+    /// and input demuxers to safe container formats (`USER_MEDIA_FORMAT_WHITELIST`).
     pub fn build_probe_args(input_path: &Path) -> Vec<String> {
         let mut args = vec![
             "-v".to_string(),
@@ -55,7 +57,7 @@ impl FfprobeInspector {
             "-i".to_string(),
             input_path.to_string_lossy().into_owned(),
         ];
-        harden_ffmpeg_input_args(&mut args);
+        harden_user_media_input_args(&mut args);
         args
     }
 
@@ -132,6 +134,7 @@ impl FfprobeInspector {
 #[async_trait]
 impl MediaInspector for FfprobeInspector {
     async fn probe(&self, input_path: &Path) -> CoreResult<MediaProbe> {
+        validate_local_media_input_path(input_path)?;
         let args = Self::build_probe_args(input_path);
         let mut cmd = Command::new("ffprobe");
         cmd.args(&args);

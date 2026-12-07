@@ -21,8 +21,9 @@ pub use packager::{
 pub use planner::{can_remux_compatible_rung, AbrLadderPlanner, AbrPlan, PlannedRung};
 pub use probe::FfprobeInspector;
 pub use process::{
-    harden_ffmpeg_input_args, run_sandboxed_command, SandboxedOutput, StdoutLineCallback,
-    SubprocessLimits,
+    harden_ffmpeg_input_args, harden_user_media_input_args, run_sandboxed_command,
+    validate_local_media_input_path, SandboxedOutput, StdoutLineCallback, SubprocessLimits,
+    CONCAT_FORMAT_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
 };
 pub use splitter::{
     build_audio_extract_args, build_chunk_video_args, build_chunk_video_args_with_options,

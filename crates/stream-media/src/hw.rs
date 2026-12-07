@@ -2,11 +2,16 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
-use stream_core::{AccelMode, PackagerMode};
+use stream_core::{AccelMode, CoreError, CoreResult, PackagerMode};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::process::{
+    harden_ffmpeg_input_args_with_whitelist, run_sandboxed_command, SubprocessLimits,
+    DEFAULT_PROBE_TIMEOUT, FILE_PIPE_LAVFI_PROTOCOL_WHITELIST,
+};
 
 /// Default Linux VAAPI render node device path.
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
@@ -144,6 +149,8 @@ pub fn build_encoder_probe_args(enc: DetectedEncoder) -> Vec<String> {
         args.extend(["-vaapi_device".to_string(), vaapi_device()]);
     }
     args.extend([
+        "-protocol_whitelist".to_string(),
+        FILE_PIPE_LAVFI_PROTOCOL_WHITELIST.to_string(),
         "-f".to_string(),
         "lavfi".to_string(),
         "-i".to_string(),
@@ -161,50 +168,71 @@ pub fn build_encoder_probe_args(enc: DetectedEncoder) -> Vec<String> {
         "null".to_string(),
         "-".to_string(),
     ]);
+    harden_ffmpeg_input_args_with_whitelist(&mut args, FILE_PIPE_LAVFI_PROTOCOL_WHITELIST);
     args
 }
 
 /// Probes whether `enc` can initialize and encode a single null frame via `ffmpeg`.
 pub async fn probe_encoder_usable(enc: DetectedEncoder) -> bool {
+    probe_encoder_usable_with_cancel(enc, &CancellationToken::new())
+        .await
+        .unwrap_or(false)
+}
+
+pub(crate) async fn probe_encoder_usable_with_cancel(
+    enc: DetectedEncoder,
+    cancel: &CancellationToken,
+) -> CoreResult<bool> {
     let args = build_encoder_probe_args(enc);
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.args(&args);
 
-    match cmd.output().await {
-        Ok(out) if out.status.success() => true,
+    match run_sandboxed_command(
+        cmd,
+        SubprocessLimits::for_probe(DEFAULT_PROBE_TIMEOUT),
+        cancel,
+        None,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => Ok(true),
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             tracing::debug!(
                 encoder = enc.as_str(),
                 status = %out.status,
-                stderr = stderr.trim(),
+                stderr = out.stderr_tail_joined().trim(),
                 "hardware encoder probe failed; encoder is unusable on this host"
             );
-            false
+            Ok(false)
         }
+        Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
         Err(err) => {
             tracing::debug!(
                 encoder = enc.as_str(),
                 error = %err,
-                "failed to spawn ffmpeg for encoder probe"
+                "failed to run ffmpeg for encoder probe"
             );
-            false
+            Ok(false)
         }
     }
 }
 
 /// Probes local binaries (`ffmpeg`, `ffprobe`, `packager`) and selects the H.264 encoder.
 pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> MediaCapabilities {
+    let cancel = CancellationToken::new();
+    let limits = SubprocessLimits::for_probe(DEFAULT_PROBE_TIMEOUT);
+
+    let mut ffmpeg_cmd = Command::new("ffmpeg");
+    ffmpeg_cmd.args(["-hide_banner", "-encoders"]);
+    let mut ffprobe_cmd = Command::new("ffprobe");
+    ffprobe_cmd.arg("-version");
+    let mut shaka_cmd = Command::new("packager");
+    shaka_cmd.arg("--version");
+
     let (ffmpeg_res, ffprobe_res, shaka_res) = tokio::join!(
-        Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output(),
-        Command::new("ffprobe").arg("-version").output(),
-        Command::new("packager").arg("--version").output(),
+        run_sandboxed_command(ffmpeg_cmd, limits, &cancel, None),
+        run_sandboxed_command(ffprobe_cmd, limits, &cancel, None),
+        run_sandboxed_command(shaka_cmd, limits, &cancel, None),
     );
 
     let (ffmpeg_available, encoders_output) = match ffmpeg_res {

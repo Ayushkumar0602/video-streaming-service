@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use stream_core::{CoreError, CoreResult};
 
+use crate::process::{harden_ffmpeg_input_args, FILE_PIPE_PROTOCOL_WHITELIST};
 use crate::transcoder::build_video_ladder_args;
 use crate::{AbrPlan, DetectedEncoder};
 
@@ -29,7 +30,7 @@ pub fn build_audio_extract_args(
     audio_kbps: u32,
 ) -> Vec<String> {
     let kbps = audio_kbps.max(32);
-    vec![
+    let mut args = vec![
         "-hide_banner".to_string(),
         "-fflags".to_string(),
         "+genpts".to_string(),
@@ -53,7 +54,9 @@ pub fn build_audio_extract_args(
         "-avoid_negative_ts".to_string(),
         "make_zero".to_string(),
         audio_out.to_string_lossy().into_owned(),
-    ]
+    ];
+    harden_ffmpeg_input_args(&mut args);
+    args
 }
 
 /// Builds the lossless `-c:v copy` GOP-aligned `ffmpeg -f segment` split command.
@@ -65,7 +68,7 @@ pub fn build_gop_split_args(
     chunk_pattern: &Path,
     chunk_secs: u32,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
         "-nostats".to_string(),
@@ -83,7 +86,9 @@ pub fn build_gop_split_args(
         "-reset_timestamps".to_string(),
         "1".to_string(),
         chunk_pattern.to_string_lossy().into_owned(),
-    ]
+    ];
+    harden_ffmpeg_input_args(&mut args);
+    args
 }
 
 /// Builds the video-only (`-an`) ABR filtergraph `ffmpeg` arguments for a single GOP chunk.
@@ -153,10 +158,12 @@ pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> 
 
 /// Builds the stream-copy `ffmpeg -f concat` command stitching encoded rung chunks into `output_mp4`.
 pub fn build_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
         "-nostats".to_string(),
+        "-protocol_whitelist".to_string(),
+        FILE_PIPE_PROTOCOL_WHITELIST.to_string(),
         "-f".to_string(),
         "concat".to_string(),
         "-safe".to_string(),
@@ -168,7 +175,9 @@ pub fn build_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
         "-movflags".to_string(),
         "+faststart".to_string(),
         output_mp4.to_string_lossy().into_owned(),
-    ]
+    ];
+    harden_ffmpeg_input_args(&mut args);
+    args
 }
 
 /// Parses the numeric index from a `chunk_XXXX.mkv` filename for deterministic sorting.

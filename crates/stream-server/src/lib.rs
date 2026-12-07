@@ -334,12 +334,19 @@ fn build_worker_orchestrator(
     core: &CoreRuntimeDeps,
     capabilities: &MediaCapabilities,
 ) -> PipelineOrchestrator {
-    let inspector: Arc<dyn MediaInspector> = Arc::new(FfprobeInspector::new());
-    let transcoder: Arc<dyn TranscodeEngine> =
-        Arc::new(FfmpegTranscoder::with_encoder(capabilities.encoder));
-    let packager: Arc<dyn Packager> = Arc::new(AutoPackager::with_shaka_available(
-        capabilities.shaka_available,
-    ));
+    let probe_timeout = std::time::Duration::from_secs(cfg.transcoder.probe_timeout_secs);
+    let transcode_timeout = std::time::Duration::from_secs(cfg.transcoder.transcode_timeout_secs);
+    let inspector: Arc<dyn MediaInspector> =
+        Arc::new(FfprobeInspector::new().with_timeout(probe_timeout));
+    let transcoder: Arc<dyn TranscodeEngine> = Arc::new(
+        FfmpegTranscoder::with_encoder(capabilities.encoder)
+            .with_probe_timeout(probe_timeout)
+            .with_timeout(transcode_timeout),
+    );
+    let packager: Arc<dyn Packager> = Arc::new(
+        AutoPackager::with_shaka_available(capabilities.shaka_available)
+            .with_timeout(transcode_timeout),
+    );
     let webhook: Arc<dyn WebhookNotifier> =
         Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
 

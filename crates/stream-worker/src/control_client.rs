@@ -18,7 +18,7 @@ use stream_core::{
     WorkerPresignedUploadTarget, WorkerTranscodeOptions,
 };
 use tokio::io::AsyncWriteExt;
-use tokio_util::io::StreamReader;
+use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -72,11 +72,13 @@ pub trait WorkerControlClient: Send + Sync {
     }
 
     /// Cleans up partial or stale output prefixes for `job_id` when a retry or mid-upload
-    /// failure/cancellation occurs.
+    /// failure/cancellation occurs. When `cmaf_only` is true (pre-upload retry cleanup),
+    /// only the CMAF prefix is cleared; otherwise all published artifact prefixes are removed.
     async fn cleanup_partial_uploads(
         &self,
         _job_id: &str,
         _manifest: &WorkerJobManifest,
+        _cmaf_only: bool,
     ) -> CoreResult<()> {
         Ok(())
     }
@@ -143,7 +145,15 @@ pub struct HttpObjectTransfer {
 
 impl Default for HttpObjectTransfer {
     fn default() -> Self {
-        Self::new(reqwest::Client::new())
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "failed to build HttpObjectTransfer reqwest client; using default");
+                reqwest::Client::new()
+            });
+        Self::new(client)
     }
 }
 
@@ -282,13 +292,28 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
                 target.key
             )));
         }
-        let body = tokio::fs::read(src_path).await.map_err(|err| {
+        let file = tokio::fs::File::open(src_path).await.map_err(|err| {
             CoreError::Storage(format!(
-                "failed reading packaged file '{}' for HTTP upload: {err}",
+                "failed opening packaged file '{}' for HTTP upload: {err}",
                 src_path.display()
             ))
         })?;
-        let mut req = self.http.put(put_url).body(body);
+        let file_len = file
+            .metadata()
+            .await
+            .map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed inspecting packaged file '{}' size for HTTP upload: {err}",
+                    src_path.display()
+                ))
+            })?
+            .len();
+        let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+        let mut req = self
+            .http
+            .put(put_url)
+            .header(reqwest::header::CONTENT_LENGTH, file_len)
+            .body(body);
         for (name, value) in &target.headers {
             req = req.header(name, value);
         }
@@ -630,13 +655,28 @@ impl DirectSqlWorkerClient {
             })
     }
 
+    fn remove_context(&self, job_id: &str) {
+        self.jobs
+            .lock()
+            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .remove(job_id);
+    }
+
+    /// Returns the number of currently active in-flight job contexts retained in memory.
+    pub fn active_job_context_count(&self) -> usize {
+        self.jobs
+            .lock()
+            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .len()
+    }
+
     async fn resolve_transcode_and_encryption(
         &self,
         job_id: &str,
         video: &VideoAsset,
     ) -> CoreResult<(WorkerTranscodeOptions, Option<WorkerEncryptionSpec>)> {
         let mut transcoder = self.config.transcoder.clone();
-        let mut gop_size = transcoder.keyframe_interval_secs.saturating_mul(24);
+        let mut gop_size = 0;
         match self.metadata.get_runtime_policy().await {
             Ok(Some(policy)) => {
                 if !policy.media.profiles.is_empty() {
@@ -1114,6 +1154,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             "transcode pipeline completed cleanly",
         )
         .await;
+        self.remove_context(job_id);
         Ok(())
     }
 
@@ -1185,6 +1226,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 Err(CoreError::InvalidState { .. })
                     if self.is_video_deleted(video_id).await.unwrap_or(false) =>
                 {
+                    self.remove_context(job_id);
                     return Err(CoreError::Cancelled);
                 }
                 Err(meta_err) => {
@@ -1204,6 +1246,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                     .await;
             }
         }
+        self.remove_context(job_id);
         Ok(())
     }
 
@@ -1261,6 +1304,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             "released job lease back to pending queue (shutdown or staging deferral)",
         )
         .await;
+        self.remove_context(job_id);
         Ok(())
     }
 
@@ -1289,6 +1333,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             "job cancelled or parent video deleted",
         )
         .await;
+        self.remove_context(job_id);
         Ok(())
     }
 
@@ -1296,9 +1341,10 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         &self,
         job_id: &str,
         manifest: &WorkerJobManifest,
+        cmaf_only: bool,
     ) -> CoreResult<()> {
-        // When `attempt > 1` runs pre-upload cleanup, only clear CMAF prefix; on failure cleanup,
-        // clean up all published artifact prefixes unless video already became Ready.
+        // When `cmaf_only` is true (`attempt > 1` pre-upload cleanup), clear only the CMAF prefix;
+        // on failure/deletion cleanup, clear all published artifact prefixes unless video is Ready.
         let ctx_loc = self
             .get_context(job_id)
             .map(|c| c.storage_location)
@@ -1308,8 +1354,32 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 return Ok(());
             }
         }
-        self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
-            .await;
+        if cmaf_only {
+            match self.storage_resolver.resolve_internal(&ctx_loc) {
+                Ok(storage) => {
+                    if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(&manifest.video_id) {
+                        if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
+                            warn!(
+                                video_id = %manifest.video_id,
+                                error = %err,
+                                "failed to clean up cmaf prefix before retry upload"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        video_id = %manifest.video_id,
+                        storage_location = %ctx_loc,
+                        error = %err,
+                        "failed to resolve storage backend for cmaf pre-upload cleanup"
+                    );
+                }
+            }
+        } else {
+            self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
+                .await;
+        }
         Ok(())
     }
 
@@ -1360,6 +1430,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 "failed to mark duplicate job complete for ready video"
             );
         }
+        self.remove_context(job_id);
         Ok(())
     }
 }
@@ -1397,5 +1468,218 @@ fn resolve_extension(source_key: Option<&str>, original_filename: Option<&str>) 
             ext.to_ascii_lowercase()
         }
         _ => "mp4".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::RangeInclusive;
+    use std::sync::atomic::AtomicBool;
+
+    use bytes::Bytes;
+    use futures_util::stream;
+    use stream_core::{
+        ByteStream, DefaultStorageResolver, NoopMetricsRecorder, NoopWebhookNotifier, ObjectMeta,
+        UploadHandle, UploadSession,
+    };
+    use stream_metadata::SqliteMetadataStore;
+    use stream_queue::SqliteJobQueue;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingStorage {
+        deleted_prefixes: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for RecordingStorage {
+        async fn put_stream(&self, _key: &str, _reader: BoxAsyncRead) -> CoreResult<u64> {
+            Ok(0)
+        }
+        async fn put_bytes(&self, _key: &str, _bytes: Bytes) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn open_read(
+            &self,
+            _key: &str,
+            _range: Option<RangeInclusive<u64>>,
+        ) -> CoreResult<ByteStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        async fn stat(&self, _key: &str) -> CoreResult<ObjectMeta> {
+            Err(CoreError::NotFound("unused".into()))
+        }
+        async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
+            self.deleted_prefixes
+                .lock()
+                .unwrap()
+                .push(prefix.to_string());
+            Ok(())
+        }
+        async fn init_upload(&self, _id: &str, _target_key: &str) -> CoreResult<UploadHandle> {
+            Err(CoreError::Storage("unused".into()))
+        }
+        async fn append_upload_chunk(
+            &self,
+            _handle: &UploadHandle,
+            _offset: u64,
+            _reader: BoxAsyncRead,
+        ) -> CoreResult<u64> {
+            Ok(0)
+        }
+        async fn copy_object(&self, _src_key: &str, _dst_key: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn finalize_upload(
+            &self,
+            _handle: &UploadHandle,
+            _target_key: &str,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn abort_upload(&self, _handle: &UploadHandle) -> CoreResult<()> {
+            Ok(())
+        }
+        fn public_url(&self, _key: &str) -> Option<String> {
+            None
+        }
+    }
+
+    async fn setup_direct_sql_client(
+    ) -> (
+        DirectSqlWorkerClient,
+        Arc<SqliteMetadataStore>,
+        Arc<SqliteJobQueue>,
+        Arc<RecordingStorage>,
+    ) {
+        let meta = Arc::new(
+            SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        let queue = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+        let storage = Arc::new(RecordingStorage::default());
+        let resolver: Arc<dyn StorageResolver> = Arc::new(DefaultStorageResolver::new(
+            Arc::clone(&storage) as Arc<dyn StorageBackend>,
+            "local",
+        ));
+        let outbox = OutboxDispatcher::new(
+            Arc::clone(&meta) as Arc<dyn MetadataStore>,
+            Arc::new(NoopWebhookNotifier),
+        )
+        .with_metrics(Arc::new(NoopMetricsRecorder));
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.encryption_mode = "none".into();
+        let client = DirectSqlWorkerClient::new(
+            Arc::clone(&meta) as Arc<dyn MetadataStore>,
+            Arc::clone(&queue) as Arc<dyn JobQueue>,
+            resolver,
+            None,
+            outbox,
+            cfg,
+            WorkerConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        (client, meta, queue, storage)
+    }
+
+    async fn seed_queued_video_and_job(
+        meta: &SqliteMetadataStore,
+        queue: &SqliteJobQueue,
+        video_id: &str,
+    ) -> String {
+        let now = Utc::now();
+        let video = VideoAsset::new_vod(video_id, None, Some("clip.mp4".into()), None);
+        let upload = UploadSession {
+            id: format!("up_{video_id}"),
+            video_id: video_id.to_string(),
+            target_key: StorageKeys::raw_source(video_id, "mp4").unwrap(),
+            storage_upload_id: None,
+            total_bytes: 128,
+            received_bytes: 128,
+            completed: true,
+            created_at: now,
+            updated_at: now,
+        };
+        meta.create_video(&video, &upload).await.unwrap();
+        meta.transition_video_status(video_id, VideoStatus::Queued, None, None)
+            .await
+            .unwrap();
+        queue.enqueue(video_id, 2).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_sql_worker_client_evicts_job_context_across_terminal_lifecycles() {
+        let (client, meta, queue, storage) = setup_direct_sql_client().await;
+        let cap = WorkerCapabilities {
+            worker_id: "w-evict".into(),
+            ..Default::default()
+        };
+
+        // 1) claim_next -> complete evicts context and leaves gop_size = 0 when no runtime policy exists
+        let job_ok = seed_queued_video_and_job(&meta, &queue, "vid_evict_complete").await;
+        let manifest_ok = client.claim_next(&cap).await.unwrap().unwrap();
+        assert_eq!(manifest_ok.job_id, job_ok);
+        assert_eq!(manifest_ok.transcode.gop_size, 0);
+        assert_eq!(client.active_job_context_count(), 1);
+
+        client
+            .complete(
+                &job_ok,
+                &WorkerCompletionReport {
+                    duration_secs: 10.0,
+                    source_width: 1280,
+                    source_height: 720,
+                    has_dash: false,
+                    encryption_mode: "none".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.active_job_context_count(), 0);
+        assert!(client.jobs.lock().unwrap().is_empty());
+
+        // 2) claim_next -> fail evicts context
+        let job_fail = seed_queued_video_and_job(&meta, &queue, "vid_evict_fail").await;
+        let manifest_fail = client.claim_next(&cap).await.unwrap().unwrap();
+        assert_eq!(manifest_fail.job_id, job_fail);
+        assert_eq!(client.active_job_context_count(), 1);
+        client.fail(&job_fail, "boom", true).await.unwrap();
+        assert_eq!(client.active_job_context_count(), 0);
+
+        // 3) claim_next -> release_lease evicts context
+        let job_rel = seed_queued_video_and_job(&meta, &queue, "vid_evict_rel").await;
+        let _ = client.claim_next(&cap).await.unwrap().unwrap();
+        assert_eq!(client.active_job_context_count(), 1);
+        client
+            .release_lease(&job_rel, "shutdown", None)
+            .await
+            .unwrap();
+        assert_eq!(client.active_job_context_count(), 0);
+
+        // 4) claim_by_id -> cancel_job evicts context
+        let _ = client.claim_by_id(&job_rel).await.unwrap().unwrap();
+        assert_eq!(client.active_job_context_count(), 1);
+        client.cancel_job(&job_rel, "cancelled").await.unwrap();
+        assert_eq!(client.active_job_context_count(), 0);
+
+        // 5) cleanup_partial_uploads(cmaf_only = true) removes only CMAF prefix
+        let job_retry = seed_queued_video_and_job(&meta, &queue, "vid_cmaf_only").await;
+        let manifest_retry = client.claim_by_id(&job_retry).await.unwrap().unwrap();
+        client
+            .cleanup_partial_uploads(&job_retry, &manifest_retry, true)
+            .await
+            .unwrap();
+        {
+            let deleted = storage.deleted_prefixes.lock().unwrap();
+            assert_eq!(
+                deleted.as_slice(),
+                &[StorageKeys::cmaf_prefix("vid_cmaf_only").unwrap()]
+            );
+        }
+        client.cancel_job(&job_retry, "done").await.unwrap();
+        assert_eq!(client.active_job_context_count(), 0);
     }
 }

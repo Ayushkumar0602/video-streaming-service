@@ -16,7 +16,8 @@ use stream_core::{
     WorkerPresignedUploadTarget, WorkerTranscodeOptions,
 };
 use stream_worker::{
-    MediaPipelineRunner, MediaRunnerConfig, PresignedUploadTarget, WorkerControlClient,
+    HttpObjectTransfer, MediaPipelineRunner, MediaRunnerConfig, PresignedUploadTarget,
+    WorkerControlClient, WorkerTransferAdapter,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -640,4 +641,38 @@ fn worker_dtos_redact_secrets_in_debug_and_support_forward_compat_serde() {
     .unwrap();
     assert_eq!(minimal_manifest.job_kind, "full");
     assert_eq!(minimal_manifest.attempt, 1);
+}
+
+#[tokio::test]
+async fn http_object_transfer_streams_large_file_upload_with_content_length() {
+    let (base_url, http_store, server_handle) = spawn_mock_http_store(Vec::new()).await;
+    let tmp = TempDir::new().unwrap();
+    let payload: Vec<u8> = (0..192 * 1024).map(|i| (i % 251) as u8).collect();
+    let src_path = tmp.path().join("segment.m4s");
+    tokio::fs::write(&src_path, &payload).await.unwrap();
+
+    let transfer = HttpObjectTransfer::default();
+    let manifest = synthetic_manifest(&base_url, false);
+    let target = PresignedUploadTarget {
+        key: "videos/vid_runner_1/cmaf/v_720p/seg_00001.m4s".into(),
+        put_url: format!("{base_url}/upload/videos/vid_runner_1/cmaf/v_720p/seg_00001.m4s"),
+        headers: HashMap::new(),
+    };
+
+    transfer
+        .upload_file(&manifest, &target, &src_path, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let uploaded = http_store
+        .uploads
+        .lock()
+        .unwrap()
+        .get("videos/vid_runner_1/cmaf/v_720p/seg_00001.m4s")
+        .cloned()
+        .unwrap();
+    assert_eq!(uploaded.len(), payload.len());
+    assert_eq!(uploaded, payload);
+
+    server_handle.abort();
 }

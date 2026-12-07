@@ -62,6 +62,32 @@ async fn not_found_handler() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+/// Redacts `token` query parameter values from a request URI before logging or tracing.
+pub fn redact_uri_for_logs(uri: &str) -> String {
+    let Some((path, rest)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let (query, frag) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    if query.is_empty() {
+        return uri.to_string();
+    }
+    let redacted_query: String = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some(("token", _)) => "token=REDACTED".to_string(),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    match frag {
+        Some(f) => format!("{path}?{redacted_query}#{f}"),
+        None => format!("{path}?{redacted_query}"),
+    }
+}
+
 fn apply_router_layers(router: Router, state: &AppState) -> Router {
     let cors = build_cors_layer(&state.config.server.cors_allowed_origins);
     router
@@ -71,7 +97,17 @@ fn apply_router_layers(router: Router, state: &AppState) -> Router {
             security_headers_middleware,
         ))
         .layer(CompressionLayer::new().compress_when(CompressTextAndManifests))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+                let redacted_uri = redact_uri_for_logs(&req.uri().to_string());
+                tracing::debug_span!(
+                    "request",
+                    method = %req.method(),
+                    uri = %redacted_uri,
+                    version = ?req.version(),
+                )
+            }),
+        )
         .layer(cors)
 }
 
@@ -114,6 +150,10 @@ pub fn base_api_router(state: AppState) -> Router {
         .route(
             "/v1/videos/{id}",
             get(videos::get_video).delete(videos::delete_video),
+        )
+        .route(
+            "/v1/videos/{id}/playback-session",
+            post(videos::issue_playback_cookie),
         )
         .merge(upload_routes);
 
@@ -257,14 +297,14 @@ fn sanitize_csp_origin(raw: &str) -> Option<String> {
     })
 }
 
-fn request_peer_is_trusted_proxy(req: &Request<Body>, trusted_proxy_cidrs: &[String]) -> bool {
+pub(crate) fn is_trusted_proxy_ip(
+    peer_addr: Option<std::net::SocketAddr>,
+    trusted_proxy_cidrs: &[String],
+) -> bool {
     if trusted_proxy_cidrs.is_empty() {
         return false;
     }
-    let Some(axum::extract::ConnectInfo(addr)) = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-    else {
+    let Some(addr) = peer_addr else {
         return false;
     };
     let ip = stream_core::normalize_ip(addr.ip());
@@ -275,7 +315,15 @@ fn request_peer_is_trusted_proxy(req: &Request<Body>, trusted_proxy_cidrs: &[Str
     })
 }
 
-fn is_https_request(
+fn request_peer_is_trusted_proxy(req: &Request<Body>, trusted_proxy_cidrs: &[String]) -> bool {
+    let peer_addr = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| *addr);
+    is_trusted_proxy_ip(peer_addr, trusted_proxy_cidrs)
+}
+
+pub(crate) fn is_https_request(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
     trust_proxy_headers: bool,
@@ -504,6 +552,7 @@ async fn http_metrics_middleware(
 }
 
 fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    let mut has_explicit_origins = false;
     let allow_origin = if allowed_origins.is_empty()
         || allowed_origins.iter().any(|o| o.trim() == "*")
     {
@@ -530,11 +579,13 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             tracing::warn!(
                     "all configured cors_allowed_origins entries were invalid; denying cross-origin requests"
                 );
+        } else {
+            has_explicit_origins = true;
         }
         AllowOrigin::list(origins)
     };
 
-    CorsLayer::new()
+    let mut layer = CorsLayer::new()
         .allow_origin(allow_origin)
         .allow_methods([
             Method::GET,
@@ -557,5 +608,12 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             header::ACCEPT_RANGES,
             header::CONTENT_LENGTH,
             header::RETRY_AFTER,
-        ])
+        ]);
+
+    if has_explicit_origins {
+        // Never enable allow_credentials(true) when AllowOrigin::any() is used (tower-http panics).
+        layer = layer.allow_credentials(true);
+    }
+
+    layer
 }

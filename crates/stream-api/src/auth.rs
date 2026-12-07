@@ -710,6 +710,11 @@ impl PlaybackTokenSigner {
         })
     }
 
+    /// Returns the configured default TTL in seconds for issued playback tokens.
+    pub fn ttl_secs(&self) -> u64 {
+        self.default_ttl_secs
+    }
+
     /// Issues a signed playback token scoped to `video_id`.
     pub fn sign(&self, video_id: &str, ttl_secs: Option<u64>) -> CoreResult<String> {
         let ttl = ttl_secs.unwrap_or(self.default_ttl_secs).max(1);

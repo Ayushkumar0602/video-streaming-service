@@ -299,6 +299,65 @@ where
     out
 }
 
+/// Appends `?token=<tok>` (or `&token=<tok>` when query parameters already exist) onto relative
+/// API-proxied URIs in an HLS master or media playlist (child playlists, `#EXT-X-MAP`,
+/// `#EXT-X-KEY`, `#EXT-X-SESSION-KEY`, `#EXT-X-MEDIA`, `#EXT-X-I-FRAME-STREAM-INF`, and
+/// media segments), while leaving external `http(s)://` CDN/presigned URLs untouched.
+pub fn propagate_playback_token_to_hls(raw: &str, token: &str) -> String {
+    let trimmed_token = token.trim();
+    if trimmed_token.is_empty() {
+        return raw.to_string();
+    }
+    let encoded_token = encode_query_component(trimmed_token);
+
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if let Some((start, end)) = find_uri_attr_span(trimmed) {
+                let inner = &trimmed[start..end];
+                if is_api_proxied_relative_uri(inner) {
+                    let updated = append_query_token(inner, &encoded_token);
+                    out.push_str(&trimmed[..start]);
+                    out.push_str(&updated);
+                    out.push_str(&trimmed[end..]);
+                } else {
+                    out.push_str(trimmed);
+                }
+            } else {
+                out.push_str(trimmed);
+            }
+        } else if is_api_proxied_relative_uri(trimmed) {
+            out.push_str(&append_query_token(trimmed, &encoded_token));
+        } else {
+            out.push_str(trimmed);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Appends `?token=<tok>` before any `#xywh=...` fragment onto relative storyboard sprite
+/// references in a WebVTT cues file, leaving external `http(s)://` URLs untouched.
+pub fn propagate_playback_token_to_vtt(raw: &str, token: &str) -> String {
+    let trimmed_token = token.trim();
+    if trimmed_token.is_empty() {
+        return raw.to_string();
+    }
+    let encoded_token = encode_query_component(trimmed_token);
+    rewrite_storyboard_vtt_with_map(raw, |uri| {
+        if is_api_proxied_relative_uri(uri) {
+            append_query_token(uri, &encoded_token)
+        } else {
+            uri.to_string()
+        }
+    })
+}
+
 /// Collects unique relative cue image paths (without `#xywh=...` fragments) in a storyboard WebVTT file.
 pub fn collect_storyboard_vtt_targets(raw: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -325,6 +384,59 @@ fn is_absolute_http_uri(uri: &str) -> bool {
         || uri
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn is_api_proxied_relative_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !(is_absolute_http_uri(trimmed)
+        || trimmed.starts_with("//")
+        || trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        || trimmed
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("skd:")))
+}
+
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn append_query_token(uri: &str, encoded_token: &str) -> String {
+    let (base_and_query, frag) = match uri.split_once('#') {
+        Some((head, f)) => (head, Some(f)),
+        None => (uri, None),
+    };
+    let updated = if let Some((_path, query)) = base_and_query.split_once('?') {
+        if query
+            .split('&')
+            .any(|pair| pair == "token" || pair.starts_with("token="))
+        {
+            base_and_query.to_string()
+        } else if query.is_empty() {
+            format!("{base_and_query}token={encoded_token}")
+        } else {
+            format!("{base_and_query}&token={encoded_token}")
+        }
+    } else {
+        format!("{base_and_query}?token={encoded_token}")
+    };
+    match frag {
+        Some(f) => format!("{updated}#{f}"),
+        None => updated,
+    }
 }
 
 fn rewrite_relative_uri(

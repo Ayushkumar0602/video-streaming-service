@@ -1,8 +1,8 @@
 //! Video metadata CRUD and active deletion/cancellation handlers.
 
-use axum::extract::{Extension, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::Redirect;
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -282,6 +282,154 @@ pub async fn get_video(
         Some(renditions),
         playback_signer.as_ref(),
     )?))
+}
+
+/// `POST /v1/videos/{id}/playback-session` validates caller access and emits a scoped
+/// `HttpOnly` signed playback cookie (`stream_pb`) for `/streams/{id}`.
+pub async fn issue_playback_cookie(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    connect_info: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> Result<Response, ApiError> {
+    let scope = authorize_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+
+    StorageKeys::video_root(&id)?;
+    if id.bytes().any(|b| matches!(b, b';' | b',' | b'"' | b'\'')) {
+        return Err(ApiError(CoreError::Validation(format!(
+            "video_id contains invalid cookie path characters: '{id}'"
+        ))));
+    }
+
+    let asset = state.metadata.get_video(&id).await?;
+    if matches!(asset.status, VideoStatus::Deleted | VideoStatus::Deleting) {
+        return Err(ApiError(CoreError::NotFound(format!("video '{id}'"))));
+    }
+    enforce_tenant_isolation(
+        state.auth.is_enforced(),
+        &scope,
+        asset.tenant_id.as_deref(),
+        &format!("video '{id}'"),
+    )?;
+
+    let Some(signer) = state.effective_playback_signer().await else {
+        if state.effective_allow_public_streams() {
+            return Ok((
+                StatusCode::NO_CONTENT,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            )
+                .into_response());
+        }
+        return Err(ApiError(CoreError::External(
+            "playback token signing is not configured".into(),
+        )));
+    };
+
+    let token = signer.sign(&id, None)?;
+    let ttl = signer.ttl_secs();
+    let policy_snap = state.runtime_policy.get().await;
+    let peer_addr = connect_info.map(|Extension(ConnectInfo(addr))| addr);
+    let secure_suffix =
+        if should_set_secure_playback_cookie(&state, &headers, &uri, peer_addr, &policy_snap) {
+            "; Secure"
+        } else {
+            ""
+        };
+    let cookie_str = format!(
+        "stream_pb={token}; Path=/streams/{id}; HttpOnly; SameSite=Lax; Max-Age={ttl}{secure_suffix}"
+    );
+    let cookie_header = HeaderValue::from_str(&cookie_str).map_err(|err| {
+        ApiError(CoreError::Validation(format!(
+            "invalid playback cookie header: {err}"
+        )))
+    })?;
+
+    Ok((
+        StatusCode::NO_CONTENT,
+        [
+            (header::SET_COOKIE, cookie_header),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response())
+}
+
+fn extract_host_without_port(raw_host: &str) -> Option<String> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let synthetic = format!("http://{trimmed}");
+    reqwest::Url::parse(&synthetic)
+        .ok()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+}
+
+fn should_set_secure_playback_cookie(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    peer_addr: Option<std::net::SocketAddr>,
+    policy_snap: &stream_core::RuntimePolicySnapshot,
+) -> bool {
+    let effective_hsts = if policy_snap.version > 0 {
+        policy_snap.security.enable_hsts
+    } else {
+        state.config.security.enable_hsts && policy_snap.security.enable_hsts
+    };
+    if !effective_hsts {
+        return false;
+    }
+
+    let trust_proxy = super::is_trusted_proxy_ip(peer_addr, &state.config.server.trusted_proxies);
+    if !super::is_https_request(headers, uri, trust_proxy) {
+        return false;
+    }
+
+    let header_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_host_without_port);
+    let uri_host = uri.host().map(ToOwned::to_owned);
+    let origin_url = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| reqwest::Url::parse(raw.trim()).ok());
+    let origin_host = origin_url
+        .as_ref()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned));
+
+    if let Some(ref origin) = origin_url {
+        if origin.scheme().eq_ignore_ascii_case("http") {
+            return false;
+        }
+    }
+
+    if let Some(h) = header_host.as_deref().or(uri_host.as_deref()) {
+        if stream_core::is_loopback_host(h) {
+            return false;
+        }
+        if origin_host
+            .as_deref()
+            .is_some_and(stream_core::is_loopback_host)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    if let Some(h) = origin_host.as_deref() {
+        return !stream_core::is_loopback_host(h);
+    }
+
+    !stream_core::is_loopback_host(&state.config.server.host)
 }
 
 /// `DELETE /v1/videos/{id}` cancels active work, marks the video deleted, and purges storage.

@@ -24,8 +24,9 @@ use crate::cache::{BoundedManifestCache, ManifestInflightSlot};
 use crate::error::{json_error_response, ApiError};
 use crate::manifest::{
     collect_media_playlist_uris, collect_storyboard_vtt_targets, filter_and_rewrite_m3u8,
-    rewrite_media_playlist_m3u8, rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url,
-    rewrite_storyboard_vtt, rewrite_storyboard_vtt_with_map,
+    propagate_playback_token_to_hls, propagate_playback_token_to_vtt, rewrite_media_playlist_m3u8,
+    rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url, rewrite_storyboard_vtt,
+    rewrite_storyboard_vtt_with_map,
 };
 use crate::range::{parse_http_range, RangeError};
 use crate::state::{auth_context_from_headers, resolve_storage_with_sync};
@@ -57,10 +58,19 @@ struct ProcessingStatusResponse {
     stage_detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackTokenSource {
+    Header,
+    Cookie,
+    Query,
+}
+
 #[derive(Debug, Clone)]
 struct StreamAuth {
     scope: Option<TenantScope>,
     via_token_exp: Option<i64>,
+    via_query_token: Option<String>,
+    token_source: Option<PlaybackTokenSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,12 +109,10 @@ pub async fn get_master_m3u8(
         variant_key: scoped_manifest_variant_key(&state, &variant_key, rewrite_base.as_deref()),
     };
     let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
-    let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+    let (template, cache_hit) = fetch_or_render_manifest_template(
         &state,
         &storage,
-        &headers,
         video.manifest_mode,
-        &policy,
         cache_key,
         &key,
         "application/vnd.apple.mpegurl",
@@ -118,6 +126,9 @@ pub async fn get_master_m3u8(
         },
     )
     .await?;
+    let final_cached =
+        apply_query_token_post_cache(template, &stream_auth, propagate_playback_token_to_hls);
+    let (resp, status, bytes_served) = cached_manifest_response(&headers, &final_cached, &policy)?;
 
     log_stream_delivery(
         &id,
@@ -336,6 +347,11 @@ pub async fn get_stream_artifact(
         } else {
             (template, base_policy)
         };
+        let final_cached = apply_query_token_post_cache(
+            final_cached,
+            &stream_auth,
+            propagate_playback_token_to_hls,
+        );
 
         let (resp, status, bytes_served) =
             cached_manifest_response(&headers, &final_cached, &final_policy)?;
@@ -391,6 +407,11 @@ pub async fn get_stream_artifact(
         } else {
             (template, base_policy)
         };
+        let final_cached = apply_query_token_post_cache(
+            final_cached,
+            &stream_auth,
+            propagate_playback_token_to_vtt,
+        );
 
         let (resp, status, bytes_served) =
             cached_manifest_response(&headers, &final_cached, &final_policy)?;
@@ -623,6 +644,49 @@ pub async fn get_stream_artifact(
     }
 }
 
+fn extract_playback_header_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-playback-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_playback_cookie_token(headers: &HeaderMap) -> Option<&str> {
+    let mut secure_val: Option<&str> = None;
+    let mut plain_val: Option<&str> = None;
+    for header_val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((name, val)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let val = val.trim();
+            let val = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .map(str::trim)
+                .unwrap_or(val);
+            if val.is_empty() {
+                continue;
+            }
+            if name == "__Secure-stream_pb" && secure_val.is_none() {
+                secure_val = Some(val);
+            } else if name == "stream_pb" && plain_val.is_none() {
+                plain_val = Some(val);
+            }
+        }
+    }
+    secure_val.or(plain_val)
+}
+
 async fn authorize_stream_access(
     state: &AppState,
     video_id: &str,
@@ -641,16 +705,33 @@ async fn authorize_stream_access(
         return Ok(StreamAuth {
             scope: None,
             via_token_exp: None,
+            via_query_token: None,
+            token_source: None,
         });
     }
 
-    if let Some(raw_token) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
+    let token_candidate = extract_playback_header_token(headers)
+        .map(|tok| (tok, PlaybackTokenSource::Header))
+        .or_else(|| {
+            extract_playback_cookie_token(headers).map(|tok| (tok, PlaybackTokenSource::Cookie))
+        })
+        .or_else(|| {
+            query_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tok| (tok, PlaybackTokenSource::Query))
+        });
+
+    if let Some((raw_token, source)) = token_candidate {
         let exp_unix = state
             .verify_playback_query_token(video_id, raw_token)
             .await?;
+        let via_query_token = (source == PlaybackTokenSource::Query).then(|| raw_token.to_string());
         return Ok(StreamAuth {
             scope: None,
             via_token_exp: Some(exp_unix),
+            via_query_token,
+            token_source: Some(source),
         });
     }
 
@@ -673,6 +754,8 @@ async fn authorize_stream_access(
     Ok(StreamAuth {
         scope: Some(scope),
         via_token_exp: None,
+        via_query_token: None,
+        token_source: None,
     })
 }
 
@@ -855,6 +938,15 @@ fn private_token_cache_control(exp_unix: i64, intended_ttl: u64) -> String {
     }
 }
 
+fn private_token_vary(stream_auth: &StreamAuth) -> &'static str {
+    match stream_auth.token_source {
+        Some(PlaybackTokenSource::Header) | Some(PlaybackTokenSource::Cookie) => {
+            "Origin, Cookie, X-Playback-Token"
+        }
+        _ => "Origin",
+    }
+}
+
 fn manifest_cache_policy(
     state: &AppState,
     mode: ManifestMode,
@@ -879,7 +971,7 @@ fn manifest_cache_policy(
             };
             StreamCachePolicy {
                 cache_control: Some(cc),
-                vary: "Origin",
+                vary: private_token_vary(stream_auth),
             }
         }
         None => StreamCachePolicy {
@@ -909,7 +1001,7 @@ fn artifact_cache_policy(
             };
             StreamCachePolicy {
                 cache_control: Some(cc),
-                vary: "Origin",
+                vary: private_token_vary(stream_auth),
             }
         }
         None => StreamCachePolicy {
@@ -945,7 +1037,7 @@ fn redirect_cache_policy_with_ttl(
             let intended_ttl = (raw_ttl / 2).min(60);
             StreamCachePolicy {
                 cache_control: Some(private_token_cache_control(exp_unix, intended_ttl)),
-                vary: "Origin",
+                vary: private_token_vary(stream_auth),
             }
         }
         None => StreamCachePolicy {
@@ -1158,7 +1250,7 @@ fn signed_manifest_cache_policy(
     match stream_auth.via_token_exp {
         Some(exp_unix) => StreamCachePolicy {
             cache_control: Some(private_token_cache_control(exp_unix, max_age)),
-            vary: "Origin",
+            vary: private_token_vary(stream_auth),
         },
         None => StreamCachePolicy {
             cache_control: Some("private, no-store".to_string()),
@@ -1391,6 +1483,27 @@ async fn sign_storyboard_vtt_template(
         },
         policy,
     ))
+}
+
+fn apply_query_token_post_cache<F>(
+    cached: CachedManifest,
+    stream_auth: &StreamAuth,
+    transform: F,
+) -> CachedManifest
+where
+    F: FnOnce(&str, &str) -> String,
+{
+    let Some(ref token) = stream_auth.via_query_token else {
+        return cached;
+    };
+    let rewritten = transform(&cached.body, token);
+    let etag = fnv1a_64_etag(rewritten.as_bytes());
+    CachedManifest {
+        body: Arc::from(rewritten),
+        etag,
+        content_type: cached.content_type,
+        manifest_mode: cached.manifest_mode,
+    }
 }
 
 fn fnv1a_64_etag(bytes: &[u8]) -> String {

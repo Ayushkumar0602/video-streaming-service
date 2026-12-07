@@ -825,7 +825,8 @@ async fn private_streams_enforce_tenant_cache_and_hmac_playback_tokens() {
             .to_vec(),
     )
     .unwrap();
-    assert!(!master_body.contains(&tok));
+    assert!(master_body.contains(&format!("v_360p/index.m3u8?token={tok}")));
+    assert!(!master_body.contains("edge_sig"));
 
     let tok_seg = h
         .router

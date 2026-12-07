@@ -2391,3 +2391,76 @@ async fn sqlite_admin_video_null_title_upload_sql_filter_and_force_fail_guard() 
     assert!(lock3.is_some());
     lock3.unwrap().release().await;
 }
+
+#[tokio::test]
+async fn pool_only_and_worker_mode_connect_without_running_migrations() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("pool_only.db");
+    let cfg = stream_core::DatabaseConfig {
+        url: format!("sqlite://{}?mode=rwc", db_path.display()),
+        max_connections: 4,
+        worker_max_connections: Some(2),
+        acquire_timeout_secs: 5,
+        statement_timeout_secs: 30,
+        connect_retry_max_wait_secs: 1,
+    };
+
+    // Missing SQLite file must NOT be created or migrated by pool-only connect.
+    assert!(stream_metadata::connect_metadata_backend_pool_only(&cfg)
+        .await
+        .is_err());
+    assert!(!db_path.exists());
+
+    // Pre-create an empty unmigrated SQLite file: pool-only and Worker mode must NOT run migrations.
+    std::fs::File::create(&db_path).unwrap();
+    let pool_only = stream_metadata::connect_metadata_backend_pool_only(&cfg)
+        .await
+        .expect("pool-only connect should open existing file without running migrations");
+    let unmigrated_err = pool_only
+        .store()
+        .list_storage_profiles()
+        .await
+        .expect_err("unmigrated DB must fail table query when migrations were skipped");
+    assert!(
+        unmigrated_err.to_string().contains("no such table"),
+        "expected missing table error, got {unmigrated_err}"
+    );
+    drop(pool_only);
+
+    // Connecting in Worker mode must also skip migrations.
+    let worker_backend = stream_metadata::connect_metadata_backend_for_mode(
+        &cfg,
+        stream_core::ServerMode::Worker,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("worker mode connect should succeed without running migrations");
+    let worker_err = worker_backend
+        .store()
+        .list_storage_profiles()
+        .await
+        .expect_err("worker mode connect must not run migrations");
+    assert!(worker_err.to_string().contains("no such table"));
+    drop(worker_backend);
+
+    // Control plane (ServerMode::Api) runs migrations, after which pool-only reads succeed.
+    let api_backend = stream_metadata::connect_metadata_backend_for_mode(
+        &cfg,
+        stream_core::ServerMode::Api,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("API mode must migrate schema");
+    assert!(api_backend.store().list_storage_profiles().await.is_ok());
+    drop(api_backend);
+
+    let playback_pool = stream_metadata::connect_metadata_backend_for_mode_with_migrations(
+        &cfg,
+        stream_core::ServerMode::Api,
+        false,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("pool-only playback connect must read migrated schema");
+    assert!(playback_pool.store().list_storage_profiles().await.is_ok());
+}

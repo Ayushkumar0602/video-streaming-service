@@ -1,0 +1,280 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use stream_core::{
+    AppConfig, AuthMode, ClusterControlBus, EdgeUrlSigner, InProcessControlBus, ManifestCache,
+    MetadataStore, MetricsRecorder, NoopEdgeUrlSigner, NoopMetricsRecorder, ReadyStatusCache,
+    StorageBackend, StorageBackendKind, StorageKeys, StorageResolver, UploadSession, VideoAsset,
+    VideoStatus,
+};
+use stream_http_core::{
+    build_auth_policy, sign_playback_token_at, BoundedManifestCache, BoundedReadyStatusCache,
+    RuntimePolicyCache,
+};
+use stream_metadata::SqliteMetadataStore;
+use stream_playback_api::{build_playback_router, PlaybackState};
+use stream_storage::{OpenDalStorage, RuntimeStorageResolver};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+async fn setup_playback_state(
+    allow_public_streams: bool,
+    auth_mode: AuthMode,
+    signing_secret: Option<&str>,
+) -> (TempDir, PlaybackState, Arc<dyn StorageBackend>) {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("playback.db");
+    let metadata_store = SqliteMetadataStore::connect_and_migrate(&format!(
+        "sqlite://{}?mode=rwc",
+        db_path.display()
+    ))
+    .await
+    .unwrap();
+    let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+
+    let mut cfg = AppConfig::default();
+    cfg.storage.backend = StorageBackendKind::Local;
+    cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.auth.mode = auth_mode;
+    if auth_mode == AuthMode::ApiKey {
+        cfg.auth.api_keys = vec![stream_core::ApiKeyEntry {
+            key: "sk-playback-iso-test".into(),
+            tenant_id: Some("tenant-iso".into()),
+            roles: vec!["reader".into()],
+        }];
+    }
+    cfg.auth.allow_public_streams = allow_public_streams;
+    cfg.auth.playback_signing_secret = signing_secret.map(ToOwned::to_owned);
+
+    let primary: Arc<dyn StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+    let resolver: Arc<dyn StorageResolver> = Arc::new(
+        RuntimeStorageResolver::with_options(
+            cfg.storage.backend,
+            Arc::clone(&primary),
+            Some(dir.path().join("r2-runtime.json")),
+            true,
+        )
+        .await,
+    );
+
+    let auth = build_auth_policy(&cfg.auth).unwrap();
+    let control_bus: Arc<dyn ClusterControlBus> = Arc::new(InProcessControlBus::default());
+    let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
+    let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
+    let url_signer: Arc<dyn EdgeUrlSigner> = Arc::new(NoopEdgeUrlSigner);
+    let metrics: Arc<dyn MetricsRecorder> = Arc::new(NoopMetricsRecorder);
+    let playback_signer = PlaybackState::build_playback_signer(&cfg.auth);
+
+    let state = PlaybackState {
+        config: cfg.clone(),
+        storage_resolver: resolver,
+        metadata,
+        auth,
+        control_bus,
+        runtime_policy: RuntimePolicyCache::from_config(&cfg),
+        manifest_cache,
+        ready_cache,
+        url_signer,
+        playback_signer,
+        metrics,
+        shutting_down: Arc::new(AtomicBool::new(false)),
+    };
+
+    (dir, state, primary)
+}
+
+async fn seed_ready_video(
+    metadata: &dyn MetadataStore,
+    storage: &dyn StorageBackend,
+    video_id: &str,
+) {
+    let mut video = VideoAsset::new_vod(
+        video_id,
+        Some("Playback Test Video".into()),
+        Some("sample.mp4".into()),
+        None,
+    );
+    video.status = VideoStatus::Ready;
+    video.storage_location = "local".to_string();
+    let upload = UploadSession {
+        id: format!("upl_{video_id}"),
+        video_id: video_id.to_string(),
+        target_key: StorageKeys::raw_source(video_id, "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 128,
+        received_bytes: 128,
+        completed: true,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    metadata.create_video(&video, &upload).await.unwrap();
+
+    let master_key = StorageKeys::cmaf_master_hls(video_id).unwrap();
+    let master_body = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nv_720p/prog.m3u8\n";
+    storage
+        .put_bytes(&master_key, bytes::Bytes::from_static(master_body.as_bytes()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn playback_router_serves_streams_and_abr_config_and_rejects_control_admin_worker_routes() {
+    let (_dir, state, storage) = setup_playback_state(true, AuthMode::Disabled, None).await;
+    seed_ready_video(state.metadata.as_ref(), storage.as_ref(), "vid_pb_iso_1").await;
+
+    let app = build_playback_router(state);
+
+    // Playback endpoints work
+    let master_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_iso_1/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(master_res.status(), StatusCode::OK);
+    let master_bytes = master_res.into_body().collect().await.unwrap().to_bytes();
+    let master_text = String::from_utf8(master_bytes.to_vec()).unwrap();
+    assert!(master_text.contains("v_720p/prog.m3u8"));
+
+    let abr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos/vid_pb_iso_1/abr-config")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abr_res.status(), StatusCode::OK);
+    let abr_bytes = abr_res.into_body().collect().await.unwrap().to_bytes();
+    let abr_json: Value = serde_json::from_slice(&abr_bytes).unwrap();
+    assert_eq!(abr_json["video_id"], "vid_pb_iso_1");
+
+    // Health probes work
+    let health_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+    let health_bytes = health_res.into_body().collect().await.unwrap().to_bytes();
+    let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["worker_enabled"], false);
+
+    // Control plane, admin, and worker routes MUST all return 404 Not Found
+    let forbidden_control_routes = [
+        (Method::POST, "/v1/videos"),
+        (Method::GET, "/v1/videos"),
+        (Method::GET, "/v1/videos/vid_pb_iso_1"),
+        (Method::DELETE, "/v1/videos/vid_pb_iso_1"),
+        (Method::POST, "/v1/videos/vid_pb_iso_1/playback-session"),
+        (Method::GET, "/v1/admin/overview"),
+        (Method::GET, "/v1/storage/profiles"),
+        (Method::POST, "/v1/internal/workers/jobs/claim"),
+        (Method::POST, "/v1/internal/workers/jobs/job1/complete"),
+        (Method::GET, "/admin/"),
+        (Method::GET, "/admin"),
+        (Method::GET, "/v1/diagnostics/logs"),
+        (Method::GET, "/v1/audit/events"),
+    ];
+
+    for (method, uri) in forbidden_control_routes {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 Not Found for {method} {uri} on playback router"
+        );
+    }
+}
+
+#[tokio::test]
+async fn playback_router_enforces_401_on_private_streams_and_accepts_signed_playback_token() {
+    let secret = "playback-isolation-secret-32-bytes!";
+    let (_dir, state, storage) =
+        setup_playback_state(false, AuthMode::ApiKey, Some(secret)).await;
+    seed_ready_video(state.metadata.as_ref(), storage.as_ref(), "vid_pb_priv_1").await;
+
+    let app = build_playback_router(state);
+
+    // Unauthenticated requests to master.m3u8 and abr-config must fail with 401
+    for uri in [
+        "/streams/vid_pb_priv_1/master.m3u8",
+        "/v1/videos/vid_pb_priv_1/abr-config",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 Unauthorized for private {uri}"
+        );
+    }
+
+    // Signed playback token succeeds on both master.m3u8 and abr-config
+    let exp = chrono::Utc::now().timestamp() + 300;
+    let tok = sign_playback_token_at(secret, "vid_pb_priv_1", exp);
+    let master_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/streams/vid_pb_priv_1/master.m3u8?token={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(master_ok.status(), StatusCode::OK);
+
+    let abr_ok = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/videos/vid_pb_priv_1/abr-config")
+                .header("x-playback-token", tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abr_ok.status(), StatusCode::OK);
+}

@@ -43,7 +43,8 @@ impl IntoResponse for ApiError {
     }
 }
 
-pub(crate) fn json_error_response(
+/// Builds a structured JSON error response with the given HTTP status, error code, and message.
+pub fn json_error_response(
     status: StatusCode,
     code: &'static str,
     message: impl Into<String>,

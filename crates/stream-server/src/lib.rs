@@ -15,21 +15,27 @@ use axum::Router;
 use chrono::{DateTime, Utc};
 pub use diagnostics::{RingDiagnosticsLogStore, RingLogLayer};
 use stream_api::{
-    build_admin_router, build_router, spawn_api_control_bus_listener, AppState,
-    BoundedManifestCache, BoundedReadyStatusCache, HotReloadableAuthPolicy, IdempotencyLockPool,
-    PrometheusMetricsRecorder, RuntimePolicyCache, TokenBucketRateLimiter,
+    build_admin_router, build_control_plane_router, build_router, spawn_api_control_bus_listener,
+    AppState, BoundedManifestCache, BoundedReadyStatusCache, HotReloadableAuthPolicy,
+    IdempotencyLockPool, PrometheusMetricsRecorder, RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use stream_core::{
-    is_aes128_encryption_mode, is_loopback_host, new_id, resolve_aes128_derivation_secret as core_resolve_aes128_derivation_secret,
-    AppConfig, AuthMode, AuthPolicy, CancellationRegistry, ClusterControlBus,
-    ComputeDispatchRequest, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
-    JobDispatcherPort, JobQueue, ManifestCache, MediaCapabilities, MediaInspector, MetadataStore,
-    MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache, RuntimePolicySnapshot,
-    SecretCipher, ServerMode, StaticAes128KeyProvider, StorageBackend, StorageBackendKind,
-    StorageResolver, TranscodeEngine, WebhookNotifier,
+    is_aes128_encryption_mode, is_loopback_host, new_id,
+    resolve_aes128_derivation_secret as core_resolve_aes128_derivation_secret, AppConfig,
+    AuthMode, AuthPolicy, CancellationRegistry, ClusterControlBus, ComputeDispatchRequest,
+    CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobDispatcherPort, JobQueue,
+    ManifestCache, MediaCapabilities, MediaInspector, MetadataStore, MetricsRecorder,
+    NoopMetricsRecorder, Packager, ReadyStatusCache, RuntimePolicySnapshot, SecretCipher,
+    ServerMode, StaticAes128KeyProvider, StorageBackend, StorageBackendKind, StorageResolver,
+    TranscodeEngine, WebhookNotifier,
 };
 use stream_media::{detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector};
-use stream_metadata::{connect_control_bus, connect_metadata_backend_for_mode};
+use stream_metadata::{
+    connect_control_bus, connect_metadata_backend_for_mode_with_migrations,
+};
+use stream_playback_api::{
+    build_playback_router, spawn_playback_control_bus_listener, PlaybackState,
+};
 use stream_queue::connect_job_queue;
 use stream_storage::cipher::generate_random_token;
 use stream_storage::{
@@ -59,12 +65,45 @@ pub struct ServerRuntime {
     pub control_bus_shutdown: CancellationToken,
 }
 
+/// Dedicated control-plane runtime (`stream-control-plane` binary).
+pub struct ControlPlaneRuntime {
+    pub config: AppConfig,
+    pub state: AppState,
+    pub router: Router,
+    pub admin_router: Option<Router>,
+    pub maintenance: MaintenanceCoordinator,
+    pub metrics: Arc<dyn MetricsRecorder>,
+    pub shutting_down: Arc<AtomicBool>,
+    pub control_bus_shutdown: CancellationToken,
+}
+
+/// Dedicated lean playback-plane runtime (`stream-playback` binary).
+pub struct PlaybackRuntime {
+    pub config: AppConfig,
+    pub state: PlaybackState,
+    pub router: Router,
+    pub metrics: Arc<dyn MetricsRecorder>,
+    pub shutting_down: Arc<AtomicBool>,
+    pub control_bus_shutdown: CancellationToken,
+}
+
+/// Dedicated worker-plane runtime (`stream-worker` binary).
+pub struct WorkerRuntime {
+    pub config: AppConfig,
+    pub orchestrator: PipelineOrchestrator,
+    pub maintenance: Option<MaintenanceCoordinator>,
+    pub metrics: Arc<dyn MetricsRecorder>,
+    pub capabilities: MediaCapabilities,
+    pub shutting_down: Arc<AtomicBool>,
+    pub control_bus_shutdown: CancellationToken,
+}
+
 struct CoreRuntimeDeps {
     storage: Arc<dyn StorageBackend>,
     storage_resolver: Arc<dyn StorageResolver>,
     metadata: Arc<dyn MetadataStore>,
-    queue: Arc<dyn JobQueue>,
-    auth: Arc<dyn AuthPolicy>,
+    queue: Option<Arc<dyn JobQueue>>,
+    auth: Option<Arc<dyn AuthPolicy>>,
     cancellations: Arc<CancellationRegistry>,
     control_bus: Arc<dyn ClusterControlBus>,
     control_bus_shutdown: CancellationToken,
@@ -72,21 +111,47 @@ struct CoreRuntimeDeps {
     shutting_down: Arc<AtomicBool>,
 }
 
-/// Initializes storage, database, queue, media capabilities, worker orchestrator, and Axum router.
-pub async fn build_runtime(cfg: AppConfig, web_dir: Option<PathBuf>) -> CoreResult<ServerRuntime> {
-    let diagnostics_logs: Arc<dyn DiagnosticsLogStore> =
-        Arc::new(RingDiagnosticsLogStore::default());
-    build_runtime_with_logs(cfg, web_dir, diagnostics_logs).await
+/// Loads [`AppConfig`] from `config_path` and applies optional `otlp_endpoint` override + validation.
+pub fn load_config_with_otlp(
+    config_path: Option<&std::path::Path>,
+    otlp_endpoint: Option<String>,
+) -> CoreResult<AppConfig> {
+    let mut cfg = AppConfig::load(config_path)?;
+    if let Some(endpoint) = otlp_endpoint {
+        cfg.observability.otlp_endpoint = Some(endpoint);
+        cfg.validate()?;
+    }
+    Ok(cfg)
 }
 
-/// Initializes the server runtime using the supplied [`DiagnosticsLogStore`].
-pub async fn build_runtime_with_logs(
-    mut cfg: AppConfig,
-    web_dir: Option<PathBuf>,
-    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
-) -> CoreResult<ServerRuntime> {
-    cfg.validate()?;
+/// Waits for `Ctrl-C` or `SIGTERM` and cancels `shutdown`.
+pub async fn wait_for_shutdown_signal(shutdown: CancellationToken) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
 
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("received Ctrl-C, initiating graceful shutdown"),
+        _ = terminate => info!("received SIGTERM, initiating graceful shutdown"),
+    }
+
+    shutdown.cancel();
+}
+
+fn warn_on_upload_ttl_and_local_redirect(cfg: &AppConfig) {
     if cfg.server.upload_expiry_secs < cfg.storage.signed_url_ttl_secs {
         tracing::warn!(
             upload_expiry_secs = cfg.server.upload_expiry_secs,
@@ -110,7 +175,19 @@ pub async fn build_runtime_with_logs(
             "storage.redirect_segments_to_public_url is true with local backend and unset storage.public_base_url; local segments will proxy directly while external S3/R2 objects use signed redirects"
         );
     }
+}
 
+fn warn_split_local_storage(plane: &str, cfg: &AppConfig) {
+    if cfg.storage.backend == StorageBackendKind::Local {
+        tracing::warn!(
+            plane,
+            local_root = %cfg.storage.local_root,
+            "split-plane service started with local storage backend; ensure a shared filesystem is mounted or use S3/R2/GCS/AzBlob object storage in multi-node deployments"
+        );
+    }
+}
+
+fn maybe_generate_ephemeral_admin_token(cfg: &mut AppConfig) -> CoreResult<()> {
     let admin_listen_addr = cfg
         .security
         .admin_listen_addr
@@ -142,39 +219,105 @@ pub async fn build_runtime_with_logs(
         );
         cfg.security.admin_bootstrap_token = Some(token);
     }
+    Ok(())
+}
 
-    let core = build_core_deps(&cfg).await?;
-
-    let persisted_policy = core.metadata.get_runtime_policy().await?;
+fn validate_aes128_secret(
+    cfg: &AppConfig,
+    persisted_policy: Option<&RuntimePolicySnapshot>,
+) -> CoreResult<()> {
     let effective_encryption_mode = persisted_policy
-        .as_ref()
         .map(|p| p.media.encryption_mode.as_str())
         .filter(|m| !m.trim().is_empty())
         .unwrap_or(cfg.transcoder.encryption_mode.as_str());
     if is_aes128_encryption_mode(effective_encryption_mode)
-        && core_resolve_aes128_derivation_secret(&cfg, None).is_none()
+        && core_resolve_aes128_derivation_secret(cfg, None).is_none()
     {
         return Err(CoreError::Validation(
             "encryption_mode = 'aes-128' requires shared STREAM_MASTER_KEY (>= 32 bytes) or [auth].jwt_hs256_secret (cannot fall back to ephemeral security.admin_bootstrap_token)".into(),
         ));
     }
+    Ok(())
+}
+
+fn has_admin_listener(cfg: &AppConfig) -> bool {
+    cfg.security
+        .admin_listen_addr
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn build_maintenance_coordinator(
+    cfg: &AppConfig,
+    core: &CoreRuntimeDeps,
+    dispatch_bridge: Option<Arc<dyn JobDispatcherPort>>,
+) -> CoreResult<MaintenanceCoordinator> {
+    let queue = core
+        .queue
+        .as_ref()
+        .ok_or_else(|| CoreError::External("job queue missing for maintenance coordinator".into()))?;
+    let webhook: Arc<dyn WebhookNotifier> = Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
+    let mut m = MaintenanceCoordinator::new(
+        cfg.clone(),
+        Arc::clone(&core.metadata),
+        Arc::clone(queue),
+        Arc::clone(&core.storage_resolver),
+        webhook,
+        Arc::clone(&core.metrics),
+    )
+    .with_control_bus(Arc::clone(&core.control_bus));
+    if let Some(bridge) = dispatch_bridge {
+        m = m.with_dispatch_bridge(bridge);
+    }
+    Ok(m)
+}
+
+/// Initializes storage, database, queue, media capabilities, worker orchestrator, and Axum router.
+pub async fn build_runtime(cfg: AppConfig, web_dir: Option<PathBuf>) -> CoreResult<ServerRuntime> {
+    let diagnostics_logs: Arc<dyn DiagnosticsLogStore> =
+        Arc::new(RingDiagnosticsLogStore::default());
+    build_runtime_with_logs(cfg, web_dir, diagnostics_logs).await
+}
+
+/// Initializes the server runtime using the supplied [`DiagnosticsLogStore`].
+pub async fn build_runtime_with_logs(
+    mut cfg: AppConfig,
+    web_dir: Option<PathBuf>,
+    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
+) -> CoreResult<ServerRuntime> {
+    cfg.validate()?;
+    warn_on_upload_ttl_and_local_redirect(&cfg);
+
+    let is_http_plane = matches!(cfg.server.mode, ServerMode::Api | ServerMode::All);
+    if is_http_plane {
+        maybe_generate_ephemeral_admin_token(&mut cfg)?;
+    }
+
+    let run_migrations = is_http_plane;
+    let init_auth = is_http_plane;
+    let init_queue = true;
+    let core = build_core_deps_with_mode_options(
+        &cfg,
+        cfg.server.mode,
+        run_migrations,
+        init_auth,
+        init_queue,
+    )
+    .await?;
+
+    let persisted_policy = core.metadata.get_runtime_policy().await?;
+    validate_aes128_secret(&cfg, persisted_policy.as_ref())?;
 
     let (capabilities, orchestrator) = match cfg.server.mode {
         ServerMode::Api => (MediaCapabilities::default(), None),
         ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp | ServerMode::All => {
             let capabilities =
                 detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
-            let orchestrator = build_worker_orchestrator(&cfg, &core, &capabilities);
+            let orchestrator = build_worker_orchestrator(&cfg, &core, &capabilities)?;
             (capabilities, Some(orchestrator))
         }
     };
-
-    let has_admin_listener = cfg
-        .security
-        .admin_listen_addr
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
 
     let (state, router, admin_router) = match cfg.server.mode {
         ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp => (None, None, None),
@@ -189,29 +332,17 @@ pub async fn build_runtime_with_logs(
             .await?;
             let router = build_router(state.clone(), web_dir.clone());
             let admin_router =
-                has_admin_listener.then(|| build_admin_router(state.clone(), web_dir));
+                has_admin_listener(&cfg).then(|| build_admin_router(state.clone(), web_dir));
             (Some(state), Some(router), admin_router)
         }
     };
 
     let maintenance = match cfg.server.mode {
-        ServerMode::Api | ServerMode::Worker | ServerMode::All => {
-            let webhook: Arc<dyn WebhookNotifier> =
-                Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
-            let mut m = MaintenanceCoordinator::new(
-                cfg.clone(),
-                Arc::clone(&core.metadata),
-                Arc::clone(&core.queue),
-                Arc::clone(&core.storage_resolver),
-                webhook,
-                Arc::clone(&core.metrics),
-            )
-            .with_control_bus(Arc::clone(&core.control_bus));
-            if let Some(ref s) = state {
-                m = m.with_dispatch_bridge(Arc::clone(&s.dispatch_bridge));
-            }
-            Some(m)
-        }
+        ServerMode::Api | ServerMode::Worker | ServerMode::All => Some(build_maintenance_coordinator(
+            &cfg,
+            &core,
+            state.as_ref().map(|s| Arc::clone(&s.dispatch_bridge)),
+        )?),
         ServerMode::WorkerOnce | ServerMode::WorkerHttp => None,
     };
 
@@ -220,6 +351,151 @@ pub async fn build_runtime_with_logs(
         state,
         router,
         admin_router,
+        orchestrator,
+        maintenance,
+        metrics: core.metrics,
+        capabilities,
+        shutting_down: core.shutting_down,
+        control_bus_shutdown: core.control_bus_shutdown,
+    })
+}
+
+/// Initializes the dedicated Control Plane runtime (`stream-control-plane` binary).
+pub async fn build_control_plane_runtime_with_logs(
+    mut cfg: AppConfig,
+    web_dir: Option<PathBuf>,
+    diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
+) -> CoreResult<ControlPlaneRuntime> {
+    cfg.server.mode = ServerMode::Api;
+    cfg.validate()?;
+    warn_on_upload_ttl_and_local_redirect(&cfg);
+    maybe_generate_ephemeral_admin_token(&mut cfg)?;
+
+    let core = build_core_deps_with_mode_options(&cfg, ServerMode::Api, true, true, true).await?;
+    let persisted_policy = core.metadata.get_runtime_policy().await?;
+    validate_aes128_secret(&cfg, persisted_policy.as_ref())?;
+
+    let capabilities = MediaCapabilities::default();
+    let state = build_api_state(
+        &cfg,
+        &core,
+        &capabilities,
+        diagnostics_logs,
+        persisted_policy,
+    )
+    .await?;
+    let router = build_control_plane_router(state.clone(), web_dir.clone());
+    let admin_router = has_admin_listener(&cfg).then(|| build_admin_router(state.clone(), web_dir));
+    let maintenance =
+        build_maintenance_coordinator(&cfg, &core, Some(Arc::clone(&state.dispatch_bridge)))?;
+
+    Ok(ControlPlaneRuntime {
+        config: cfg,
+        state,
+        router,
+        admin_router,
+        maintenance,
+        metrics: core.metrics,
+        shutting_down: core.shutting_down,
+        control_bus_shutdown: core.control_bus_shutdown,
+    })
+}
+
+/// Initializes the dedicated lean Playback Plane runtime (`stream-playback` binary).
+///
+/// Never runs DB migrations and never instantiates `PipelineOrchestrator`, `JobQueue`,
+/// `MaintenanceCoordinator`, or `MediaCapabilities`.
+pub async fn build_playback_runtime(cfg: AppConfig) -> CoreResult<PlaybackRuntime> {
+    cfg.validate()?;
+    warn_split_local_storage("stream-playback", &cfg);
+    if cfg.storage.redirect_segments_to_public_url
+        && cfg.storage.backend == StorageBackendKind::Local
+        && cfg
+            .storage
+            .public_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        tracing::warn!(
+            "storage.redirect_segments_to_public_url is true with local backend and unset storage.public_base_url; local segments will proxy directly while external S3/R2 objects use signed redirects"
+        );
+    }
+
+    let core =
+        build_core_deps_with_mode_options(&cfg, ServerMode::Api, false, true, false).await?;
+    let persisted_policy = core.metadata.get_runtime_policy().await?;
+    validate_aes128_secret(&cfg, persisted_policy.as_ref())?;
+
+    let auth = core
+        .auth
+        .ok_or_else(|| CoreError::External("auth policy missing in playback runtime".into()))?;
+    let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
+    let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
+    let url_signer: Arc<dyn EdgeUrlSigner> = build_edge_url_signer(&cfg.storage)?;
+    let playback_signer = PlaybackState::build_playback_signer(&cfg.auth);
+    let initial_policy =
+        persisted_policy.unwrap_or_else(|| RuntimePolicySnapshot::from_config(&cfg));
+    let runtime_policy = RuntimePolicyCache::new(initial_policy);
+
+    let state = PlaybackState {
+        config: cfg.clone(),
+        storage_resolver: core.storage_resolver,
+        metadata: core.metadata,
+        auth,
+        control_bus: core.control_bus,
+        runtime_policy,
+        manifest_cache,
+        ready_cache,
+        url_signer,
+        playback_signer,
+        metrics: Arc::clone(&core.metrics),
+        shutting_down: Arc::clone(&core.shutting_down),
+    };
+    let router = build_playback_router(state.clone());
+
+    Ok(PlaybackRuntime {
+        config: cfg,
+        state,
+        router,
+        metrics: core.metrics,
+        shutting_down: core.shutting_down,
+        control_bus_shutdown: core.control_bus_shutdown,
+    })
+}
+
+/// Initializes the dedicated Worker Plane runtime (`stream-worker` binary).
+///
+/// Never runs DB migrations and skips `HotReloadableAuthPolicy` initialization.
+pub async fn build_worker_runtime(cfg: AppConfig) -> CoreResult<WorkerRuntime> {
+    if !matches!(
+        cfg.server.mode,
+        ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp
+    ) {
+        return Err(CoreError::Validation(format!(
+            "stream-worker requires worker, worker-once, or worker-http mode (got '{}')",
+            cfg.server.mode.as_str()
+        )));
+    }
+    cfg.validate()?;
+    warn_split_local_storage("stream-worker", &cfg);
+
+    let core =
+        build_core_deps_with_mode_options(&cfg, cfg.server.mode, false, false, true).await?;
+    let persisted_policy = core.metadata.get_runtime_policy().await?;
+    validate_aes128_secret(&cfg, persisted_policy.as_ref())?;
+
+    let capabilities = detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
+    let orchestrator = build_worker_orchestrator(&cfg, &core, &capabilities)?;
+    let maintenance = if cfg.server.mode == ServerMode::Worker {
+        Some(build_maintenance_coordinator(&cfg, &core, None)?)
+    } else {
+        None
+    };
+
+    Ok(WorkerRuntime {
+        config: cfg,
         orchestrator,
         maintenance,
         metrics: core.metrics,
@@ -266,29 +542,68 @@ fn build_secret_cipher(
     Ok(Arc::new(keyfile_cipher))
 }
 
-async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
+async fn build_core_deps_with_mode_options(
+    cfg: &AppConfig,
+    db_mode: ServerMode,
+    run_migrations: bool,
+    init_auth: bool,
+    init_queue: bool,
+) -> CoreResult<CoreRuntimeDeps> {
     let r2_config_path = resolve_r2_runtime_path(cfg);
     let cipher = build_secret_cipher(cfg, &r2_config_path)?;
     validate_cipher_for_config(cfg, cipher.as_ref())?;
-    build_core_deps_with_cipher(cfg, cipher, r2_config_path).await
+    build_core_deps_with_options(
+        cfg,
+        cipher,
+        r2_config_path,
+        db_mode,
+        run_migrations,
+        init_auth,
+        init_queue,
+    )
+    .await
 }
 
+#[allow(dead_code)]
 async fn build_core_deps_with_cipher(
     cfg: &AppConfig,
     cipher: Arc<dyn SecretCipher>,
     r2_config_path: PathBuf,
 ) -> CoreResult<CoreRuntimeDeps> {
+    let is_http_plane = matches!(cfg.server.mode, ServerMode::Api | ServerMode::All);
+    build_core_deps_with_options(
+        cfg,
+        cipher,
+        r2_config_path,
+        cfg.server.mode,
+        is_http_plane,
+        is_http_plane,
+        true,
+    )
+    .await
+}
+
+async fn build_core_deps_with_options(
+    cfg: &AppConfig,
+    cipher: Arc<dyn SecretCipher>,
+    r2_config_path: PathBuf,
+    db_mode: ServerMode,
+    run_migrations: bool,
+    init_auth: bool,
+    init_queue: bool,
+) -> CoreResult<CoreRuntimeDeps> {
     let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
     let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
 
     let control_bus_shutdown = CancellationToken::new();
-    let db_backend = connect_metadata_backend_for_mode(
+    let db_backend = connect_metadata_backend_for_mode_with_migrations(
         &cfg.database,
-        cfg.server.mode,
+        db_mode,
+        run_migrations,
         control_bus_shutdown.clone(),
     )
     .await?;
-    let queue = connect_job_queue(&db_backend);
+    let queue = init_queue.then(|| connect_job_queue(&db_backend));
     let metadata = db_backend.store();
     let control_bus = connect_control_bus(&db_backend, control_bus_shutdown.clone());
 
@@ -306,16 +621,20 @@ async fn build_core_deps_with_cipher(
         .await?,
     );
 
-    let auth: Arc<dyn AuthPolicy> = Arc::new(
-        HotReloadableAuthPolicy::new_with_options_and_hardened(
-            cfg.auth.clone(),
-            Arc::clone(&metadata),
-            cipher,
-            cfg.webhooks.allow_private_urls,
-            cfg.security.hardened && !cfg.security.allow_unauthenticated_ingest,
-        )
-        .await?,
-    );
+    let auth: Option<Arc<dyn AuthPolicy>> = if init_auth {
+        Some(Arc::new(
+            HotReloadableAuthPolicy::new_with_options_and_hardened(
+                cfg.auth.clone(),
+                Arc::clone(&metadata),
+                cipher,
+                cfg.webhooks.allow_private_urls,
+                cfg.security.hardened && !cfg.security.allow_unauthenticated_ingest,
+            )
+            .await?,
+        ))
+    } else {
+        None
+    };
     let cancellations = Arc::new(CancellationRegistry::new());
     let metrics: Arc<dyn MetricsRecorder> = if cfg.observability.metrics_enabled {
         Arc::new(PrometheusMetricsRecorder::new())
@@ -342,7 +661,11 @@ fn build_worker_orchestrator(
     cfg: &AppConfig,
     core: &CoreRuntimeDeps,
     capabilities: &MediaCapabilities,
-) -> PipelineOrchestrator {
+) -> CoreResult<PipelineOrchestrator> {
+    let queue = core
+        .queue
+        .as_ref()
+        .ok_or_else(|| CoreError::External("job queue missing for worker orchestrator".into()))?;
     let probe_timeout = std::time::Duration::from_secs(cfg.transcoder.probe_timeout_secs);
     let transcode_timeout = std::time::Duration::from_secs(cfg.transcoder.transcode_timeout_secs);
     let inspector: Arc<dyn MediaInspector> =
@@ -364,7 +687,7 @@ fn build_worker_orchestrator(
             storage: Arc::clone(&core.storage),
             storage_resolver: Arc::clone(&core.storage_resolver),
             metadata: Arc::clone(&core.metadata),
-            queue: Arc::clone(&core.queue),
+            queue: Arc::clone(queue),
             inspector,
             transcoder,
             packager,
@@ -381,7 +704,7 @@ fn build_worker_orchestrator(
             orchestrator = orchestrator.with_encryption_provider(Arc::new(provider));
         }
     }
-    orchestrator
+    Ok(orchestrator)
 }
 
 /// Resolves the deterministic AES-128 content key derivation secret shared by `stream-worker` and `stream-api`.
@@ -396,6 +719,14 @@ async fn build_api_state(
     diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
     persisted_policy: Option<RuntimePolicySnapshot>,
 ) -> CoreResult<AppState> {
+    let queue = core
+        .queue
+        .as_ref()
+        .ok_or_else(|| CoreError::External("job queue missing in control-plane API state".into()))?;
+    let auth = core
+        .auth
+        .as_ref()
+        .ok_or_else(|| CoreError::External("auth policy missing in control-plane API state".into()))?;
     let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
     let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
     let url_signer: Arc<dyn EdgeUrlSigner> = build_edge_url_signer(&cfg.storage)?;
@@ -420,8 +751,8 @@ async fn build_api_state(
         storage: Arc::clone(&core.storage),
         storage_resolver: Arc::clone(&core.storage_resolver),
         metadata: Arc::clone(&core.metadata),
-        queue: Arc::clone(&core.queue),
-        auth: Arc::clone(&core.auth),
+        queue: Arc::clone(queue),
+        auth: Arc::clone(auth),
         cancellations: Arc::clone(&core.cancellations),
         control_bus: Arc::clone(&core.control_bus),
         runtime_policy,
@@ -541,96 +872,23 @@ pub async fn run_runtime_with_options(
             }
             serve_res
         }
-        ServerMode::Worker => {
+        ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp => {
             let orchestrator = runtime.orchestrator.ok_or_else(|| {
-                CoreError::External("worker orchestrator missing in ServerMode::Worker".into())
+                CoreError::External(format!(
+                    "worker orchestrator missing in ServerMode::{mode:?}"
+                ))
             })?;
-            let metrics_task = if runtime.config.observability.metrics_enabled {
-                if let Some(addr) = runtime
-                    .config
-                    .observability
-                    .worker_metrics_listen_addr
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let listener = bind_addr(addr).await?;
-                    let local_addr = listener
-                        .local_addr()
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|_| addr.to_string());
-                    info!(address = %local_addr, "Worker metrics HTTP server listening");
-                    let metrics_router = stream_api::build_worker_metrics_router(
-                        Arc::clone(&runtime.metrics),
-                        runtime.config.observability.metrics_enabled,
-                        runtime.config.observability.metrics_auth_token.clone(),
-                    );
-                    let metrics_shutdown = shutdown.clone();
-                    let metrics_shutting_down = Arc::clone(&shutting_down);
-                    Some(tokio::spawn(async move {
-                        serve_http(
-                            listener,
-                            metrics_router,
-                            metrics_shutdown,
-                            metrics_shutting_down,
-                            grace_secs,
-                        )
-                        .await
-                    }))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let maint_task = runtime.maintenance.map(|m| {
-                let tok = shutdown.clone();
-                tokio::spawn(async move { m.run_loop(tok).await })
-            });
-            let worker_id = format!("worker-{}", new_id());
-            orchestrator.run_worker_loop(worker_id, shutdown).await;
-            if let Some(h) = maint_task {
-                let _ = h.await;
-            }
-            if let Some(handle) = metrics_task {
-                match handle.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => return Err(err),
-                    Err(err) => {
-                        return Err(CoreError::External(format!(
-                            "worker metrics listener task failed: {err}"
-                        )))
-                    }
-                }
-            }
-            Ok(())
-        }
-        ServerMode::WorkerOnce => {
-            let orchestrator = runtime.orchestrator.ok_or_else(|| {
-                CoreError::External("worker orchestrator missing in ServerMode::WorkerOnce".into())
-            })?;
-            let target = resolve_worker_once_target(job_id.as_deref(), claim_next)?;
-            let worker_id = format!("worker-once-{}", new_id());
-            match target {
-                WorkerOnceTarget::JobId(target_job) => {
-                    let _ = orchestrator
-                        .execute_single_job_with_shutdown(&worker_id, &target_job, shutdown)
-                        .await?;
-                }
-                WorkerOnceTarget::ClaimNext => {
-                    let _ = orchestrator
-                        .execute_next_job_with_shutdown(&worker_id, shutdown)
-                        .await?;
-                }
-            }
-            Ok(())
-        }
-        ServerMode::WorkerHttp => {
-            let orchestrator = runtime.orchestrator.ok_or_else(|| {
-                CoreError::External("worker orchestrator missing in ServerMode::WorkerHttp".into())
-            })?;
-            serve_worker_http_listener(&runtime.config, orchestrator, runtime.metrics, shutdown)
-                .await
+            run_worker_mode(
+                &runtime.config,
+                orchestrator,
+                runtime.maintenance,
+                runtime.metrics,
+                shutting_down,
+                job_id,
+                claim_next,
+                shutdown,
+            )
+            .await
         }
         ServerMode::All => {
             let orchestrator = runtime.orchestrator.clone().ok_or_else(|| {
@@ -671,6 +929,190 @@ pub async fn run_runtime_with_options(
     };
     runtime.control_bus_shutdown.cancel();
     res
+}
+
+/// Runs the dedicated Control Plane runtime (`stream-control-plane` binary) until `shutdown` is cancelled.
+pub async fn run_control_plane_runtime(
+    runtime: ControlPlaneRuntime,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    let grace_secs = runtime.config.server.shutdown_grace_secs;
+    let shutting_down = Arc::clone(&runtime.shutting_down);
+    info!(
+        host = %runtime.config.server.host,
+        port = runtime.config.server.port,
+        "starting stream-control-plane"
+    );
+    let bound = bind_http_listeners(&runtime.config, runtime.router, runtime.admin_router).await?;
+    let bus_listener = spawn_api_control_bus_listener(&runtime.state, shutdown.clone());
+    let watchdog = spawn_api_stale_job_watchdog(&runtime.state, shutdown.clone());
+    let maint = runtime.maintenance;
+    let maint_tok = shutdown.clone();
+    let maint_task = tokio::spawn(async move { maint.run_loop(maint_tok).await });
+    let serve_res = serve_bound_listeners(bound, shutdown, shutting_down, grace_secs).await;
+    let _ = bus_listener.await;
+    let _ = watchdog.await;
+    let _ = maint_task.await;
+    runtime.control_bus_shutdown.cancel();
+    serve_res
+}
+
+/// Runs the dedicated Playback Plane runtime (`stream-playback` binary) until `shutdown` is cancelled.
+pub async fn run_playback_runtime(
+    runtime: PlaybackRuntime,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    let grace_secs = runtime.config.server.shutdown_grace_secs;
+    let shutting_down = Arc::clone(&runtime.shutting_down);
+    let public_addr = format!("{}:{}", runtime.config.server.host, runtime.config.server.port);
+    let listener = bind_addr(&public_addr).await?;
+    let public_local: SocketAddr = listener
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], runtime.config.server.port)));
+    info!(address = %public_local, "Playback HTTP server listening");
+
+    let bus_listener = spawn_playback_control_bus_listener(&runtime.state, shutdown.clone());
+    let serve_res = serve_http(
+        listener,
+        runtime.router,
+        shutdown,
+        shutting_down,
+        grace_secs,
+    )
+    .await;
+    let _ = bus_listener.await;
+    runtime.control_bus_shutdown.cancel();
+    serve_res
+}
+
+/// Runs the dedicated Worker Plane runtime (`stream-worker` binary).
+pub async fn run_worker_runtime(
+    runtime: WorkerRuntime,
+    job_id: Option<String>,
+    claim_next: bool,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    info!(
+        mode = runtime.config.server.mode.as_str(),
+        ffmpeg_available = runtime.capabilities.ffmpeg_available,
+        ffprobe_available = runtime.capabilities.ffprobe_available,
+        shaka_available = runtime.capabilities.shaka_available,
+        encoder = runtime.capabilities.encoder.as_str(),
+        "starting stream-worker"
+    );
+    let res = run_worker_mode(
+        &runtime.config,
+        runtime.orchestrator,
+        runtime.maintenance,
+        runtime.metrics,
+        runtime.shutting_down,
+        job_id,
+        claim_next,
+        shutdown,
+    )
+    .await;
+    runtime.control_bus_shutdown.cancel();
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_mode(
+    cfg: &AppConfig,
+    orchestrator: PipelineOrchestrator,
+    maintenance: Option<MaintenanceCoordinator>,
+    metrics: Arc<dyn MetricsRecorder>,
+    shutting_down: Arc<AtomicBool>,
+    job_id: Option<String>,
+    claim_next: bool,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    let grace_secs = cfg.server.shutdown_grace_secs;
+    match cfg.server.mode {
+        ServerMode::Worker => {
+            let metrics_task = if cfg.observability.metrics_enabled {
+                if let Some(addr) = cfg
+                    .observability
+                    .worker_metrics_listen_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let listener = bind_addr(addr).await?;
+                    let local_addr = listener
+                        .local_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|_| addr.to_string());
+                    info!(address = %local_addr, "Worker metrics HTTP server listening");
+                    let metrics_router = stream_api::build_worker_metrics_router(
+                        Arc::clone(&metrics),
+                        cfg.observability.metrics_enabled,
+                        cfg.observability.metrics_auth_token.clone(),
+                    );
+                    let metrics_shutdown = shutdown.clone();
+                    let metrics_shutting_down = Arc::clone(&shutting_down);
+                    Some(tokio::spawn(async move {
+                        serve_http(
+                            listener,
+                            metrics_router,
+                            metrics_shutdown,
+                            metrics_shutting_down,
+                            grace_secs,
+                        )
+                        .await
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let maint_task = maintenance.map(|m| {
+                let tok = shutdown.clone();
+                tokio::spawn(async move { m.run_loop(tok).await })
+            });
+            let worker_id = format!("worker-{}", new_id());
+            orchestrator.run_worker_loop(worker_id, shutdown).await;
+            if let Some(h) = maint_task {
+                let _ = h.await;
+            }
+            if let Some(handle) = metrics_task {
+                match handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(err),
+                    Err(err) => {
+                        return Err(CoreError::External(format!(
+                            "worker metrics listener task failed: {err}"
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        }
+        ServerMode::WorkerOnce => {
+            let target = resolve_worker_once_target(job_id.as_deref(), claim_next)?;
+            let worker_id = format!("worker-once-{}", new_id());
+            match target {
+                WorkerOnceTarget::JobId(target_job) => {
+                    let _ = orchestrator
+                        .execute_single_job_with_shutdown(&worker_id, &target_job, shutdown)
+                        .await?;
+                }
+                WorkerOnceTarget::ClaimNext => {
+                    let _ = orchestrator
+                        .execute_next_job_with_shutdown(&worker_id, shutdown)
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+        ServerMode::WorkerHttp => {
+            serve_worker_http_listener(cfg, orchestrator, metrics, shutdown).await
+        }
+        other => Err(CoreError::Validation(format!(
+            "unexpected worker mode '{}'",
+            other.as_str()
+        ))),
+    }
 }
 
 struct BoundHttpListeners {
@@ -1077,10 +1519,17 @@ mod tests {
         assert_eq!(authed.status(), StatusCode::OK);
     }
 
+    async fn migrate_test_db(cfg: &AppConfig) {
+        let _ = stream_metadata::SqliteMetadataStore::connect_and_migrate(&cfg.database.url)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn build_runtime_worker_mode_skips_api_state_and_router() {
         let dir = TempDir::new().unwrap();
         let cfg = test_config(&dir, ServerMode::Worker, "stream_worker.db");
+        migrate_test_db(&cfg).await;
 
         let runtime = build_runtime(cfg, None).await.unwrap();
         assert!(runtime.state.is_none());
@@ -1232,6 +1681,7 @@ mod tests {
     async fn worker_once_requires_job_id_and_exits_idempotently_when_job_missing() {
         let dir = TempDir::new().unwrap();
         let cfg = test_config(&dir, ServerMode::WorkerOnce, "stream_worker_once.db");
+        migrate_test_db(&cfg).await;
         let runtime = build_runtime(cfg, None).await.unwrap();
         assert!(runtime.router.is_none());
         assert!(runtime.orchestrator.is_some());
@@ -1317,6 +1767,7 @@ mod tests {
     async fn worker_once_claim_next_exits_ok_when_queue_empty() {
         let dir = TempDir::new().unwrap();
         let cfg = test_config(&dir, ServerMode::WorkerOnce, "stream_claim_next_empty.db");
+        migrate_test_db(&cfg).await;
         let runtime = build_runtime(cfg.clone(), None).await.unwrap();
 
         run_runtime_with_options(runtime, None, true, CancellationToken::new())
@@ -1620,6 +2071,7 @@ mod tests {
     async fn worker_mode_exposes_metrics_listener_when_configured() {
         let dir = TempDir::new().unwrap();
         let mut cfg = test_config(&dir, ServerMode::Worker, "stream_worker_metrics.db");
+        migrate_test_db(&cfg).await;
         cfg.observability.metrics_enabled = true;
         cfg.observability.worker_metrics_listen_addr = Some("127.0.0.1:0".to_string());
         cfg.observability.metrics_auth_token = Some("worker-scrape-token".to_string());
@@ -1749,6 +2201,256 @@ mod tests {
         let deps = build_core_deps_with_cipher(&cfg, cipher, r2_path)
             .await
             .unwrap();
-        assert!(!deps.auth.is_enforced());
+        assert!(!deps.auth.expect("auth policy initialized").is_enforced());
+    }
+
+    #[tokio::test]
+    async fn split_plane_runtimes_enforce_migration_auth_and_route_isolation() {
+        use stream_core::{
+            AuthMode, ClusterEvent, UploadSession, VideoAsset, VideoStatus,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("split_planes.db");
+        let storage_root = dir.path().join("storage");
+        let mut base_cfg = AppConfig::default();
+        base_cfg.server.host = "127.0.0.1".to_string();
+        base_cfg.storage.backend = StorageBackendKind::Local;
+        base_cfg.storage.local_root = storage_root.to_string_lossy().into_owned();
+        base_cfg.database.url = format!("sqlite://{}?mode=rwc", db_path.display());
+        base_cfg.transcoder.raw_staging_dir =
+            dir.path().join("tmp").to_string_lossy().into_owned();
+
+        // 1. Playback & Worker MUST NOT run migrations on an unmigrated database.
+        let mut no_retry_cfg = base_cfg.clone();
+        no_retry_cfg.database.connect_retry_max_wait_secs = 0;
+        let pb_unmigrated_err = match build_playback_runtime(no_retry_cfg.clone()).await {
+            Ok(_) => panic!("playback runtime must fail on unmigrated database"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(pb_unmigrated_err, CoreError::Database(_)),
+            "expected Database error on unmigrated DB, got {pb_unmigrated_err:?}"
+        );
+        let mut worker_cfg = no_retry_cfg;
+        worker_cfg.server.mode = ServerMode::Worker;
+        let wk_unmigrated_err = match build_worker_runtime(worker_cfg.clone()).await {
+            Ok(_) => panic!("worker runtime must fail on unmigrated database"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(wk_unmigrated_err, CoreError::Database(_)),
+            "expected Database error on unmigrated DB, got {wk_unmigrated_err:?}"
+        );
+
+        // 2. Control Plane migrates the database and exposes control APIs (no /streams/*).
+        let cp_diagnostics: Arc<dyn DiagnosticsLogStore> =
+            Arc::new(RingDiagnosticsLogStore::default());
+        let cp_runtime = build_control_plane_runtime_with_logs(
+            base_cfg.clone(),
+            None,
+            Arc::clone(&cp_diagnostics),
+        )
+        .await
+        .unwrap();
+
+        // Seed a ready video + HLS master playlist via control-plane state/storage.
+        let mut vid = VideoAsset::new_vod(
+            "vid_split_1",
+            Some("Split Video".into()),
+            Some("split.mp4".into()),
+            None,
+        );
+        vid.status = VideoStatus::Ready;
+        vid.storage_location = "local".to_string();
+        let upload = UploadSession {
+            id: "upl_split_1".into(),
+            video_id: "vid_split_1".into(),
+            target_key: stream_core::StorageKeys::raw_source("vid_split_1", "mp4").unwrap(),
+            storage_upload_id: None,
+            total_bytes: 10,
+            received_bytes: 10,
+            completed: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        cp_runtime.state.metadata.create_video(&vid, &upload).await.unwrap();
+        cp_runtime
+            .state
+            .storage
+            .put_bytes(
+                &stream_core::StorageKeys::cmaf_master_hls("vid_split_1").unwrap(),
+                axum::body::Bytes::from_static(
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nv_720p/prog.m3u8\n",
+                ),
+            )
+            .await
+            .unwrap();
+
+        // Control plane router serves /v1/videos and rejects /streams/* with 404.
+        let cp_videos = cp_runtime
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/videos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cp_videos.status(), StatusCode::OK);
+        let cp_stream = cp_runtime
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/streams/vid_split_1/master.m3u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cp_stream.status(), StatusCode::NOT_FOUND);
+        drop(cp_runtime);
+
+        // 3. Playback runtime boots against migrated DB and runs control-bus cache invalidation.
+        let pb_diagnostics = Arc::new(RingDiagnosticsLogStore::default());
+        let pb_diag_trait: Arc<dyn DiagnosticsLogStore> = pb_diagnostics.clone();
+        let mut pb_runtime = build_playback_runtime(base_cfg.clone()).await.unwrap();
+        pb_runtime.config.server.port = 0;
+        let pb_state = pb_runtime.state.clone();
+        let subscriber =
+            tracing_subscriber::registry().with(RingLogLayer::new(Arc::clone(&pb_diag_trait)));
+        let pb_shutdown = CancellationToken::new();
+        let pb_task = tokio::spawn(
+            run_playback_runtime(pb_runtime, pb_shutdown.clone()).with_subscriber(subscriber),
+        );
+
+        let pb_addr: SocketAddr = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(addr) = pb_diagnostics.recent(20).into_iter().find_map(|entry| {
+                    let marker = "Playback HTTP server listening [address=";
+                    let start = entry.message.find(marker)? + marker.len();
+                    let rest = &entry.message[start..];
+                    let end = rest.find(']')?;
+                    rest[..end].parse::<SocketAddr>().ok()
+                }) {
+                    return addr;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for playback listener");
+
+        let client = reqwest::Client::new();
+        let master = client
+            .get(format!("http://{pb_addr}/streams/vid_split_1/master.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(master.status(), reqwest::StatusCode::OK);
+        assert!(pb_state.ready_cache.get("vid_split_1").is_some());
+
+        // Control bus VideoInvalidated clears playback ready_cache.
+        pb_state
+            .control_bus
+            .publish(ClusterEvent::VideoInvalidated {
+                video_id: "vid_split_1".into(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(pb_state.ready_cache.get("vid_split_1").is_none());
+
+        // Playback server returns 404 for control-plane & admin routes.
+        assert_eq!(
+            client
+                .post(format!("http://{pb_addr}/v1/videos"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{pb_addr}/v1/admin/overview"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        pb_shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), pb_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 4. Worker runtime boots against migrated DB and skips HotReloadableAuthPolicy init
+        //    (even under hardened mode with a disabled persisted auth_policy_state row).
+        let meta = stream_metadata::SqliteMetadataStore::connect_and_migrate(&base_cfg.database.url)
+            .await
+            .unwrap();
+        meta.upsert_auth_policy_state(&stream_core::AuthPolicyState {
+            version: 1,
+            mode: "disabled".to_string(),
+            allow_public_streams: false,
+            playback_token_ttl_secs: 300,
+            jwt_issuer: None,
+            jwt_audience: None,
+            oidc_jwks_uri: None,
+            oidc_tenant_claim: None,
+            encrypted_secrets_json: None,
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        drop(meta);
+
+        worker_cfg.database.connect_retry_max_wait_secs = base_cfg.database.connect_retry_max_wait_secs;
+        let worker_rt = build_worker_runtime(worker_cfg.clone()).await.unwrap();
+        assert_eq!(worker_rt.config.server.mode, ServerMode::Worker);
+
+        let mut hardened_worker_cfg = worker_cfg;
+        hardened_worker_cfg.server.host = "0.0.0.0".to_string();
+        hardened_worker_cfg.server.rate_limit_rps = 100;
+        hardened_worker_cfg.server.cors_allowed_origins =
+            vec!["https://player.example.com".into()];
+        hardened_worker_cfg.security.hardened = true;
+        hardened_worker_cfg.security.allow_plaintext_dev_secrets = false;
+        hardened_worker_cfg.security.admin_bootstrap_token =
+            Some("bootstrap-secret-at-least-32-bytes!".into());
+        hardened_worker_cfg.auth.mode = AuthMode::ApiKey;
+        hardened_worker_cfg.auth.api_keys = vec![stream_core::ApiKeyEntry {
+            key: "sk-worker-test-key-1234567890".into(),
+            tenant_id: Some("t1".into()),
+            roles: vec!["admin".into()],
+        }];
+        hardened_worker_cfg.auth.playback_signing_secret =
+            Some("0123456789abcdef0123456789abcdef".into());
+        hardened_worker_cfg.validate().unwrap();
+        let cipher: Arc<dyn SecretCipher> = Arc::new(
+            stream_storage::LocalAesGcmCipher::from_key_bytes("test-worker-key", [9u8; 32]),
+        );
+        let worker_deps = build_core_deps_with_options(
+            &hardened_worker_cfg,
+            cipher,
+            dir.path().join("r2-runtime.json"),
+            ServerMode::Worker,
+            false,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            worker_deps.auth.is_none(),
+            "stream-worker must skip HotReloadableAuthPolicy initialization"
+        );
     }
 }

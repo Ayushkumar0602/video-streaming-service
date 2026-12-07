@@ -1,4 +1,4 @@
-//! CLI entrypoint for `stream-server`.
+//! CLI entrypoint for `stream-server` (single-binary `--mode all|api|worker|worker-once|worker-http`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use clap::Parser;
 use stream_core::{AppConfig, CoreResult, DiagnosticsLogStore, ServerMode};
-use stream_server::{build_runtime_with_logs, init_tracing, RingDiagnosticsLogStore};
+use stream_server::{
+    build_runtime_with_logs, init_tracing, load_config_with_otlp, wait_for_shutdown_signal,
+    RingDiagnosticsLogStore,
+};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::error;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,7 +52,7 @@ fn parse_server_mode(raw: &str) -> Result<ServerMode, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let mut cfg = match AppConfig::load(cli.config.as_deref()) {
+    let mut cfg = match load_config_with_otlp(cli.config.as_deref(), cli.otlp_endpoint) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("failed to load configuration: {err}");
@@ -58,13 +61,6 @@ async fn main() -> ExitCode {
     };
     if let Some(mode) = cli.mode {
         cfg.server.mode = mode;
-    }
-    if let Some(endpoint) = cli.otlp_endpoint {
-        cfg.observability.otlp_endpoint = Some(endpoint);
-        if let Err(err) = cfg.validate() {
-            eprintln!("invalid configuration: {err}");
-            return ExitCode::FAILURE;
-        }
     }
 
     let diagnostics_logs: Arc<dyn DiagnosticsLogStore> =
@@ -102,30 +98,4 @@ async fn async_main(
     signal_task.abort();
     let _ = signal_task.await;
     res
-}
-
-async fn wait_for_shutdown_signal(shutdown: CancellationToken) {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => info!("received Ctrl-C, initiating graceful shutdown"),
-        _ = terminate => info!("received SIGTERM, initiating graceful shutdown"),
-    }
-
-    shutdown.cancel();
 }

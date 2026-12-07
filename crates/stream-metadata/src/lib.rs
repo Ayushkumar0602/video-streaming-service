@@ -47,16 +47,37 @@ impl MetadataBackend {
     }
 }
 
-/// Connects and migrates the metadata backend indicated by [`DatabaseConfig::url`].
-pub async fn connect_metadata_backend(cfg: &DatabaseConfig) -> CoreResult<MetadataBackend> {
+/// Connects the metadata backend indicated by [`DatabaseConfig::url`], running embedded
+/// migrations only when `run_migrations` is `true`.
+pub async fn connect_metadata_backend_with_migrations(
+    cfg: &DatabaseConfig,
+    run_migrations: bool,
+) -> CoreResult<MetadataBackend> {
     match cfg.backend_kind()? {
         DatabaseBackendKind::Sqlite => Ok(MetadataBackend::Sqlite(
-            SqliteMetadataStore::connect_with_config(cfg).await?,
+            SqliteMetadataStore::connect_with_config_and_migrations(cfg, run_migrations).await?,
         )),
-        DatabaseBackendKind::Postgres => Ok(MetadataBackend::Postgres(
-            PostgresMetadataStore::connect_and_migrate(cfg).await?,
-        )),
+        DatabaseBackendKind::Postgres => {
+            let store = if run_migrations {
+                PostgresMetadataStore::connect_and_migrate(cfg).await?
+            } else {
+                PostgresMetadataStore::connect_pool_only(cfg).await?
+            };
+            Ok(MetadataBackend::Postgres(store))
+        }
     }
+}
+
+/// Connects the metadata backend indicated by [`DatabaseConfig::url`] without running migrations.
+pub async fn connect_metadata_backend_pool_only(
+    cfg: &DatabaseConfig,
+) -> CoreResult<MetadataBackend> {
+    connect_metadata_backend_with_migrations(cfg, false).await
+}
+
+/// Connects and migrates the metadata backend indicated by [`DatabaseConfig::url`].
+pub async fn connect_metadata_backend(cfg: &DatabaseConfig) -> CoreResult<MetadataBackend> {
+    connect_metadata_backend_with_migrations(cfg, true).await
 }
 
 /// Connects and migrates the metadata backend using mode-appropriate pool sizing
@@ -111,16 +132,34 @@ where
     }
 }
 
+/// Production helper connecting the metadata backend for `mode` with bounded startup retry,
+/// running migrations only when `run_migrations` is `true`.
+pub async fn connect_metadata_backend_for_mode_with_migrations(
+    cfg: &DatabaseConfig,
+    mode: stream_core::ServerMode,
+    run_migrations: bool,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> CoreResult<MetadataBackend> {
+    connect_metadata_backend_with_retry(cfg, mode, shutdown, move |c| async move {
+        connect_metadata_backend_with_migrations(&c, run_migrations).await
+    })
+    .await
+}
+
 /// Production helper connecting the metadata backend for `mode` with bounded startup retry.
+///
+/// Embedded migrations run only for [`stream_core::ServerMode::All`] and
+/// [`stream_core::ServerMode::Api`]; worker modes connect pool-only without running migrations.
 pub async fn connect_metadata_backend_for_mode(
     cfg: &DatabaseConfig,
     mode: stream_core::ServerMode,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> CoreResult<MetadataBackend> {
-    connect_metadata_backend_with_retry(cfg, mode, shutdown, |c| async move {
-        connect_metadata_backend(&c).await
-    })
-    .await
+    let run_migrations = matches!(
+        mode,
+        stream_core::ServerMode::All | stream_core::ServerMode::Api
+    );
+    connect_metadata_backend_for_mode_with_migrations(cfg, mode, run_migrations, shutdown).await
 }
 
 /// Internal parameter object for [`SqliteMetadataStore::commit_upload_chunk_inner`].
@@ -153,6 +192,20 @@ impl SqliteMetadataStore {
 
     /// Connects using [`DatabaseConfig`] pool tuning and runs embedded SQLite migrations.
     pub async fn connect_with_config(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        Self::connect_with_config_and_migrations(cfg, true).await
+    }
+
+    /// Connects using [`DatabaseConfig`] pool tuning without running SQLite migrations.
+    pub async fn connect_pool_only_with_config(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        Self::connect_with_config_and_migrations(cfg, false).await
+    }
+
+    /// Connects using [`DatabaseConfig`] pool tuning, running embedded migrations only when
+    /// `run_migrations` is `true`.
+    pub async fn connect_with_config_and_migrations(
+        cfg: &DatabaseConfig,
+        run_migrations: bool,
+    ) -> CoreResult<Self> {
         let database_url = cfg.url.trim();
         let mut options = SqliteConnectOptions::from_str(database_url)
             .map_err(|err| CoreError::Validation(format!("invalid sqlite database URL: {err}")))?;
@@ -170,7 +223,7 @@ impl SqliteMetadataStore {
                     })?;
                 }
             }
-            options = options.create_if_missing(true);
+            options = options.create_if_missing(run_migrations);
         }
 
         options = options
@@ -192,12 +245,19 @@ impl SqliteMetadataStore {
             .await
             .map_err(map_sqlx_err)?;
 
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .map_err(|err| CoreError::Database(format!("failed to run migrations: {err}")))?;
+        if run_migrations {
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .map_err(|err| CoreError::Database(format!("failed to run migrations: {err}")))?;
+        }
 
-        info!(is_memory, max_connections, "sqlite metadata store ready");
+        info!(
+            is_memory,
+            max_connections,
+            run_migrations,
+            "sqlite metadata store ready"
+        );
         Ok(Self { pool })
     }
 

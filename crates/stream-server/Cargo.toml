@@ -4,6 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "stream-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "stream-control-plane"
+path = "src/bin/stream-control-plane.rs"
+
+[[bin]]
+name = "stream-playback"
+path = "src/bin/stream-playback.rs"
+
+[[bin]]
+name = "stream-worker"
+path = "src/bin/stream-worker.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -14,8 +30,10 @@ opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 stream-api = { path = "../stream-api" }
 stream-core = { path = "../stream-core" }
+stream-http-core = { path = "../stream-http-core" }
 stream-media = { path = "../stream-media" }
 stream-metadata = { path = "../stream-metadata" }
+stream-playback-api = { path = "../stream-playback-api" }
 stream-queue = { path = "../stream-queue" }
 stream-storage = { path = "../stream-storage" }
 stream-worker = { path = "../stream-worker" }

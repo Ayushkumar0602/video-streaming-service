@@ -3,17 +3,30 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use axum::http::{header, HeaderMap};
+use axum::http::HeaderMap;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use stream_core::{
-    new_id, AppConfig, AuditEvent, AuthConfig, AuthContext, AuthPolicy, CancellationRegistry,
-    ClusterControlBus, ClusterEvent, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
-    JobDispatcherPort, JobQueue, ManifestCache, MediaCapabilities, MetadataStore, MetricsRecorder,
-    ReadyStatusCache, RuntimePolicySnapshot, StorageBackend, StorageResolver, TenantScope,
+    new_id, AppConfig, AuditEvent, AuthConfig, AuthPolicy, CancellationRegistry, ClusterControlBus,
+    CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobDispatcherPort, JobQueue,
+    ManifestCache, MediaCapabilities, MetadataStore, MetricsRecorder, ReadyStatusCache,
+    StorageBackend, StorageResolver, TenantScope,
 };
+use stream_http_core::{
+    build_playback_signer as shared_build_playback_signer, dynamic_auth as shared_dynamic_auth,
+    effective_allow_public_streams as shared_effective_allow_public_streams,
+    effective_auth_mode as shared_effective_auth_mode,
+    effective_playback_signer as shared_effective_playback_signer,
+    resolve_storage_with_sync as shared_resolve_storage_with_sync,
+    spawn_control_bus_listener,
+    verify_playback_query_token as shared_verify_playback_query_token, ControlBusSyncDeps,
+    HttpMiddlewareState,
+};
+use stream_playback_api::PlaybackState;
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
+
+pub use stream_http_core::{auth_context_from_headers, RuntimePolicyCache};
 
 use crate::auth::{HotReloadableAuthPolicy, PlaybackTokenSigner};
 use crate::rate_limit::TokenBucketRateLimiter;
@@ -57,60 +70,6 @@ impl IdempotencyLockPool {
     }
 }
 
-/// Live in-memory cache of the active [`RuntimePolicySnapshot`] synchronized across pods.
-#[derive(Clone, Debug)]
-pub struct RuntimePolicyCache {
-    inner: Arc<tokio::sync::RwLock<RuntimePolicySnapshot>>,
-}
-
-impl Default for RuntimePolicyCache {
-    fn default() -> Self {
-        Self::new(RuntimePolicySnapshot::default())
-    }
-}
-
-impl RuntimePolicyCache {
-    /// Creates a cache seeded with `snapshot`.
-    pub fn new(snapshot: RuntimePolicySnapshot) -> Self {
-        Self {
-            inner: Arc::new(tokio::sync::RwLock::new(snapshot)),
-        }
-    }
-
-    /// Creates a cache seeded from static startup [`AppConfig`].
-    pub fn from_config(cfg: &AppConfig) -> Self {
-        Self::new(RuntimePolicySnapshot::from_config(cfg))
-    }
-
-    /// Returns a cloned snapshot of the currently cached runtime policy.
-    pub async fn get(&self) -> RuntimePolicySnapshot {
-        self.inner.read().await.clone()
-    }
-
-    /// Replaces the cached runtime policy snapshot atomically.
-    pub async fn set(&self, snapshot: RuntimePolicySnapshot) {
-        *self.inner.write().await = snapshot;
-    }
-
-    /// Refreshes the cached snapshot from `metadata` when a persisted row exists.
-    pub async fn sync_from_store(&self, metadata: &dyn MetadataStore) -> CoreResult<()> {
-        let _ = self.sync_from_store_changed(metadata).await?;
-        Ok(())
-    }
-
-    /// Refreshes the cached snapshot from `metadata`, returning `true` if the snapshot changed.
-    pub async fn sync_from_store_changed(&self, metadata: &dyn MetadataStore) -> CoreResult<bool> {
-        if let Some(snapshot) = metadata.get_runtime_policy().await? {
-            let mut guard = self.inner.write().await;
-            if *guard != snapshot {
-                *guard = snapshot;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
 /// Shared dependencies injected into Axum HTTP API and stream delivery handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -139,40 +98,27 @@ pub struct AppState {
 impl AppState {
     /// Builds an [`PlaybackTokenSigner`] from [`AuthConfig`] when `playback_signing_secret` is valid.
     pub fn build_playback_signer(auth: &AuthConfig) -> Option<PlaybackTokenSigner> {
-        auth.playback_signing_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|secret| PlaybackTokenSigner::new(secret, auth.playback_token_ttl_secs).ok())
+        shared_build_playback_signer(auth)
     }
 
     /// Returns the live [`HotReloadableAuthPolicy`] handle if mounted on `AppState`.
     pub fn dynamic_auth(&self) -> Option<&HotReloadableAuthPolicy> {
-        self.auth
-            .as_any()
-            .and_then(|any| any.downcast_ref::<HotReloadableAuthPolicy>())
+        shared_dynamic_auth(&self.auth)
     }
 
     /// Returns effective `allow_public_streams` flag (dynamic policy overrides static startup config).
     pub fn effective_allow_public_streams(&self) -> bool {
-        self.dynamic_auth()
-            .map(HotReloadableAuthPolicy::allow_public_streams)
-            .unwrap_or(self.config.auth.allow_public_streams)
+        shared_effective_allow_public_streams(&self.auth, &self.config)
     }
 
     /// Returns effective [`stream_core::AuthMode`].
     pub fn effective_auth_mode(&self) -> stream_core::AuthMode {
-        self.dynamic_auth()
-            .map(HotReloadableAuthPolicy::effective_mode)
-            .unwrap_or(self.config.auth.mode)
+        shared_effective_auth_mode(&self.auth, &self.config)
     }
 
     /// Returns the effective [`PlaybackTokenSigner`] (dynamic runtime override or static startup).
     pub async fn effective_playback_signer(&self) -> Option<PlaybackTokenSigner> {
-        if let Some(dyn_auth) = self.dynamic_auth() {
-            return dyn_auth.snapshot().await.playback_signer.clone();
-        }
-        self.playback_signer.clone()
+        shared_effective_playback_signer(&self.auth, self.playback_signer.as_ref()).await
     }
 
     /// Verifies a signed playback query token against the active runtime or static signing secret.
@@ -181,33 +127,34 @@ impl AppState {
         video_id: &str,
         raw_token: &str,
     ) -> CoreResult<i64> {
-        if let Some(dyn_auth) = self.dynamic_auth() {
-            let snap = dyn_auth.snapshot().await;
-            let Some(secret) = snap
-                .playback_signing_secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Err(CoreError::Unauthorized(
-                    "playback token authentication is not configured".into(),
-                ));
-            };
-            return crate::auth::verify_playback_token_with_exp(secret, video_id, raw_token);
+        shared_verify_playback_query_token(&self.auth, &self.config, video_id, raw_token).await
+    }
+
+    /// Projects this control-plane state into a lean [`PlaybackState`] for composed `--mode all` routing.
+    pub fn to_playback_state(&self) -> PlaybackState {
+        PlaybackState {
+            config: self.config.clone(),
+            storage_resolver: Arc::clone(&self.storage_resolver),
+            metadata: Arc::clone(&self.metadata),
+            auth: Arc::clone(&self.auth),
+            control_bus: Arc::clone(&self.control_bus),
+            runtime_policy: self.runtime_policy.clone(),
+            manifest_cache: Arc::clone(&self.manifest_cache),
+            ready_cache: Arc::clone(&self.ready_cache),
+            url_signer: Arc::clone(&self.url_signer),
+            playback_signer: self.playback_signer.clone(),
+            metrics: Arc::clone(&self.metrics),
+            shutting_down: Arc::clone(&self.shutting_down),
         }
-        let Some(secret) = self
-            .config
-            .auth
-            .playback_signing_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(CoreError::Unauthorized(
-                "playback token authentication is not configured".into(),
-            ));
-        };
-        crate::auth::verify_playback_token_with_exp(secret, video_id, raw_token)
+    }
+
+    /// Returns the shared HTTP middleware context for security headers and CORS layers.
+    pub fn http_middleware_state(&self) -> HttpMiddlewareState {
+        HttpMiddlewareState {
+            config: self.config.clone(),
+            runtime_policy: self.runtime_policy.clone(),
+            storage_resolver: Arc::clone(&self.storage_resolver),
+        }
     }
 }
 
@@ -243,42 +190,6 @@ pub async fn authorize_admin_or_request(
         });
     }
     authorize_request(state, headers, cached_scope).await
-}
-
-/// Extracts caller authentication credentials and tenant hints from HTTP headers.
-pub fn auth_context_from_headers(headers: &HeaderMap) -> AuthContext {
-    let bearer_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| {
-            let trimmed = raw.trim();
-            trimmed
-                .get(..7)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-                .map(|_| trimmed[7..].trim().to_string())
-        })
-        .filter(|token| !token.is_empty());
-
-    let api_key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let tenant_hint = headers
-        .get("x-tenant-id")
-        .or_else(|| headers.get("x-tenant-hint"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    AuthContext {
-        bearer_token,
-        api_key,
-        tenant_hint,
-    }
 }
 
 fn require_role_or_bootstrap(
@@ -458,113 +369,28 @@ pub async fn resolve_storage_with_sync(
     location: &str,
     tenant_id: Option<&str>,
 ) -> CoreResult<Arc<dyn StorageBackend>> {
-    match state
-        .storage_resolver
-        .resolve_for_tenant(location, tenant_id)
-    {
-        Ok(storage) => Ok(storage),
-        Err(err @ CoreError::Forbidden(_)) => Err(err),
-        Err(_) => {
-            let _ = state.storage_resolver.sync_from_store().await;
-            state
-                .storage_resolver
-                .resolve_for_tenant(location, tenant_id)
-        }
-    }
+    shared_resolve_storage_with_sync(&state.storage_resolver, location, tenant_id).await
 }
 
-/// Spawns a background listener reacting to cross-pod [`ClusterEvent`] notifications for
+/// Spawns a background listener reacting to cross-pod [`stream_core::ClusterEvent`] notifications for
 /// instant cache invalidation, storage profile reload, and job cancellation propagation.
 pub fn spawn_api_control_bus_listener(
     state: &AppState,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let mut rx = state.control_bus.subscribe();
-    let ready_cache = Arc::clone(&state.ready_cache);
-    let manifest_cache = Arc::clone(&state.manifest_cache);
-    let storage_resolver = Arc::clone(&state.storage_resolver);
-    let metadata = Arc::clone(&state.metadata);
-    let runtime_policy = state.runtime_policy.clone();
-    let cancellations = Arc::clone(&state.cancellations);
-    let auth = Arc::clone(&state.auth);
-
-    tokio::spawn(async move {
-        let fallback_period = std::time::Duration::from_secs(60);
-        let mut fallback_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + fallback_period,
-            fallback_period,
-        );
-        fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => break,
-                _ = fallback_tick.tick() => {
-                    let _ = storage_resolver.sync_from_store().await;
-                    if let Ok(true) = runtime_policy.sync_from_store_changed(&*metadata).await {
-                        manifest_cache.invalidate_all();
-                    }
-                    if let Some(dyn_auth) = auth
-                        .as_any()
-                        .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
-                    {
-                        if let Ok(true) = dyn_auth.sync_from_store_changed().await {
-                            manifest_cache.invalidate_all();
-                        }
-                    }
-                }
-                res = rx.recv() => match res {
-                    Ok(ClusterEvent::StorageProfileChanged { .. }) => {
-                        let _ = storage_resolver.sync_from_store().await;
-                        manifest_cache.invalidate_all();
-                    }
-                    Ok(ClusterEvent::RuntimePolicyChanged { .. }) => {
-                        let _ = runtime_policy.sync_from_store(&*metadata).await;
-                        manifest_cache.invalidate_all();
-                    }
-                    Ok(ClusterEvent::AuthPolicyChanged { .. }) => {
-                        if let Some(dyn_auth) = auth
-                            .as_any()
-                            .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
-                        {
-                            let _ = dyn_auth.sync_from_store().await;
-                        }
-                        manifest_cache.invalidate_all();
-                    }
-                    Ok(ClusterEvent::ApiKeyRevoked { key_id }) => {
-                        if let Some(dyn_auth) = auth
-                            .as_any()
-                            .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
-                        {
-                            dyn_auth.evict_api_key(&key_id).await;
-                        }
-                    }
-                    Ok(ClusterEvent::VideoInvalidated { video_id }) => {
-                        ready_cache.invalidate(&video_id);
-                        manifest_cache.invalidate_video(&video_id);
-                    }
-                    Ok(ClusterEvent::VideoCancelled { video_id }) => {
-                        cancellations.cancel(&video_id);
-                        ready_cache.invalidate(&video_id);
-                        manifest_cache.invalidate_video(&video_id);
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = storage_resolver.sync_from_store().await;
-                        let _ = runtime_policy.sync_from_store(&*metadata).await;
-                        manifest_cache.invalidate_all();
-                        if let Some(dyn_auth) = auth
-                            .as_any()
-                            .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
-                        {
-                            let _ = dyn_auth.sync_from_store().await;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    })
+    spawn_control_bus_listener(
+        ControlBusSyncDeps {
+            control_bus: Arc::clone(&state.control_bus),
+            ready_cache: Arc::clone(&state.ready_cache),
+            manifest_cache: Arc::clone(&state.manifest_cache),
+            storage_resolver: Arc::clone(&state.storage_resolver),
+            metadata: Arc::clone(&state.metadata),
+            runtime_policy: state.runtime_policy.clone(),
+            cancellations: Some(Arc::clone(&state.cancellations)),
+            auth: Arc::clone(&state.auth),
+        },
+        shutdown,
+    )
 }
 
 #[cfg(test)]
@@ -572,9 +398,9 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use stream_core::{
-        AuthMode, AuthPolicyState, CachedManifest, InProcessControlBus, ManifestCacheKey,
-        ManifestMode, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher,
-        NoopMetricsRecorder, StorageBackendKind,
+        AuthMode, AuthPolicyState, ClusterEvent, CachedManifest, InProcessControlBus,
+        ManifestCacheKey, ManifestMode, NoopDiagnosticsLogStore, NoopEdgeUrlSigner,
+        NoopJobDispatcher, NoopMetricsRecorder, StorageBackendKind,
     };
     use stream_metadata::SqliteMetadataStore;
     use stream_queue::SqliteJobQueue;

@@ -20,17 +20,22 @@ use stream_core::{
     RuntimePolicySnapshot, StorageBackend, StorageKeys, TenantScope, VideoStatus,
 };
 
-use crate::cache::{BoundedManifestCache, ManifestInflightSlot};
-use crate::error::{json_error_response, ApiError};
-use crate::manifest::{
+use axum::middleware;
+use axum::response::Redirect;
+use axum::routing::{any, get};
+use axum::Router;
+use stream_http_core::{
+    apply_http_layers, auth_context_from_headers, healthz_live, http_metrics_middleware,
+    json_error_response, parse_http_range, probe_readiness, public_metrics_exposed,
+    render_prometheus_response, resolve_storage_with_sync, ApiError, BoundedManifestCache,
+    ManifestInflightSlot, RangeError, ReadinessResponse,
     collect_media_playlist_uris, collect_storyboard_vtt_targets, filter_and_rewrite_m3u8,
     propagate_playback_token_to_hls, propagate_playback_token_to_vtt, rewrite_media_playlist_m3u8,
     rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url, rewrite_storyboard_vtt,
     rewrite_storyboard_vtt_with_map,
 };
-use crate::range::{parse_http_range, RangeError};
-use crate::state::{auth_context_from_headers, resolve_storage_with_sync};
-use crate::AppState;
+
+use crate::PlaybackState;
 
 const MAX_PROFILES_QUERY_BYTES: usize = 256;
 const MAX_PROFILES_QUERY_ITEMS: usize = 16;
@@ -81,7 +86,7 @@ struct StreamCachePolicy {
 
 /// `GET /streams/{id}/master.m3u8` returns the HLS multivariant master playlist or `202` while processing.
 pub async fn get_master_m3u8(
-    State(state): State<AppState>,
+    State(state): State<PlaybackState>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<MasterPlaylistQuery>,
     headers: HeaderMap,
@@ -95,7 +100,7 @@ pub async fn get_master_m3u8(
         Err(early_resp) => return Ok(early_resp),
     };
     let storage =
-        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+        resolve_storage_with_sync(&state.storage_resolver, &video.storage_location, video.tenant_id.as_deref())
             .await?;
 
     let runtime_policy = state.runtime_policy.get().await;
@@ -145,7 +150,7 @@ pub async fn get_master_m3u8(
 
 /// `GET /streams/{id}/manifest.mpd` returns the MPEG-DASH MPD manifest or `202`/`404` when unavailable.
 pub async fn get_manifest_mpd(
-    State(state): State<AppState>,
+    State(state): State<PlaybackState>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<StreamAuthQuery>,
     headers: HeaderMap,
@@ -159,7 +164,7 @@ pub async fn get_manifest_mpd(
         Err(early_resp) => return Ok(early_resp),
     };
     let storage =
-        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+        resolve_storage_with_sync(&state.storage_resolver, &video.storage_location, video.tenant_id.as_deref())
             .await?;
 
     if !video.has_dash {
@@ -209,7 +214,7 @@ pub async fn get_manifest_mpd(
 /// `GET /streams/{id}/encryption.key` serves the 16-byte raw AES-128 content key to authorized
 /// playback callers (`Cache-Control: private, no-store`).
 pub async fn get_encryption_key(
-    State(state): State<AppState>,
+    State(state): State<PlaybackState>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<StreamAuthQuery>,
     headers: HeaderMap,
@@ -262,7 +267,7 @@ pub async fn get_encryption_key(
 /// `GET /streams/{id}/{*path}` streams CMAF playlists, init/media segments, and thumbnails
 /// with `ETag` / `If-None-Match` (`304`) and RFC 9110 `Range` support.
 pub async fn get_stream_artifact(
-    State(state): State<AppState>,
+    State(state): State<PlaybackState>,
     AxumPath((id, path)): AxumPath<(String, String)>,
     Query(query): Query<StreamAuthQuery>,
     headers: HeaderMap,
@@ -276,7 +281,7 @@ pub async fn get_stream_artifact(
         Err(early_resp) => return Ok(early_resp),
     };
     let storage =
-        resolve_storage_with_sync(&state, &video.storage_location, video.tenant_id.as_deref())
+        resolve_storage_with_sync(&state.storage_resolver, &video.storage_location, video.tenant_id.as_deref())
             .await?;
 
     let is_storyboard_vtt = path == "storyboard.vtt" || path == "thumbnails/storyboard.vtt";
@@ -688,7 +693,7 @@ fn extract_playback_cookie_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn authorize_stream_access(
-    state: &AppState,
+    state: &PlaybackState,
     video_id: &str,
     headers: &HeaderMap,
     query_token: Option<&str>,
@@ -760,7 +765,7 @@ async fn authorize_stream_access(
 }
 
 async fn ensure_video_ready(
-    state: &AppState,
+    state: &PlaybackState,
     id: &str,
     scope: Option<&TenantScope>,
 ) -> Result<Result<Arc<ReadyVideoSummary>, Response>, ApiError> {
@@ -846,7 +851,7 @@ fn record_storage_error_if_unexpected(
 }
 
 async fn read_storage_utf8(
-    state: &AppState,
+    state: &PlaybackState,
     storage: &Arc<dyn stream_core::StorageBackend>,
     key: &str,
 ) -> Result<String, ApiError> {
@@ -948,7 +953,7 @@ fn private_token_vary(stream_auth: &StreamAuth) -> &'static str {
 }
 
 fn manifest_cache_policy(
-    state: &AppState,
+    state: &PlaybackState,
     mode: ManifestMode,
     stream_auth: &StreamAuth,
 ) -> StreamCachePolicy {
@@ -982,7 +987,7 @@ fn manifest_cache_policy(
 }
 
 fn artifact_cache_policy(
-    state: &AppState,
+    state: &PlaybackState,
     path: &str,
     stream_auth: &StreamAuth,
 ) -> StreamCachePolicy {
@@ -1012,7 +1017,7 @@ fn artifact_cache_policy(
 }
 
 fn redirect_cache_policy_with_ttl(
-    state: &AppState,
+    state: &PlaybackState,
     stream_auth: &StreamAuth,
     delivery: &EffectiveDeliveryConfig,
 ) -> StreamCachePolicy {
@@ -1068,7 +1073,7 @@ impl EffectiveDeliveryConfig {
             || self.edge_signing_mode == EdgeSigningMode::PresignedGet
     }
 
-    fn requires_dynamic_segment_signing(&self, state: &AppState) -> bool {
+    fn requires_dynamic_segment_signing(&self, state: &PlaybackState) -> bool {
         if !self.direct_segment_uris || self.is_proxy_forced() {
             return false;
         }
@@ -1088,7 +1093,7 @@ impl EffectiveDeliveryConfig {
             && signer_allowed
     }
 
-    fn static_media_rewrite_base(&self, state: &AppState) -> Option<String> {
+    fn static_media_rewrite_base(&self, state: &PlaybackState) -> Option<String> {
         if !state.effective_allow_public_streams()
             || !self.direct_segment_uris
             || self.is_proxy_forced()
@@ -1099,7 +1104,7 @@ impl EffectiveDeliveryConfig {
         self.public_base_url.clone()
     }
 
-    fn master_or_mpd_rewrite_base(&self, state: &AppState) -> Option<String> {
+    fn master_or_mpd_rewrite_base(&self, state: &PlaybackState) -> Option<String> {
         if !state.effective_allow_public_streams()
             || !self.direct_segment_uris
             || self.is_proxy_forced()
@@ -1114,7 +1119,7 @@ impl EffectiveDeliveryConfig {
 }
 
 fn resolve_effective_delivery(
-    state: &AppState,
+    state: &PlaybackState,
     storage_location: &str,
     policy: &RuntimePolicySnapshot,
 ) -> EffectiveDeliveryConfig {
@@ -1177,7 +1182,7 @@ fn resolve_effective_delivery(
 }
 
 async fn is_aes128_enabled_for_video(
-    state: &AppState,
+    state: &PlaybackState,
     video: &stream_core::VideoAsset,
     storage_location: &str,
     policy: &RuntimePolicySnapshot,
@@ -1194,7 +1199,7 @@ async fn is_aes128_enabled_for_video(
         return Ok(true);
     }
     let Ok(storage) =
-        resolve_storage_with_sync(state, storage_location, video.tenant_id.as_deref()).await
+        resolve_storage_with_sync(&state.storage_resolver, storage_location, video.tenant_id.as_deref()).await
     else {
         return Ok(false);
     };
@@ -1221,7 +1226,7 @@ async fn is_aes128_enabled_for_video(
 }
 
 fn signed_manifest_cache_policy(
-    state: &AppState,
+    state: &PlaybackState,
     stream_auth: &StreamAuth,
     delivery: &EffectiveDeliveryConfig,
     is_prefix_mode: bool,
@@ -1289,7 +1294,7 @@ fn validated_video_asset_key(
 }
 
 async fn sign_unique_delivery_urls(
-    state: &AppState,
+    state: &PlaybackState,
     storage: &dyn StorageBackend,
     video_id: &str,
     scope_prefix: &str,
@@ -1387,7 +1392,7 @@ async fn sign_unique_delivery_urls(
 
 #[allow(clippy::too_many_arguments)]
 async fn sign_media_playlist_template(
-    state: &AppState,
+    state: &PlaybackState,
     storage: &dyn StorageBackend,
     video_id: &str,
     rel_dir: &str,
@@ -1432,7 +1437,7 @@ async fn sign_media_playlist_template(
 
 #[allow(clippy::too_many_arguments)]
 async fn sign_storyboard_vtt_template(
-    state: &AppState,
+    state: &PlaybackState,
     storage: &dyn StorageBackend,
     video_id: &str,
     raw_body: &str,
@@ -1595,7 +1600,7 @@ impl AsRef<[u8]> for ArcStrBytes {
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_cached_or_render_manifest<F>(
-    state: &AppState,
+    state: &PlaybackState,
     storage: &Arc<dyn stream_core::StorageBackend>,
     req_headers: &HeaderMap,
     manifest_mode: ManifestMode,
@@ -1623,7 +1628,7 @@ where
 }
 
 async fn fetch_or_render_manifest_template<F>(
-    state: &AppState,
+    state: &PlaybackState,
     storage: &Arc<dyn stream_core::StorageBackend>,
     manifest_mode: ManifestMode,
     cache_key: ManifestCacheKey,
@@ -1785,7 +1790,7 @@ fn log_stream_delivery(
 }
 
 fn scoped_manifest_variant_key(
-    state: &AppState,
+    state: &PlaybackState,
     base_variant: &str,
     rewrite_base: Option<&str>,
 ) -> String {
@@ -1802,7 +1807,7 @@ fn scoped_manifest_variant_key(
     }
 }
 
-fn normalized_public_base_url(state: &AppState) -> Option<&str> {
+fn normalized_public_base_url(state: &PlaybackState) -> Option<&str> {
     state
         .config
         .storage
@@ -1815,7 +1820,7 @@ fn normalized_public_base_url(state: &AppState) -> Option<&str> {
 /// `GET /v1/videos/{id}/abr-config` returns the active YouTube-grade ABR player policy
 /// and rendition ladder metadata for `id` (respecting stream auth & tenant isolation).
 pub async fn get_video_abr_config(
-    State(state): State<AppState>,
+    State(state): State<PlaybackState>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<StreamAuthQuery>,
     headers: HeaderMap,
@@ -1956,3 +1961,111 @@ fn cache_control_for_path(path: &str) -> Option<&'static str> {
         None
     }
 }
+
+/// `GET /watch/{id}` validates the video ID and redirects to the web player deep link.
+pub async fn watch_video(AxumPath(id): AxumPath<String>) -> Result<Redirect, ApiError> {
+    StorageKeys::video_root(&id)?;
+    Ok(Redirect::temporary(&format!("/?video={id}")))
+}
+
+/// Response payload returned by `GET /healthz` on the playback plane.
+#[derive(Debug, Serialize)]
+pub struct PlaybackHealthResponse {
+    pub status: &'static str,
+    pub mode: &'static str,
+    pub worker_enabled: bool,
+    pub storage_backend: &'static str,
+    pub profiles: Vec<String>,
+}
+
+/// `GET /healthz` liveness and runtime metadata probe for the playback plane.
+pub async fn playback_healthz(State(state): State<PlaybackState>) -> Json<PlaybackHealthResponse> {
+    Json(PlaybackHealthResponse {
+        status: "ok",
+        mode: "playback",
+        worker_enabled: false,
+        storage_backend: state.config.storage.backend.as_str(),
+        profiles: state.config.transcoder.profiles.clone(),
+    })
+}
+
+/// `GET /healthz/ready` readiness probe for the playback plane.
+pub async fn playback_healthz_ready(
+    State(state): State<PlaybackState>,
+) -> (StatusCode, Json<ReadinessResponse>) {
+    probe_readiness(
+        &state.shutting_down,
+        state.config.server.readiness_timeout_ms,
+        state.metadata.as_ref(),
+    )
+    .await
+}
+
+/// `GET /metrics` Prometheus text exposition endpoint (`0.0.4`) for the playback plane.
+pub async fn playback_metrics(State(state): State<PlaybackState>, headers: HeaderMap) -> Response {
+    render_prometheus_response(
+        state.metrics.as_ref(),
+        state.config.observability.metrics_enabled,
+        state.config.observability.metrics_auth_token.as_deref(),
+        &headers,
+    )
+}
+
+async fn not_found_handler() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+/// Builds the playback API sub-routes (`/watch/{id}` and `/v1/videos/{id}/abr-config`)
+/// with HTTP request metrics instrumentation.
+pub fn playback_api_routes(state: PlaybackState) -> Router {
+    let metrics = Arc::clone(&state.metrics);
+    Router::new()
+        .route("/watch/{id}", get(watch_video))
+        .route("/v1/videos/{id}/abr-config", get(get_video_abr_config))
+        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .with_state(state)
+}
+
+/// Builds the `/streams/{id}/*` delivery routes with HTTP request metrics instrumentation.
+pub fn playback_stream_routes(state: PlaybackState) -> Router {
+    let metrics = Arc::clone(&state.metrics);
+    Router::new()
+        .route("/streams/{id}/master.m3u8", get(get_master_m3u8))
+        .route("/streams/{id}/manifest.mpd", get(get_manifest_mpd))
+        .route("/streams/{id}/encryption.key", get(get_encryption_key))
+        .route("/streams/{id}/{*path}", get(get_stream_artifact))
+        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .with_state(state)
+}
+
+/// Combines all playback routes (`/watch/{id}`, `/v1/videos/{id}/abr-config`, `/streams/{id}/*`)
+/// without top-level CORS/security/tracing layers so `stream-api` can compose them cleanly.
+pub fn playback_routes(state: PlaybackState) -> Router {
+    playback_api_routes(state.clone()).merge(playback_stream_routes(state))
+}
+
+/// Builds the standalone, isolated playback-plane HTTP router serving `/streams/{id}/*`,
+/// `/v1/videos/{id}/abr-config`, `/watch/{id}`, `/healthz*`, and conditional `/metrics`
+/// (with zero upload, CRUD, admin, or worker routes).
+pub fn build_playback_router(state: PlaybackState) -> Router {
+    let middleware_state = state.http_middleware_state();
+    let metrics = Arc::clone(&state.metrics);
+    let expose_metrics = public_metrics_exposed(&state.config);
+
+    let mut health_router = Router::new()
+        .route("/healthz", get(playback_healthz))
+        .route("/healthz/live", get(healthz_live))
+        .route("/healthz/ready", get(playback_healthz_ready));
+    if expose_metrics {
+        health_router = health_router.route("/metrics", get(playback_metrics));
+    } else {
+        health_router = health_router.route("/metrics", any(not_found_handler));
+    }
+    let health_router = health_router
+        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .with_state(state.clone());
+
+    let router = health_router.merge(playback_routes(state));
+    apply_http_layers(router, middleware_state)
+}
+

@@ -2,7 +2,7 @@
 
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -529,11 +529,7 @@ pub async fn delete_video(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /watch/{id}` validates the video ID and redirects to the web player deep link.
-pub async fn watch_video(AxumPath(id): AxumPath<String>) -> Result<Redirect, ApiError> {
-    StorageKeys::video_root(&id)?;
-    Ok(Redirect::temporary(&format!("/?video={id}")))
-}
+pub use stream_playback_api::watch_video;
 
 fn encode_video_cursor(asset: &VideoAsset) -> String {
     let cursor = VideoCursor {

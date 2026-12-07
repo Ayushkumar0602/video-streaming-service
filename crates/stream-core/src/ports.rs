@@ -808,6 +808,12 @@ pub trait MetadataStore: Send + Sync {
             .collect())
     }
 
+    /// Loads a single transcode job by `job_id` directly without scanning bounded lists.
+    async fn get_admin_job(&self, job_id: &str) -> CoreResult<Option<AdminJobRecord>> {
+        let jobs = self.list_admin_jobs(None, 200).await?;
+        Ok(jobs.into_iter().find(|j| j.job_id == job_id))
+    }
+
     /// Resets a `failed` or `cancelled` job back to `queued` and its parent video to `processing` (`queued_for_retry`).
     async fn retry_admin_job(
         &self,

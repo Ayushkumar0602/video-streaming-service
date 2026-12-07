@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
+use bytes::Bytes;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -13,14 +16,15 @@ use stream_api::{
     TokenBucketRateLimiter,
 };
 use stream_core::{
-    mint_job_token, AppConfig, AudioCodec, CancellationRegistry, Codec, CoreResult, EncodedTrack,
-    ExecutionLogFilter, InProcessControlBus, JobQueue, MediaCapabilities, MediaInspector,
-    MediaProbe, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher,
+    mint_job_token, AppConfig, AudioCodec, BoxAsyncRead, ByteStream, CancellationRegistry, Codec,
+    CoreError, CoreResult, DefaultStorageResolver, EncodedTrack, ExecutionLogFilter,
+    HeartbeatOutcome, InProcessControlBus, JobQueue, MediaCapabilities, MediaInspector, MediaProbe,
+    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher, ObjectMeta,
     PackageArtifacts, PackageRequest, Packager, ProgressSink, Rendition, SignedJobClaims,
     StorageBackend, StorageBackendKind, StorageKeys, StorageResolver, TranscodeArtifacts,
-    TranscodeEngine, TranscodeRequest, UploadSession, VideoAsset, VideoStatus, WorkerCapabilities,
-    WorkerCompletionReport, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
-    WorkerJobManifest, WorkerPresignedUploadTarget,
+    TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, UploadSession, VideoAsset,
+    VideoStatus, WorkerCapabilities, WorkerCompletionReport, WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest, WorkerPresignedUploadTarget,
 };
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
@@ -961,4 +965,426 @@ async fn http_worker_rejects_tampered_tokens_and_object_traversal() {
         .await
         .unwrap();
     assert_eq!(put_raw_dots.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn control_secret_resolves_job_beyond_200_job_cap() {
+    let dir = TempDir::new().unwrap();
+    let (state, metadata, storage, app) = setup_control_plane(&dir, false, "none").await;
+
+    let oldest_job_id =
+        seed_queued_job(&state, storage.as_ref(), "vid_cap_000", None, 3, b"raw-0").await;
+
+    // Insert 205 newer jobs directly so oldest_job_id falls outside list_admin_jobs(None, 200)
+    let now = Utc::now();
+    for idx in 1..=205 {
+        let vid_id = format!("vid_cap_{idx:03}");
+        let job_id = format!("job_cap_{idx:03}");
+        let mut asset = VideoAsset::new_vod(&vid_id, None, None, None);
+        asset.created_at = now + chrono::Duration::seconds(idx);
+        asset.updated_at = asset.created_at;
+        let upload = UploadSession {
+            id: format!("up_cap_{idx:03}"),
+            video_id: vid_id.clone(),
+            target_key: StorageKeys::raw_source(&vid_id, "mp4").unwrap(),
+            storage_upload_id: None,
+            total_bytes: 4,
+            received_bytes: 4,
+            completed: true,
+            created_at: asset.created_at,
+            updated_at: asset.created_at,
+        };
+        metadata.create_video(&asset, &upload).await.unwrap();
+        let ts = asset.created_at.to_rfc3339();
+        sqlx::query(
+            "INSERT INTO jobs (
+                id, video_id, source_key, status, attempts, max_attempts,
+                claimed_by, lease_expires_at, next_run_at, last_error,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'pending', 0, 3, NULL, NULL, ?4, NULL, ?4, ?4)",
+        )
+        .bind(&job_id)
+        .bind(&vid_id)
+        .bind(format!("videos/{vid_id}/raw/source.mp4"))
+        .bind(&ts)
+        .execute(metadata.pool())
+        .await
+        .unwrap();
+    }
+
+    // Call /status with ControlSecret (no job_token!) on the oldest job
+    let status_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/internal/workers/jobs/{oldest_job_id}/status"))
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["state"], "active");
+}
+
+struct FailingOnceQueue {
+    inner: Arc<SqliteJobQueue>,
+    fail_next_complete: AtomicBool,
+    complete_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl JobQueue for FailingOnceQueue {
+    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+        self.inner.enqueue(video_id, max_attempts).await
+    }
+    async fn claim_next(&self, worker_id: &str, lease_secs: i64) -> CoreResult<Option<TranscodeJob>> {
+        self.inner.claim_next(worker_id, lease_secs).await
+    }
+    async fn claim_job_by_id(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        self.inner.claim_job_by_id(job_id, worker_id, lease_secs).await
+    }
+    async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
+        self.inner.heartbeat(job_id, worker_id, lease_secs).await
+    }
+    async fn heartbeat_checked(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<HeartbeatOutcome> {
+        self.inner.heartbeat_checked(job_id, worker_id, lease_secs).await
+    }
+    async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.complete_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_complete.swap(false, Ordering::SeqCst) {
+            return Err(CoreError::Database("simulated transient DB failure".into()));
+        }
+        self.inner.complete(job_id, worker_id).await
+    }
+    async fn fail(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> CoreResult<()> {
+        self.inner.fail(job_id, worker_id, error, retry_after_secs).await
+    }
+    async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.inner.release_lease(job_id, worker_id).await
+    }
+    async fn release_lease_after(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: std::time::Duration,
+    ) -> CoreResult<()> {
+        self.inner.release_lease_after(job_id, worker_id, delay).await
+    }
+}
+
+#[tokio::test]
+async fn complete_propagates_transient_queue_error_and_allows_clean_idempotent_retry() {
+    let dir = TempDir::new().unwrap();
+    let (mut state, metadata, storage, _) = setup_control_plane(&dir, false, "none").await;
+    let failing_queue = Arc::new(FailingOnceQueue {
+        inner: Arc::new(SqliteJobQueue::new(metadata.pool().clone())),
+        fail_next_complete: AtomicBool::new(true),
+        complete_calls: AtomicUsize::new(0),
+    });
+    state.queue = Arc::clone(&failing_queue) as Arc<dyn JobQueue>;
+    let app = build_control_plane_router(state.clone(), None);
+
+    let job_id = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_retry_complete",
+        Some("https://hooks.example.test/retry"),
+        3,
+        b"raw-bytes",
+    )
+    .await;
+
+    let claim_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "w-retry-comp".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_res.status(), StatusCode::OK);
+    let manifest: WorkerJobManifest = serde_json::from_slice(
+        &claim_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let job_token = manifest.lease_token.clone();
+
+    let report = WorkerCompletionReport {
+        duration_secs: 10.0,
+        source_width: 1280,
+        source_height: 720,
+        has_dash: false,
+        encryption_mode: "none".into(),
+        storyboard_key: None,
+        poster_key: None,
+        renditions: Vec::new(),
+        stage_timings_ms: HashMap::new(),
+    };
+
+    // 1. First /complete sees transient DB error on queue.complete -> returns 500 so worker retries!
+    let comp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/complete"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp1.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failing_queue.complete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        metadata.get_admin_job(&job_id).await.unwrap().unwrap().status,
+        "running" // still leased in DB!
+    );
+
+    // 2. Second /complete succeeds (completes the job, does NOT duplicate webhook_outbox!)
+    let comp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/complete"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp2.status(), StatusCode::OK);
+    assert_eq!(failing_queue.complete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        metadata.get_admin_job(&job_id).await.unwrap().unwrap().status,
+        "completed"
+    );
+    assert_eq!(metadata.list_admin_outbox(None, 10).await.unwrap().len(), 1);
+
+    // 3. Third /complete is clean idempotent 200 without invoking queue.complete again
+    let comp3 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/complete"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp3.status(), StatusCode::OK);
+    assert_eq!(failing_queue.complete_calls.load(Ordering::SeqCst), 2);
+}
+
+struct PresignFailStorage {
+    inner: Arc<dyn StorageBackend>,
+}
+
+#[async_trait]
+impl StorageBackend for PresignFailStorage {
+    async fn put_stream(&self, key: &str, reader: BoxAsyncRead) -> CoreResult<u64> {
+        self.inner.put_stream(key, reader).await
+    }
+    async fn put_bytes(&self, key: &str, bytes: Bytes) -> CoreResult<()> {
+        self.inner.put_bytes(key, bytes).await
+    }
+    async fn open_read(
+        &self,
+        key: &str,
+        range: Option<RangeInclusive<u64>>,
+    ) -> CoreResult<ByteStream> {
+        self.inner.open_read(key, range).await
+    }
+    async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
+        self.inner.stat(key).await
+    }
+    async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
+        self.inner.delete_prefix(prefix).await
+    }
+    async fn init_upload(&self, id: &str, target_key: &str) -> CoreResult<UploadHandle> {
+        self.inner.init_upload(id, target_key).await
+    }
+    async fn append_upload_chunk(
+        &self,
+        handle: &UploadHandle,
+        offset: u64,
+        reader: BoxAsyncRead,
+    ) -> CoreResult<u64> {
+        self.inner.append_upload_chunk(handle, offset, reader).await
+    }
+    async fn copy_object(&self, src_key: &str, dst_key: &str) -> CoreResult<()> {
+        self.inner.copy_object(src_key, dst_key).await
+    }
+    async fn finalize_upload(&self, handle: &UploadHandle, target_key: &str) -> CoreResult<()> {
+        self.inner.finalize_upload(handle, target_key).await
+    }
+    async fn presign_get(&self, _key: &str, _expires_in_secs: u64) -> CoreResult<Option<String>> {
+        Err(CoreError::Storage("simulated presign_get failure".into()))
+    }
+    async fn abort_upload(&self, handle: &UploadHandle) -> CoreResult<()> {
+        self.inner.abort_upload(handle).await
+    }
+    fn public_url(&self, key: &str) -> Option<String> {
+        self.inner.public_url(key)
+    }
+}
+
+#[tokio::test]
+async fn complete_rejects_cross_video_playlist_key_and_presign_error_releases_lease() {
+    let dir = TempDir::new().unwrap();
+    let (mut state, metadata, base_storage, _) = setup_control_plane(&dir, false, "none").await;
+
+    // Part A: cross-video rendition.playlist_key is rejected with 400
+    let app_normal = build_control_plane_router(state.clone(), None);
+    let job_a =
+        seed_queued_job(&state, base_storage.as_ref(), "vid_pl_guard", None, 3, b"raw").await;
+    let claim_a = app_normal
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_a.status(), StatusCode::OK);
+    let m_a: WorkerJobManifest = serde_json::from_slice(
+        &claim_a.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+
+    for bad_pl in [
+        "videos/other_video/cmaf/720p/media.m3u8",
+        "videos/vid_pl_guard/cmaf/../escape.m3u8",
+    ] {
+        let bad_report = WorkerCompletionReport {
+            duration_secs: 5.0,
+            source_width: 1280,
+            source_height: 720,
+            has_dash: false,
+            encryption_mode: "none".into(),
+            storyboard_key: None,
+            poster_key: None,
+            renditions: vec![Rendition {
+                id: "ren_bad".into(),
+                video_id: "vid_pl_guard".into(),
+                profile_name: "720p".into(),
+                codec: Codec::H264,
+                audio_codec: Some(AudioCodec::Aac),
+                width: 1280,
+                height: 720,
+                bitrate_kbps: 2800,
+                audio_kbps: Some(128),
+                playlist_key: bad_pl.into(),
+                size_bytes: None,
+                created_at: Utc::now(),
+            }],
+            stage_timings_ms: HashMap::new(),
+        };
+        let res = app_normal
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/internal/workers/jobs/{job_a}/complete"))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", m_a.lease_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_report).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for bad playlist_key '{bad_pl}'"
+        );
+    }
+
+    // Complete job_a cleanly so queue is empty for Part B
+    let _ = state.queue.complete(&job_a, "worker-http-default").await;
+    let _ = metadata
+        .transition_video_status("vid_pl_guard", VideoStatus::Ready, Some(100), None)
+        .await;
+
+    // Part B: presign_get error during /claim releases job lease back to queued/pending
+    let fail_storage: Arc<dyn StorageBackend> = Arc::new(PresignFailStorage {
+        inner: Arc::clone(&base_storage),
+    });
+    state.storage = Arc::clone(&fail_storage);
+    state.storage_resolver = Arc::new(DefaultStorageResolver::new(fail_storage, "local"));
+    let app_fail_presign = build_control_plane_router(state.clone(), None);
+
+    let job_b = seed_queued_job(
+        &state,
+        base_storage.as_ref(),
+        "vid_presign_err",
+        None,
+        3,
+        b"raw-b",
+    )
+    .await;
+    let claim_b = app_fail_presign
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_b.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let job_record = metadata.get_admin_job(&job_b).await.unwrap().unwrap();
+    assert_eq!(job_record.status, "queued");
+    assert_eq!(job_record.claimed_by, None);
+    assert_eq!(job_record.attempt, 0);
+    assert_eq!(
+        metadata.get_video("vid_presign_err").await.unwrap().status,
+        VideoStatus::Queued
+    );
 }

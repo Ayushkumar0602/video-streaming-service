@@ -51,7 +51,22 @@ pub struct ContextEntry {
     pub auth_header: AuthHeaderMode,
     #[serde(default)]
     pub tls_insecure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(default)]
+    pub production: bool,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ContextEntry {
+    /// Returns `true` when this context targets a production environment.
+    pub fn is_production(&self) -> bool {
+        self.production
+            || self
+                .environment
+                .as_deref()
+                .is_some_and(|env| env.trim().eq_ignore_ascii_case("production"))
+    }
 }
 
 impl fmt::Debug for ContextEntry {
@@ -62,6 +77,8 @@ impl fmt::Debug for ContextEntry {
             .field("token", &"[redacted]")
             .field("auth_header", &self.auth_header)
             .field("tls_insecure", &self.tls_insecure)
+            .field("environment", &self.environment)
+            .field("production", &self.production)
             .field("updated_at", &self.updated_at)
             .finish()
     }
@@ -84,6 +101,7 @@ pub struct ResolvedConnection {
     pub token: String,
     pub auth_header: AuthHeaderMode,
     pub tls_insecure: bool,
+    pub is_production: bool,
 }
 
 impl fmt::Debug for ResolvedConnection {
@@ -94,6 +112,7 @@ impl fmt::Debug for ResolvedConnection {
             .field("token", &"[redacted]")
             .field("auth_header", &self.auth_header)
             .field("tls_insecure", &self.tls_insecure)
+            .field("is_production", &self.is_production)
             .finish()
     }
 }
@@ -302,6 +321,7 @@ where
             .map(|c| c.auth_header)
             .unwrap_or(AuthHeaderMode::Auto),
         tls_insecure: selected_context.is_some_and(|c| c.tls_insecure),
+        is_production: selected_context.is_some_and(ContextEntry::is_production),
     })
 }
 
@@ -336,6 +356,8 @@ mod tests {
             token: token.to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            environment: None,
+            production: false,
             updated_at: DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
                 .expect("valid timestamp")
                 .with_timezone(&Utc),
@@ -546,6 +568,7 @@ mod tests {
             token: "another-secret-value-456".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            is_production: true,
         };
         let debug_conn = format!("{conn:?}");
         assert!(
@@ -556,5 +579,38 @@ mod tests {
             debug_conn.contains("[redacted]"),
             "ResolvedConnection Debug missing [redacted]: {debug_conn}"
         );
+    }
+
+    #[test]
+    fn legacy_context_deserializes_with_defaults_and_detects_production() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        let legacy_toml = r#"
+current_context = "legacy"
+
+[contexts.legacy]
+name = "legacy"
+server = "https://dev.example.com"
+token = "legacy-tok"
+auth_header = "auto"
+tls_insecure = true
+updated_at = "2026-11-30T12:00:00Z"
+
+[contexts.prod_env]
+name = "prod_env"
+server = "https://prod.example.com"
+token = "prod-tok"
+environment = "Production"
+updated_at = "2026-11-30T12:00:00Z"
+"#;
+        fs::write(&cfg_path, legacy_toml).expect("write legacy config");
+        let cfg = load_config(&cfg_path).expect("load legacy config");
+        assert!(cfg.contexts["legacy"].tls_insecure);
+        assert_eq!(cfg.contexts["legacy"].environment, None);
+        assert!(!cfg.contexts["legacy"].production);
+        assert!(!cfg.contexts["legacy"].is_production());
+
+        assert!(!cfg.contexts["prod_env"].tls_insecure);
+        assert!(cfg.contexts["prod_env"].is_production());
     }
 }

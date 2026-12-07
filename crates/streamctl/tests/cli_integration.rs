@@ -1180,3 +1180,250 @@ async fn blueprint_observability_and_multi_infra_generate_valid_yaml_and_grafana
     assert_eq!(created["key"], created["secret"]);
     assert!(!created["secret"].as_str().unwrap_or("").is_empty());
 }
+
+#[tokio::test]
+async fn tls_insecure_is_not_persisted_on_login_and_requires_per_command_flag() {
+    let h = spawn_harness(false).await;
+
+    // 1. `login --tls-insecure` applies only for the login call, warns on stderr,
+    //    and writes `tls_insecure = false` (not persisted as true).
+    let (login_code, _login_out, login_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "login",
+            "--server",
+            &h.server_url,
+            "--token",
+            ADMIN_TOKEN,
+            "--context",
+            "dev-ephemeral",
+            "--tls-insecure",
+        ],
+    )
+    .await;
+    assert_eq!(login_code, 0, "login --tls-insecure failed: {login_err}");
+    assert!(
+        login_err.contains("WARN: TLS certificate verification disabled"),
+        "expected TLS warning on stderr, got: {login_err}"
+    );
+
+    let raw_cfg = fs::read_to_string(&h.cfg_path).expect("read config.toml");
+    assert!(
+        !raw_cfg.contains("tls_insecure = true"),
+        "login --tls-insecure must NOT persist tls_insecure = true on disk:\n{raw_cfg}"
+    );
+    let parsed_cfg = streamctl::config::load_config(&h.cfg_path).expect("load_config");
+    assert!(
+        !parsed_cfg.contexts["dev-ephemeral"].tls_insecure,
+        "context tls_insecure must default to false after login --tls-insecure"
+    );
+
+    // 2. Subsequent command without `--tls-insecure` does NOT warn / does NOT disable TLS.
+    let (ov_code, _ov_out, ov_err) = run_ctl(&h.cfg_path, &["get", "overview"]).await;
+    assert_eq!(ov_code, 0, "get overview failed: {ov_err}");
+    assert!(
+        !ov_err.contains("WARN: TLS certificate verification disabled"),
+        "unexpected TLS warning when --tls-insecure not passed: {ov_err}"
+    );
+
+    // 3. Passing `--tls-insecure` per-command emits the prominent stderr warning.
+    let (insec_code, _insec_out, insec_err) =
+        run_ctl(&h.cfg_path, &["--tls-insecure", "get", "overview"]).await;
+    assert_eq!(
+        insec_code, 0,
+        "--tls-insecure get overview failed: {insec_err}"
+    );
+    assert!(
+        insec_err.contains("WARN: TLS certificate verification disabled"),
+        "expected TLS warning for per-command --tls-insecure, got: {insec_err}"
+    );
+
+    // 4. Explicit `--persist-tls-insecure` persists `tls_insecure = true` for non-prod dev context,
+    //    and subsequent commands using that context warn on stderr.
+    let (persist_code, _persist_out, persist_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "login",
+            "--server",
+            &h.server_url,
+            "--token",
+            ADMIN_TOKEN,
+            "--context",
+            "dev-persisted",
+            "--persist-tls-insecure",
+        ],
+    )
+    .await;
+    assert_eq!(
+        persist_code, 0,
+        "login --persist-tls-insecure failed: {persist_err}"
+    );
+    assert!(
+        persist_err.contains("WARN: TLS certificate verification disabled"),
+        "expected TLS warning on login --persist-tls-insecure, got: {persist_err}"
+    );
+    let persisted_cfg = streamctl::config::load_config(&h.cfg_path).expect("reload config");
+    assert!(
+        persisted_cfg.contexts["dev-persisted"].tls_insecure,
+        "expected tls_insecure = true when --persist-tls-insecure is passed"
+    );
+    let (persisted_ov_code, _persisted_ov_out, persisted_ov_err) =
+        run_ctl(&h.cfg_path, &["get", "overview"]).await;
+    assert_eq!(persisted_ov_code, 0);
+    assert!(
+        persisted_ov_err.contains("WARN: TLS certificate verification disabled"),
+        "expected TLS warning when persisted tls_insecure = true is active: {persisted_ov_err}"
+    );
+
+    // 5. Production contexts (`environment = "production"` or `production = true`) MUST reject
+    //    both `--tls-insecure` and `--persist-tls-insecure`.
+    let legacy_and_prod_toml = format!(
+        r#"current_context = "prod-env"
+
+[contexts.prod-env]
+name = "prod-env"
+server = "{}"
+token = "{ADMIN_TOKEN}"
+auth_header = "auto"
+environment = "production"
+updated_at = "2026-12-01T00:00:00Z"
+
+[contexts.prod-bool]
+name = "prod-bool"
+server = "{}"
+token = "{ADMIN_TOKEN}"
+auth_header = "auto"
+production = true
+updated_at = "2026-12-01T00:00:00Z"
+"#,
+        h.server_url, h.server_url
+    );
+    fs::write(&h.cfg_path, legacy_and_prod_toml).expect("write prod config");
+
+    for ctx_name in ["prod-env", "prod-bool"] {
+        let (cmd_code, _out, cmd_err) = run_ctl(
+            &h.cfg_path,
+            &["--context", ctx_name, "--tls-insecure", "get", "overview"],
+        )
+        .await;
+        assert_ne!(
+            cmd_code, 0,
+            "--tls-insecure must fail for production context {ctx_name}"
+        );
+        assert!(
+            cmd_err.to_ascii_lowercase().contains("production"),
+            "expected production rejection message for {ctx_name}, got: {cmd_err}"
+        );
+
+        let (login_prod_code, _out, login_prod_err) = run_ctl(
+            &h.cfg_path,
+            &[
+                "login",
+                "--server",
+                &h.server_url,
+                "--token",
+                ADMIN_TOKEN,
+                "--context",
+                ctx_name,
+                "--tls-insecure",
+            ],
+        )
+        .await;
+        assert_ne!(
+            login_prod_code, 0,
+            "login --tls-insecure must fail for production context {ctx_name}"
+        );
+        assert!(
+            login_prod_err.to_ascii_lowercase().contains("production"),
+            "expected production rejection on login for {ctx_name}, got: {login_prod_err}"
+        );
+
+        let (persist_prod_code, _out, persist_prod_err) = run_ctl(
+            &h.cfg_path,
+            &[
+                "login",
+                "--server",
+                &h.server_url,
+                "--token",
+                ADMIN_TOKEN,
+                "--context",
+                ctx_name,
+                "--persist-tls-insecure",
+            ],
+        )
+        .await;
+        assert_ne!(
+            persist_prod_code, 0,
+            "login --persist-tls-insecure must fail for production context {ctx_name}"
+        );
+        assert!(
+            persist_prod_err.to_ascii_lowercase().contains("production"),
+            "expected production rejection on persist for {ctx_name}, got: {persist_prod_err}"
+        );
+    }
+
+    // 6. Fresh login with `--environment production` and `--tls-insecure` also fails.
+    let (new_prod_code, _out, new_prod_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "login",
+            "--server",
+            &h.server_url,
+            "--token",
+            ADMIN_TOKEN,
+            "--context",
+            "new-prod",
+            "--environment",
+            "production",
+            "--tls-insecure",
+        ],
+    )
+    .await;
+    assert_ne!(
+        new_prod_code, 0,
+        "login --environment production --tls-insecure must fail"
+    );
+    assert!(
+        new_prod_err.to_ascii_lowercase().contains("production"),
+        "expected production rejection message, got: {new_prod_err}"
+    );
+
+    // 7. Non-HTTP commands (`context list --tls-insecure`) also warn and respect production guard.
+    let (ctx_warn_code, _ctx_out, ctx_warn_err) = run_ctl(
+        &h.cfg_path,
+        &["--context", "prod-env", "--tls-insecure", "context", "list"],
+    )
+    .await;
+    assert_ne!(
+        ctx_warn_code, 0,
+        "context list --tls-insecure on production context must fail"
+    );
+    assert!(ctx_warn_err.to_ascii_lowercase().contains("production"));
+
+    // And against a non-production context it warns cleanly.
+    let (ctx_dev_code, _ctx_dev_out, ctx_dev_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "login",
+            "--server",
+            &h.server_url,
+            "--token",
+            ADMIN_TOKEN,
+            "--context",
+            "dev-check",
+        ],
+    )
+    .await;
+    assert_eq!(ctx_dev_code, 0);
+    let _ = ctx_dev_err;
+    let (ctx_ok_code, _ctx_ok_out, ctx_ok_err) = run_ctl(
+        &h.cfg_path,
+        &["--context", "dev-check", "--tls-insecure", "context", "list"],
+    )
+    .await;
+    assert_eq!(ctx_ok_code, 0);
+    assert!(
+        ctx_ok_err.contains("WARN: TLS certificate verification disabled"),
+        "expected warning on context list --tls-insecure, got: {ctx_ok_err}"
+    );
+}

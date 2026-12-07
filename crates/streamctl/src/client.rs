@@ -260,6 +260,12 @@ impl ControlPlaneClient {
         if base_url.is_empty() {
             return Err(CliError::Config("server URL cannot be empty".to_string()));
         }
+        if conn.tls_insecure && conn.is_production {
+            return Err(CliError::Validation(
+                "refusing to disable TLS certificate verification for production context"
+                    .to_string(),
+            ));
+        }
 
         let http = reqwest::Client::builder()
             .danger_accept_invalid_certs(conn.tls_insecure)
@@ -832,6 +838,7 @@ mod tests {
             token: "wrong-secret".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            is_production: false,
         };
         let bad_client = ControlPlaneClient::new(&bad_conn).expect("client");
         let err = bad_client
@@ -849,6 +856,7 @@ mod tests {
             token: "valid-admin-secret".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            is_production: false,
         };
         let good_client = ControlPlaneClient::new(&good_conn).expect("client");
         let verified = good_client.verify_login().await.expect("200 must succeed");
@@ -866,6 +874,7 @@ mod tests {
             token: jwt.to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            is_production: true,
         };
         let client = ControlPlaneClient::new(&conn).expect("client");
         let verified = client.verify_login().await.expect("JWT login must succeed");
@@ -880,10 +889,25 @@ mod tests {
             token: "client-super-secret-token-xyz".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            is_production: true,
         };
         let client = ControlPlaneClient::new(&conn).expect("client");
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("client-super-secret-token-xyz"));
         assert!(dbg.contains("[redacted]"));
+    }
+
+    #[test]
+    fn client_rejects_tls_insecure_for_production_context() {
+        let conn = ResolvedConnection {
+            context_name: Some("prod".to_string()),
+            server: "https://stream.example.com".to_string(),
+            token: "tok".to_string(),
+            auth_header: AuthHeaderMode::Auto,
+            tls_insecure: true,
+            is_production: true,
+        };
+        let err = ControlPlaneClient::new(&conn).expect_err("must reject tls_insecure in prod");
+        assert!(matches!(err, CliError::Validation(_)));
     }
 }

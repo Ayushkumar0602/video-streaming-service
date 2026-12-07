@@ -541,6 +541,7 @@
   }
 
   async function fetchServerLogs(manual = false) {
+    if (!manual && document.hidden) return;
     try {
       const res = await apiFetch('/v1/diagnostics/logs?limit=100');
       if (!res.ok) {
@@ -719,7 +720,7 @@
     if (!video || video.status !== 'ready' || !video.hls_url) return;
     if (state.prefetchedManifests.has(video.id)) return;
     state.prefetchedManifests.add(video.id);
-    apiFetch(video.hls_url).catch(() => { });
+    apiFetch(withPlaybackToken(video.hls_url, video.playback_token)).catch(() => { });
   }
 
   function normalizeStorageLocation(raw) {
@@ -778,14 +779,53 @@
     dom.uploadStorageSelect.value = hasPrev ? prevValue : 'auto';
   }
 
+  let storageAdminEndpointsExposed = true;
+  const posterUrlCache = new Map();
+  let lastWatchQueueSig = '';
+  let lastLibrarySig = '';
+
+  function withPlaybackToken(urlStr, playbackToken) {
+    if (!urlStr || !playbackToken) return urlStr;
+    if (/[?&]token=/i.test(urlStr)) return urlStr;
+    return `${urlStr}${urlStr.includes('?') ? '&' : '?'}token=${encodeURIComponent(playbackToken)}`;
+  }
+
+  function stablePosterUrl(video) {
+    const base = apiUrl(video.poster_url);
+    if (!video.playback_token) return base;
+    const now = Date.now();
+    const cached = posterUrlCache.get(video.id);
+    if (cached && cached.base === base && now - cached.cachedAt < 600_000) {
+      return cached.signed;
+    }
+    const signed = withPlaybackToken(base, video.playback_token);
+    posterUrlCache.set(video.id, { base, signed, cachedAt: now });
+    return signed;
+  }
+
+  function videosRenderSignature(videos) {
+    const sel = state.selectedVideo ? state.selectedVideo.id : '';
+    return `${state.storageFilter}|${sel}|` + videos.map((v) =>
+      `${v.id}:${v.status}:${v.progress_pct ?? 0}:${v.stage_detail || ''}:${v.poster_url || ''}:${v.title || ''}:${v.storage_location || ''}`,
+    ).join(';');
+  }
+
   async function pollSystemState(manual = false) {
+    if (!manual && document.hidden) return;
     try {
       const [healthRes, videosRes, profilesRes, statusRes] = await Promise.all([
         apiFetch('/healthz'),
         apiFetch('/v1/videos?limit=50&offset=0'),
-        apiFetch('/v1/storage/profiles').catch(() => null),
-        apiFetch('/v1/storage/status').catch(() => null),
+        storageAdminEndpointsExposed
+          ? apiFetch('/v1/storage/profiles').catch(() => null)
+          : Promise.resolve(null),
+        storageAdminEndpointsExposed
+          ? apiFetch('/v1/storage/status').catch(() => null)
+          : Promise.resolve(null),
       ]);
+      if ((profilesRes && profilesRes.status === 404) || (statusRes && statusRes.status === 404)) {
+        storageAdminEndpointsExposed = false;
+      }
 
       if (!healthRes.ok) {
         throw new Error(`/healthz returned HTTP ${healthRes.status}`);
@@ -923,6 +963,9 @@
   function renderWatchQueue(videos) {
     if (!dom.watchQueueList) return;
     const filtered = videos.filter(videoMatchesStorageFilter);
+    const sig = videosRenderSignature(filtered);
+    if (sig === lastWatchQueueSig) return;
+    lastWatchQueueSig = sig;
     if (videos.length === 0) {
       dom.watchQueueList.replaceChildren(
         el('p', 'empty-state', 'No videos yet. Upload one in Library & Upload.'),
@@ -947,10 +990,13 @@
       const thumb = el('div', 'queue-thumb');
       if (video.poster_url && video.status === 'ready') {
         const img = document.createElement('img');
-        img.src = apiUrl(video.poster_url);
+        img.src = stablePosterUrl(video);
         img.alt = 'Poster';
         img.loading = 'lazy';
-        img.addEventListener('error', () => thumb.replaceChildren(el('span', null, 'READY')));
+        img.addEventListener('error', () => {
+          posterUrlCache.delete(video.id);
+          thumb.replaceChildren(el('span', null, 'READY'));
+        });
         thumb.appendChild(img);
       } else {
         thumb.appendChild(el('span', null, video.status.toUpperCase()));
@@ -986,6 +1032,9 @@
     dom.libraryCount.textContent = state.storageFilter === 'all'
       ? `${videos.length} video${videos.length === 1 ? '' : 's'}`
       : `${filtered.length} of ${videos.length} video${videos.length === 1 ? '' : 's'}`;
+    const sig = videosRenderSignature(filtered);
+    if (sig === lastLibrarySig) return;
+    lastLibrarySig = sig;
     if (videos.length === 0) {
       dom.videoLibraryList.replaceChildren(
         el('p', 'empty-state', 'No videos yet. Drop a file in the Uploader to begin.'),
@@ -1009,10 +1058,11 @@
       const posterBox = el('div', 'poster-box');
       if (video.poster_url && video.status === 'ready') {
         const img = document.createElement('img');
-        img.src = apiUrl(video.poster_url);
+        img.src = stablePosterUrl(video);
         img.alt = 'Video poster';
         img.loading = 'lazy';
         img.addEventListener('error', () => {
+          posterUrlCache.delete(video.id);
           posterBox.replaceChildren(el('span', null, 'NO POSTER'));
         });
         posterBox.appendChild(img);
@@ -1187,7 +1237,9 @@
       } else {
         await destroyPlayers();
         dom.telEngine.textContent = video.status;
-        await probeEndpoint(video.hls_url, { label: 'GET master.m3u8' });
+        await probeEndpoint(withPlaybackToken(video.hls_url, video.playback_token), {
+          label: 'GET master.m3u8',
+        });
       }
     } catch (err) {
       logEvent('err', `Inspect failed: ${err.message}`, 'error');
@@ -1335,8 +1387,10 @@
     if (!state.selectedVideo) return '';
     const basePath = state.selectedVideo.hls_url;
     const filter = state.activeProfilesFilter.trim();
-    if (!filter) return apiUrl(basePath);
-    return apiUrl(`${basePath}?profiles=${encodeURIComponent(filter)}`);
+    const url = !filter
+      ? apiUrl(basePath)
+      : apiUrl(`${basePath}${basePath.includes('?') ? '&' : '?'}profiles=${encodeURIComponent(filter)}`);
+    return withPlaybackToken(url, state.selectedVideo.playback_token);
   }
 
   // ---------------- Storyboard WebVTT & Scrub Timeline ----------------
@@ -1449,13 +1503,16 @@
     }
   }
 
-  async function resolveSpriteBackgroundUrl(spriteUrl, token) {
+  async function resolveSpriteBackgroundUrl(spriteUrl, token, playbackToken = '') {
     if (!spriteUrl) return '';
-    if (!state.authToken || !isApiOriginUrl(spriteUrl)) {
-      return spriteUrl;
+    const signedUrl = isApiOriginUrl(spriteUrl)
+      ? withPlaybackToken(spriteUrl, playbackToken)
+      : spriteUrl;
+    if (!state.authToken || !isApiOriginUrl(signedUrl)) {
+      return signedUrl;
     }
     try {
-      const res = await fetch(spriteUrl, { headers: authHeaders() });
+      const res = await fetch(signedUrl, { headers: authHeaders() });
       if (!res.ok || state.storyboard.fetchToken !== token) return '';
       const blob = await res.blob();
       if (state.storyboard.fetchToken !== token) return '';
@@ -1477,7 +1534,7 @@
       return;
     }
 
-    const vttUrl = apiUrl(rawVttPath);
+    const vttUrl = withPlaybackToken(apiUrl(rawVttPath), video.playback_token);
     if (state.storyboard.vttUrl === vttUrl && state.storyboard.cues.length > 0) {
       if (dom.scrubBarWrap) {
         dom.scrubBarWrap.classList.remove('hidden');
@@ -1506,7 +1563,11 @@
         return;
       }
 
-      const bgUrl = await resolveSpriteBackgroundUrl(cues[0].spriteUrl, token);
+      const bgUrl = await resolveSpriteBackgroundUrl(
+        cues[0].spriteUrl,
+        token,
+        video.playback_token,
+      );
       if (state.storyboard.fetchToken !== token || !bgUrl) {
         if (state.storyboard.fetchToken === token) clearStoryboard();
         return;
@@ -1643,7 +1704,11 @@
     loadStoryboardForVideo(video);
 
     if (state.protocol === 'dash') {
-      await attachShakaDash(apiUrl(video.dash_url || `/streams/${video.id}/manifest.mpd`));
+      const mpdUrl = withPlaybackToken(
+        apiUrl(video.dash_url || `/streams/${video.id}/manifest.mpd`),
+        video.playback_token,
+      );
+      await attachShakaDash(mpdUrl);
     } else {
       await attachHls(currentMasterUrl());
     }
@@ -1765,7 +1830,10 @@
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), 500);
           const abrRes = await apiFetch(
-            `/v1/videos/${encodeURIComponent(state.selectedVideo.id)}/abr-config`,
+            withPlaybackToken(
+              `/v1/videos/${encodeURIComponent(state.selectedVideo.id)}/abr-config`,
+              state.selectedVideo.playback_token,
+            ),
             { signal: ctrl.signal }
           );
           clearTimeout(timer);
@@ -2980,7 +3048,7 @@
       : null;
 
     if (!playlistRel) {
-      const masterRes = await apiFetch(video.hls_url);
+      const masterRes = await apiFetch(withPlaybackToken(video.hls_url, video.playback_token));
       if (masterRes.ok) {
         const masterText = await masterRes.text();
         const variantLine = masterText
@@ -2999,7 +3067,9 @@
       : fallbackDir;
 
     if (playlistRel && !/^https?:\/\//i.test(playlistRel)) {
-      const mediaRes = await apiFetch(`/streams/${encodeURIComponent(video.id)}/${playlistRel}`);
+      const mediaRes = await apiFetch(
+        withPlaybackToken(`/streams/${encodeURIComponent(video.id)}/${playlistRel}`, video.playback_token),
+      );
       if (mediaRes.ok) {
         const mediaText = await mediaRes.text();
         if (kind === 'init') {
@@ -3014,7 +3084,10 @@
             const rangeHeader = parseByterangeSpec(brMatch?.[1]) || 'bytes=0-511';
             const url = /^https?:\/\//i.test(uri)
               ? uri
-              : `/streams/${encodeURIComponent(video.id)}/${relDir}/${uri.replace(/^\.\//, '')}`;
+              : withPlaybackToken(
+                  `/streams/${encodeURIComponent(video.id)}/${relDir}/${uri.replace(/^\.\//, '')}`,
+                  video.playback_token,
+                );
             return { url, rangeHeader };
           }
         } else {
@@ -3030,7 +3103,10 @@
               const rangeHeader = parseByterangeSpec(pendingByterange) || 'bytes=0-511';
               const url = /^https?:\/\//i.test(line)
                 ? line
-                : `/streams/${encodeURIComponent(video.id)}/${relDir}/${line.replace(/^\.\//, '')}`;
+                : withPlaybackToken(
+                    `/streams/${encodeURIComponent(video.id)}/${relDir}/${line.replace(/^\.\//, '')}`,
+                    video.playback_token,
+                  );
               return { url, rangeHeader };
             }
           }
@@ -3040,7 +3116,10 @@
 
     const leaf = kind === 'init' ? 'init.mp4' : 'seg_00001.m4s';
     return {
-      url: `/streams/${encodeURIComponent(video.id)}/${relDir}/${leaf}`,
+      url: withPlaybackToken(
+        `/streams/${encodeURIComponent(video.id)}/${relDir}/${leaf}`,
+        video.playback_token,
+      ),
       rangeHeader: 'bytes=0-511',
     };
   }
@@ -3065,8 +3144,12 @@
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
-    if (state.autoRefresh) {
-      state.pollTimer = setInterval(() => pollSystemState(false), 2000);
+    if (state.autoRefresh && !document.hidden) {
+      state.pollTimer = setInterval(() => {
+        if (!document.hidden) {
+          pollSystemState(false);
+        }
+      }, 2000);
     }
   }
 
@@ -3075,9 +3158,13 @@
       clearInterval(state.serverLogsPollTimer);
       state.serverLogsPollTimer = null;
     }
-    if (state.serverLogsAutoPoll) {
+    if (state.serverLogsAutoPoll && !document.hidden) {
       fetchServerLogs(false);
-      state.serverLogsPollTimer = setInterval(() => fetchServerLogs(false), 2500);
+      state.serverLogsPollTimer = setInterval(() => {
+        if (!document.hidden) {
+          fetchServerLogs(false);
+        }
+      }, 2500);
     }
   }
 
@@ -3214,9 +3301,10 @@
       dom.profilesCustomInput.value = '4k';
       state.activeProfilesFilter = '4k';
       state.protocol = 'hls';
-      await probeEndpoint(`${state.selectedVideo.hls_url}?profiles=4k`, {
-        label: 'GET master.m3u8?profiles=4k',
-      });
+      await probeEndpoint(
+        withPlaybackToken(`${state.selectedVideo.hls_url}?profiles=4k`, state.selectedVideo.playback_token),
+        { label: 'GET master.m3u8?profiles=4k' },
+      );
       await loadActiveStream();
     });
 
@@ -3224,16 +3312,22 @@
     dom.probeMasterBtn.addEventListener('click', () => {
       if (!state.selectedVideo) return;
       const q = dom.profilesCustomInput.value.trim();
-      const path = q
+      const rawPath = q
         ? `${state.selectedVideo.hls_url}?profiles=${encodeURIComponent(q)}`
         : state.selectedVideo.hls_url;
-      probeEndpoint(path, { label: 'GET master.m3u8' });
+      probeEndpoint(
+        withPlaybackToken(rawPath, state.selectedVideo.playback_token),
+        { label: 'GET master.m3u8' },
+      );
     });
 
     dom.probeMpdBtn.addEventListener('click', () => {
       if (!state.selectedVideo) return;
-      const path = state.selectedVideo.dash_url || `/streams/${state.selectedVideo.id}/manifest.mpd`;
-      probeEndpoint(path, { label: 'GET manifest.mpd' });
+      const rawPath = state.selectedVideo.dash_url || `/streams/${state.selectedVideo.id}/manifest.mpd`;
+      probeEndpoint(
+        withPlaybackToken(rawPath, state.selectedVideo.playback_token),
+        { label: 'GET manifest.mpd' },
+      );
     });
 
     dom.probeInitBtn.addEventListener('click', async () => {
@@ -3339,6 +3433,25 @@
       state.clientLogs = [];
       state.serverLogs = [];
       renderDiagnosticsLogs();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (state.pollTimer) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+        if (state.serverLogsPollTimer) {
+          clearInterval(state.serverLogsPollTimer);
+          state.serverLogsPollTimer = null;
+        }
+      } else {
+        if (state.autoRefresh) {
+          pollSystemState(false);
+        }
+        startAutoPolling();
+        startServerLogsPolling();
+      }
     });
   }
 

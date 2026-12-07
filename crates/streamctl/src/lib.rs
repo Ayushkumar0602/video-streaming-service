@@ -69,6 +69,10 @@ pub struct Cli {
     #[arg(short = 'v', long, global = true)]
     pub verbose: bool,
 
+    /// Allow self-signed or unverified TLS certificates for this command only.
+    #[arg(long, global = true)]
+    pub tls_insecure: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -107,9 +111,13 @@ pub struct LoginArgs {
     #[arg(long)]
     pub token_stdin: bool,
 
-    /// Allow self-signed or unverified TLS certificates for this context.
+    /// Persist `tls_insecure = true` into the saved context (non-production dev only).
     #[arg(long)]
-    pub tls_insecure: bool,
+    pub persist_tls_insecure: bool,
+
+    /// Optional environment label for this context (e.g. `dev`, `staging`, `production`).
+    #[arg(long, value_name = "ENV")]
+    pub environment: Option<String>,
 
     /// Preferred authentication header mode for this context.
     #[arg(long, value_enum, default_value_t = AuthHeaderMode::Auto)]
@@ -221,7 +229,7 @@ async fn dispatch_command(
 ) -> CliResult<()> {
     match &cli.command {
         Commands::Login(args) => handle_login(cli, args, stdin, stdout, stderr).await,
-        Commands::Context(args) => handle_context(cli, args, stdout),
+        Commands::Context(args) => handle_context(cli, args, stdout, stderr),
         Commands::Get(args) => handle_get(cli, args, stdout, stderr).await,
         Commands::Diff(args) => handle_diff(cli, args, stdin, stdout, stderr).await,
         Commands::Apply(args) => handle_apply(cli, args, stdin, stdout, stderr).await,
@@ -232,6 +240,39 @@ async fn dispatch_command(
         Commands::Blueprint(args) => handle_blueprint(cli, args, stdout, stderr).await,
         Commands::Auth(args) => handle_auth(cli, args, stdout, stderr).await,
     }
+}
+
+pub(crate) fn emit_tls_insecure_warning(stderr: &mut dyn Write) {
+    let _ = writeln!(stderr, "WARN: TLS certificate verification disabled");
+}
+
+pub(crate) fn check_local_tls_insecure_guard(
+    cli: &Cli,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    if !cli.tls_insecure {
+        return Ok(());
+    }
+    if let Ok(cfg_path) = resolve_config_path(cli.config.as_deref()) {
+        if let Ok(cfg) = load_config(&cfg_path) {
+            let ctx_name = cli
+                .context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(cfg.current_context.as_deref());
+            if let Some(entry) = ctx_name.and_then(|name| cfg.contexts.get(name)) {
+                if entry.is_production() {
+                    return Err(CliError::Validation(format!(
+                        "refusing to disable TLS certificate verification for production context '{}'",
+                        entry.name
+                    )));
+                }
+            }
+        }
+    }
+    emit_tls_insecure_warning(stderr);
+    Ok(())
 }
 
 async fn handle_login(
@@ -322,18 +363,45 @@ async fn handle_login(
         );
     }
 
+    let cfg_path = resolve_config_path(cli.config.as_deref())?;
+    let mut cfg = load_config(&cfg_path)?;
+    let existing_ctx = cfg.contexts.get(&ctx_name);
+    let resolved_env = args
+        .environment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| existing_ctx.and_then(|c| c.environment.clone()));
+    let existing_production = existing_ctx.is_some_and(|c| c.production);
+    let is_production = existing_production
+        || resolved_env
+            .as_deref()
+            .is_some_and(|env| env.trim().eq_ignore_ascii_case("production"));
+
+    let runtime_tls_insecure = cli.tls_insecure || args.persist_tls_insecure;
+    let persisted_tls_insecure = args.persist_tls_insecure;
+
+    if runtime_tls_insecure && is_production {
+        return Err(CliError::Validation(format!(
+            "refusing to disable TLS certificate verification for production context '{ctx_name}'"
+        )));
+    }
+    if runtime_tls_insecure {
+        emit_tls_insecure_warning(stderr);
+    }
+
     let conn = ResolvedConnection {
         context_name: Some(ctx_name.clone()),
         server: server.clone(),
         token: token.clone(),
         auth_header: args.auth_header,
-        tls_insecure: args.tls_insecure,
+        tls_insecure: runtime_tls_insecure,
+        is_production,
     };
     let client = ControlPlaneClient::new(&conn)?;
     let verified = client.verify_login().await?;
 
-    let cfg_path = resolve_config_path(cli.config.as_deref())?;
-    let mut cfg = load_config(&cfg_path)?;
     cfg.contexts.insert(
         ctx_name.clone(),
         ContextEntry {
@@ -341,7 +409,9 @@ async fn handle_login(
             server: server.clone(),
             token,
             auth_header: args.auth_header,
-            tls_insecure: args.tls_insecure,
+            tls_insecure: persisted_tls_insecure,
+            environment: resolved_env,
+            production: existing_production,
             updated_at: Utc::now(),
         },
     );
@@ -355,7 +425,7 @@ async fn handle_login(
         database_backend: verified.overview.database_backend,
         active_default_storage: verified.overview.active_default_storage,
         runtime_policy_version: verified.overview.runtime_policy_version,
-        tls_insecure: args.tls_insecure,
+        tls_insecure: persisted_tls_insecure,
     };
 
     match cli.output {
@@ -376,7 +446,13 @@ async fn handle_login(
     Ok(())
 }
 
-fn handle_context(cli: &Cli, args: &ContextArgs, stdout: &mut dyn Write) -> CliResult<()> {
+fn handle_context(
+    cli: &Cli,
+    args: &ContextArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    check_local_tls_insecure_guard(cli, stderr)?;
     let cfg_path = resolve_config_path(cli.config.as_deref())?;
     let mut cfg = load_config(&cfg_path)?;
 
@@ -607,6 +683,8 @@ mod tests {
                 token: "old-token".to_string(),
                 auth_header: AuthHeaderMode::Auto,
                 tls_insecure: false,
+                environment: None,
+                production: false,
                 updated_at: Utc::now(),
             },
         );
@@ -698,6 +776,8 @@ mod tests {
                 token: "secret-dev-tok".to_string(),
                 auth_header: AuthHeaderMode::Auto,
                 tls_insecure: false,
+                environment: None,
+                production: false,
                 updated_at: Utc::now(),
             },
         );
@@ -709,6 +789,8 @@ mod tests {
                 token: "secret-prod-tok".to_string(),
                 auth_header: AuthHeaderMode::Bearer,
                 tls_insecure: false,
+                environment: None,
+                production: false,
                 updated_at: Utc::now(),
             },
         );

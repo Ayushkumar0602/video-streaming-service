@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use stream_core::{CoreError, CoreResult};
 
-use crate::process::{harden_ffmpeg_input_args, FILE_PIPE_PROTOCOL_WHITELIST};
+use crate::process::{
+    harden_ffmpeg_input_args, harden_user_media_input_args, has_uri_or_ffmpeg_protocol_scheme,
+    CONCAT_FORMAT_WHITELIST, FILE_PIPE_PROTOCOL_WHITELIST,
+};
 use crate::transcoder::build_video_ladder_args;
 use crate::{AbrPlan, DetectedEncoder};
 
@@ -55,7 +58,7 @@ pub fn build_audio_extract_args(
         "make_zero".to_string(),
         audio_out.to_string_lossy().into_owned(),
     ];
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
     args
 }
 
@@ -87,7 +90,7 @@ pub fn build_gop_split_args(
         "1".to_string(),
         chunk_pattern.to_string_lossy().into_owned(),
     ];
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
     args
 }
 
@@ -150,6 +153,12 @@ pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> 
                 path.display()
             )));
         }
+        if has_uri_or_ffmpeg_protocol_scheme(&raw) {
+            return Err(CoreError::Validation(format!(
+                "concat chunk path must not contain a URI or protocol scheme: '{}'",
+                path.display()
+            )));
+        }
         let escaped = raw.replace('\'', "'\\''");
         out.push_str(&format!("file '{escaped}'\n"));
     }
@@ -164,6 +173,8 @@ pub fn build_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
         "-nostats".to_string(),
         "-protocol_whitelist".to_string(),
         FILE_PIPE_PROTOCOL_WHITELIST.to_string(),
+        "-format_whitelist".to_string(),
+        CONCAT_FORMAT_WHITELIST.to_string(),
         "-f".to_string(),
         "concat".to_string(),
         "-safe".to_string(),

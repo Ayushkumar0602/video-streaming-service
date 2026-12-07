@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{
-    harden_ffmpeg_input_args, run_sandboxed_command, SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
+    harden_user_media_input_args, run_sandboxed_command, SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
     DEFAULT_TRANSCODE_TIMEOUT,
 };
 
@@ -655,7 +655,7 @@ pub fn build_ffmpeg_packager_args_with_encryption(
     }
 
     args.push(playlist_path.to_string_lossy().into_owned());
-    harden_ffmpeg_input_args(&mut args);
+    harden_user_media_input_args(&mut args);
     args
 }
 

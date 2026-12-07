@@ -10,9 +10,10 @@ use std::sync::Arc;
 use clap::Parser;
 use stream_core::{AppConfig, CoreResult, DiagnosticsLogStore, ServerMode};
 use stream_server::{
-    build_worker_runtime, init_tracing, load_config_with_otlp, run_worker_runtime,
-    wait_for_shutdown_signal, RingDiagnosticsLogStore,
+    build_remote_worker_runtime, build_worker_runtime, init_tracing, load_config_with_otlp,
+    run_worker_runtime, wait_for_shutdown_signal, RingDiagnosticsLogStore,
 };
+use stream_worker::resolve_worker_control_token_from_env;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
@@ -42,6 +43,14 @@ struct Cli {
     /// Optional OpenTelemetry OTLP/HTTP trace endpoint (overrides `[observability].otlp_endpoint`).
     #[arg(long)]
     otlp_endpoint: Option<String>,
+
+    /// Control Plane base HTTPS/HTTP URL for DB-less remote worker execution (`STREAM_CONTROL_PLANE_URL`).
+    #[arg(long)]
+    control_plane_url: Option<String>,
+
+    /// Worker control bearer token for Control Plane `/v1/internal/workers/*` (`STREAM_WORKER_CONTROL_TOKEN`).
+    #[arg(long)]
+    control_token: Option<String>,
 }
 
 fn parse_worker_mode(raw: &str) -> Result<ServerMode, String> {
@@ -89,7 +98,17 @@ async fn main() -> ExitCode {
         || std::env::var("STREAM_CLAIM_NEXT").ok().is_some_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
         });
-    if let Err(err) = async_main(cfg, job_id, claim_next).await {
+    let control_plane_url = cli
+        .control_plane_url
+        .or_else(|| std::env::var("STREAM_CONTROL_PLANE_URL").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let control_token = cli
+        .control_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| resolve_worker_control_token_from_env(&cfg));
+    if let Err(err) = async_main(cfg, job_id, claim_next, control_plane_url, control_token).await {
         error!(error = %err, "stream-worker terminated with error");
         return ExitCode::FAILURE;
     }
@@ -101,8 +120,13 @@ async fn async_main(
     cfg: AppConfig,
     job_id: Option<String>,
     claim_next: bool,
+    control_plane_url: Option<String>,
+    control_token: Option<String>,
 ) -> CoreResult<()> {
-    let runtime = build_worker_runtime(cfg).await?;
+    let runtime = match control_plane_url {
+        Some(url) => build_remote_worker_runtime(cfg, url, control_token).await?,
+        None => build_worker_runtime(cfg).await?,
+    };
     let shutdown = CancellationToken::new();
     let signal_task = tokio::spawn(wait_for_shutdown_signal(shutdown.clone()));
 

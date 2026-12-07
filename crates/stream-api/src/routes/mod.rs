@@ -203,6 +203,7 @@ pub fn build_admin_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let mut router = health_routes()
         .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
         .merge(rate_limited_admin)
+        .merge(internal_workers::routes())
         .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
         .with_state(state);
 

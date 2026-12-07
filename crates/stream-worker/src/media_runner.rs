@@ -15,8 +15,8 @@ use stream_core::{
     WorkerCompletionReport, WorkerHeartbeatRequest, WorkerHeartbeatStatus, WorkerJobManifest,
 };
 use stream_media::AbrLadderPlanner;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -232,6 +232,133 @@ impl MediaPipelineRunner {
         };
         self.execute_manifest(manifest, shutdown).await?;
         Ok(true)
+    }
+
+    /// Runs a concurrent DB-less worker polling loop via [`WorkerControlClient::claim_next`]
+    /// until `shutdown` is cancelled, draining active jobs gracefully before releasing leases.
+    pub async fn run_worker_loop(
+        &self,
+        shutdown: CancellationToken,
+        shutdown_grace_secs: u64,
+    ) {
+        let max_concurrent = self.config.max_concurrent_jobs.max(1) as usize;
+        let semaphore = Arc::new(Semaphore::new(max_concurrent));
+        let mut tasks = JoinSet::new();
+        let base_backoff = self.config.poll_interval.max(Duration::from_millis(50));
+        let max_backoff = Duration::from_millis(4000).max(base_backoff);
+        let mut idle_backoff = base_backoff;
+        let mut idle_attempt: u64 = 0;
+        let force_abort = CancellationToken::new();
+
+        loop {
+            while let Some(res) = tasks.try_join_next() {
+                if let Err(join_err) = res {
+                    warn!(error = %join_err, "remote worker job task panicked");
+                }
+            }
+
+            let permit = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                res = Arc::clone(&semaphore).acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
+            };
+
+            if shutdown.is_cancelled() {
+                drop(permit);
+                break;
+            }
+
+            if self.config.min_free_staging_bytes > 0 {
+                if let Ok(free) = self.disk_probe.free_bytes(&self.config.raw_staging_dir) {
+                    if free < self.config.min_free_staging_bytes {
+                        drop(permit);
+                        let sleep_dur =
+                            backoff_with_jitter(idle_backoff, &self.config.worker_id, idle_attempt);
+                        idle_attempt = idle_attempt.wrapping_add(1);
+                        idle_backoff = idle_backoff.saturating_mul(2).min(max_backoff);
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(sleep_dur) => {}
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let cap = self.capabilities();
+            match self.control.claim_next(&cap).await {
+                Ok(Some(manifest)) => {
+                    idle_backoff = base_backoff;
+                    idle_attempt = 0;
+                    let runner = self.clone();
+                    let task_abort = force_abort.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let job_id = manifest.job_id.clone();
+                        let video_id = manifest.video_id.clone();
+                        if let Err(err) = runner.execute_manifest(manifest, task_abort).await {
+                            if matches!(err, CoreError::Cancelled) {
+                                info!(job_id = %job_id, video_id = %video_id, "remote worker job cancelled");
+                            } else {
+                                warn!(job_id = %job_id, video_id = %video_id, error = %err, "remote worker job failed");
+                            }
+                        }
+                    });
+                }
+                Ok(None) => {
+                    drop(permit);
+                    let sleep_dur =
+                        backoff_with_jitter(idle_backoff, &self.config.worker_id, idle_attempt);
+                    idle_attempt = idle_attempt.wrapping_add(1);
+                    idle_backoff = idle_backoff.saturating_mul(2).min(max_backoff);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
+                }
+                Err(err) => {
+                    drop(permit);
+                    warn!(worker_id = %self.config.worker_id, error = %err, "failed claiming next job from control plane");
+                    let sleep_dur =
+                        backoff_with_jitter(idle_backoff, &self.config.worker_id, idle_attempt);
+                    idle_attempt = idle_attempt.wrapping_add(1);
+                    idle_backoff = idle_backoff.saturating_mul(2).min(max_backoff);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
+                }
+            }
+        }
+
+        let drain_grace = self.config.shutdown_drain_timeout.unwrap_or_else(|| {
+            Duration::from_secs(shutdown_grace_secs.saturating_sub(2).max(1))
+        });
+        let drain_fut = async {
+            while let Some(res) = tasks.join_next().await {
+                if let Err(join_err) = res {
+                    warn!(error = %join_err, "remote worker job task panicked during drain");
+                }
+            }
+        };
+        if tokio::time::timeout(drain_grace, drain_fut).await.is_err() {
+            warn!(
+                drain_grace_secs = drain_grace.as_secs(),
+                "remote worker drain grace expired; cancelling active jobs and releasing leases"
+            );
+            force_abort.cancel();
+            while let Some(res) = tasks.join_next().await {
+                if let Err(join_err) = res {
+                    warn!(error = %join_err, "remote worker job task panicked during force abort");
+                }
+            }
+        }
     }
 
     /// Executes a claimed [`WorkerJobManifest`] end-to-end: stage source, probe, ABR plan,
@@ -1327,4 +1454,16 @@ fn is_playlist_or_manifest(rel_path: &str) -> bool {
                 || ext.eq_ignore_ascii_case("mpd")
                 || ext.eq_ignore_ascii_case("vtt")
         })
+}
+
+fn backoff_with_jitter(base: Duration, worker_id: &str, attempt: u64) -> Duration {
+    let base_ms = base.as_millis().clamp(50, 10_000) as u64;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ attempt;
+    for b in worker_id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    let jitter_pct = hash % 30;
+    let jitter_ms = (base_ms * jitter_pct) / 100;
+    Duration::from_millis(base_ms + jitter_ms)
 }

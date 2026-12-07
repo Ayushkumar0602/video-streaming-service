@@ -882,6 +882,12 @@ pub struct SecurityConfig {
     /// Explicit opt-in required to expose unauthenticated admin routes on non-loopback interfaces.
     #[serde(default)]
     pub allow_unauthenticated_admin: bool,
+    /// Explicit opt-in required to disable data-plane authentication (`auth.mode = "disabled"`) under `hardened = true`.
+    #[serde(default)]
+    pub allow_unauthenticated_ingest: bool,
+    /// Explicit opt-in required to run without rate limiting (`server.rate_limit_rps = 0`) under `hardened = true`.
+    #[serde(default)]
+    pub allow_unmetered_hardened: bool,
     /// Explicit dev-only opt-in allowing unencrypted secrets when no `STREAM_MASTER_KEY` is configured.
     #[serde(default)]
     pub allow_plaintext_dev_secrets: bool,
@@ -921,6 +927,14 @@ impl fmt::Debug for SecurityConfig {
                 &self.allow_unauthenticated_admin,
             )
             .field(
+                "allow_unauthenticated_ingest",
+                &self.allow_unauthenticated_ingest,
+            )
+            .field(
+                "allow_unmetered_hardened",
+                &self.allow_unmetered_hardened,
+            )
+            .field(
                 "allow_plaintext_dev_secrets",
                 &self.allow_plaintext_dev_secrets,
             )
@@ -941,6 +955,8 @@ impl Default for SecurityConfig {
             protect_admin_routes: default_protect_admin_routes(),
             admin_bootstrap_token: None,
             allow_unauthenticated_admin: false,
+            allow_unauthenticated_ingest: false,
+            allow_unmetered_hardened: false,
             allow_plaintext_dev_secrets: false,
             hardened: false,
             admin_listen_addr: None,
@@ -1486,6 +1502,18 @@ impl AppConfig {
             if !has_admin_auth && !self.security.allow_unauthenticated_admin {
                 return Err(CoreError::Validation(
                     "security.hardened = true requires auth.mode != 'disabled', security.admin_bootstrap_token, or explicit allow_unauthenticated_admin = true"
+                        .to_string(),
+                ));
+            }
+            if self.auth.mode == AuthMode::Disabled && !self.security.allow_unauthenticated_ingest {
+                return Err(CoreError::Validation(
+                    "security.hardened = true requires auth.mode != 'disabled' or explicit security.allow_unauthenticated_ingest = true"
+                        .to_string(),
+                ));
+            }
+            if self.server.rate_limit_rps == 0 && !self.security.allow_unmetered_hardened {
+                return Err(CoreError::Validation(
+                    "security.hardened = true requires server.rate_limit_rps > 0 or explicit security.allow_unmetered_hardened = true"
                         .to_string(),
                 ));
             }
@@ -2622,6 +2650,8 @@ audio_kbps = 128
 
         // Wildcard CORS disallowed under hardened mode when admin/auth is enabled.
         cfg.security.allow_plaintext_dev_secrets = false;
+        cfg.security.allow_unauthenticated_ingest = true;
+        cfg.server.rate_limit_rps = 10;
         assert!(cfg.validate().is_err());
 
         cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
@@ -2761,5 +2791,67 @@ audio_kbps = 128
                 "expected metadata SSRF target '{imds}' to be rejected even with allow_private=true"
             );
         }
+    }
+
+    #[test]
+    fn hardened_rejects_disabled_data_auth_without_explicit_opt_in() {
+        let mut cfg = AppConfig::default();
+        cfg.security.hardened = true;
+        cfg.security.admin_bootstrap_token = Some("x".repeat(24));
+        cfg.auth.mode = AuthMode::Disabled;
+        cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
+        cfg.server.rate_limit_rps = 10;
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("allow_unauthenticated_ingest"),
+            "expected error mentioning allow_unauthenticated_ingest, got: {err}"
+        );
+    }
+
+    #[test]
+    fn hardened_allows_disabled_data_auth_only_when_explicitly_opted_in() {
+        let mut cfg = AppConfig::default();
+        cfg.security.hardened = true;
+        cfg.security.admin_bootstrap_token = Some("x".repeat(24));
+        cfg.auth.mode = AuthMode::Disabled;
+        cfg.security.allow_unauthenticated_ingest = true;
+        cfg.server.rate_limit_rps = 10;
+        cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
+
+        cfg.validate()
+            .expect("explicitly opted-in hardened config passes");
+    }
+
+    #[test]
+    fn hardened_rejects_unmetered_without_explicit_opt_in() {
+        let mut cfg = AppConfig::default();
+        cfg.security.hardened = true;
+        cfg.security.admin_bootstrap_token = Some("x".repeat(24));
+        cfg.auth.mode = AuthMode::Disabled;
+        cfg.security.allow_unauthenticated_ingest = true;
+        cfg.server.rate_limit_rps = 0;
+        cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("allow_unmetered_hardened"),
+            "expected error mentioning allow_unmetered_hardened, got: {err}"
+        );
+    }
+
+    #[test]
+    fn hardened_allows_unmetered_when_explicitly_opted_in() {
+        let mut cfg = AppConfig::default();
+        cfg.security.hardened = true;
+        cfg.security.admin_bootstrap_token = Some("x".repeat(24));
+        cfg.auth.mode = AuthMode::Disabled;
+        cfg.security.allow_unauthenticated_ingest = true;
+        cfg.security.allow_unmetered_hardened = true;
+        cfg.server.rate_limit_rps = 0;
+        cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
+
+        cfg.validate()
+            .expect("explicitly opted-in unmetered hardened config passes");
     }
 }

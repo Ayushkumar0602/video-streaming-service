@@ -599,20 +599,31 @@ fn resolve_cipher(state: &AppState) -> Result<Arc<dyn SecretCipher>, ApiError> {
 }
 
 pub(crate) fn ensure_auth_mode_disable_allowed(state: &AppState) -> Result<(), ApiError> {
-    let has_bootstrap = state.config.security.protect_admin_routes
-        && state
-            .config
+    ensure_auth_mode_disable_allowed_for_config(&state.config)
+}
+
+pub(crate) fn ensure_auth_mode_disable_allowed_for_config(
+    config: &stream_core::AppConfig,
+) -> Result<(), ApiError> {
+    let has_bootstrap = config.security.protect_admin_routes
+        && config
             .security
             .admin_bootstrap_token
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-    let non_loopback = !stream_core::is_loopback_host(&state.config.server.host);
-    if (state.config.security.hardened || non_loopback)
-        && !state.config.security.allow_unauthenticated_admin
+    let non_loopback = !stream_core::is_loopback_host(&config.server.host);
+    if (config.security.hardened || non_loopback)
+        && !config.security.allow_unauthenticated_admin
         && !has_bootstrap
     {
         return Err(ApiError(CoreError::Validation(
             "cannot disable auth at runtime on non-loopback or hardened deployments without allow_unauthenticated_admin = true or admin_bootstrap_token"
+                .into(),
+        )));
+    }
+    if config.security.hardened && !config.security.allow_unauthenticated_ingest {
+        return Err(ApiError(CoreError::Validation(
+            "cannot disable auth at runtime when security.hardened = true without security.allow_unauthenticated_ingest = true"
                 .into(),
         )));
     }
@@ -744,5 +755,57 @@ fn parse_mode(raw: &str) -> Result<AuthMode, ApiError> {
         other => Err(ApiError(CoreError::Validation(format!(
             "unsupported auth mode '{other}'; expected disabled, api_key, jwt, or oidc"
         )))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stream_core::AppConfig;
+
+    #[test]
+    fn ensure_auth_mode_disable_allowed_rejects_hardened_without_ingest_opt_in() {
+        let mut cfg = AppConfig::default();
+        cfg.security.hardened = true;
+        cfg.security.admin_bootstrap_token = Some("bootstrap_secret_token_1234".into());
+
+        let err = ensure_auth_mode_disable_allowed_for_config(&cfg)
+            .unwrap_err()
+            .0
+            .to_string();
+        assert!(
+            err.contains("allow_unauthenticated_ingest"),
+            "expected error mentioning allow_unauthenticated_ingest, got: {err}"
+        );
+
+        let mut cfg_unauth_admin = AppConfig::default();
+        cfg_unauth_admin.security.hardened = true;
+        cfg_unauth_admin.security.allow_unauthenticated_admin = true;
+        let err = ensure_auth_mode_disable_allowed_for_config(&cfg_unauth_admin)
+            .unwrap_err()
+            .0
+            .to_string();
+        assert!(
+            err.contains("allow_unauthenticated_ingest"),
+            "expected error mentioning allow_unauthenticated_ingest even with allow_unauthenticated_admin, got: {err}"
+        );
+    }
+
+    #[test]
+    fn ensure_auth_mode_disable_allowed_requires_admin_and_ingest_opt_ins_under_hardened() {
+        let mut cfg = AppConfig::default();
+        cfg.security.hardened = true;
+        cfg.security.allow_unauthenticated_ingest = true;
+        // Missing bootstrap token / allow_unauthenticated_admin -> still rejected.
+        assert!(ensure_auth_mode_disable_allowed_for_config(&cfg).is_err());
+
+        cfg.security.admin_bootstrap_token = Some("bootstrap_secret_token_1234".into());
+        ensure_auth_mode_disable_allowed_for_config(&cfg)
+            .expect("hardened disable allowed when bootstrap admin and ingest opt-in are set");
+
+        let mut dev_cfg = AppConfig::default();
+        dev_cfg.server.host = "127.0.0.1".into();
+        ensure_auth_mode_disable_allowed_for_config(&dev_cfg)
+            .expect("non-hardened loopback allows disabling auth");
     }
 }

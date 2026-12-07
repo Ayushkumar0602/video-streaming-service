@@ -267,11 +267,19 @@ fn build_secret_cipher(
 }
 
 async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
-    let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
-    let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
     let r2_config_path = resolve_r2_runtime_path(cfg);
     let cipher = build_secret_cipher(cfg, &r2_config_path)?;
     validate_cipher_for_config(cfg, cipher.as_ref())?;
+    build_core_deps_with_cipher(cfg, cipher, r2_config_path).await
+}
+
+async fn build_core_deps_with_cipher(
+    cfg: &AppConfig,
+    cipher: Arc<dyn SecretCipher>,
+    r2_config_path: PathBuf,
+) -> CoreResult<CoreRuntimeDeps> {
+    let storage_impl = OpenDalStorage::from_config(&cfg.storage).await?;
+    let storage: Arc<dyn StorageBackend> = Arc::new(storage_impl);
 
     let control_bus_shutdown = CancellationToken::new();
     let db_backend = connect_metadata_backend_for_mode(
@@ -299,11 +307,12 @@ async fn build_core_deps(cfg: &AppConfig) -> CoreResult<CoreRuntimeDeps> {
     );
 
     let auth: Arc<dyn AuthPolicy> = Arc::new(
-        HotReloadableAuthPolicy::new_with_options(
+        HotReloadableAuthPolicy::new_with_options_and_hardened(
             cfg.auth.clone(),
             Arc::clone(&metadata),
             cipher,
             cfg.webhooks.allow_private_urls,
+            cfg.security.hardened && !cfg.security.allow_unauthenticated_ingest,
         )
         .await?,
     );
@@ -1676,5 +1685,70 @@ mod tests {
             .expect("worker shutdown timed out")
             .expect("worker task panicked");
         assert!(exit.is_ok(), "worker returned error: {exit:?}");
+    }
+
+    #[tokio::test]
+    async fn hardened_startup_rejects_persisted_disabled_auth_policy_state() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Api, "stream_hardened_db_auth.db");
+        cfg.server.host = "0.0.0.0".to_string();
+        cfg.server.rate_limit_rps = 100;
+        cfg.server.cors_allowed_origins = vec!["https://player.example.com".into()];
+        cfg.security.hardened = true;
+        cfg.security.allow_plaintext_dev_secrets = false;
+        cfg.security.admin_bootstrap_token = Some("bootstrap-secret-at-least-32-bytes!".into());
+        cfg.auth.mode = AuthMode::ApiKey;
+        cfg.auth.api_keys = vec![stream_core::ApiKeyEntry {
+            key: "sk-hardened-1234567890".into(),
+            tenant_id: Some("t1".into()),
+            roles: vec!["admin".into()],
+        }];
+        cfg.auth.playback_signing_secret = Some("0123456789abcdef0123456789abcdef".into());
+        cfg.validate().unwrap();
+
+        // Seed persisted auth_policy_state with mode = "disabled".
+        let meta = stream_metadata::SqliteMetadataStore::connect_and_migrate(&cfg.database.url)
+            .await
+            .unwrap();
+        meta.upsert_auth_policy_state(&stream_core::AuthPolicyState {
+            version: 1,
+            mode: "disabled".to_string(),
+            allow_public_streams: false,
+            playback_token_ttl_secs: 300,
+            jwt_issuer: None,
+            jwt_audience: None,
+            oidc_jwks_uri: None,
+            oidc_tenant_claim: None,
+            encrypted_secrets_json: None,
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+        drop(meta);
+
+        let cipher: Arc<dyn SecretCipher> = Arc::new(
+            stream_storage::LocalAesGcmCipher::from_key_bytes("test-hardened-key", [7u8; 32]),
+        );
+        let r2_path = dir.path().join("r2-runtime.json");
+
+        let err = match build_core_deps_with_cipher(&cfg, Arc::clone(&cipher), r2_path.clone())
+            .await
+        {
+            Ok(_) => panic!("expected hardened startup to reject persisted disabled auth policy"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "expected Validation error, got {err:?}"
+        );
+
+        // Opting in via allow_unauthenticated_ingest = true permits startup.
+        cfg.security.allow_unauthenticated_ingest = true;
+        cfg.security.allow_unauthenticated_admin = true;
+        cfg.validate().unwrap();
+        let deps = build_core_deps_with_cipher(&cfg, cipher, r2_path)
+            .await
+            .unwrap();
+        assert!(!deps.auth.is_enforced());
     }
 }

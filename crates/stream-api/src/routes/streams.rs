@@ -96,7 +96,7 @@ pub async fn get_master_m3u8(
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
         artifact_path: "master.m3u8".to_string(),
-        variant_key,
+        variant_key: scoped_manifest_variant_key(&state, &variant_key, rewrite_base.as_deref()),
     };
     let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
@@ -166,7 +166,7 @@ pub async fn get_manifest_mpd(
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
         artifact_path: "manifest.mpd".to_string(),
-        variant_key: String::new(),
+        variant_key: scoped_manifest_variant_key(&state, "", rewrite_base.as_deref()),
     };
     let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
     let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
@@ -287,17 +287,21 @@ pub async fn get_stream_artifact(
             .parent()
             .and_then(|p| p.to_str())
             .unwrap_or("");
-        let cache_key = ManifestCacheKey {
-            video_id: id.clone(),
-            artifact_path: path.clone(),
-            variant_key: String::new(),
-        };
-        let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let unsigned_rewrite_base = if delivery.requires_dynamic_segment_signing(&state) {
             None
         } else {
             delivery.static_media_rewrite_base(&state)
         };
+        let cache_key = ManifestCacheKey {
+            video_id: id.clone(),
+            artifact_path: path.clone(),
+            variant_key: scoped_manifest_variant_key(
+                &state,
+                "",
+                unsigned_rewrite_base.as_deref(),
+            ),
+        };
+        let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (template, cache_hit) = fetch_or_render_manifest_template(
             &state,
             &storage,
@@ -340,17 +344,21 @@ pub async fn get_stream_artifact(
     }
 
     if is_storyboard_vtt {
-        let cache_key = ManifestCacheKey {
-            video_id: id.clone(),
-            artifact_path: "storyboard.vtt".to_string(),
-            variant_key: String::new(),
-        };
-        let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let unsigned_rewrite_base = if delivery.requires_dynamic_segment_signing(&state) {
             None
         } else {
             delivery.static_media_rewrite_base(&state)
         };
+        let cache_key = ManifestCacheKey {
+            video_id: id.clone(),
+            artifact_path: "storyboard.vtt".to_string(),
+            variant_key: scoped_manifest_variant_key(
+                &state,
+                "",
+                unsigned_rewrite_base.as_deref(),
+            ),
+        };
+        let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (template, cache_hit) = fetch_or_render_manifest_template(
             &state,
             &storage,
@@ -975,11 +983,17 @@ impl EffectiveDeliveryConfig {
         if self.is_presigned_forced() {
             return true;
         }
+        let signing_configured = self.edge_signing_mode != EdgeSigningMode::Auto
+            || self.redirect_segments_to_public_url
+            || state.url_signer.is_per_request_signed();
+        let signer_allowed = if state.effective_allow_public_streams() {
+            signing_configured
+        } else {
+            state.url_signer.is_active() && signing_configured
+        };
         self.public_base_url.is_some()
             && self.edge_signing_mode != EdgeSigningMode::None
-            && (self.edge_signing_mode != EdgeSigningMode::Auto
-                || self.redirect_segments_to_public_url
-                || state.url_signer.is_per_request_signed())
+            && signer_allowed
     }
 
     fn static_media_rewrite_base(&self, state: &AppState) -> Option<String> {
@@ -1655,6 +1669,24 @@ fn log_stream_delivery(
         elapsed_ms,
         "stream delivery"
     );
+}
+
+fn scoped_manifest_variant_key(
+    state: &AppState,
+    base_variant: &str,
+    rewrite_base: Option<&str>,
+) -> String {
+    let scope = if state.effective_allow_public_streams() {
+        "public"
+    } else {
+        "private"
+    };
+    let rewrite = rewrite_base.unwrap_or("");
+    if scope == "public" && rewrite.is_empty() {
+        base_variant.to_string()
+    } else {
+        format!("{base_variant}\0{scope}\0{rewrite}")
+    }
 }
 
 fn normalized_public_base_url(state: &AppState) -> Option<&str> {

@@ -511,7 +511,9 @@ pub fn spawn_api_control_bus_listener(
                         .as_any()
                         .and_then(|a| a.downcast_ref::<HotReloadableAuthPolicy>())
                     {
-                        let _ = dyn_auth.sync_from_store().await;
+                        if let Ok(true) = dyn_auth.sync_from_store_changed().await {
+                            manifest_cache.invalidate_all();
+                        }
                     }
                 }
                 res = rx.recv() => match res {
@@ -530,6 +532,7 @@ pub fn spawn_api_control_bus_listener(
                         {
                             let _ = dyn_auth.sync_from_store().await;
                         }
+                        manifest_cache.invalidate_all();
                     }
                     Ok(ClusterEvent::ApiKeyRevoked { key_id }) => {
                         if let Some(dyn_auth) = auth
@@ -564,4 +567,156 @@ pub fn spawn_api_control_bus_listener(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use stream_core::{
+        AuthMode, AuthPolicyState, CachedManifest, InProcessControlBus, ManifestCacheKey,
+        ManifestMode, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopMetricsRecorder,
+        StorageBackendKind,
+    };
+    use stream_media::MediaCapabilities;
+    use stream_metadata::SqliteMetadataStore;
+    use stream_queue::SqliteJobQueue;
+    use stream_storage::{NoopDevCipher, OpenDalStorage, RuntimeStorageResolver};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn control_bus_auth_policy_changed_and_sync_from_store_changed_invalidate_manifest_cache()
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state-bus.db");
+        let metadata_store = SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            db_path.display()
+        ))
+        .await
+        .unwrap();
+        let queue = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
+        let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
+
+        let mut cfg = AppConfig::default();
+        cfg.storage.backend = StorageBackendKind::Local;
+        cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+        cfg.auth.mode = AuthMode::ApiKey;
+        cfg.auth.allow_public_streams = true;
+
+        let primary: Arc<dyn StorageBackend> =
+            Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+        let resolver: Arc<dyn StorageResolver> = Arc::new(
+            RuntimeStorageResolver::with_options(
+                cfg.storage.backend,
+                Arc::clone(&primary),
+                Some(dir.path().join("r2-runtime.json")),
+                true,
+            )
+            .await,
+        );
+        let cipher: Arc<dyn stream_core::SecretCipher> = Arc::new(NoopDevCipher);
+        let hot_auth = Arc::new(
+            HotReloadableAuthPolicy::new(cfg.auth.clone(), Arc::clone(&metadata), cipher)
+                .await
+                .unwrap(),
+        );
+        let manifest_cache: Arc<dyn ManifestCache> =
+            Arc::new(crate::cache::BoundedManifestCache::default());
+        let control_bus: Arc<dyn ClusterControlBus> = Arc::new(InProcessControlBus::default());
+
+        let state = AppState {
+            config: cfg.clone(),
+            storage: primary,
+            storage_resolver: resolver,
+            metadata: Arc::clone(&metadata),
+            queue,
+            auth: Arc::clone(&hot_auth) as Arc<dyn AuthPolicy>,
+            cancellations: Arc::new(CancellationRegistry::new()),
+            control_bus: Arc::clone(&control_bus),
+            runtime_policy: RuntimePolicyCache::default(),
+            dispatch_bridge: Arc::new(ComputeDispatchBridge::default()),
+            capabilities: MediaCapabilities::default(),
+            diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+            manifest_cache: Arc::clone(&manifest_cache),
+            ready_cache: Arc::new(crate::cache::BoundedReadyStatusCache::default()),
+            url_signer: Arc::new(NoopEdgeUrlSigner),
+            rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+            idempotency_locks: IdempotencyLockPool::default(),
+            playback_signer: None,
+            metrics: Arc::new(NoopMetricsRecorder),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert!(!hot_auth.sync_from_store_changed().await.unwrap());
+
+        let key = ManifestCacheKey {
+            video_id: "vid-bus-auth".to_string(),
+            artifact_path: "master.m3u8".to_string(),
+            variant_key: String::new(),
+        };
+        manifest_cache.put(
+            key.clone(),
+            CachedManifest {
+                body: Arc::from("#EXTM3U\n"),
+                etag: "\"e1\"".to_string(),
+                content_type: "application/vnd.apple.mpegurl",
+                manifest_mode: ManifestMode::Vod,
+            },
+        );
+        assert!(manifest_cache.get(&key).is_some());
+
+        let shutdown = CancellationToken::new();
+        let bus_task = spawn_api_control_bus_listener(&state, shutdown.clone());
+
+        metadata
+            .upsert_auth_policy_state(&AuthPolicyState {
+                version: 1,
+                mode: "api_key".to_string(),
+                allow_public_streams: false,
+                playback_token_ttl_secs: 300,
+                jwt_issuer: None,
+                jwt_audience: None,
+                oidc_jwks_uri: None,
+                oidc_tenant_claim: None,
+                encrypted_secrets_json: None,
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        control_bus
+            .publish(ClusterEvent::AuthPolicyChanged { version: 1 })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(!state.effective_allow_public_streams());
+        assert!(
+            manifest_cache.get(&key).is_none(),
+            "ClusterEvent::AuthPolicyChanged must invalidate manifest_cache"
+        );
+
+        // Also verify sync_from_store_changed detects out-of-band DB mutations (fallback tick path).
+        metadata
+            .upsert_auth_policy_state(&AuthPolicyState {
+                version: 2,
+                mode: "api_key".to_string(),
+                allow_public_streams: true,
+                playback_token_ttl_secs: 300,
+                jwt_issuer: None,
+                jwt_audience: None,
+                oidc_jwks_uri: None,
+                oidc_tenant_claim: None,
+                encrypted_secrets_json: None,
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        assert!(hot_auth.sync_from_store_changed().await.unwrap());
+        assert!(!hot_auth.sync_from_store_changed().await.unwrap());
+
+        shutdown.cancel();
+        let _ = bus_task.await;
+    }
 }

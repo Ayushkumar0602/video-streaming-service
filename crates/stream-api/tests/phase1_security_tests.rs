@@ -820,3 +820,295 @@ async fn private_stream_with_edge_signer_allows_signed_segments_but_suppresses_u
         serde_json::from_slice(&abr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(abr_json["direct_segment_uris"], true);
 }
+
+#[tokio::test]
+async fn runtime_auth_policy_toggle_to_private_never_serves_cached_public_manifest() {
+    use stream_api::{build_admin_router, HotReloadableAuthPolicy};
+    use stream_core::{ApiKeyEntry, AuthMode, SecretCipher};
+    use stream_storage::NoopDevCipher;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("toggle.db");
+    let metadata = SqliteMetadataStore::connect_and_migrate(&format!(
+        "sqlite://{}?mode=rwc",
+        db_path.display()
+    ))
+    .await
+    .unwrap();
+    let queue = Arc::new(SqliteJobQueue::new(metadata.pool().clone()));
+    let metadata_arc: Arc<dyn MetadataStore> = Arc::new(metadata.clone());
+
+    let mut cfg = AppConfig::default();
+    cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.storage.public_base_url = Some("https://cdn.example.com".into());
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.allow_public_streams = true;
+    cfg.auth.api_keys = vec![ApiKeyEntry {
+        key: "sk-admin-toggle".into(),
+        tenant_id: None,
+        roles: vec!["admin".into()],
+    }];
+    cfg.security.admin_bootstrap_token = Some("boot-secret-toggle-1234".into());
+    cfg.security.allow_plaintext_dev_secrets = true;
+
+    let primary: Arc<dyn StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+    let resolver: Arc<dyn StorageResolver> = Arc::new(
+        RuntimeStorageResolver::with_options(
+            cfg.storage.backend,
+            Arc::clone(&primary),
+            Some(dir.path().join("r2-runtime.json")),
+            true,
+        )
+        .await,
+    );
+    let cipher: Arc<dyn SecretCipher> = Arc::new(NoopDevCipher);
+    let hot_auth = Arc::new(
+        HotReloadableAuthPolicy::new(cfg.auth.clone(), Arc::clone(&metadata_arc), cipher)
+            .await
+            .unwrap(),
+    );
+
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&primary),
+        storage_resolver: resolver,
+        metadata: metadata_arc,
+        queue,
+        auth: hot_auth,
+        cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus: Arc::new(stream_core::InProcessControlBus::default()),
+        runtime_policy: stream_api::RuntimePolicyCache::default(),
+        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        capabilities: MediaCapabilities::default(),
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: AppState::build_playback_signer(&cfg.auth),
+        metrics: Arc::new(NoopMetricsRecorder),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    // Deliberately do NOT spawn `spawn_api_control_bus_listener` so synchronous cache
+    // invalidation + key isolation on runtime toggle are both verified without async bus delay.
+    let public_app = build_router(state.clone(), None);
+    let admin_app = build_admin_router(state.clone(), None);
+
+    seed_ready_video(&metadata, &primary, "vid-p1-toggle").await;
+    primary
+        .put_bytes(
+            "videos/vid-p1-toggle/cmaf/v_720p/playlist.m3u8",
+            Bytes::from_static(
+                b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n",
+            ),
+        )
+        .await
+        .unwrap();
+    primary
+        .put_bytes(
+            "videos/vid-p1-toggle/cmaf/manifest.mpd",
+            Bytes::from_static(
+                b"<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period id=\"0\"/></MPD>",
+            ),
+        )
+        .await
+        .unwrap();
+    primary
+        .put_bytes(
+            "videos/vid-p1-toggle/thumbnails/storyboard.vtt",
+            Bytes::from_static(
+                b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nsprite.jpg#xywh=0,0,160,90\n",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1. Populate manifest_cache while allow_public_streams == true.
+    for uri in [
+        "/streams/vid-p1-toggle/master.m3u8",
+        "/streams/vid-p1-toggle/manifest.mpd",
+        "/streams/vid-p1-toggle/v_720p/playlist.m3u8",
+        "/streams/vid-p1-toggle/storyboard.vtt",
+    ] {
+        let res = public_app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body =
+            String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(
+            body.contains("https://cdn.example.com"),
+            "public manifest {uri} should contain CDN URL before toggle: {body}"
+        );
+    }
+
+    // 2. Toggle allow_public_streams -> false via PUT /v1/admin/auth/policy.
+    let toggle_res = admin_app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/admin/auth/policy")
+                .header("x-admin-token", "boot-secret-toggle-1234")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "api_key",
+                        "allow_public_streams": false,
+                        "playback_token_ttl_secs": 300,
+                        "playback_signing_secret": "0123456789abcdef0123456789abcdef"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggle_res.status(), StatusCode::OK);
+    assert!(!state.effective_allow_public_streams());
+
+    let detail_res = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos/vid-p1-toggle")
+                .header("x-api-key", "sk-admin-toggle")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_res.status(), StatusCode::OK);
+    let detail_json: Value =
+        serde_json::from_slice(&detail_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let token = detail_json["playback_token"].as_str().unwrap().to_string();
+
+    // 3. Immediately fetch all manifests as private caller -> zero unsigned public_base_url leaks.
+    for uri in [
+        format!("/streams/vid-p1-toggle/master.m3u8?token={token}"),
+        format!("/streams/vid-p1-toggle/manifest.mpd?token={token}"),
+        format!("/streams/vid-p1-toggle/v_720p/playlist.m3u8?token={token}"),
+        format!("/streams/vid-p1-toggle/storyboard.vtt?token={token}"),
+    ] {
+        let res = public_app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body =
+            String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(
+            !body.contains("https://cdn.example.com"),
+            "private manifest {uri} served stale cached public CDN URL: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn private_abr_config_reports_false_with_auto_redirect_and_noop_signer() {
+    let mut cfg = AppConfig::default();
+    cfg.storage.public_base_url = Some("https://cdn.example.com".into());
+    cfg.storage.edge_signing_mode = stream_core::EdgeSigningMode::Auto;
+    cfg.storage.redirect_segments_to_public_url = true;
+    cfg.auth.allow_public_streams = false;
+    cfg.auth.playback_signing_secret = Some("0123456789abcdef0123456789abcdef".into());
+
+    let (dir, app, metadata, _) = setup_test_env(cfg, None, false).await;
+    let local_store: Arc<dyn StorageBackend> = Arc::new(
+        OpenDalStorage::from_config(&stream_core::StorageConfig {
+            local_root: dir.path().join("storage").to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    seed_ready_video(&metadata, &local_store, "vid-p1-noop-abr").await;
+    local_store
+        .put_bytes(
+            "videos/vid-p1-noop-abr/cmaf/v_720p/playlist.m3u8",
+            Bytes::from_static(
+                b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n",
+            ),
+        )
+        .await
+        .unwrap();
+
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos/vid-p1-noop-abr")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json: Value =
+        serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let token = detail_json["playback_token"].as_str().unwrap().to_string();
+
+    let abr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/videos/vid-p1-noop-abr/abr-config?token={token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abr_resp.status(), StatusCode::OK);
+    let abr_json: Value =
+        serde_json::from_slice(&abr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        abr_json["direct_segment_uris"], false,
+        "Auto + redirect_segments_to_public_url=true + NoopEdgeUrlSigner must report direct_segment_uris=false on private stream"
+    );
+
+    let media_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/streams/vid-p1-noop-abr/v_720p/playlist.m3u8?token={token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(media_resp.status(), StatusCode::OK);
+    let cc = media_resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        cc.starts_with("private, max-age="),
+        "expected token-scoped cacheable playlist without unnecessary per-request signing, got Cache-Control={cc}"
+    );
+    let media_body = String::from_utf8(
+        media_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!media_body.contains("https://cdn.example.com"));
+}

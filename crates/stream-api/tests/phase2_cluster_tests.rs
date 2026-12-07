@@ -13,15 +13,14 @@ use stream_api::{
 };
 use stream_core::{
     AllowAllAuthPolicy, ApiKeyEntry, AppConfig, AuthConfig, AuthMode, CachedManifest,
-    ClusterControlBus, CoreError, InProcessControlBus, ManifestCacheKey, ManifestMode,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, ReadyVideoSummary, SourceType,
-    StorageBackendKind, StorageResolver, UploadSession, VideoAsset, VideoStatus,
+    CancellationRegistry, ClusterControlBus, CoreError, InProcessControlBus, ManifestCacheKey,
+    ManifestMode, MediaCapabilities, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner,
+    NoopJobDispatcher, ReadyVideoSummary, SourceType, StorageBackendKind, StorageResolver,
+    UploadSession, VideoAsset, VideoStatus,
 };
-use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage};
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -183,7 +182,7 @@ async fn make_cluster_node(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: bus,
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

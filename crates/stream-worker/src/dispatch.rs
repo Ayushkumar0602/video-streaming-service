@@ -3,10 +3,12 @@
 use std::fmt;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::Utc;
 use stream_core::{
     ComputeAttachmentSpec, ComputeDispatchRequest, ComputeExecutor, CoreError, CoreResult,
-    DiagnosticLogEntry, DiagnosticsLogStore, MetricsRecorder, NoopMetricsRecorder,
+    DiagnosticLogEntry, DiagnosticsLogStore, JobDispatcherPort, MetricsRecorder,
+    NoopMetricsRecorder,
 };
 use tokio::sync::Semaphore;
 
@@ -348,6 +350,13 @@ impl ComputeDispatchBridge {
                 message: msg,
             });
         }
+    }
+}
+
+#[async_trait]
+impl JobDispatcherPort for ComputeDispatchBridge {
+    fn notify_job_enqueued(&self, spec: ComputeAttachmentSpec, req: ComputeDispatchRequest) {
+        ComputeDispatchBridge::notify_job_enqueued(self, spec, req);
     }
 }
 

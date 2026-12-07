@@ -12,15 +12,14 @@ use stream_api::{
     PrometheusMetricsRecorder, TokenBucketRateLimiter,
 };
 use stream_core::{
-    AllowAllAuthPolicy, AppConfig, CoreError, CoreResult, IdempotencyRecord, ManifestMode,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, Rendition, StorageBackend,
-    StorageKeys, UploadPartRecord, UploadSession, VideoAsset, VideoStatus, WebhookOutboxEntry,
+    AllowAllAuthPolicy, AppConfig, CancellationRegistry, CoreError, CoreResult, DetectedEncoder,
+    IdempotencyRecord, ManifestMode, MediaCapabilities, MetadataStore, NoopDiagnosticsLogStore,
+    NoopEdgeUrlSigner, NoopJobDispatcher, Rendition, StorageBackend, StorageKeys, UploadPartRecord,
+    UploadSession, VideoAsset, VideoStatus, WebhookOutboxEntry,
 };
-use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::OpenDalStorage;
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -246,7 +245,7 @@ async fn setup(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -712,7 +711,7 @@ async fn tus_uploads_and_unexpected_artifact_storage_errors_increment_metrics() 
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

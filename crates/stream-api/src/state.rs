@@ -7,13 +7,11 @@ use axum::http::{header, HeaderMap};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use stream_core::{
-    new_id, AppConfig, AuditEvent, AuthConfig, AuthContext, AuthPolicy, ClusterControlBus,
-    ClusterEvent, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue,
-    ManifestCache, MetadataStore, MetricsRecorder, ReadyStatusCache, RuntimePolicySnapshot,
-    StorageBackend, StorageResolver, TenantScope,
+    new_id, AppConfig, AuditEvent, AuthConfig, AuthContext, AuthPolicy, CancellationRegistry,
+    ClusterControlBus, ClusterEvent, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
+    JobDispatcherPort, JobQueue, ManifestCache, MediaCapabilities, MetadataStore, MetricsRecorder,
+    ReadyStatusCache, RuntimePolicySnapshot, StorageBackend, StorageResolver, TenantScope,
 };
-use stream_media::MediaCapabilities;
-use stream_worker::{CancellationRegistry, ComputeDispatchBridge};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
@@ -125,7 +123,7 @@ pub struct AppState {
     pub cancellations: Arc<CancellationRegistry>,
     pub control_bus: Arc<dyn ClusterControlBus>,
     pub runtime_policy: RuntimePolicyCache,
-    pub dispatch_bridge: Arc<ComputeDispatchBridge>,
+    pub dispatch_bridge: Arc<dyn JobDispatcherPort>,
     pub capabilities: MediaCapabilities,
     pub diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
     pub manifest_cache: Arc<dyn ManifestCache>,
@@ -575,10 +573,9 @@ mod tests {
     use chrono::Utc;
     use stream_core::{
         AuthMode, AuthPolicyState, CachedManifest, InProcessControlBus, ManifestCacheKey,
-        ManifestMode, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopMetricsRecorder,
-        StorageBackendKind,
+        ManifestMode, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher,
+        NoopMetricsRecorder, StorageBackendKind,
     };
-    use stream_media::MediaCapabilities;
     use stream_metadata::SqliteMetadataStore;
     use stream_queue::SqliteJobQueue;
     use stream_storage::{NoopDevCipher, OpenDalStorage, RuntimeStorageResolver};
@@ -635,7 +632,7 @@ mod tests {
             cancellations: Arc::new(CancellationRegistry::new()),
             control_bus: Arc::clone(&control_bus),
             runtime_policy: RuntimePolicyCache::default(),
-            dispatch_bridge: Arc::new(ComputeDispatchBridge::default()),
+            dispatch_bridge: Arc::new(NoopJobDispatcher),
             capabilities: MediaCapabilities::default(),
             diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
             manifest_cache: Arc::clone(&manifest_cache),

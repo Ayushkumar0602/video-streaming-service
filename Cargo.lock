@@ -3470,7 +3470,6 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "stream-core",
- "stream-media",
  "stream-metadata",
  "stream-queue",
  "stream-storage",
@@ -3497,6 +3496,7 @@ dependencies = [
  "futures-core",
  "hex",
  "hmac 0.12.1",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3506,6 +3506,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

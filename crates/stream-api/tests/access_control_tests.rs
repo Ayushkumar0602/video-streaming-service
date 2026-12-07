@@ -10,14 +10,14 @@ use stream_api::{
     TokenBucketRateLimiter,
 };
 use stream_core::{
-    AppConfig, AuthMode, DiagnosticsLogStore, InProcessControlBus, MetadataStore,
-    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, SecretCipher, StorageBackendKind, StorageResolver,
+    AppConfig, AuthMode, CancellationRegistry, DiagnosticsLogStore, InProcessControlBus,
+    MediaCapabilities, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, SecretCipher,
+    StorageBackendKind, StorageResolver,
 };
-use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage};
-use stream_worker::{CancellationRegistry, ComputeDispatchBridge};
+use stream_worker::ComputeDispatchBridge;
 use tempfile::TempDir;
 use tower::ServiceExt;
 

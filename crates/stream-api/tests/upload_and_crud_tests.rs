@@ -16,16 +16,15 @@ use stream_api::{
 };
 use stream_core::{
     AllowAllAuthPolicy, AppConfig, AudioCodec, AuthContext, AuthPolicy, BoxAsyncRead, ByteStream,
-    Codec, CoreError, CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, MetadataStore,
-    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, ObjectMeta, PresignedUploadTarget, Rendition,
+    CancellationRegistry, Codec, CoreError, CoreResult, DetectedEncoder, DiagnosticLogEntry,
+    DiagnosticsLogStore, MediaCapabilities, MetadataStore, NoopDiagnosticsLogStore,
+    NoopEdgeUrlSigner, NoopJobDispatcher, ObjectMeta, PresignedUploadTarget, Rendition,
     StorageBackend, StorageBackendKind, StorageKeys, TenantScope, UploadHandle, UploadPartRecord,
     VideoStatus,
 };
-use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::OpenDalStorage;
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -94,7 +93,7 @@ async fn test_harness_with_logs(
         cancellations,
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities,
         diagnostics_logs,
         manifest_cache: Arc::new(BoundedManifestCache::default()),

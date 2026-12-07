@@ -8,15 +8,14 @@ use std::time::Duration;
 use chrono::Utc;
 use stream_core::{
     new_id, AppConfig, ClusterControlBus, ClusterEvent, ComputeDispatchRequest, CoreError,
-    CoreResult, ExecutionLogEntry, JobQueue, MetadataStore, MetricsRecorder, StorageKeys,
-    StorageResolver, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier,
+    CoreResult, ExecutionLogEntry, JobDispatcherPort, JobQueue, MetadataStore, MetricsRecorder,
+    StorageKeys, StorageResolver, UploadHandle, VideoStatus, WebhookEvent, WebhookNotifier,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::deletion::VideoDeletionSubService;
-use crate::dispatch::ComputeDispatchBridge;
 use crate::orchestrator::{build_webhook_outbox_entry, DEFAULT_EXPIRED_UPLOAD_BATCH_LIMIT};
 use crate::outbox::OutboxDispatcher;
 
@@ -38,7 +37,7 @@ pub struct MaintenanceCoordinator {
     metrics: Arc<dyn MetricsRecorder>,
     outbox: OutboxDispatcher,
     control_bus: Option<Arc<dyn ClusterControlBus>>,
-    dispatch_bridge: Option<Arc<ComputeDispatchBridge>>,
+    dispatch_bridge: Option<Arc<dyn JobDispatcherPort>>,
 }
 
 impl MaintenanceCoordinator {
@@ -70,7 +69,7 @@ impl MaintenanceCoordinator {
         self
     }
 
-    pub fn with_dispatch_bridge(mut self, bridge: Arc<ComputeDispatchBridge>) -> Self {
+    pub fn with_dispatch_bridge(mut self, bridge: Arc<dyn JobDispatcherPort>) -> Self {
         self.dispatch_bridge = Some(bridge);
         self
     }

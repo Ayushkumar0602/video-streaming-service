@@ -1,5 +1,6 @@
 //! Core domain models, ABR presets, and video lifecycle state machine.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -8,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    AbrPlayerPolicySpec, AuthIdpAttachmentSpec, CoreError, CoreResult, DispatchPolicySpec,
-    EdgeDeliveryPolicySpec, MediaDefaultsSpec, ObservabilitySpec, RetentionPolicySpec,
-    SecurityPolicySpec,
+    is_aes128_encryption_mode, AbrPlayerPolicySpec, AuthIdpAttachmentSpec, CoreError, CoreResult,
+    DispatchPolicySpec, EdgeDeliveryPolicySpec, EncryptionSpec, MediaDefaultsSpec, ObservabilitySpec,
+    PackagerMode, RetentionPolicySpec, SecurityPolicySpec,
 };
 
 /// Generates a time-ordered UUID v7 string identifier for domain entities.
@@ -1461,6 +1462,427 @@ pub struct MediaCapabilities {
     pub ffprobe_available: bool,
     pub shaka_available: bool,
     pub encoder: DetectedEncoder,
+}
+
+/// Worker node capabilities and staging capacity sent when claiming jobs via the Worker Control API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerCapabilities {
+    pub worker_id: String,
+    pub hostname: String,
+    pub worker_mode: String,
+    pub executor_kind: String,
+    pub accel: String,
+    pub max_concurrent_jobs: u32,
+    pub free_staging_bytes: u64,
+    pub total_staging_bytes: u64,
+    pub supports_ffmpeg: bool,
+    pub supports_shaka: bool,
+    pub encoder: String,
+}
+
+impl Default for WorkerCapabilities {
+    fn default() -> Self {
+        Self {
+            worker_id: "worker-default".to_string(),
+            hostname: "local".to_string(),
+            worker_mode: "worker".to_string(),
+            executor_kind: "embedded".to_string(),
+            accel: "auto".to_string(),
+            max_concurrent_jobs: 1,
+            free_staging_bytes: 0,
+            total_staging_bytes: 0,
+            supports_ffmpeg: true,
+            supports_shaka: false,
+            encoder: DetectedEncoder::Libx264.as_str().to_string(),
+        }
+    }
+}
+
+/// Per-job derived media encryption material issued by the Control Plane.
+///
+/// Never exposes `STREAM_MASTER_KEY`; carries only the derived 16-byte key scoped to one asset.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerEncryptionSpec {
+    pub mode: String,
+    pub key_b64: Option<String>,
+    pub key_hex: Option<String>,
+    pub iv_hex: Option<String>,
+    pub key_uri: Option<String>,
+    pub key_id: Option<String>,
+}
+
+impl fmt::Debug for WorkerEncryptionSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerEncryptionSpec")
+            .field("mode", &self.mode)
+            .field("key_b64", &self.key_b64.as_ref().map(|_| "[redacted]"))
+            .field("key_hex", &self.key_hex.as_ref().map(|_| "[redacted]"))
+            .field("iv_hex", &self.iv_hex)
+            .field("key_uri", &self.key_uri)
+            .field("key_id", &self.key_id)
+            .finish()
+    }
+}
+
+impl WorkerEncryptionSpec {
+    /// Builds a [`WorkerEncryptionSpec`] from a Control Plane [`MediaEncryptionKey`].
+    pub fn from_media_key(mode: &str, key: &MediaEncryptionKey) -> Self {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let key_b64 = hex::decode(key.key_hex.trim())
+            .ok()
+            .map(|bytes| STANDARD.encode(bytes));
+        Self {
+            mode: if mode.trim().is_empty() {
+                "aes128".to_string()
+            } else {
+                mode.trim().to_string()
+            },
+            key_b64,
+            key_hex: Some(key.key_hex.clone()),
+            iv_hex: key.iv_hex.clone(),
+            key_uri: Some(key.key_uri.clone()),
+            key_id: Some(key.key_id.clone()),
+        }
+    }
+
+    /// Converts this wire specification into a packager [`EncryptionSpec`], returning `Ok(None)`
+    /// when encryption is disabled (`"none"`).
+    pub fn to_encryption_spec(&self) -> CoreResult<Option<EncryptionSpec>> {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let trimmed = self.mode.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        if !is_aes128_encryption_mode(trimmed) {
+            return Err(CoreError::Validation(format!(
+                "unsupported worker encryption mode '{}'",
+                self.mode
+            )));
+        }
+
+        let resolved_hex = if let Some(ref raw_hex) = self
+            .key_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bytes = hex::decode(raw_hex).map_err(|err| {
+                CoreError::Validation(format!("invalid encryption key_hex: {err}"))
+            })?;
+            if bytes.len() != 16 {
+                return Err(CoreError::Validation(format!(
+                    "aes128 key_hex must decode to 16 bytes (got {})",
+                    bytes.len()
+                )));
+            }
+            hex::encode(bytes)
+        } else if let Some(ref raw_b64) = self
+            .key_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bytes = STANDARD.decode(raw_b64).map_err(|err| {
+                CoreError::Validation(format!("invalid encryption key_b64: {err}"))
+            })?;
+            if bytes.len() != 16 {
+                return Err(CoreError::Validation(format!(
+                    "aes128 key_b64 must decode to 16 bytes (got {})",
+                    bytes.len()
+                )));
+            }
+            hex::encode(bytes)
+        } else {
+            return Err(CoreError::Validation(
+                "runtime policy requires aes128 encryption, but worker has no EncryptionKeyProvider configured (configure STREAM_MASTER_KEY or auth.jwt_hs256_secret)".into(),
+            ));
+        };
+
+        let key_uri = self
+            .key_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation("aes128 encryption requires non-empty key_uri".into())
+            })?
+            .to_string();
+
+        Ok(Some(EncryptionSpec {
+            scheme: "aes-128".to_string(),
+            key_id: self.key_id.clone(),
+            license_url: Some(key_uri),
+            key_hex: Some(resolved_hex),
+            iv_hex: self.iv_hex.clone(),
+        }))
+    }
+}
+
+/// Transcoding and packaging configuration resolved by the Control Plane for a single job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerTranscodeOptions {
+    pub profiles: Vec<AbrProfile>,
+    pub remux_if_compatible: bool,
+    pub encode_preset: String,
+    pub ffmpeg_threads: usize,
+    pub segment_duration_secs: u32,
+    pub gop_size: u32,
+    pub keyframe_interval_secs: u32,
+    pub packaging_layout: PackagingLayout,
+    pub manifest_mode: ManifestMode,
+    pub packager: PackagerMode,
+    pub chunk_split_min_duration_secs: u32,
+    pub chunk_segment_secs: u32,
+    pub chunk_max_parallel: usize,
+    pub probe_timeout_secs: u64,
+    pub transcode_timeout_secs: u64,
+}
+
+impl Default for WorkerTranscodeOptions {
+    fn default() -> Self {
+        Self {
+            profiles: built_in_profiles()
+                .into_iter()
+                .filter(|p| matches!(p.name.as_str(), "360p" | "480p" | "720p" | "1080p"))
+                .collect(),
+            remux_if_compatible: false,
+            encode_preset: "veryfast".to_string(),
+            ffmpeg_threads: 0,
+            segment_duration_secs: 4,
+            gop_size: 96,
+            keyframe_interval_secs: 2,
+            packaging_layout: PackagingLayout::default(),
+            manifest_mode: ManifestMode::Vod,
+            packager: PackagerMode::Auto,
+            chunk_split_min_duration_secs: 0,
+            chunk_segment_secs: 20,
+            chunk_max_parallel: 2,
+            probe_timeout_secs: 30,
+            transcode_timeout_secs: 3600,
+        }
+    }
+}
+
+/// Optional Control Plane callback URLs supplied inside a claimed [`WorkerJobManifest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerCallbackUrls {
+    pub heartbeat_url: Option<String>,
+    pub presign_uploads_url: Option<String>,
+    pub progress_url: Option<String>,
+    pub complete_url: Option<String>,
+    pub fail_url: Option<String>,
+}
+
+fn default_worker_job_kind() -> String {
+    "full".to_string()
+}
+
+fn default_worker_job_attempt() -> u32 {
+    1
+}
+
+fn default_worker_job_max_attempts() -> u32 {
+    3
+}
+
+fn default_worker_lease_secs() -> u64 {
+    60
+}
+
+/// Complete self-contained job manifest returned to a worker on job claim.
+///
+/// Redacts `lease_token` and `source_get_url` in [`fmt::Debug`] so presigned signatures and
+/// scoped tokens never leak into logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerJobManifest {
+    pub job_id: String,
+    pub video_id: String,
+    pub tenant_id: Option<String>,
+    pub storage_location: String,
+    pub source_key: String,
+    pub source_ext: String,
+    pub source_get_url: Option<String>,
+    pub source_size_bytes: Option<u64>,
+    #[serde(default = "default_worker_job_attempt")]
+    pub attempt: u32,
+    #[serde(default = "default_worker_job_max_attempts")]
+    pub max_attempts: u32,
+    pub lease_token: String,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default = "default_worker_lease_secs")]
+    pub lease_secs: u64,
+    pub delete_raw_after_ready: bool,
+    pub transcode: WorkerTranscodeOptions,
+    pub encryption: Option<WorkerEncryptionSpec>,
+    #[serde(default = "default_worker_job_kind")]
+    pub job_kind: String,
+    pub callbacks: Option<WorkerCallbackUrls>,
+}
+
+impl Default for WorkerJobManifest {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            video_id: String::new(),
+            tenant_id: None,
+            storage_location: "local".to_string(),
+            source_key: String::new(),
+            source_ext: "mp4".to_string(),
+            source_get_url: None,
+            source_size_bytes: None,
+            attempt: default_worker_job_attempt(),
+            max_attempts: default_worker_job_max_attempts(),
+            lease_token: String::new(),
+            lease_expires_at: None,
+            lease_secs: default_worker_lease_secs(),
+            delete_raw_after_ready: false,
+            transcode: WorkerTranscodeOptions::default(),
+            encryption: None,
+            job_kind: default_worker_job_kind(),
+            callbacks: None,
+        }
+    }
+}
+
+impl fmt::Debug for WorkerJobManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerJobManifest")
+            .field("job_id", &self.job_id)
+            .field("video_id", &self.video_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("storage_location", &self.storage_location)
+            .field("source_key", &self.source_key)
+            .field("source_ext", &self.source_ext)
+            .field(
+                "source_get_url",
+                &self.source_get_url.as_ref().map(|_| "[redacted]"),
+            )
+            .field("source_size_bytes", &self.source_size_bytes)
+            .field("attempt", &self.attempt)
+            .field("max_attempts", &self.max_attempts)
+            .field(
+                "lease_token",
+                &if self.lease_token.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("lease_expires_at", &self.lease_expires_at)
+            .field("lease_secs", &self.lease_secs)
+            .field("delete_raw_after_ready", &self.delete_raw_after_ready)
+            .field("job_kind", &self.job_kind)
+            .field("has_encryption", &self.encryption.is_some())
+            .field("has_callbacks", &self.callbacks.is_some())
+            .finish()
+    }
+}
+
+/// Worker lease + capacity heartbeat payload sent to the Control Plane.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerHeartbeatRequest {
+    pub worker_id: String,
+    pub hostname: String,
+    pub worker_mode: String,
+    pub executor_kind: String,
+    pub accel: String,
+    pub active_jobs: u32,
+    pub max_concurrent_jobs: u32,
+    pub free_staging_bytes: u64,
+    pub total_staging_bytes: u64,
+    pub lease_secs: u64,
+    pub lease_token: Option<String>,
+}
+
+impl fmt::Debug for WorkerHeartbeatRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerHeartbeatRequest")
+            .field("worker_id", &self.worker_id)
+            .field("hostname", &self.hostname)
+            .field("worker_mode", &self.worker_mode)
+            .field("executor_kind", &self.executor_kind)
+            .field("accel", &self.accel)
+            .field("active_jobs", &self.active_jobs)
+            .field("max_concurrent_jobs", &self.max_concurrent_jobs)
+            .field("free_staging_bytes", &self.free_staging_bytes)
+            .field("total_staging_bytes", &self.total_staging_bytes)
+            .field("lease_secs", &self.lease_secs)
+            .field(
+                "lease_token",
+                &self.lease_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// Control Plane directive returned in [`WorkerHeartbeatResponse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerHeartbeatStatus {
+    #[default]
+    Continue,
+    Cancel,
+}
+
+/// Control Plane response to a worker job heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerHeartbeatResponse {
+    pub status: WorkerHeartbeatStatus,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Presigned object upload instruction returned by `/v1/internal/workers/jobs/{id}/presign-uploads`.
+///
+/// Redacts `put_url` in [`fmt::Debug`] so presigned signatures never leak in logs.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerPresignedUploadTarget {
+    pub key: String,
+    pub put_url: String,
+    pub headers: HashMap<String, String>,
+}
+
+impl fmt::Debug for WorkerPresignedUploadTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerPresignedUploadTarget")
+            .field("key", &self.key)
+            .field(
+                "put_url",
+                &if self.put_url.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
+}
+
+/// Final pipeline metadata and timing summary submitted by a worker on job completion.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerCompletionReport {
+    pub duration_secs: f64,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub has_dash: bool,
+    pub encryption_mode: String,
+    pub storyboard_key: Option<String>,
+    pub poster_key: Option<String>,
+    pub renditions: Vec<Rendition>,
+    pub stage_timings_ms: HashMap<String, u64>,
 }
 
 #[cfg(test)]

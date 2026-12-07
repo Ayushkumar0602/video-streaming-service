@@ -1,0 +1,1401 @@
+//! Worker Control Plane protocol trait, object transfer adapters, and direct-SQL legacy client.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use futures_util::StreamExt;
+use stream_core::{
+    new_id, AppConfig, BoxAsyncRead, CoreError, CoreResult, EncryptionKeyProvider,
+    ExecutionLogEntry, HeartbeatOutcome, JobQueue, MetadataStore, ProgressSink, StorageBackend,
+    StorageKeys, StorageResolver, TranscodeJob, VideoAsset, VideoStatus, WebhookEvent,
+    WorkerCapabilities, WorkerCompletionReport, WorkerEncryptionSpec, WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
+    WorkerPresignedUploadTarget, WorkerTranscodeOptions,
+};
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::StreamReader;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::orchestrator::{build_webhook_outbox_entry, WorkerConfig};
+use crate::OutboxDispatcher;
+
+/// Wire DTO describing a Control-Plane-signed object PUT target for worker artifact uploads.
+pub type PresignedUploadTarget = WorkerPresignedUploadTarget;
+
+/// Lifecycle state of the parent video observed from the Control Plane during job execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerActiveState {
+    Active,
+    AlreadyReady,
+    Cancelled,
+}
+
+/// Control-plane protocol port decoupling transcode execution (`MediaPipelineRunner`) from
+/// direct SQL databases, `STREAM_MASTER_KEY`, and object-store root credentials.
+#[async_trait]
+pub trait WorkerControlClient: Send + Sync {
+    async fn claim_next(&self, cap: &WorkerCapabilities) -> CoreResult<Option<WorkerJobManifest>>;
+    async fn claim_by_id(&self, job_id: &str) -> CoreResult<Option<WorkerJobManifest>>;
+    async fn heartbeat(
+        &self,
+        job_id: &str,
+        req: &WorkerHeartbeatRequest,
+    ) -> CoreResult<WorkerHeartbeatResponse>;
+    async fn presign_uploads(
+        &self,
+        job_id: &str,
+        keys: &[String],
+    ) -> CoreResult<Vec<PresignedUploadTarget>>;
+    async fn report_progress(&self, job_id: &str, pct: u8, stage: &str) -> CoreResult<()>;
+    async fn complete(&self, job_id: &str, report: &WorkerCompletionReport) -> CoreResult<()>;
+    async fn fail(&self, job_id: &str, err: &str, retryable: bool) -> CoreResult<()>;
+
+    /// Releases a claimed lease cleanly back to pending (used on shutdown or staging deferral).
+    async fn release_lease(
+        &self,
+        job_id: &str,
+        reason: &str,
+        _defer_after: Option<Duration>,
+    ) -> CoreResult<()> {
+        self.fail(job_id, reason, true).await
+    }
+
+    /// Acknowledges job cancellation (local signal, heartbeat cancel, or parent video deleted).
+    async fn cancel_job(&self, _job_id: &str, _reason: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Cleans up partial or stale output prefixes for `job_id` when a retry or mid-upload
+    /// failure/cancellation occurs.
+    async fn cleanup_partial_uploads(
+        &self,
+        _job_id: &str,
+        _manifest: &WorkerJobManifest,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Persists an incremental stage timing measurement while the job is still running.
+    async fn record_stage_timing(
+        &self,
+        _job_id: &str,
+        _stage: &str,
+        _elapsed_ms: u64,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Checks whether the parent video is still active, already ready, or deleted/cancelled.
+    async fn check_video_active(&self, _job_id: &str) -> CoreResult<WorkerActiveState> {
+        Ok(WorkerActiveState::Active)
+    }
+
+    /// Marks a duplicate job complete idempotently when another worker already finished the video.
+    async fn commit_already_ready(&self, _job_id: &str) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+/// Transport abstraction for staging source media and uploading packaged artifacts.
+///
+/// DB-less remote workers use [`HttpObjectTransfer`] (presigned GET/PUT over HTTP); legacy
+/// `--mode all` / SQL workers use [`DirectSqlTransferAdapter`] supporting local hardlinks and
+/// in-memory test backends.
+#[async_trait]
+pub trait WorkerTransferAdapter: Send + Sync {
+    /// Returns expected source size in bytes if available before staging.
+    async fn source_size(&self, manifest: &WorkerJobManifest) -> Option<u64> {
+        manifest.source_size_bytes
+    }
+
+    /// Stages the job's source media file into `dest_path`.
+    async fn download_source(
+        &self,
+        manifest: &WorkerJobManifest,
+        dest_path: &Path,
+        progress: ProgressSink,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()>;
+
+    /// Uploads a single packaged artifact file to `target`.
+    async fn upload_file(
+        &self,
+        manifest: &WorkerJobManifest,
+        target: &PresignedUploadTarget,
+        src_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()>;
+}
+
+/// Pure HTTP object transfer adapter using presigned `GET source_get_url` and `PUT put_url`.
+///
+/// Requires zero storage credentials, zero `StorageBackend`, and zero database connections.
+#[derive(Clone)]
+pub struct HttpObjectTransfer {
+    http: reqwest::Client,
+}
+
+impl Default for HttpObjectTransfer {
+    fn default() -> Self {
+        Self::new(reqwest::Client::new())
+    }
+}
+
+impl HttpObjectTransfer {
+    /// Creates an [`HttpObjectTransfer`] backed by `http`.
+    pub fn new(http: reqwest::Client) -> Self {
+        Self { http }
+    }
+}
+
+#[async_trait]
+impl WorkerTransferAdapter for HttpObjectTransfer {
+    async fn download_source(
+        &self,
+        manifest: &WorkerJobManifest,
+        dest_path: &Path,
+        progress: ProgressSink,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let url = manifest
+            .source_get_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "job '{}' manifest is missing source_get_url for HTTP transfer",
+                    manifest.job_id
+                ))
+            })?;
+
+        progress(1);
+        let mut resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = self.http.get(url).send() => res.map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed downloading source '{}' via HTTP: {err}",
+                    manifest.source_key
+                ))
+            })?,
+        };
+        if !resp.status().is_success() {
+            return Err(CoreError::Storage(format!(
+                "source download for '{}' failed with HTTP {}",
+                manifest.source_key,
+                resp.status()
+            )));
+        }
+
+        let expected_size = resp.content_length().or(manifest.source_size_bytes);
+        if expected_size == Some(0) {
+            return Err(CoreError::Validation(format!(
+                "source object '{}' is empty (0 bytes)",
+                manifest.source_key
+            )));
+        }
+
+        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed creating staged source '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
+
+        let mut copied: u64 = 0;
+        let mut last_reported_pct: u8 = 1;
+        loop {
+            let chunk_opt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = resp.chunk() => res.map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed streaming HTTP source '{}': {err}",
+                        manifest.source_key
+                    ))
+                })?,
+            };
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = file.write_all(&chunk) => res.map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed writing staged source '{}': {err}",
+                        dest_path.display()
+                    ))
+                })?,
+            }
+            copied += chunk.len() as u64;
+            if let Some(total) = expected_size.filter(|&s| s > 0) {
+                let pct = (1 + ((copied.min(total) * 9) / total)).min(10) as u8;
+                if pct >= last_reported_pct.saturating_add(2) || copied >= total {
+                    last_reported_pct = pct;
+                    progress(pct);
+                }
+            }
+        }
+
+        if copied == 0 {
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(CoreError::Validation(format!(
+                "source object '{}' is empty (0 bytes)",
+                manifest.source_key
+            )));
+        }
+
+        file.flush().await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed flushing staged source '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    async fn upload_file(
+        &self,
+        _manifest: &WorkerJobManifest,
+        target: &PresignedUploadTarget,
+        src_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let put_url = target.put_url.trim();
+        if !(put_url.starts_with("http://") || put_url.starts_with("https://")) {
+            return Err(CoreError::Validation(format!(
+                "presigned upload target for '{}' has unsupported put_url scheme",
+                target.key
+            )));
+        }
+        let body = tokio::fs::read(src_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed reading packaged file '{}' for HTTP upload: {err}",
+                src_path.display()
+            ))
+        })?;
+        let mut req = self.http.put(put_url).body(body);
+        for (name, value) in &target.headers {
+            req = req.header(name, value);
+        }
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = req.send() => res.map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed uploading artifact '{}' via HTTP PUT: {err}",
+                    target.key
+                ))
+            })?,
+        };
+        if !resp.status().is_success() {
+            return Err(CoreError::Storage(format!(
+                "HTTP PUT for artifact '{}' failed with status {}",
+                target.key,
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Direct [`StorageResolver`] transfer adapter used by [`PipelineOrchestrator`] in embedded /
+/// `--mode all` deployments (supports local hardlink staging and in-memory test storage).
+#[derive(Clone)]
+pub struct DirectSqlTransferAdapter {
+    storage_resolver: Arc<dyn StorageResolver>,
+}
+
+impl DirectSqlTransferAdapter {
+    /// Creates a [`DirectSqlTransferAdapter`] resolving tenant/location backends from `storage_resolver`.
+    pub fn new(storage_resolver: Arc<dyn StorageResolver>) -> Self {
+        Self { storage_resolver }
+    }
+
+    async fn resolve_storage(
+        &self,
+        manifest: &WorkerJobManifest,
+    ) -> CoreResult<Arc<dyn StorageBackend>> {
+        match self
+            .storage_resolver
+            .resolve_for_tenant(&manifest.storage_location, manifest.tenant_id.as_deref())
+        {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                let _ = self.storage_resolver.sync_from_store().await;
+                self.storage_resolver
+                    .resolve_for_tenant(&manifest.storage_location, manifest.tenant_id.as_deref())
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl WorkerTransferAdapter for DirectSqlTransferAdapter {
+    async fn source_size(&self, manifest: &WorkerJobManifest) -> Option<u64> {
+        let storage = self.resolve_storage(manifest).await.ok()?;
+        storage.stat(&manifest.source_key).await.ok().map(|m| m.size)
+    }
+
+    async fn download_source(
+        &self,
+        manifest: &WorkerJobManifest,
+        dest_path: &Path,
+        progress: ProgressSink,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let storage = self.resolve_storage(manifest).await?;
+
+        if let Some(src) = storage.local_file_path(&manifest.source_key) {
+            match tokio::fs::symlink_metadata(&src).await {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::Validation(format!(
+                            "refusing to stage symlink source '{}'",
+                            src.display()
+                        )));
+                    }
+                    if meta.file_type().is_file() {
+                        match tokio::fs::hard_link(&src, dest_path).await {
+                            Ok(()) => {
+                                debug!(
+                                    source_key = %manifest.source_key,
+                                    src = %src.display(),
+                                    dest = %dest_path.display(),
+                                    "staged source via local hardlink"
+                                );
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                debug!(
+                                    source_key = %manifest.source_key,
+                                    src = %src.display(),
+                                    dest = %dest_path.display(),
+                                    error = %err,
+                                    "hardlink staging failed; falling back to streaming copy"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    debug!(
+                        source_key = %manifest.source_key,
+                        src = %src.display(),
+                        error = %err,
+                        "symlink_metadata failed; falling back to streaming copy"
+                    );
+                }
+            }
+        }
+
+        progress(1);
+        let expected_size = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = storage.stat(&manifest.source_key) => res.ok().map(|m| m.size),
+        };
+        if expected_size == Some(0) {
+            return Err(CoreError::Validation(format!(
+                "source object '{}' is empty (0 bytes)",
+                manifest.source_key
+            )));
+        }
+        let byte_stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = async {
+                match expected_size {
+                    Some(sz) => storage.open_read_known_size(&manifest.source_key, sz, None).await,
+                    None => storage.open_read(&manifest.source_key, None).await,
+                }
+            } => res?,
+        };
+
+        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to create staged source '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
+
+        let mut reader = StreamReader::new(
+            byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
+        );
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut copied: u64 = 0;
+        let mut last_reported_pct: u8 = 1;
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = tokio::io::AsyncReadExt::read(&mut reader, &mut buf) => {
+                    res.map_err(|err| {
+                        CoreError::Storage(format!(
+                            "failed streaming source '{}' to '{}': {err}",
+                            manifest.source_key,
+                            dest_path.display()
+                        ))
+                    })?
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = file.write_all(&buf[..n]) => {
+                    res.map_err(|err| {
+                        CoreError::Storage(format!(
+                            "failed writing staged source '{}': {err}",
+                            dest_path.display()
+                        ))
+                    })?;
+                }
+            }
+            copied += n as u64;
+            if let Some(total) = expected_size.filter(|&s| s > 0) {
+                let pct = (1 + ((copied.min(total) * 9) / total)).min(10) as u8;
+                if pct >= last_reported_pct.saturating_add(2) || copied >= total {
+                    last_reported_pct = pct;
+                    progress(pct);
+                }
+            }
+        }
+
+        file.flush().await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed flushing staged source '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    async fn upload_file(
+        &self,
+        manifest: &WorkerJobManifest,
+        target: &PresignedUploadTarget,
+        src_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let storage = self.resolve_storage(manifest).await?;
+        let file = tokio::fs::File::open(src_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to open packaged file '{}' for upload: {err}",
+                src_path.display()
+            ))
+        })?;
+        let reader: BoxAsyncRead = Box::new(file);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Cancelled),
+            res = storage.put_stream(&target.key, reader) => res.map(|_| ()),
+        }
+    }
+}
+
+/// Outcome of preparing a claimed [`TranscodeJob`] inside [`DirectSqlWorkerClient`].
+pub enum PreparedSqlJob {
+    Ready(Box<WorkerJobManifest>),
+    AlreadyReady,
+}
+
+#[derive(Clone)]
+struct SqlJobContext {
+    job: TranscodeJob,
+    worker_id: String,
+    tenant_id: Option<String>,
+    storage_location: String,
+    webhook_url: Option<String>,
+    delete_raw_after_ready: bool,
+}
+
+/// [`WorkerControlClient`] implementation backed directly by SQL [`MetadataStore`], [`JobQueue`],
+/// [`StorageResolver`], and [`EncryptionKeyProvider`] for `--mode all` and embedded workers.
+#[derive(Clone)]
+pub struct DirectSqlWorkerClient {
+    metadata: Arc<dyn MetadataStore>,
+    queue: Arc<dyn JobQueue>,
+    storage_resolver: Arc<dyn StorageResolver>,
+    encryption_provider: Option<Arc<dyn EncryptionKeyProvider>>,
+    outbox: OutboxDispatcher,
+    config: AppConfig,
+    worker: WorkerConfig,
+    worker_loop_active: Arc<AtomicBool>,
+    jobs: Arc<Mutex<HashMap<String, SqlJobContext>>>,
+}
+
+impl DirectSqlWorkerClient {
+    /// Creates a [`DirectSqlWorkerClient`] wrapping the local database, queue, and storage ports.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        metadata: Arc<dyn MetadataStore>,
+        queue: Arc<dyn JobQueue>,
+        storage_resolver: Arc<dyn StorageResolver>,
+        encryption_provider: Option<Arc<dyn EncryptionKeyProvider>>,
+        outbox: OutboxDispatcher,
+        config: AppConfig,
+        worker: WorkerConfig,
+        worker_loop_active: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            metadata,
+            queue,
+            storage_resolver,
+            encryption_provider,
+            outbox,
+            config,
+            worker,
+            worker_loop_active,
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn dispatch_or_wake_outbox(&self) {
+        if self.worker_loop_active.load(Ordering::Acquire) {
+            self.outbox.notify_wake();
+        } else if let Err(err) = self.outbox.dispatch_due_once().await {
+            warn!(error = %err, "failed to dispatch webhook outbox batch");
+        }
+    }
+
+    async fn record_job_log(
+        &self,
+        job_id: &str,
+        video_id: &str,
+        worker_id: &str,
+        level: &str,
+        stage: &str,
+        message: impl Into<String>,
+    ) {
+        let _ = self
+            .metadata
+            .append_execution_log(&ExecutionLogEntry {
+                id: new_id(),
+                occurred_at: Utc::now(),
+                level: level.to_string(),
+                component: "worker".to_string(),
+                target: "stream_worker::orchestrator".to_string(),
+                video_id: Some(video_id.to_string()),
+                job_id: Some(job_id.to_string()),
+                upload_id: None,
+                worker_id: Some(worker_id.to_string()),
+                stage: Some(stage.to_string()),
+                message: message.into(),
+                details_json: None,
+            })
+            .await;
+    }
+
+    fn insert_context(&self, ctx: SqlJobContext) {
+        self.jobs
+            .lock()
+            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .insert(ctx.job.id.clone(), ctx);
+    }
+
+    fn get_context(&self, job_id: &str) -> CoreResult<SqlJobContext> {
+        self.jobs
+            .lock()
+            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "job '{job_id}' is not registered in DirectSqlWorkerClient"
+                ))
+            })
+    }
+
+    async fn resolve_transcode_and_encryption(
+        &self,
+        job_id: &str,
+        video: &VideoAsset,
+    ) -> CoreResult<(WorkerTranscodeOptions, Option<WorkerEncryptionSpec>)> {
+        let mut transcoder = self.config.transcoder.clone();
+        let mut gop_size = transcoder.keyframe_interval_secs.saturating_mul(24);
+        match self.metadata.get_runtime_policy().await {
+            Ok(Some(policy)) => {
+                if !policy.media.profiles.is_empty() {
+                    transcoder.profiles = policy.media.profiles;
+                }
+                transcoder.remux_if_compatible = policy.media.remux_if_compatible;
+                if !policy.media.encryption_mode.trim().is_empty() {
+                    transcoder.encryption_mode = policy.media.encryption_mode;
+                }
+                if !policy.media.encode_preset.trim().is_empty() {
+                    transcoder.encode_preset = policy.media.encode_preset;
+                }
+                transcoder.ffmpeg_threads = policy.media.ffmpeg_threads;
+                if policy.media.segment_duration_secs > 0 {
+                    transcoder.segment_duration_secs = policy.media.segment_duration_secs;
+                }
+                gop_size = policy.media.gop_size;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    job_id = %job_id,
+                    "failed loading runtime policy; falling back to static transcoder config"
+                );
+            }
+        }
+
+        let profiles = AppConfig::resolve_transcoder_profiles(&transcoder)?;
+        let packaging_layout = stream_core::resolve_effective_packaging_layout(
+            video.manifest_mode,
+            self.config.transcoder.packaging_layout,
+        );
+        let opts = WorkerTranscodeOptions {
+            profiles,
+            remux_if_compatible: transcoder.remux_if_compatible,
+            encode_preset: transcoder.encode_preset.clone(),
+            ffmpeg_threads: transcoder.ffmpeg_threads,
+            segment_duration_secs: transcoder.segment_duration_secs,
+            gop_size,
+            keyframe_interval_secs: transcoder.keyframe_interval_secs,
+            packaging_layout,
+            manifest_mode: video.manifest_mode,
+            packager: self.config.transcoder.packager,
+            chunk_split_min_duration_secs: transcoder.chunk_split_min_duration_secs,
+            chunk_segment_secs: transcoder.chunk_segment_secs,
+            chunk_max_parallel: transcoder.chunk_max_parallel,
+            probe_timeout_secs: transcoder.probe_timeout_secs,
+            transcode_timeout_secs: transcoder.transcode_timeout_secs,
+        };
+
+        let encryption = if let Some(ref provider) = self.encryption_provider {
+            provider
+                .issue_key(&video.id, &transcoder.encryption_mode)
+                .await?
+                .map(|k| WorkerEncryptionSpec::from_media_key(&transcoder.encryption_mode, &k))
+        } else if crate::compute::is_aes128_encryption_mode(&transcoder.encryption_mode) {
+            // Preserve legacy failure timing/message inside the pipeline so job.fail & video=Failed run.
+            Some(WorkerEncryptionSpec {
+                mode: transcoder.encryption_mode.clone(),
+                key_b64: None,
+                key_hex: None,
+                iv_hex: None,
+                key_uri: None,
+                key_id: None,
+            })
+        } else {
+            None
+        };
+
+        Ok((opts, encryption))
+    }
+
+    async fn cleanup_published_artifacts(&self, storage_location: &str, video_id: &str) {
+        let storage = match self.storage_resolver.resolve_internal(storage_location) {
+            Ok(storage) => storage,
+            Err(err) => {
+                warn!(
+                    video_id = %video_id,
+                    storage_location = %storage_location,
+                    error = %err,
+                    "failed to resolve storage backend for published artifact cleanup"
+                );
+                return;
+            }
+        };
+        if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(video_id) {
+            if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up cmaf prefix");
+            }
+        }
+        if let Ok(poster_key) = StorageKeys::poster_thumbnail(video_id) {
+            if let Err(err) = storage.delete_prefix(&poster_key).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up poster thumbnail");
+            }
+        }
+        if let Ok(sprite_key) = StorageKeys::storyboard_sprite(video_id) {
+            if let Err(err) = storage.delete_prefix(&sprite_key).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up storyboard sprite");
+            }
+        }
+        if let Ok(vtt_key) = StorageKeys::storyboard_vtt(video_id) {
+            if let Err(err) = storage.delete_prefix(&vtt_key).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up storyboard vtt");
+            }
+        }
+    }
+
+    async fn is_video_deleted(&self, video_id: &str) -> CoreResult<bool> {
+        let video = self.metadata.get_video(video_id).await?;
+        Ok(matches!(
+            video.status,
+            VideoStatus::Deleting | VideoStatus::Deleted
+        ))
+    }
+
+    /// Validates, transitions `video` to `Processing`, resolves runtime policy + encryption key,
+    /// and returns a [`WorkerJobManifest`] for an already-claimed [`TranscodeJob`].
+    pub async fn prepare_manifest_for_job(
+        &self,
+        job: &TranscodeJob,
+        worker_id: &str,
+    ) -> CoreResult<PreparedSqlJob> {
+        let prelim_ctx = SqlJobContext {
+            job: job.clone(),
+            worker_id: worker_id.to_string(),
+            tenant_id: None,
+            storage_location: "local".to_string(),
+            webhook_url: None,
+            delete_raw_after_ready: self.config.storage.delete_raw_after_ready,
+        };
+        self.insert_context(prelim_ctx);
+
+        self.record_job_log(
+            &job.id,
+            &job.video_id,
+            worker_id,
+            "INFO",
+            "claim",
+            format!(
+                "worker '{}' claimed transcode job (attempt {}/{})",
+                worker_id, job.attempts, job.max_attempts
+            ),
+        )
+        .await;
+
+        let video = match self.metadata.get_video(&job.video_id).await {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self.fail(&job.id, &err.to_string(), true).await;
+                return Err(err);
+            }
+        };
+
+        let delete_raw_after_ready = self
+            .storage_resolver
+            .delete_raw_after_ready(&video.storage_location)
+            .unwrap_or(self.config.storage.delete_raw_after_ready);
+
+        self.insert_context(SqlJobContext {
+            job: job.clone(),
+            worker_id: worker_id.to_string(),
+            tenant_id: video.tenant_id.clone(),
+            storage_location: video.storage_location.clone(),
+            webhook_url: video.webhook_url.clone(),
+            delete_raw_after_ready,
+        });
+
+        if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+            self.cancel_job(&job.id, "job cancelled or parent video deleted")
+                .await?;
+            return Err(CoreError::Cancelled);
+        }
+        if video.status == VideoStatus::Ready {
+            self.commit_already_ready(&job.id).await?;
+            return Ok(PreparedSqlJob::AlreadyReady);
+        }
+
+        // Ensure storage location resolves before transitioning to Processing.
+        if let Err(err) = self
+            .storage_resolver
+            .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
+        {
+            let _ = self.storage_resolver.sync_from_store().await;
+            if let Err(retry_err) = self
+                .storage_resolver
+                .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
+            {
+                let _ = self.fail(&job.id, &retry_err.to_string(), true).await;
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = self
+            .metadata
+            .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
+            .await
+        {
+            if matches!(err, CoreError::InvalidState { .. }) {
+                match self.check_video_active(&job.id).await {
+                    Ok(WorkerActiveState::AlreadyReady) => {
+                        self.commit_already_ready(&job.id).await?;
+                        return Ok(PreparedSqlJob::AlreadyReady);
+                    }
+                    Ok(WorkerActiveState::Cancelled) => {
+                        self.cancel_job(&job.id, "job cancelled or parent video deleted")
+                            .await?;
+                        return Err(CoreError::Cancelled);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = self.fail(&job.id, &err.to_string(), true).await;
+            return Err(err);
+        }
+
+        let source_key = match resolve_source_key(job, &video) {
+            Ok(k) => k,
+            Err(err) => {
+                let _ = self.fail(&job.id, &err.to_string(), false).await;
+                return Err(err);
+            }
+        };
+        let source_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
+        let (transcode, encryption) = match self
+            .resolve_transcode_and_encryption(&job.id, &video)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = self.fail(&job.id, &err.to_string(), false).await;
+                return Err(err);
+            }
+        };
+
+        let lease_secs = u64::try_from(self.worker.lease_secs.max(1)).unwrap_or(60);
+        Ok(PreparedSqlJob::Ready(Box::new(WorkerJobManifest {
+            job_id: job.id.clone(),
+            video_id: job.video_id.clone(),
+            tenant_id: video.tenant_id,
+            storage_location: video.storage_location,
+            source_key,
+            source_ext,
+            source_get_url: None,
+            source_size_bytes: None,
+            attempt: job.attempts.max(1),
+            max_attempts: job.max_attempts.max(1),
+            lease_token: format!("sql:{}:{}", job.id, worker_id),
+            lease_expires_at: job.lease_expires_at,
+            lease_secs,
+            delete_raw_after_ready,
+            transcode,
+            encryption,
+            job_kind: "full".to_string(),
+            callbacks: None,
+        })))
+    }
+}
+
+#[async_trait]
+impl WorkerControlClient for DirectSqlWorkerClient {
+    async fn claim_next(&self, cap: &WorkerCapabilities) -> CoreResult<Option<WorkerJobManifest>> {
+        let lease_secs = self.worker.lease_secs.max(1);
+        let worker_id = if cap.worker_id.trim().is_empty() {
+            self.worker.worker_id.as_str()
+        } else {
+            cap.worker_id.as_str()
+        };
+        let Some(job) = self.queue.claim_next(worker_id, lease_secs).await? else {
+            return Ok(None);
+        };
+        match self.prepare_manifest_for_job(&job, worker_id).await? {
+            PreparedSqlJob::Ready(manifest) => Ok(Some(*manifest)),
+            PreparedSqlJob::AlreadyReady => Ok(None),
+        }
+    }
+
+    async fn claim_by_id(&self, job_id: &str) -> CoreResult<Option<WorkerJobManifest>> {
+        let lease_secs = self.worker.lease_secs.max(1);
+        let worker_id = self.worker.worker_id.as_str();
+        let Some(job) = self
+            .queue
+            .claim_job_by_id(job_id, worker_id, lease_secs)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match self.prepare_manifest_for_job(&job, worker_id).await? {
+            PreparedSqlJob::Ready(manifest) => Ok(Some(*manifest)),
+            PreparedSqlJob::AlreadyReady => Ok(None),
+        }
+    }
+
+    async fn heartbeat(
+        &self,
+        job_id: &str,
+        req: &WorkerHeartbeatRequest,
+    ) -> CoreResult<WorkerHeartbeatResponse> {
+        let worker_id = self
+            .get_context(job_id)
+            .map(|c| c.worker_id)
+            .unwrap_or_else(|_| req.worker_id.clone());
+        let lease_secs = i64::try_from(req.lease_secs.max(1)).unwrap_or(60);
+        match self
+            .queue
+            .heartbeat_checked(job_id, &worker_id, lease_secs)
+            .await?
+        {
+            HeartbeatOutcome::Continue => Ok(WorkerHeartbeatResponse {
+                status: WorkerHeartbeatStatus::Continue,
+                lease_expires_at: Some(
+                    Utc::now() + chrono::Duration::seconds(lease_secs.max(1)),
+                ),
+            }),
+            HeartbeatOutcome::CancelRequested => Ok(WorkerHeartbeatResponse {
+                status: WorkerHeartbeatStatus::Cancel,
+                lease_expires_at: None,
+            }),
+        }
+    }
+
+    async fn presign_uploads(
+        &self,
+        job_id: &str,
+        keys: &[String],
+    ) -> CoreResult<Vec<PresignedUploadTarget>> {
+        let ctx = self.get_context(job_id)?;
+        let expected_prefix = StorageKeys::video_root(&ctx.job.video_id)?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if !key.starts_with(&expected_prefix) {
+                return Err(CoreError::Validation(format!(
+                    "upload key '{key}' escapes video prefix '{expected_prefix}'"
+                )));
+            }
+            let rel = key.strip_prefix(&expected_prefix).unwrap_or("");
+            StorageKeys::validate_relative_path(rel)?;
+            out.push(PresignedUploadTarget {
+                key: key.clone(),
+                put_url: format!("direct://{key}"),
+                headers: HashMap::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn report_progress(&self, job_id: &str, pct: u8, stage: &str) -> CoreResult<()> {
+        let ctx = self.get_context(job_id)?;
+        match self
+            .metadata
+            .set_video_stage_progress(&ctx.job.video_id, pct, Some(stage))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(CoreError::InvalidState { .. } | CoreError::NotFound(_)) => Err(CoreError::InvalidState {
+                from: "terminal".into(),
+                to: "processing".into(),
+            }),
+            Err(err) => {
+                warn!(
+                    video_id = %ctx.job.video_id,
+                    pct,
+                    stage,
+                    error = %err,
+                    "failed to persist transcode progress"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn complete(&self, job_id: &str, report: &WorkerCompletionReport) -> CoreResult<()> {
+        let ctx = self.get_context(job_id)?;
+        let video_id = &ctx.job.video_id;
+        let enc_mode = if report.encryption_mode.trim().is_empty() {
+            "none"
+        } else {
+            report.encryption_mode.trim()
+        };
+
+        let commit_res: CoreResult<bool> = async {
+            self.metadata
+                .set_video_metadata(
+                    video_id,
+                    report.duration_secs,
+                    report.source_width,
+                    report.source_height,
+                    report.has_dash,
+                )
+                .await?;
+            self.metadata
+                .set_video_encryption_mode(video_id, enc_mode)
+                .await?;
+            if let Some(ref sb_key) = report.storyboard_key {
+                self.metadata
+                    .set_storyboard_key(video_id, Some(sb_key))
+                    .await?;
+            }
+            self.metadata
+                .save_renditions(video_id, &report.renditions)
+                .await?;
+            let outbox_entry = build_webhook_outbox_entry(
+                &self.config,
+                WebhookEvent::ready(video_id, ctx.webhook_url.clone()),
+            );
+            self.metadata
+                .transition_video_status_with_outbox(
+                    video_id,
+                    VideoStatus::Ready,
+                    Some(100),
+                    None,
+                    outbox_entry.as_ref(),
+                )
+                .await?;
+            Ok(outbox_entry.is_some())
+        }
+        .await;
+
+        let has_outbox = match commit_res {
+            Ok(has_outbox) => has_outbox,
+            Err(err) => {
+                if let Ok(video) = self.metadata.get_video(video_id).await {
+                    if video.status == VideoStatus::Ready {
+                        self.commit_already_ready(job_id).await?;
+                        return Ok(());
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if ctx.delete_raw_after_ready {
+            if let Ok(job_storage) = match self
+                .storage_resolver
+                .resolve_for_tenant(&ctx.storage_location, ctx.tenant_id.as_deref())
+            {
+                Ok(s) => Ok(s),
+                Err(_) => {
+                    let _ = self.storage_resolver.sync_from_store().await;
+                    self.storage_resolver
+                        .resolve_for_tenant(&ctx.storage_location, ctx.tenant_id.as_deref())
+                }
+            } {
+                if let Ok(raw_prefix) = StorageKeys::raw_prefix(video_id) {
+                    if let Err(err) = job_storage.delete_prefix(&raw_prefix).await {
+                        warn!(
+                            job_id = %job_id,
+                            video_id = %video_id,
+                            error = %err,
+                            "failed to delete raw prefix after video became ready"
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Err(err) = self.queue.complete(job_id, &ctx.worker_id).await {
+            warn!(
+                job_id = %job_id,
+                worker_id = %ctx.worker_id,
+                error = %err,
+                "failed to mark job complete after video became ready"
+            );
+        }
+
+        if has_outbox {
+            self.dispatch_or_wake_outbox().await;
+        }
+        self.record_job_log(
+            job_id,
+            video_id,
+            &ctx.worker_id,
+            "INFO",
+            "completed",
+            "transcode pipeline completed cleanly",
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn fail(&self, job_id: &str, err: &str, _retryable: bool) -> CoreResult<()> {
+        let ctx = self.get_context(job_id)?;
+        let video_id = &ctx.job.video_id;
+
+        if let Ok(video) = self.metadata.get_video(video_id).await {
+            if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+                self.cleanup_published_artifacts(&video.storage_location, video_id)
+                    .await;
+                self.cancel_job(job_id, "job cancelled or parent video deleted")
+                    .await?;
+                return Err(CoreError::Cancelled);
+            }
+        }
+
+        self.record_job_log(
+            job_id,
+            video_id,
+            &ctx.worker_id,
+            "ERROR",
+            if ctx.job.attempts >= ctx.job.max_attempts {
+                "dead_letter"
+            } else {
+                "retry_scheduled"
+            },
+            format!(
+                "pipeline attempt {}/{} failed: {err}",
+                ctx.job.attempts, ctx.job.max_attempts
+            ),
+        )
+        .await;
+
+        if let Err(q_err) = self
+            .queue
+            .fail(job_id, &ctx.worker_id, err, self.worker.retry_after_secs)
+            .await
+        {
+            warn!(
+                job_id = %job_id,
+                worker_id = %ctx.worker_id,
+                error = %q_err,
+                "failed to record job failure in queue"
+            );
+        }
+
+        if ctx.job.attempts >= ctx.job.max_attempts {
+            let outbox_entry = build_webhook_outbox_entry(
+                &self.config,
+                WebhookEvent::failed(video_id, err, ctx.webhook_url.clone()),
+            );
+            match self
+                .metadata
+                .transition_video_status_with_outbox(
+                    video_id,
+                    VideoStatus::Failed,
+                    None,
+                    Some(err),
+                    outbox_entry.as_ref(),
+                )
+                .await
+            {
+                Ok(()) => {
+                    if outbox_entry.is_some() {
+                        self.dispatch_or_wake_outbox().await;
+                    }
+                }
+                Err(CoreError::InvalidState { .. })
+                    if self.is_video_deleted(video_id).await.unwrap_or(false) =>
+                {
+                    return Err(CoreError::Cancelled);
+                }
+                Err(meta_err) => {
+                    warn!(
+                        job_id = %job_id,
+                        video_id = %video_id,
+                        error = %meta_err,
+                        "failed to transition exhausted video to failed status"
+                    );
+                }
+            }
+        } else if let Ok(current) = self.metadata.get_video(video_id).await {
+            if current.status == VideoStatus::Processing {
+                let _ = self
+                    .metadata
+                    .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn release_lease(
+        &self,
+        job_id: &str,
+        _reason: &str,
+        defer_after: Option<Duration>,
+    ) -> CoreResult<()> {
+        let ctx = self.get_context(job_id)?;
+        let video_id = &ctx.job.video_id;
+
+        if let Ok(video) = self.metadata.get_video(video_id).await {
+            if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+                self.cleanup_published_artifacts(&video.storage_location, video_id)
+                    .await;
+                self.cancel_job(job_id, "job cancelled or parent video deleted")
+                    .await?;
+                return Ok(());
+            }
+        }
+
+        warn!(
+            job_id = %job_id,
+            video_id = %video_id,
+            worker_id = %ctx.worker_id,
+            defer_lease_secs = defer_after.map(|d| d.as_secs()),
+            "releasing job lease cleanly back to pending queue"
+        );
+        let _ = self
+            .metadata
+            .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
+            .await;
+        let release_res = if let Some(delay) = defer_after {
+            self.queue
+                .release_lease_after(job_id, &ctx.worker_id, delay)
+                .await
+        } else {
+            self.queue.release_lease(job_id, &ctx.worker_id).await
+        };
+        if let Err(err) = release_res {
+            warn!(
+                job_id = %job_id,
+                worker_id = %ctx.worker_id,
+                error = %err,
+                "failed releasing lease; fallback expiry reaper will recover"
+            );
+        }
+        self.record_job_log(
+            job_id,
+            video_id,
+            &ctx.worker_id,
+            "WARN",
+            "lease_released",
+            "released job lease back to pending queue (shutdown or staging deferral)",
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn cancel_job(&self, job_id: &str, _reason: &str) -> CoreResult<()> {
+        let ctx = self.get_context(job_id)?;
+        if let Ok(video) = self.metadata.get_video(&ctx.job.video_id).await {
+            if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+                self.cleanup_published_artifacts(&video.storage_location, &ctx.job.video_id)
+                    .await;
+            }
+        }
+        if let Err(err) = self.queue.complete(job_id, &ctx.worker_id).await {
+            warn!(
+                job_id = %job_id,
+                worker_id = %ctx.worker_id,
+                error = %err,
+                "failed to complete cancelled job"
+            );
+        }
+        self.record_job_log(
+            job_id,
+            &ctx.job.video_id,
+            &ctx.worker_id,
+            "WARN",
+            "cancelled",
+            "job cancelled or parent video deleted",
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn cleanup_partial_uploads(
+        &self,
+        job_id: &str,
+        manifest: &WorkerJobManifest,
+    ) -> CoreResult<()> {
+        // When `attempt > 1` runs pre-upload cleanup, only clear CMAF prefix; on failure cleanup,
+        // clean up all published artifact prefixes unless video already became Ready.
+        let ctx_loc = self
+            .get_context(job_id)
+            .map(|c| c.storage_location)
+            .unwrap_or_else(|_| manifest.storage_location.clone());
+        if let Ok(video) = self.metadata.get_video(&manifest.video_id).await {
+            if video.status == VideoStatus::Ready {
+                return Ok(());
+            }
+        }
+        self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
+            .await;
+        Ok(())
+    }
+
+    async fn record_stage_timing(
+        &self,
+        job_id: &str,
+        stage: &str,
+        elapsed_ms: u64,
+    ) -> CoreResult<()> {
+        let ctx = self.get_context(job_id)?;
+        if let Err(err) = self
+            .metadata
+            .record_video_stage_timing(&ctx.job.video_id, stage, elapsed_ms, Utc::now())
+            .await
+        {
+            debug!(
+                video_id = %ctx.job.video_id,
+                stage,
+                error = %err,
+                "failed persisting video stage timing"
+            );
+        }
+        Ok(())
+    }
+
+    async fn check_video_active(&self, job_id: &str) -> CoreResult<WorkerActiveState> {
+        let ctx = self.get_context(job_id)?;
+        let video = self.metadata.get_video(&ctx.job.video_id).await?;
+        match video.status {
+            VideoStatus::Deleting | VideoStatus::Deleted => Ok(WorkerActiveState::Cancelled),
+            VideoStatus::Ready => Ok(WorkerActiveState::AlreadyReady),
+            _ => Ok(WorkerActiveState::Active),
+        }
+    }
+
+    async fn commit_already_ready(&self, job_id: &str) -> CoreResult<()> {
+        let ctx = self.get_context(job_id)?;
+        info!(
+            job_id = %job_id,
+            video_id = %ctx.job.video_id,
+            "video already ready; completing duplicate job idempotently"
+        );
+        if let Err(err) = self.queue.complete(job_id, &ctx.worker_id).await {
+            warn!(
+                job_id = %job_id,
+                worker_id = %ctx.worker_id,
+                error = %err,
+                "failed to mark duplicate job complete for ready video"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn resolve_source_key(job: &TranscodeJob, video: &VideoAsset) -> CoreResult<String> {
+    let from_job = job.source_key.trim();
+    if !from_job.is_empty() {
+        return Ok(from_job.to_string());
+    }
+    if let Some(from_video) = video
+        .source_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(from_video.to_string());
+    }
+    let ext = resolve_extension(None, video.original_filename.as_deref());
+    StorageKeys::raw_source(&video.id, &ext)
+}
+
+fn resolve_extension(source_key: Option<&str>, original_filename: Option<&str>) -> String {
+    let candidate = source_key
+        .and_then(|s| Path::new(s).extension().and_then(|e| e.to_str()))
+        .or_else(|| {
+            original_filename.and_then(|s| Path::new(s).extension().and_then(|e| e.to_str()))
+        });
+
+    match candidate {
+        Some(ext)
+            if !ext.is_empty()
+                && ext.len() <= 16
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            ext.to_ascii_lowercase()
+        }
+        _ => "mp4".to_string(),
+    }
+}

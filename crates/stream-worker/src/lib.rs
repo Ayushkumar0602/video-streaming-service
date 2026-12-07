@@ -3,10 +3,12 @@
 pub mod adapters;
 pub mod cancellation;
 pub mod compute;
+pub mod control_client;
 pub mod deletion;
 pub mod disk;
 pub mod dispatch;
 pub mod maintenance;
+pub mod media_runner;
 pub mod orchestrator;
 pub mod outbox;
 pub mod webhook;
@@ -17,11 +19,16 @@ pub use compute::{
     EmbeddedWorkerExecutor, ExternalWebhookExecutor, KubernetesJobExecutor,
     StaticAes128KeyProvider,
 };
+pub use control_client::{
+    DirectSqlTransferAdapter, DirectSqlWorkerClient, HttpObjectTransfer, PresignedUploadTarget,
+    WorkerActiveState, WorkerControlClient, WorkerTransferAdapter,
+};
 pub use disk::{cleanup_stale_staging_dirs, OsStagingDiskProbe};
 pub use dispatch::{ComputeDispatchBridge, DEFAULT_MAX_CONCURRENT_DISPATCHES};
 pub use maintenance::{
     cleanup_expired_uploads_with, MaintenanceCoordinator, MAINTENANCE_LEADER_LOCK_ID,
 };
+pub use media_runner::{MediaPipelineRunner, MediaRunnerConfig};
 pub use orchestrator::{OrchestratorDeps, PipelineOrchestrator, WorkerConfig};
 pub use outbox::{OutboxDispatcher, DEFAULT_OUTBOX_MAX_ATTEMPTS};
 pub use webhook::HttpWebhookNotifier;

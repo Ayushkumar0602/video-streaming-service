@@ -1,0 +1,1330 @@
+//! Database-free, secret-free media transcoding & packaging runner backed by [`WorkerControlClient`].
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use stream_core::{
+    built_in_profiles, new_id, resolve_effective_packaging_layout, AbrProfile, AccelMode, AppConfig,
+    CoreError, CoreResult, DetectedEncoder, MediaInspector, MetricsRecorder, NoopMetricsRecorder,
+    PackageArtifacts, PackageRequest, Packager, ProgressSink, StagingDiskProbe, StorageKeys,
+    TranscodeArtifacts, TranscodeEngine, TranscodeRequest, TranscoderConfig, WorkerCapabilities,
+    WorkerCompletionReport, WorkerHeartbeatRequest, WorkerHeartbeatStatus, WorkerJobManifest,
+};
+use stream_media::AbrLadderPlanner;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::control_client::{
+    HttpObjectTransfer, PresignedUploadTarget, WorkerActiveState, WorkerControlClient,
+    WorkerTransferAdapter,
+};
+use crate::disk::OsStagingDiskProbe;
+use crate::orchestrator::WorkerConfig;
+use crate::CancellationRegistry;
+
+const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
+
+/// Runtime configuration for [`MediaPipelineRunner`] without database or secret fields.
+#[derive(Debug, Clone)]
+pub struct MediaRunnerConfig {
+    pub worker_id: String,
+    pub hostname: String,
+    pub worker_mode: String,
+    pub executor_kind: String,
+    pub accel: AccelMode,
+    pub raw_staging_dir: PathBuf,
+    pub min_free_staging_bytes: u64,
+    pub max_concurrent_jobs: u32,
+    pub lease_secs: i64,
+    pub heartbeat_interval: Option<Duration>,
+    pub progress_step_pct: u8,
+    pub retry_after_secs: i64,
+    pub poll_interval: Duration,
+    pub shutdown_drain_timeout: Option<Duration>,
+    pub supports_ffmpeg: bool,
+    pub supports_shaka: bool,
+    pub encoder: String,
+}
+
+impl Default for MediaRunnerConfig {
+    fn default() -> Self {
+        let hostname = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local".to_string());
+        Self {
+            worker_id: "worker-default".to_string(),
+            hostname,
+            worker_mode: "worker".to_string(),
+            executor_kind: "embedded".to_string(),
+            accel: AccelMode::Auto,
+            raw_staging_dir: PathBuf::from("./data/staging"),
+            min_free_staging_bytes: 0,
+            max_concurrent_jobs: 1,
+            lease_secs: 60,
+            heartbeat_interval: None,
+            progress_step_pct: 5,
+            retry_after_secs: 10,
+            poll_interval: Duration::from_millis(500),
+            shutdown_drain_timeout: None,
+            supports_ffmpeg: true,
+            supports_shaka: false,
+            encoder: DetectedEncoder::Libx264.as_str().to_string(),
+        }
+    }
+}
+
+impl MediaRunnerConfig {
+    /// Builds a [`MediaRunnerConfig`] from [`AppConfig`] and [`WorkerConfig`] for local composition.
+    pub fn from_app_and_worker(
+        app: &AppConfig,
+        worker: &WorkerConfig,
+        worker_id: impl Into<String>,
+    ) -> Self {
+        let hostname = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local".to_string());
+        Self {
+            worker_id: worker_id.into(),
+            hostname,
+            worker_mode: app.server.mode.as_str().to_string(),
+            executor_kind: "embedded".to_string(),
+            accel: app.transcoder.accel,
+            raw_staging_dir: PathBuf::from(&app.transcoder.raw_staging_dir),
+            min_free_staging_bytes: app.transcoder.min_free_staging_bytes,
+            max_concurrent_jobs: app.transcoder.max_concurrent_jobs.max(1) as u32,
+            lease_secs: worker.lease_secs.max(1),
+            heartbeat_interval: worker.heartbeat_interval,
+            progress_step_pct: worker.progress_step_pct.max(1),
+            retry_after_secs: worker.retry_after_secs,
+            poll_interval: worker.poll_interval,
+            shutdown_drain_timeout: worker.shutdown_drain_timeout,
+            supports_ffmpeg: true,
+            supports_shaka: false,
+            encoder: DetectedEncoder::Libx264.as_str().to_string(),
+        }
+    }
+
+    fn effective_heartbeat_interval(&self, manifest_lease_secs: u64) -> Duration {
+        self.heartbeat_interval.unwrap_or_else(|| {
+            let secs = (manifest_lease_secs.max(1) / 3).max(1);
+            Duration::from_secs(secs)
+        })
+    }
+}
+
+/// Executes transcode, package, and artifact upload pipelines via [`WorkerControlClient`] and
+/// [`WorkerTransferAdapter`] with zero direct database or `STREAM_MASTER_KEY` access.
+#[derive(Clone)]
+pub struct MediaPipelineRunner {
+    control: Arc<dyn WorkerControlClient>,
+    inspector: Arc<dyn MediaInspector>,
+    transcoder: Arc<dyn TranscodeEngine>,
+    packager: Arc<dyn Packager>,
+    transfer: Arc<dyn WorkerTransferAdapter>,
+    cancellation: Arc<CancellationRegistry>,
+    metrics: Arc<dyn MetricsRecorder>,
+    disk_probe: Arc<dyn StagingDiskProbe>,
+    config: MediaRunnerConfig,
+    active_jobs: Arc<AtomicU32>,
+}
+
+impl MediaPipelineRunner {
+    /// Creates a DB-less [`MediaPipelineRunner`] using [`HttpObjectTransfer`] for presigned
+    /// HTTP source downloads and artifact uploads.
+    pub fn new(
+        control: Arc<dyn WorkerControlClient>,
+        inspector: Arc<dyn MediaInspector>,
+        transcoder: Arc<dyn TranscodeEngine>,
+        packager: Arc<dyn Packager>,
+        config: MediaRunnerConfig,
+    ) -> Self {
+        Self {
+            control,
+            inspector,
+            transcoder,
+            packager,
+            transfer: Arc::new(HttpObjectTransfer::default()),
+            cancellation: Arc::new(CancellationRegistry::new()),
+            metrics: Arc::new(NoopMetricsRecorder),
+            disk_probe: Arc::new(OsStagingDiskProbe),
+            config,
+            active_jobs: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    /// Overrides the object transfer adapter (used by [`crate::PipelineOrchestrator`] for local
+    /// hardlink staging and direct [`stream_core::StorageBackend`] tests).
+    pub fn with_transfer_adapter(mut self, transfer: Arc<dyn WorkerTransferAdapter>) -> Self {
+        self.transfer = transfer;
+        self
+    }
+
+    /// Attaches a shared [`CancellationRegistry`].
+    pub fn with_cancellation(mut self, cancellation: Arc<CancellationRegistry>) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+
+    /// Attaches a [`MetricsRecorder`].
+    pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Attaches a custom [`StagingDiskProbe`].
+    pub fn with_disk_probe(mut self, disk_probe: Arc<dyn StagingDiskProbe>) -> Self {
+        self.disk_probe = disk_probe;
+        self
+    }
+
+    /// Returns the current worker capabilities snapshot for job claiming.
+    pub fn capabilities(&self) -> WorkerCapabilities {
+        let free_staging_bytes = self
+            .disk_probe
+            .free_bytes(&self.config.raw_staging_dir)
+            .unwrap_or(0);
+        let total_staging_bytes = self
+            .disk_probe
+            .total_bytes(&self.config.raw_staging_dir)
+            .unwrap_or(0);
+        WorkerCapabilities {
+            worker_id: self.config.worker_id.clone(),
+            hostname: self.config.hostname.clone(),
+            worker_mode: self.config.worker_mode.clone(),
+            executor_kind: self.config.executor_kind.clone(),
+            accel: self.config.accel.as_str().to_string(),
+            max_concurrent_jobs: self.config.max_concurrent_jobs.max(1),
+            free_staging_bytes,
+            total_staging_bytes,
+            supports_ffmpeg: self.config.supports_ffmpeg,
+            supports_shaka: self.config.supports_shaka,
+            encoder: self.config.encoder.clone(),
+        }
+    }
+
+    /// Claims the next compatible job via [`WorkerControlClient::claim_next`] and executes it.
+    pub async fn execute_next(&self, shutdown: CancellationToken) -> CoreResult<Option<String>> {
+        let cap = self.capabilities();
+        let Some(manifest) = self.control.claim_next(&cap).await? else {
+            return Ok(None);
+        };
+        let job_id = manifest.job_id.clone();
+        self.execute_manifest(manifest, shutdown).await?;
+        Ok(Some(job_id))
+    }
+
+    /// Claims a specific `job_id` via [`WorkerControlClient::claim_by_id`] and executes it.
+    pub async fn execute_by_id(
+        &self,
+        job_id: &str,
+        shutdown: CancellationToken,
+    ) -> CoreResult<bool> {
+        let Some(manifest) = self.control.claim_by_id(job_id).await? else {
+            return Ok(false);
+        };
+        self.execute_manifest(manifest, shutdown).await?;
+        Ok(true)
+    }
+
+    /// Executes a claimed [`WorkerJobManifest`] end-to-end: stage source, probe, ABR plan,
+    /// transcode, package (using pre-derived [`stream_core::WorkerEncryptionSpec`]), presign+upload,
+    /// and complete/fail reporting.
+    pub async fn execute_manifest(
+        &self,
+        manifest: WorkerJobManifest,
+        shutdown: CancellationToken,
+    ) -> CoreResult<WorkerCompletionReport> {
+        struct ActiveJobGuard {
+            metrics: Arc<dyn MetricsRecorder>,
+            active_jobs: Arc<AtomicU32>,
+        }
+        impl Drop for ActiveJobGuard {
+            fn drop(&mut self) {
+                self.active_jobs.fetch_sub(1, Ordering::AcqRel);
+                self.metrics.record_worker_job_active(false);
+            }
+        }
+
+        self.active_jobs.fetch_add(1, Ordering::AcqRel);
+        self.metrics.record_worker_job_active(true);
+        let _active_guard = ActiveJobGuard {
+            metrics: Arc::clone(&self.metrics),
+            active_jobs: Arc::clone(&self.active_jobs),
+        };
+
+        let job_started = std::time::Instant::now();
+        validate_path_segment(&manifest.job_id, "job.id")?;
+        StorageKeys::cmaf_master_hls(&manifest.video_id)?;
+
+        let cancel = self.cancellation.register(&manifest.video_id);
+        let _cancel_guard = CancelRegistrationGuard {
+            registry: Arc::clone(&self.cancellation),
+            video_id: manifest.video_id.clone(),
+            token: cancel.clone(),
+        };
+
+        let shutdown_triggered = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown_triggered);
+        let shutdown_child = cancel.clone();
+        let shutdown_watcher = tokio::spawn(async move {
+            shutdown.cancelled().await;
+            shutdown_flag.store(true, Ordering::Release);
+            shutdown_child.cancel();
+        });
+
+        let mut heartbeat = RunnerHeartbeatGuard::spawn(
+            Arc::clone(&self.control),
+            manifest.clone(),
+            self.config.clone(),
+            Arc::clone(&self.disk_probe),
+            Arc::clone(&self.active_jobs),
+            self.config.effective_heartbeat_interval(manifest.lease_secs),
+            cancel.clone(),
+        );
+
+        let staging = TempDirGuard::create(&self.config.raw_staging_dir, &manifest.job_id).await;
+        let mut upload_started = false;
+        let outcome = match staging {
+            Ok(staging) => {
+                let res = self
+                    .run_manifest_pipeline(
+                        &manifest,
+                        &cancel,
+                        &mut heartbeat,
+                        staging.path(),
+                        &mut upload_started,
+                    )
+                    .await;
+                staging.cleanup().await;
+                res
+            }
+            Err(err) => Err(RunnerFailure::plain(err)),
+        };
+
+        shutdown_watcher.abort();
+        heartbeat.stop_and_await().await;
+
+        let final_res = match outcome {
+            Ok(Some(report)) => Ok(report),
+            Ok(None) => Ok(WorkerCompletionReport::default()),
+            Err(failure) => {
+                self.handle_runner_failure(
+                    &manifest,
+                    &cancel,
+                    shutdown_triggered.load(Ordering::Acquire),
+                    upload_started,
+                    failure,
+                )
+                .await
+            }
+        };
+
+        let status_label = match &final_res {
+            Ok(_) => "ready",
+            Err(CoreError::Cancelled) => "cancelled",
+            Err(_) => "failed",
+        };
+        self.metrics.record_transcode_job(
+            status_label,
+            self.config.accel.as_str(),
+            Some(job_started.elapsed().as_secs_f64()),
+        );
+        final_res
+    }
+
+    async fn run_manifest_pipeline(
+        &self,
+        manifest: &WorkerJobManifest,
+        cancel: &CancellationToken,
+        heartbeat: &mut RunnerHeartbeatGuard,
+        staging_dir: &Path,
+        upload_started: &mut bool,
+    ) -> Result<Option<WorkerCompletionReport>, RunnerFailure> {
+        match self.check_active_state(manifest, cancel, heartbeat).await? {
+            WorkerActiveState::AlreadyReady => return Ok(None),
+            WorkerActiveState::Cancelled => return Err(RunnerFailure::plain(CoreError::Cancelled)),
+            WorkerActiveState::Active => {}
+        }
+
+        if let Some(source_bytes) = self.transfer.source_size(manifest).await {
+            if let Ok(false) = crate::disk::has_staging_headroom_for_job(
+                self.disk_probe.as_ref(),
+                &self.config.raw_staging_dir,
+                source_bytes,
+                self.config.min_free_staging_bytes,
+            ) {
+                self.metrics.record_worker_staging_pressure(true);
+                let defer_secs =
+                    u64::try_from(self.config.retry_after_secs.clamp(5, 60)).unwrap_or(15);
+                return Err(RunnerFailure {
+                    err: CoreError::Storage(format!(
+                        "insufficient staging disk space for {} byte source '{}'",
+                        source_bytes, manifest.source_key
+                    )),
+                    defer_lease_after: Some(Duration::from_secs(defer_secs)),
+                });
+            }
+        }
+
+        let input_ext = sanitize_extension(&manifest.source_ext);
+        let input_path = staging_dir.join(format!("input.{input_ext}"));
+        let mut stage_timings_ms = HashMap::new();
+
+        // Stage 1: Download / hardlink source media
+        let download_started = std::time::Instant::now();
+        self.stage_source_with_progress(manifest, &input_path, cancel)
+            .await
+            .map_err(RunnerFailure::plain)?;
+        let dl_ms = u64::try_from(download_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        stage_timings_ms.insert("download".to_string(), dl_ms);
+        let _ = self
+            .control
+            .record_stage_timing(&manifest.job_id, "download", dl_ms)
+            .await;
+
+        if matches!(
+            self.check_active_state(manifest, cancel, heartbeat).await?,
+            WorkerActiveState::AlreadyReady
+        ) {
+            return Ok(None);
+        }
+
+        // Stage 2: Probe
+        let _ = self
+            .control
+            .report_progress(&manifest.job_id, 12, "probing")
+            .await;
+        let probe_started = std::time::Instant::now();
+        let probe = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(RunnerFailure::plain(CoreError::Cancelled)),
+            res = self.inspector.probe(&input_path) => res.map_err(RunnerFailure::plain)?,
+        };
+        let probe_ms = u64::try_from(probe_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        stage_timings_ms.insert("probe".to_string(), probe_ms);
+        let _ = self
+            .control
+            .record_stage_timing(&manifest.job_id, "probe", probe_ms)
+            .await;
+
+        // Stage 3: ABR ladder plan + Transcode
+        let effective_transcoder = self.build_effective_transcoder_config(manifest, probe.fps);
+        let profiles: Vec<AbrProfile> = if manifest.transcode.profiles.is_empty() {
+            built_in_profiles()
+                .into_iter()
+                .filter(|p| matches!(p.name.as_str(), "360p" | "480p" | "720p" | "1080p"))
+                .collect()
+        } else {
+            manifest.transcode.profiles.clone()
+        };
+        let plan = AbrLadderPlanner::plan(&probe, &profiles, &effective_transcoder)
+            .map_err(RunnerFailure::plain)?;
+        let planned_profiles: Vec<AbrProfile> =
+            plan.rungs.iter().map(|r| r.profile.clone()).collect();
+
+        let _ = self
+            .control
+            .report_progress(&manifest.job_id, 15, "transcoding")
+            .await;
+        let transcode_dir = staging_dir.join("transcoded");
+        let transcode_started = std::time::Instant::now();
+        let transcode_artifacts = self
+            .run_transcode_with_progress(
+                &manifest.job_id,
+                TranscodeRequest {
+                    video_id: manifest.video_id.clone(),
+                    input_path,
+                    output_dir: transcode_dir,
+                    probe: probe.clone(),
+                    profiles: planned_profiles,
+                    accel: effective_transcoder.accel,
+                    segment_duration_secs: effective_transcoder.segment_duration_secs,
+                    keyframe_interval_secs: effective_transcoder.keyframe_interval_secs,
+                    chunk_split_min_duration_secs: effective_transcoder
+                        .chunk_split_min_duration_secs,
+                    chunk_segment_secs: effective_transcoder.chunk_segment_secs,
+                    chunk_max_parallel: effective_transcoder.chunk_max_parallel,
+                    remux_if_compatible: effective_transcoder.remux_if_compatible,
+                    encode_preset: Some(effective_transcoder.encode_preset.clone()),
+                    ffmpeg_threads: effective_transcoder.ffmpeg_threads,
+                    encryption: None,
+                },
+                cancel,
+            )
+            .await
+            .map_err(RunnerFailure::plain)?;
+        let tx_ms = u64::try_from(transcode_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        stage_timings_ms.insert("transcode".to_string(), tx_ms);
+        let _ = self
+            .control
+            .record_stage_timing(&manifest.job_id, "transcode", tx_ms)
+            .await;
+
+        if matches!(
+            self.check_active_state(manifest, cancel, heartbeat).await?,
+            WorkerActiveState::AlreadyReady
+        ) {
+            return Ok(None);
+        }
+
+        // Stage 4: Package using pre-derived per-job encryption spec (zero STREAM_MASTER_KEY)
+        let _ = self
+            .control
+            .report_progress(&manifest.job_id, 88, "packaging")
+            .await;
+        let encryption = manifest
+            .encryption
+            .as_ref()
+            .map(|spec| spec.to_encryption_spec())
+            .transpose()
+            .map_err(RunnerFailure::plain)?
+            .flatten();
+        let is_encrypted = encryption.is_some();
+        let cmaf_dir = staging_dir.join("cmaf");
+        let package_started = std::time::Instant::now();
+        let pkg_artifacts = self
+            .packager
+            .package(
+                PackageRequest {
+                    video_id: manifest.video_id.clone(),
+                    tracks: transcode_artifacts.tracks,
+                    output_dir: cmaf_dir,
+                    manifest_mode: manifest.transcode.manifest_mode,
+                    packager: manifest.transcode.packager,
+                    packaging_layout: resolve_effective_packaging_layout(
+                        manifest.transcode.manifest_mode,
+                        manifest.transcode.packaging_layout,
+                    ),
+                    segment_duration_secs: effective_transcoder.segment_duration_secs,
+                    encryption,
+                },
+                cancel.clone(),
+            )
+            .await
+            .map_err(RunnerFailure::plain)?;
+        let pkg_ms = u64::try_from(package_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        stage_timings_ms.insert("package".to_string(), pkg_ms);
+        let _ = self
+            .control
+            .record_stage_timing(&manifest.job_id, "package", pkg_ms)
+            .await;
+
+        if matches!(
+            self.check_active_state(manifest, cancel, heartbeat).await?,
+            WorkerActiveState::AlreadyReady
+        ) {
+            return Ok(None);
+        }
+
+        // Stage 5: Presign & Upload artifacts in 3 deterministic phases
+        *upload_started = true;
+        if manifest.attempt > 1 {
+            let _ = self
+                .control
+                .cleanup_partial_uploads(&manifest.job_id, manifest)
+                .await;
+        }
+
+        let upload_started_inst = std::time::Instant::now();
+        let (uploaded_poster_key, uploaded_storyboard_key) = self
+            .upload_artifacts(
+                manifest,
+                transcode_artifacts.poster_path.as_deref(),
+                transcode_artifacts.storyboard_sprite_path.as_deref(),
+                transcode_artifacts.storyboard_vtt_path.as_deref(),
+                &pkg_artifacts,
+                cancel,
+            )
+            .await
+            .map_err(RunnerFailure::plain)?;
+        let up_ms = u64::try_from(upload_started_inst.elapsed().as_millis()).unwrap_or(u64::MAX);
+        stage_timings_ms.insert("upload".to_string(), up_ms);
+        let _ = self
+            .control
+            .record_stage_timing(&manifest.job_id, "upload", up_ms)
+            .await;
+
+        if matches!(
+            self.check_active_state(manifest, cancel, heartbeat).await?,
+            WorkerActiveState::AlreadyReady
+        ) {
+            return Ok(None);
+        }
+
+        // Stage 6: Stop heartbeat before committing completion to Control Plane
+        heartbeat.stop_and_await().await;
+
+        let report = WorkerCompletionReport {
+            duration_secs: probe.duration_secs,
+            source_width: probe.display_width,
+            source_height: probe.display_height,
+            has_dash: pkg_artifacts.has_dash,
+            encryption_mode: if is_encrypted {
+                "aes128".to_string()
+            } else {
+                "none".to_string()
+            },
+            storyboard_key: uploaded_storyboard_key,
+            poster_key: uploaded_poster_key,
+            renditions: pkg_artifacts.renditions,
+            stage_timings_ms,
+        };
+
+        if let Err(err) = self.control.complete(&manifest.job_id, &report).await {
+            if matches!(
+                self.control.check_video_active(&manifest.job_id).await,
+                Ok(WorkerActiveState::AlreadyReady)
+            ) {
+                let _ = self.control.commit_already_ready(&manifest.job_id).await;
+                return Ok(None);
+            }
+            return Err(RunnerFailure::plain(err));
+        }
+
+        Ok(Some(report))
+    }
+
+    fn build_effective_transcoder_config(
+        &self,
+        manifest: &WorkerJobManifest,
+        source_fps: f64,
+    ) -> TranscoderConfig {
+        let seg_dur = manifest.transcode.segment_duration_secs.max(1);
+        let fps = Some(source_fps)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f.round().clamp(1.0, 120.0) as u32)
+            .unwrap_or(24);
+        let target_kf = if manifest.transcode.gop_size > 0 {
+            (manifest.transcode.gop_size / fps).max(1)
+        } else {
+            manifest.transcode.keyframe_interval_secs.max(1)
+        };
+        let aligned_kf = (1..=target_kf.min(seg_dur))
+            .rev()
+            .find(|d| seg_dur.is_multiple_of(*d))
+            .unwrap_or(1);
+
+        TranscoderConfig {
+            accel: self.config.accel,
+            packager: manifest.transcode.packager,
+            packaging_layout: manifest.transcode.packaging_layout,
+            max_concurrent_jobs: self.config.max_concurrent_jobs.max(1) as usize,
+            segment_duration_secs: seg_dur,
+            keyframe_interval_secs: aligned_kf,
+            chunk_split_min_duration_secs: manifest.transcode.chunk_split_min_duration_secs,
+            chunk_segment_secs: manifest.transcode.chunk_segment_secs.max(1),
+            chunk_max_parallel: manifest.transcode.chunk_max_parallel.max(1),
+            profiles: manifest
+                .transcode
+                .profiles
+                .iter()
+                .map(|p| p.name.clone())
+                .collect(),
+            raw_staging_dir: self.config.raw_staging_dir.to_string_lossy().into_owned(),
+            min_free_staging_bytes: self.config.min_free_staging_bytes,
+            remux_if_compatible: manifest.transcode.remux_if_compatible,
+            encryption_mode: manifest
+                .encryption
+                .as_ref()
+                .map(|e| e.mode.clone())
+                .unwrap_or_else(|| "none".to_string()),
+            encode_preset: manifest.transcode.encode_preset.clone(),
+            ffmpeg_threads: manifest.transcode.ffmpeg_threads,
+            probe_timeout_secs: manifest.transcode.probe_timeout_secs.max(1),
+            transcode_timeout_secs: manifest.transcode.transcode_timeout_secs.max(1),
+            custom_profiles: Default::default(),
+        }
+    }
+
+    async fn stage_source_with_progress(
+        &self,
+        manifest: &WorkerJobManifest,
+        dest_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<u8>();
+        let stop_progress = CancellationToken::new();
+        let control = Arc::clone(&self.control);
+        let job_id = manifest.job_id.clone();
+        let task_cancel = cancel.clone();
+        let task_stop = stop_progress.clone();
+
+        let progress_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    maybe_pct = rx.recv() => match maybe_pct {
+                        Some(pct) => {
+                            if is_terminal_progress_err(control.report_progress(&job_id, pct, "downloading_source").await) {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = task_stop.cancelled() => {
+                        while let Ok(pct) = rx.try_recv() {
+                            if task_cancel.is_cancelled()
+                                || is_terminal_progress_err(control.report_progress(&job_id, pct, "downloading_source").await)
+                            {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        let sink: ProgressSink = Arc::new(move |pct| {
+            let _ = tx.send(pct.min(10));
+        });
+
+        let res = self
+            .transfer
+            .download_source(manifest, dest_path, sink, cancel)
+            .await;
+
+        stop_progress.cancel();
+        let _ = progress_task.await;
+        res
+    }
+
+    async fn run_transcode_with_progress(
+        &self,
+        job_id: &str,
+        req: TranscodeRequest,
+        cancel: &CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<u8>();
+        let stop_progress = CancellationToken::new();
+        let last_pct = Arc::new(AtomicU8::new(15));
+        let step = self.config.progress_step_pct.max(1);
+
+        let progress_sink: ProgressSink = Arc::new(move |pct| {
+            let clamped = pct.min(100);
+            let mapped = 15 + ((u16::from(clamped) * 70) / 100) as u8;
+            let mut prev = last_pct.load(Ordering::Acquire);
+            while mapped >= prev.saturating_add(step) || (clamped == 100 && prev < 85) {
+                match last_pct.compare_exchange_weak(
+                    prev,
+                    mapped,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let _ = tx.send(mapped);
+                        break;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
+        });
+
+        let control = Arc::clone(&self.control);
+        let owned_job_id = job_id.to_string();
+        let task_cancel = cancel.clone();
+        let task_stop = stop_progress.clone();
+
+        let progress_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    maybe_pct = rx.recv() => match maybe_pct {
+                        Some(pct) => {
+                            if is_terminal_progress_err(control.report_progress(&owned_job_id, pct, "transcoding").await) {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = task_stop.cancelled() => {
+                        while let Ok(pct) = rx.try_recv() {
+                            if task_cancel.is_cancelled()
+                                || is_terminal_progress_err(control.report_progress(&owned_job_id, pct, "transcoding").await)
+                            {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        let result = self
+            .transcoder
+            .transcode(req, progress_sink, cancel.clone())
+            .await;
+
+        stop_progress.cancel();
+        let _ = progress_task.await;
+        result
+    }
+
+    async fn upload_artifacts(
+        &self,
+        manifest: &WorkerJobManifest,
+        poster_path: Option<&Path>,
+        storyboard_sprite_path: Option<&Path>,
+        storyboard_vtt_path: Option<&Path>,
+        pkg_artifacts: &PackageArtifacts,
+        cancel: &CancellationToken,
+    ) -> CoreResult<(Option<String>, Option<String>)> {
+        let video_id = &manifest.video_id;
+        let mut phase1_media = Vec::new();
+        let mut phase2_playlists = Vec::new();
+        let mut phase3_root_manifests = Vec::new();
+
+        let mut uploaded_poster_key = None;
+        if let Some(poster) = poster_path {
+            if tokio::fs::try_exists(poster).await.unwrap_or(false) {
+                let poster_key = StorageKeys::poster_thumbnail(video_id)?;
+                uploaded_poster_key = Some(poster_key.clone());
+                phase1_media.push((poster_key, poster.to_path_buf()));
+            }
+        }
+
+        if let Some(sprite) = storyboard_sprite_path {
+            if tokio::fs::try_exists(sprite).await.unwrap_or(false) {
+                let sprite_key = StorageKeys::storyboard_sprite(video_id)?;
+                phase1_media.push((sprite_key, sprite.to_path_buf()));
+            }
+        }
+
+        let mut uploaded_storyboard_key = None;
+        if let Some(vtt) = storyboard_vtt_path {
+            if tokio::fs::try_exists(vtt).await.unwrap_or(false) {
+                let vtt_key = StorageKeys::storyboard_vtt(video_id)?;
+                phase2_playlists.push((vtt_key.clone(), vtt.to_path_buf()));
+                uploaded_storyboard_key = Some(vtt_key);
+            }
+        }
+
+        let files = collect_relative_files(&pkg_artifacts.output_dir).await?;
+        for rel_path in files {
+            let key = StorageKeys::cmaf_file(video_id, &rel_path)?;
+            let full_path = pkg_artifacts.output_dir.join(&rel_path);
+            if is_root_manifest(&rel_path) {
+                phase3_root_manifests.push((key, full_path));
+            } else if is_playlist_or_manifest(&rel_path) {
+                phase2_playlists.push((key, full_path));
+            } else {
+                phase1_media.push((key, full_path));
+            }
+        }
+
+        let all_keys: Vec<String> = phase1_media
+            .iter()
+            .chain(phase2_playlists.iter())
+            .chain(phase3_root_manifests.iter())
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let target_map: HashMap<String, PresignedUploadTarget> = if all_keys.is_empty() {
+            HashMap::new()
+        } else {
+            let targets = self
+                .control
+                .presign_uploads(&manifest.job_id, &all_keys)
+                .await?;
+            targets.into_iter().map(|t| (t.key.clone(), t)).collect()
+        };
+
+        for key in &all_keys {
+            if !target_map.contains_key(key) {
+                return Err(CoreError::Storage(format!(
+                    "control plane presign_uploads omitted target for key '{key}'"
+                )));
+            }
+        }
+
+        let total_files = all_keys.len().max(1);
+        let completed_files = Arc::new(AtomicUsize::new(0));
+        let last_upload_pct = Arc::new(AtomicU8::new(90));
+        let _ = self
+            .control
+            .report_progress(&manifest.job_id, 90, "uploading_artifacts")
+            .await;
+
+        self.upload_artifact_batch(
+            manifest,
+            phase1_media,
+            &target_map,
+            &completed_files,
+            total_files,
+            &last_upload_pct,
+            cancel,
+        )
+        .await?;
+        self.upload_artifact_batch(
+            manifest,
+            phase2_playlists,
+            &target_map,
+            &completed_files,
+            total_files,
+            &last_upload_pct,
+            cancel,
+        )
+        .await?;
+        self.upload_artifact_batch(
+            manifest,
+            phase3_root_manifests,
+            &target_map,
+            &completed_files,
+            total_files,
+            &last_upload_pct,
+            cancel,
+        )
+        .await?;
+
+        Ok((uploaded_poster_key, uploaded_storyboard_key))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_artifact_batch(
+        &self,
+        manifest: &WorkerJobManifest,
+        items: Vec<(String, PathBuf)>,
+        target_map: &HashMap<String, PresignedUploadTarget>,
+        completed_files: &Arc<AtomicUsize>,
+        total_files: usize,
+        last_upload_pct: &Arc<AtomicU8>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let batch_cancel = cancel.child_token();
+        let mut uploads = futures_util::stream::iter(items.into_iter().map(|(key, path)| {
+            let transfer = Arc::clone(&self.transfer);
+            let target = target_map
+                .get(&key)
+                .expect("target verified before batch upload")
+                .clone();
+            let task_manifest = manifest.clone();
+            let task_cancel = batch_cancel.clone();
+            async move {
+                transfer
+                    .upload_file(&task_manifest, &target, &path, &task_cancel)
+                    .await
+            }
+        }))
+        .buffer_unordered(MAX_CONCURRENT_ARTIFACT_UPLOADS);
+
+        while let Some(res) = uploads.next().await {
+            if let Err(err) = res {
+                batch_cancel.cancel();
+                return Err(err);
+            }
+            let done = completed_files.fetch_add(1, Ordering::AcqRel) + 1;
+            let pct = (90 + ((done.min(total_files) * 9) / total_files)) as u8;
+            let prev = last_upload_pct.load(Ordering::Acquire);
+            if pct > prev
+                && last_upload_pct
+                    .compare_exchange(prev, pct, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let _ = self
+                    .control
+                    .report_progress(&manifest.job_id, pct.min(99), "uploading_artifacts")
+                    .await;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn check_active_state(
+        &self,
+        manifest: &WorkerJobManifest,
+        cancel: &CancellationToken,
+        heartbeat: &mut RunnerHeartbeatGuard,
+    ) -> Result<WorkerActiveState, RunnerFailure> {
+        if cancel.is_cancelled() {
+            return Err(RunnerFailure::plain(CoreError::Cancelled));
+        }
+        let state = self
+            .control
+            .check_video_active(&manifest.job_id)
+            .await
+            .map_err(RunnerFailure::plain)?;
+        match state {
+            WorkerActiveState::Cancelled => Err(RunnerFailure::plain(CoreError::Cancelled)),
+            WorkerActiveState::AlreadyReady => {
+                heartbeat.stop_and_await().await;
+                let _ = self.control.commit_already_ready(&manifest.job_id).await;
+                Ok(WorkerActiveState::AlreadyReady)
+            }
+            WorkerActiveState::Active => Ok(WorkerActiveState::Active),
+        }
+    }
+
+    async fn handle_runner_failure(
+        &self,
+        manifest: &WorkerJobManifest,
+        cancel: &CancellationToken,
+        shutdown_triggered: bool,
+        upload_started: bool,
+        failure: RunnerFailure,
+    ) -> CoreResult<WorkerCompletionReport> {
+        let active_state = self.control.check_video_active(&manifest.job_id).await;
+        if matches!(active_state, Ok(WorkerActiveState::AlreadyReady)) {
+            let _ = self.control.commit_already_ready(&manifest.job_id).await;
+            return Ok(WorkerCompletionReport::default());
+        }
+
+        let deleted_remotely = matches!(active_state, Ok(WorkerActiveState::Cancelled));
+        if upload_started || deleted_remotely {
+            let _ = self
+                .control
+                .cleanup_partial_uploads(&manifest.job_id, manifest)
+                .await;
+        }
+
+        if !deleted_remotely && (failure.defer_lease_after.is_some() || shutdown_triggered) {
+            let _ = self
+                .control
+                .release_lease(
+                    &manifest.job_id,
+                    "released job lease back to pending queue (shutdown or staging deferral)",
+                    failure.defer_lease_after,
+                )
+                .await;
+            return Err(CoreError::Cancelled);
+        }
+
+        let is_cancelled =
+            matches!(failure.err, CoreError::Cancelled) || cancel.is_cancelled() || deleted_remotely;
+        if is_cancelled {
+            let _ = self
+                .control
+                .cancel_job(&manifest.job_id, "job cancelled or parent video deleted")
+                .await;
+            return Err(CoreError::Cancelled);
+        }
+
+        let err_msg = failure.err.to_string();
+        let retryable = !matches!(failure.err, CoreError::Validation(_));
+        if let Err(CoreError::Cancelled) =
+            self.control.fail(&manifest.job_id, &err_msg, retryable).await
+        {
+            return Err(CoreError::Cancelled);
+        }
+        Err(failure.err)
+    }
+}
+
+struct RunnerFailure {
+    err: CoreError,
+    defer_lease_after: Option<Duration>,
+}
+
+impl RunnerFailure {
+    fn plain(err: CoreError) -> Self {
+        Self {
+            err,
+            defer_lease_after: None,
+        }
+    }
+}
+
+struct CancelRegistrationGuard {
+    registry: Arc<CancellationRegistry>,
+    video_id: String,
+    token: CancellationToken,
+}
+
+impl Drop for CancelRegistrationGuard {
+    fn drop(&mut self) {
+        self.registry.remove(&self.video_id, &self.token);
+    }
+}
+
+struct RunnerHeartbeatGuard {
+    stop_token: CancellationToken,
+    locally_completed: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunnerHeartbeatGuard {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        control: Arc<dyn WorkerControlClient>,
+        manifest: WorkerJobManifest,
+        config: MediaRunnerConfig,
+        disk_probe: Arc<dyn StagingDiskProbe>,
+        active_jobs: Arc<AtomicU32>,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> Self {
+        let stop_token = CancellationToken::new();
+        let loop_token = stop_token.clone();
+        let locally_completed = Arc::new(AtomicBool::new(false));
+        let loop_completed = Arc::clone(&locally_completed);
+
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = loop_token.cancelled() => break,
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let req = WorkerHeartbeatRequest {
+                            worker_id: config.worker_id.clone(),
+                            hostname: config.hostname.clone(),
+                            worker_mode: config.worker_mode.clone(),
+                            executor_kind: config.executor_kind.clone(),
+                            accel: config.accel.as_str().to_string(),
+                            active_jobs: active_jobs.load(Ordering::Acquire).max(1),
+                            max_concurrent_jobs: config.max_concurrent_jobs.max(1),
+                            free_staging_bytes: disk_probe
+                                .free_bytes(&config.raw_staging_dir)
+                                .unwrap_or(0),
+                            total_staging_bytes: disk_probe
+                                .total_bytes(&config.raw_staging_dir)
+                                .unwrap_or(0),
+                            lease_secs: manifest.lease_secs.max(1),
+                            lease_token: Some(manifest.lease_token.clone()),
+                        };
+                        match control.heartbeat(&manifest.job_id, &req).await {
+                            Ok(resp) if resp.status == WorkerHeartbeatStatus::Continue => {
+                                debug!(job_id = %manifest.job_id, worker_id = %config.worker_id, "renewed job lease");
+                            }
+                            Ok(_) => {
+                                info!(
+                                    job_id = %manifest.job_id,
+                                    worker_id = %config.worker_id,
+                                    "remote cancellation requested via heartbeat; cancelling active job"
+                                );
+                                cancel.cancel();
+                                break;
+                            }
+                            Err(err @ (CoreError::Conflict(_) | CoreError::NotFound(_))) => {
+                                if !loop_completed.load(Ordering::Acquire) && !loop_token.is_cancelled() {
+                                    warn!(
+                                        job_id = %manifest.job_id,
+                                        worker_id = %config.worker_id,
+                                        error = %err,
+                                        "stopping heartbeat and cancelling active job after lease loss"
+                                    );
+                                    cancel.cancel();
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(job_id = %manifest.job_id, worker_id = %config.worker_id, error = %err, "job lease heartbeat failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            stop_token,
+            locally_completed,
+            handle: Some(handle),
+        }
+    }
+
+    async fn stop_and_await(&mut self) {
+        self.locally_completed.store(true, Ordering::Release);
+        self.stop_token.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    fn stop(&mut self) {
+        self.locally_completed.store(true, Ordering::Release);
+        self.stop_token.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for RunnerHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(crate) struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    pub(crate) async fn create(base_dir: &Path, job_id: &str) -> CoreResult<Self> {
+        let dir = base_dir.join(format!("{job_id}-{}", new_id()));
+        tokio::fs::create_dir_all(&dir).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to create staging directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+
+        Ok(Self { path: Some(dir) })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("staging dir guard already cleaned up")
+    }
+
+    pub(crate) async fn cleanup(mut self) {
+        if let Some(dir) = self.path.take() {
+            if let Err(err) = tokio::fs::remove_dir_all(&dir).await {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %dir.display(), error = %err, "failed to remove staging directory");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            if let Err(err) = std::fs::remove_dir_all(&dir) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        path = %dir.display(),
+                        error = %err,
+                        "failed to remove staging directory on drop"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn is_terminal_progress_err(res: CoreResult<()>) -> bool {
+    matches!(
+        res,
+        Err(CoreError::InvalidState { .. } | CoreError::NotFound(_))
+    )
+}
+
+fn validate_path_segment(value: &str, field: &str) -> CoreResult<()> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} contains forbidden path characters: '{value}'"
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_extension(ext: &str) -> String {
+    let trimmed = ext.trim().trim_start_matches('.');
+    if !trimmed.is_empty()
+        && trimmed.len() <= 16
+        && trimmed.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        trimmed.to_ascii_lowercase()
+    } else {
+        "mp4".to_string()
+    }
+}
+
+async fn collect_relative_files(root: &Path) -> CoreResult<Vec<String>> {
+    let mut files = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+
+    while let Some(dir) = queue.pop_front() {
+        let mut entries = tokio::fs::read_dir(&dir).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed to read packaged output directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+
+        let mut child_dirs = Vec::new();
+        let mut child_files = Vec::new();
+
+        while let Some(entry) = entries.next_entry().await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed reading entry in '{}': {err}",
+                dir.display()
+            ))
+        })? {
+            let file_type = entry.file_type().await.map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed inspecting entry '{}': {err}",
+                    entry.path().display()
+                ))
+            })?;
+
+            if file_type.is_dir() {
+                child_dirs.push(entry.path());
+            } else if file_type.is_file() {
+                let entry_path = entry.path();
+                let rel = entry_path.strip_prefix(root).map_err(|err| {
+                    CoreError::Storage(format!("failed computing relative path: {err}"))
+                })?;
+                let parts: Result<Vec<&str>, CoreError> = rel
+                    .iter()
+                    .map(|part| {
+                        part.to_str().ok_or_else(|| {
+                            CoreError::Storage("non-UTF-8 path in packaged output".to_string())
+                        })
+                    })
+                    .collect();
+                child_files.push(parts?.join("/"));
+            }
+        }
+
+        child_dirs.sort();
+        child_files.sort();
+        queue.extend(child_dirs);
+        files.extend(child_files);
+    }
+
+    files.sort_by_key(|rel| {
+        let is_top_manifest = matches!(rel.as_str(), "master.m3u8" | "manifest.mpd");
+        (is_top_manifest, rel.clone())
+    });
+
+    Ok(files)
+}
+
+fn is_root_manifest(rel_path: &str) -> bool {
+    matches!(rel_path, "master.m3u8" | "manifest.mpd")
+}
+
+fn is_playlist_or_manifest(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("m3u8")
+                || ext.eq_ignore_ascii_case("mpd")
+                || ext.eq_ignore_ascii_case("vtt")
+        })
+}

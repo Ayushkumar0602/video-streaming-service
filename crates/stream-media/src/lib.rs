@@ -4,6 +4,7 @@ pub mod hw;
 pub mod packager;
 pub mod planner;
 pub mod probe;
+pub mod process;
 pub mod splitter;
 pub mod transcoder;
 
@@ -19,12 +20,17 @@ pub use packager::{
 };
 pub use planner::{can_remux_compatible_rung, AbrLadderPlanner, AbrPlan, PlannedRung};
 pub use probe::FfprobeInspector;
+pub use process::{
+    harden_ffmpeg_input_args, run_sandboxed_command, SandboxedOutput, StdoutLineCallback,
+    SubprocessLimits,
+};
 pub use splitter::{
     build_audio_extract_args, build_chunk_video_args, build_chunk_video_args_with_options,
     build_concat_args, build_concat_list_content, build_gop_split_args, should_split_transcode,
 };
 pub use transcoder::{
-    build_ffmpeg_args, build_ffmpeg_args_with_options, build_storyboard_args, build_storyboard_vtt,
-    build_thumbnail_args, compute_storyboard_plan, parse_progress_line, resolve_per_chunk_threads,
-    FfmpegTranscoder, StoryboardPlan,
+    build_ffmpeg_args, build_ffmpeg_args_with_options, build_remux_copy_args,
+    build_storyboard_args, build_storyboard_vtt, build_thumbnail_args, build_video_ladder_args,
+    compute_storyboard_plan, parse_progress_line, resolve_per_chunk_threads, FfmpegTranscoder,
+    StoryboardPlan,
 };

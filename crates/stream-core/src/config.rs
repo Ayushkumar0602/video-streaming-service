@@ -600,6 +600,14 @@ fn default_encode_preset() -> String {
     "veryfast".to_string()
 }
 
+fn default_probe_timeout_secs() -> u64 {
+    60
+}
+
+fn default_transcode_timeout_secs() -> u64 {
+    7200
+}
+
 /// Validates and normalizes an x264/QSV encoding speed preset name.
 pub fn validate_encode_preset(raw: &str) -> CoreResult<String> {
     let normalized = raw.trim().to_ascii_lowercase();
@@ -646,6 +654,12 @@ pub struct TranscoderConfig {
     /// Thread cap per ffmpeg transcode process (`0` = auto-balanced across parallel chunks).
     #[serde(default)]
     pub ffmpeg_threads: usize,
+    /// Maximum wall-clock seconds allowed for a single media probe (`ffprobe`) invocation.
+    #[serde(default = "default_probe_timeout_secs")]
+    pub probe_timeout_secs: u64,
+    /// Maximum wall-clock seconds allowed for a single transcode/package subprocess invocation.
+    #[serde(default = "default_transcode_timeout_secs")]
+    pub transcode_timeout_secs: u64,
     pub custom_profiles: BTreeMap<String, CustomProfileConfig>,
 }
 
@@ -673,6 +687,8 @@ impl Default for TranscoderConfig {
             encryption_mode: default_encryption_mode(),
             encode_preset: default_encode_preset(),
             ffmpeg_threads: 0,
+            probe_timeout_secs: default_probe_timeout_secs(),
+            transcode_timeout_secs: default_transcode_timeout_secs(),
             custom_profiles: BTreeMap::new(),
         }
     }
@@ -1157,6 +1173,16 @@ impl AppConfig {
         if self.transcoder.chunk_max_parallel == 0 {
             return Err(CoreError::Validation(
                 "transcoder.chunk_max_parallel must be greater than 0".to_string(),
+            ));
+        }
+        if self.transcoder.probe_timeout_secs == 0 {
+            return Err(CoreError::Validation(
+                "transcoder.probe_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.transcoder.transcode_timeout_secs == 0 {
+            return Err(CoreError::Validation(
+                "transcoder.transcode_timeout_secs must be greater than 0".to_string(),
             ));
         }
         validate_encode_preset(&self.transcoder.encode_preset)?;
@@ -2186,6 +2212,8 @@ mod tests {
             vec!["360p", "480p", "720p", "1080p"]
         );
         assert_eq!(cfg.transcoder.raw_staging_dir, "./data/tmp");
+        assert_eq!(cfg.transcoder.probe_timeout_secs, 60);
+        assert_eq!(cfg.transcoder.transcode_timeout_secs, 7200);
         assert!(cfg.transcoder.custom_profiles.is_empty());
 
         assert_eq!(cfg.webhooks.url, None);
@@ -2349,6 +2377,14 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.transcoder.chunk_max_parallel = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.probe_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.transcode_timeout_secs = 0;
         assert!(cfg.validate().is_err());
 
         let mut cfg = AppConfig::default();

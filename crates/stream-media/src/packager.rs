@@ -1,9 +1,9 @@
 //! CMAF HLS/DASH packagers (`ShakaPackager`, `FfmpegHlsFallbackPackager`, and `AutoPackager`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -12,24 +12,45 @@ use stream_core::{
     EncryptionSpec, ManifestMode, PackageArtifacts, PackageRequest, Packager, PackagerMode,
     PackagingLayout, Rendition, StorageKeys,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-const STDERR_TAIL_LINES: usize = 30;
+use crate::process::{
+    harden_ffmpeg_input_args, run_sandboxed_command, SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
+    DEFAULT_TRANSCODE_TIMEOUT,
+};
+
 const DEFAULT_AUDIO_KBPS: u32 = 128;
 const MAX_PARALLEL_PACKAGER_TRACKS: usize = 4;
 
 /// Packages transcoded ABR tracks into CMAF HLS + MPEG-DASH using Shaka `packager`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ShakaPackager;
+#[derive(Debug, Clone, Copy)]
+pub struct ShakaPackager {
+    timeout: Duration,
+}
+
+impl Default for ShakaPackager {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TRANSCODE_TIMEOUT,
+        }
+    }
+}
 
 impl ShakaPackager {
     /// Creates a new [`ShakaPackager`].
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Overrides the per-subprocess wall-clock timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.timeout = timeout;
+        }
+        self
     }
 }
 
@@ -49,7 +70,7 @@ impl Packager for ShakaPackager {
         prepare_output_dirs(&req.output_dir, &req.tracks, audio_path.is_some()).await?;
 
         let args = build_shaka_args_for_layout(&req, &req.output_dir, audio_path.as_deref());
-        run_packager_subprocess("packager", &args, &cancel).await?;
+        run_packager_subprocess("packager", &args, self.timeout, &cancel).await?;
 
         let mpd_path = req.output_dir.join("manifest.mpd");
         if tokio::fs::try_exists(&mpd_path).await.unwrap_or(false) {
@@ -91,13 +112,31 @@ impl Packager for ShakaPackager {
 }
 
 /// Packages transcoded ABR tracks into fMP4 HLS (`v_{profile}/` + `master.m3u8`) using `ffmpeg`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FfmpegHlsFallbackPackager;
+#[derive(Debug, Clone, Copy)]
+pub struct FfmpegHlsFallbackPackager {
+    timeout: Duration,
+}
+
+impl Default for FfmpegHlsFallbackPackager {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TRANSCODE_TIMEOUT,
+        }
+    }
+}
 
 impl FfmpegHlsFallbackPackager {
     /// Creates a new [`FfmpegHlsFallbackPackager`].
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Overrides the per-subprocess wall-clock timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.timeout = timeout;
+        }
+        self
     }
 }
 
@@ -127,6 +166,7 @@ impl Packager for FfmpegHlsFallbackPackager {
         let child_cancel = cancel.child_token();
         let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_PACKAGER_TRACKS));
         let mut tasks = JoinSet::new();
+        let timeout = self.timeout;
 
         for track in &req.tracks {
             let args = build_ffmpeg_packager_args_with_encryption(
@@ -151,7 +191,7 @@ impl Packager for FfmpegHlsFallbackPackager {
                 if task_cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                run_packager_subprocess("ffmpeg", &args, &task_cancel).await
+                run_packager_subprocess("ffmpeg", &args, timeout, &task_cancel).await
             });
         }
 
@@ -214,24 +254,41 @@ impl Packager for FfmpegHlsFallbackPackager {
 }
 
 /// Selects between [`ShakaPackager`] and [`FfmpegHlsFallbackPackager`] per [`PackagerMode`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct AutoPackager {
     shaka_available_override: Option<bool>,
+    timeout: Duration,
+}
+
+impl Default for AutoPackager {
+    fn default() -> Self {
+        Self {
+            shaka_available_override: None,
+            timeout: DEFAULT_TRANSCODE_TIMEOUT,
+        }
+    }
 }
 
 impl AutoPackager {
     /// Creates an [`AutoPackager`] that probes `packager --version` at runtime.
     pub fn new() -> Self {
-        Self {
-            shaka_available_override: None,
-        }
+        Self::default()
     }
 
     /// Creates an [`AutoPackager`] with a pre-determined Shaka availability flag.
     pub fn with_shaka_available(available: bool) -> Self {
         Self {
             shaka_available_override: Some(available),
+            ..Self::default()
         }
+    }
+
+    /// Overrides the per-subprocess wall-clock timeout passed to underlying packagers.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.timeout = timeout;
+        }
+        self
     }
 
     async fn is_shaka_available(&self, cancel: &CancellationToken) -> CoreResult<bool> {
@@ -240,22 +297,19 @@ impl AutoPackager {
         }
 
         let mut cmd = Command::new("packager");
-        cmd.arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        cmd.arg("--version");
 
-        let Ok(child) = cmd.spawn() else {
-            return Ok(false);
-        };
-
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(CoreError::Cancelled),
-            res = child.wait_with_output() => {
-                Ok(matches!(res, Ok(out) if out.status.success()))
-            }
+        match run_sandboxed_command(
+            cmd,
+            SubprocessLimits::for_probe(DEFAULT_PROBE_TIMEOUT),
+            cancel,
+            None,
+        )
+        .await
+        {
+            Ok(out) => Ok(out.status.success()),
+            Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+            Err(_) => Ok(false),
         }
     }
 }
@@ -279,16 +333,27 @@ impl Packager for AutoPackager {
                             .to_string(),
                     ));
                 }
-                ShakaPackager::new().package(req, cancel).await
+                ShakaPackager::new()
+                    .with_timeout(self.timeout)
+                    .package(req, cancel)
+                    .await
             }
-            PackagerMode::Ffmpeg => FfmpegHlsFallbackPackager::new().package(req, cancel).await,
+            PackagerMode::Ffmpeg => {
+                FfmpegHlsFallbackPackager::new()
+                    .with_timeout(self.timeout)
+                    .package(req, cancel)
+                    .await
+            }
             PackagerMode::Auto => {
                 if req
                     .encryption
                     .as_ref()
                     .is_some_and(|e| e.scheme.eq_ignore_ascii_case("aes-128"))
                 {
-                    return FfmpegHlsFallbackPackager::new().package(req, cancel).await;
+                    return FfmpegHlsFallbackPackager::new()
+                        .with_timeout(self.timeout)
+                        .package(req, cancel)
+                        .await;
                 }
                 let shaka_available = self.is_shaka_available(&cancel).await?;
                 if !shaka_available {
@@ -296,7 +361,7 @@ impl Packager for AutoPackager {
                         "Shaka 'packager' binary unavailable; falling back to FFmpeg fMP4 HLS packager"
                     );
                 }
-                select_packager(PackagerMode::Auto, shaka_available)
+                select_packager_with_timeout(PackagerMode::Auto, shaka_available, self.timeout)
                     .package(req, cancel)
                     .await
             }
@@ -306,14 +371,22 @@ impl Packager for AutoPackager {
 
 /// Selects the concrete [`Packager`] implementation for `mode` and Shaka availability.
 pub fn select_packager(mode: PackagerMode, shaka_available: bool) -> Arc<dyn Packager> {
+    select_packager_with_timeout(mode, shaka_available, DEFAULT_TRANSCODE_TIMEOUT)
+}
+
+fn select_packager_with_timeout(
+    mode: PackagerMode,
+    shaka_available: bool,
+    timeout: Duration,
+) -> Arc<dyn Packager> {
     match mode {
-        PackagerMode::Shaka => Arc::new(ShakaPackager::new()),
-        PackagerMode::Ffmpeg => Arc::new(FfmpegHlsFallbackPackager::new()),
+        PackagerMode::Shaka => Arc::new(ShakaPackager::new().with_timeout(timeout)),
+        PackagerMode::Ffmpeg => Arc::new(FfmpegHlsFallbackPackager::new().with_timeout(timeout)),
         PackagerMode::Auto => {
             if shaka_available {
-                Arc::new(ShakaPackager::new())
+                Arc::new(ShakaPackager::new().with_timeout(timeout))
             } else {
-                Arc::new(FfmpegHlsFallbackPackager::new())
+                Arc::new(FfmpegHlsFallbackPackager::new().with_timeout(timeout))
             }
         }
     }
@@ -582,6 +655,7 @@ pub fn build_ffmpeg_packager_args_with_encryption(
     }
 
     args.push(playlist_path.to_string_lossy().into_owned());
+    harden_ffmpeg_input_args(&mut args);
     args
 }
 
@@ -859,55 +933,26 @@ async fn dir_size_bytes(dir: &Path) -> u64 {
 async fn run_packager_subprocess(
     binary: &str,
     args: &[String],
+    timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<()> {
     let mut cmd = Command::new(binary);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    cmd.args(args);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| CoreError::Media(format!("failed to execute {binary}: {err}")))?;
-
-    let stderr = child.stderr.take();
-    let stderr_task = tokio::spawn(async move {
-        let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
-        if let Some(err_stream) = stderr {
-            let mut lines = BufReader::new(err_stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tail.len() == STDERR_TAIL_LINES {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
+    let output = run_sandboxed_command(cmd, SubprocessLimits::for_transcode(timeout), cancel, None)
+        .await
+        .map_err(|err| match err {
+            CoreError::Media(msg) => {
+                CoreError::Media(format!("failed to execute {binary}: {msg}"))
             }
-        }
-        tail
-    });
+            other => other,
+        })?;
 
-    let status = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stderr_task.abort();
-            return Err(CoreError::Cancelled);
-        }
-        res = child.wait() => {
-            res.map_err(|err| CoreError::Media(format!("failed awaiting {binary}: {err}")))?
-        }
-    };
-
-    let tail = stderr_task.await.unwrap_or_default();
-
-    if !status.success() {
-        let tail_joined: String = tail.into_iter().collect::<Vec<_>>().join("\n");
+    if !output.status.success() {
         return Err(CoreError::Media(format!(
-            "{binary} failed (status {status}):\n{tail_joined}"
+            "{binary} failed (status {}):\n{}",
+            output.status,
+            output.stderr_tail_joined()
         )));
     }
 

@@ -1,33 +1,31 @@
 //! `ffmpeg`-backed [`TranscodeEngine`] implementation with single-decode filtergraphs,
 //! structured progress parsing, bounded stderr capture, and cooperative cancellation.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use stream_core::{
     new_id, AbrProfile, AccelMode, AudioCodec, CoreError, CoreResult, EncodedTrack, ProgressSink,
     TranscodeArtifacts, TranscodeEngine, TranscodeRequest,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::hw::{has_encoder, vaapi_device, AUTO_ENCODER_PRIORITY};
+use crate::hw::{has_encoder, probe_encoder_usable_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY};
+use crate::process::{
+    harden_ffmpeg_input_args, run_sandboxed_command, StdoutLineCallback, SubprocessLimits,
+    DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT, FILE_PIPE_PROTOCOL_WHITELIST,
+};
 use crate::splitter::{
     build_audio_extract_args, build_chunk_video_args_with_options, build_concat_args,
     build_concat_list_content, build_gop_split_args, parse_chunk_index, should_split_transcode,
 };
-use crate::{
-    can_remux_compatible_rung, probe_encoder_usable, select_encoder, AbrLadderPlanner, AbrPlan,
-    DetectedEncoder,
-};
+use crate::{can_remux_compatible_rung, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder};
 
-const STDERR_TAIL_LINES: usize = 30;
 const DEFAULT_AUDIO_KBPS: u32 = 128;
 const STORYBOARD_THUMB_WIDTH: u32 = 160;
 const STORYBOARD_THUMB_HEIGHT: u32 = 90;
@@ -48,24 +46,51 @@ pub struct StoryboardPlan {
 
 /// Transcodes source video into CMAF-ready H.264 intermediate MP4 tracks, optional AAC audio,
 /// and a poster JPEG thumbnail using a single-decode `ffmpeg` filtergraph.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct FfmpegTranscoder {
     encoder_override: Option<DetectedEncoder>,
+    probe_timeout: Duration,
+    transcode_timeout: Duration,
+}
+
+impl Default for FfmpegTranscoder {
+    fn default() -> Self {
+        Self {
+            encoder_override: None,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            transcode_timeout: DEFAULT_TRANSCODE_TIMEOUT,
+        }
+    }
 }
 
 impl FfmpegTranscoder {
     /// Creates a new [`FfmpegTranscoder`] that detects the encoder from `AccelMode` at runtime.
     pub fn new() -> Self {
-        Self {
-            encoder_override: None,
-        }
+        Self::default()
     }
 
     /// Creates a [`FfmpegTranscoder`] pinned to a specific [`DetectedEncoder`].
     pub fn with_encoder(encoder: DetectedEncoder) -> Self {
         Self {
             encoder_override: Some(encoder),
+            ..Self::default()
         }
+    }
+
+    /// Overrides the per-subprocess wall-clock timeout for transcode, split, concat, and extraction steps.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.transcode_timeout = timeout;
+        }
+        self
+    }
+
+    /// Overrides the per-subprocess wall-clock timeout for encoder/chunk probe steps.
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.probe_timeout = timeout;
+        }
+        self
     }
 
     async fn resolve_encoder(
@@ -81,34 +106,27 @@ impl FfmpegTranscoder {
         }
 
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-encoders"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.args(["-hide_banner", "-encoders"]);
 
-        let child = cmd.spawn().map_err(|err| {
-            CoreError::Media(format!(
-                "failed to spawn ffmpeg for encoder detection: {err}"
-            ))
+        let output = run_sandboxed_command(
+            cmd,
+            SubprocessLimits::for_probe(self.probe_timeout),
+            cancel,
+            None,
+        )
+        .await
+        .map_err(|err| match err {
+            CoreError::Media(msg) => {
+                CoreError::Media(format!("failed probing ffmpeg encoders: {msg}"))
+            }
+            other => other,
         })?;
 
-        let output = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(CoreError::Cancelled);
-            }
-            res = child.wait_with_output() => {
-                res.map_err(|err| CoreError::Media(format!("failed probing ffmpeg encoders: {err}")))?
-            }
-        };
-
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(CoreError::Media(format!(
                 "ffmpeg encoder probe failed (status {}): {}",
                 output.status,
-                stderr.trim()
+                output.stderr_tail_joined().trim()
             )));
         }
 
@@ -118,15 +136,10 @@ impl FfmpegTranscoder {
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                if has_encoder(&stdout, candidate.as_str()) {
-                    let usable = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-                        ok = probe_encoder_usable(candidate) => ok,
-                    };
-                    if usable {
-                        return Ok(candidate);
-                    }
+                if has_encoder(&stdout, candidate.as_str())
+                    && probe_encoder_usable_with_cancel(candidate, cancel).await?
+                {
+                    return Ok(candidate);
                 }
             }
             return Ok(DetectedEncoder::Libx264);
@@ -174,9 +187,10 @@ impl FfmpegTranscoder {
         let chunk_pattern = src_chunks_dir.join("chunk_%04d.mkv");
         let split_args =
             build_gop_split_args(&req.input_path, &chunk_pattern, req.chunk_segment_secs);
-        match run_ffmpeg_subprocess(&split_args, None, cancel).await {
+        match run_ffmpeg_subprocess(&split_args, None, self.transcode_timeout, cancel).await {
             Ok(()) => {}
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(err @ CoreError::Timeout(_)) => return Err(err),
             Err(err) => {
                 tracing::warn!(
                     video_id = %req.video_id,
@@ -187,7 +201,8 @@ impl FfmpegTranscoder {
             }
         }
 
-        let chunk_files = collect_sorted_chunks(&src_chunks_dir, cancel).await?;
+        let chunk_files =
+            collect_sorted_chunks(&src_chunks_dir, self.probe_timeout, cancel).await?;
         if chunk_files.len() <= 1 {
             tracing::debug!(
                 video_id = %req.video_id,
@@ -201,7 +216,7 @@ impl FfmpegTranscoder {
             let audio_out = req.output_dir.join("audio.m4a");
             let audio_args =
                 build_audio_extract_args(&req.input_path, &audio_out, plan_audio_kbps(plan));
-            run_ffmpeg_subprocess(&audio_args, None, cancel).await?;
+            run_ffmpeg_subprocess(&audio_args, None, self.transcode_timeout, cancel).await?;
             progress(5);
         }
 
@@ -227,6 +242,7 @@ impl FfmpegTranscoder {
         let child_cancel = cancel.child_token();
         let mut tasks = JoinSet::new();
 
+        let transcode_timeout = self.transcode_timeout;
         for (chunk_path, chunk_out_dir) in chunk_files.iter().zip(chunk_out_dirs.iter()) {
             let args = build_chunk_video_args_with_options(
                 chunk_path,
@@ -250,7 +266,7 @@ impl FfmpegTranscoder {
                 if task_cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                run_ffmpeg_subprocess(&args, None, &task_cancel).await
+                run_ffmpeg_subprocess(&args, None, transcode_timeout, &task_cancel).await
             });
         }
 
@@ -326,7 +342,7 @@ impl FfmpegTranscoder {
                 .output_dir
                 .join(format!("video_{}.mp4", rung.profile.name));
             let concat_args = build_concat_args(&list_file, &out_mp4);
-            run_ffmpeg_subprocess(&concat_args, None, cancel).await?;
+            run_ffmpeg_subprocess(&concat_args, None, self.transcode_timeout, cancel).await?;
 
             let pct = (90.0 + (((idx + 1) as f64) / (rung_count as f64)) * 9.0)
                 .round()
@@ -363,6 +379,7 @@ impl Drop for ChunksDirGuard {
 
 async fn collect_sorted_chunks(
     src_chunks_dir: &Path,
+    probe_timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<Vec<PathBuf>> {
     let mut entries = tokio::fs::read_dir(src_chunks_dir).await.map_err(|err| {
@@ -401,7 +418,7 @@ async fn collect_sorted_chunks(
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        if chunk_has_video_packets(&path, cancel).await? {
+        if chunk_has_video_packets(&path, probe_timeout, cancel).await? {
             valid_chunks.push(path);
         } else {
             tracing::debug!(
@@ -414,52 +431,47 @@ async fn collect_sorted_chunks(
     Ok(valid_chunks)
 }
 
-async fn chunk_has_video_packets(path: &Path, cancel: &CancellationToken) -> CoreResult<bool> {
-    let mut cmd = Command::new("ffprobe");
-    cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-count_packets",
-        "-show_entries",
-        "stream=nb_read_packets",
-        "-of",
-        "csv=p=0",
-    ])
-    .arg(path)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+async fn chunk_has_video_packets(
+    path: &Path,
+    probe_timeout: Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<bool> {
+    let mut args = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-select_streams".to_string(),
+        "v:0".to_string(),
+        "-count_packets".to_string(),
+        "-show_entries".to_string(),
+        "stream=nb_read_packets".to_string(),
+        "-of".to_string(),
+        "csv=p=0".to_string(),
+        "-i".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    harden_ffmpeg_input_args(&mut args);
 
-    let child = match cmd.spawn() {
-        Ok(child) => child,
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(&args);
+
+    let output = match run_sandboxed_command(
+        cmd,
+        SubprocessLimits::for_probe(probe_timeout),
+        cancel,
+        None,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        Err(err @ CoreError::Timeout(_)) => return Err(err),
         Err(err) => {
             tracing::warn!(
                 chunk = %path.display(),
                 error = %err,
-                "failed to spawn ffprobe to verify chunk packet count; skipping chunk"
+                "failed running ffprobe chunk packet check; skipping chunk"
             );
             return Ok(false);
-        }
-    };
-
-    let output = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-        res = child.wait_with_output() => {
-            match res {
-                Ok(out) => out,
-                Err(err) => {
-                    tracing::warn!(
-                        chunk = %path.display(),
-                        error = %err,
-                        "failed awaiting ffprobe chunk packet check; skipping chunk"
-                    );
-                    return Ok(false);
-                }
-            }
         }
     };
 
@@ -467,7 +479,7 @@ async fn chunk_has_video_packets(path: &Path, cancel: &CancellationToken) -> Cor
         tracing::debug!(
             chunk = %path.display(),
             status = %output.status,
-            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            stderr = output.stderr_tail_joined().trim(),
             "ffprobe rejected chunk; filtering out"
         );
         return Ok(false);
@@ -536,6 +548,7 @@ impl TranscodeEngine for FfmpegTranscoder {
             run_ffmpeg_subprocess(
                 &remux_args,
                 Some((req.probe.duration_secs, &progress)),
+                self.transcode_timeout,
                 &cancel,
             )
             .await?;
@@ -564,6 +577,7 @@ impl TranscodeEngine for FfmpegTranscoder {
                 run_ffmpeg_subprocess(
                     &transcode_args,
                     Some((req.probe.duration_secs, &progress)),
+                    self.transcode_timeout,
                     &cancel,
                 )
                 .await?;
@@ -587,11 +601,12 @@ impl TranscodeEngine for FfmpegTranscoder {
         let poster_path = req.output_dir.join("poster.jpg");
         let thumb_args = build_thumbnail_args(visual_source, &poster_path, req.probe.duration_secs);
         let (thumb_res, storyboard_res) = tokio::join!(
-            run_ffmpeg_subprocess(&thumb_args, None, &cancel),
-            generate_storyboard_nonfatal(
+            run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &cancel),
+            generate_storyboard_nonfatal_with_timeout(
                 visual_source,
                 &req.output_dir,
                 req.probe.duration_secs,
+                self.transcode_timeout,
                 &cancel,
             ),
         );
@@ -668,6 +683,7 @@ pub fn build_remux_copy_args(
             output_dir.join("audio.m4a").to_string_lossy().into_owned(),
         ]);
     }
+    harden_ffmpeg_input_args(&mut args);
     args
 }
 
@@ -728,7 +744,7 @@ pub fn build_ffmpeg_args_with_options(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_video_ladder_args(
+pub fn build_video_ladder_args(
     input_path: &Path,
     output_dir: &Path,
     plan: &AbrPlan,
@@ -747,7 +763,12 @@ pub(crate) fn build_video_ladder_args(
     if emit_progress {
         args.extend(["-progress".to_string(), "pipe:1".to_string()]);
     }
-    args.extend(["-nostats".to_string(), "-y".to_string()]);
+    args.extend([
+        "-nostats".to_string(),
+        "-y".to_string(),
+        "-protocol_whitelist".to_string(),
+        FILE_PIPE_PROTOCOL_WHITELIST.to_string(),
+    ]);
     if threads > 0 {
         args.extend(["-threads".to_string(), threads.to_string()]);
     }
@@ -827,6 +848,7 @@ pub(crate) fn build_video_ladder_args(
         ]);
     }
 
+    harden_ffmpeg_input_args(&mut args);
     args
 }
 
@@ -842,7 +864,7 @@ pub fn build_thumbnail_args(
         0.0
     };
 
-    vec![
+    let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
         "-nostats".to_string(),
@@ -855,7 +877,9 @@ pub fn build_thumbnail_args(
         "-q:v".to_string(),
         "3".to_string(),
         output_path.to_string_lossy().into_owned(),
-    ]
+    ];
+    harden_ffmpeg_input_args(&mut args);
+    args
 }
 
 /// Computes a compact tiled storyboard grid plan for `duration_secs`, or `None` when
@@ -898,7 +922,7 @@ pub fn build_storyboard_args(
         plan.rows,
     );
 
-    vec![
+    let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
         "-nostats".to_string(),
@@ -911,7 +935,9 @@ pub fn build_storyboard_args(
         "-q:v".to_string(),
         "5".to_string(),
         sprite_path.to_string_lossy().into_owned(),
-    ]
+    ];
+    harden_ffmpeg_input_args(&mut args);
+    args
 }
 
 /// Builds a WebVTT storyboard cue file referencing `sprite_ref#xywh=x,y,w,h` tiles.
@@ -962,10 +988,28 @@ fn format_vtt_ms(total_ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn generate_storyboard_nonfatal(
     input_path: &Path,
     output_dir: &Path,
     duration_secs: f64,
+    cancel: &CancellationToken,
+) -> CoreResult<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)> {
+    generate_storyboard_nonfatal_with_timeout(
+        input_path,
+        output_dir,
+        duration_secs,
+        DEFAULT_TRANSCODE_TIMEOUT,
+        cancel,
+    )
+    .await
+}
+
+async fn generate_storyboard_nonfatal_with_timeout(
+    input_path: &Path,
+    output_dir: &Path,
+    duration_secs: f64,
+    timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)> {
     if cancel.is_cancelled() {
@@ -979,7 +1023,7 @@ async fn generate_storyboard_nonfatal(
     let vtt_path = output_dir.join("storyboard.vtt");
     let sb_args = build_storyboard_args(input_path, &sprite_path, &plan);
 
-    match run_ffmpeg_subprocess(&sb_args, None, cancel).await {
+    match run_ffmpeg_subprocess(&sb_args, None, timeout, cancel).await {
         Ok(()) => {}
         Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
         Err(err) => {
@@ -1161,86 +1205,45 @@ fn plan_audio_kbps(plan: &AbrPlan) -> u32 {
 async fn run_ffmpeg_subprocess(
     args: &[String],
     progress_ctx: Option<(f64, &ProgressSink)>,
+    timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<()> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(if progress_ctx.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    cmd.args(args);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| CoreError::Media(format!("failed to execute ffmpeg: {err}")))?;
-
-    let stdout_task = match (progress_ctx, child.stdout.take()) {
-        (Some((duration_secs, sink)), Some(stdout)) => {
+    let on_stdout_line: Option<StdoutLineCallback> =
+        progress_ctx.map(|(duration_secs, sink)| {
             let sink = sink.clone();
-            Some(tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                let mut last_pct = 0u8;
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(pct) = parse_progress_line(&line, duration_secs) {
-                        // Reserve 100% until both transcode and poster extraction complete.
-                        let capped = pct.min(99);
-                        if capped > last_pct {
-                            last_pct = capped;
-                            sink(capped);
-                        }
+            let mut last_pct = 0u8;
+            Box::new(move |line: &str| {
+                if let Some(pct) = parse_progress_line(line, duration_secs) {
+                    // Reserve 100% until both transcode and poster extraction complete.
+                    let capped = pct.min(99);
+                    if capped > last_pct {
+                        last_pct = capped;
+                        sink(capped);
                     }
                 }
-            }))
-        }
-        _ => None,
-    };
+            }) as StdoutLineCallback
+        });
 
-    let stderr = child.stderr.take();
-    let stderr_task = tokio::spawn(async move {
-        let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
-        if let Some(err_stream) = stderr {
-            let mut lines = BufReader::new(err_stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tail.len() == STDERR_TAIL_LINES {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
-            }
-        }
-        tail
-    });
+    let output = run_sandboxed_command(
+        cmd,
+        SubprocessLimits::for_transcode(timeout),
+        cancel,
+        on_stdout_line,
+    )
+    .await
+    .map_err(|err| match err {
+        CoreError::Media(msg) => CoreError::Media(format!("failed to execute ffmpeg: {msg}")),
+        other => other,
+    })?;
 
-    let status = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(task) = stdout_task {
-                task.abort();
-            }
-            stderr_task.abort();
-            return Err(CoreError::Cancelled);
-        }
-        res = child.wait() => {
-            res.map_err(|err| CoreError::Media(format!("failed awaiting ffmpeg: {err}")))?
-        }
-    };
-
-    if let Some(task) = stdout_task {
-        let _ = task.await;
-    }
-    let tail = stderr_task.await.unwrap_or_default();
-
-    if !status.success() {
-        let tail_joined: String = tail.into_iter().collect::<Vec<_>>().join("\n");
+    if !output.status.success() {
         return Err(CoreError::Media(format!(
-            "ffmpeg failed (status {status}):\n{tail_joined}"
+            "ffmpeg failed (status {}):\n{}",
+            output.status,
+            output.stderr_tail_joined()
         )));
     }
 

@@ -334,14 +334,12 @@ pub async fn issue_playback_cookie(
 
     let token = signer.sign(&id, None)?;
     let ttl = signer.ttl_secs();
-    let policy_snap = state.runtime_policy.get().await;
     let peer_addr = connect_info.map(|Extension(ConnectInfo(addr))| addr);
-    let secure_suffix =
-        if should_set_secure_playback_cookie(&state, &headers, &uri, peer_addr, &policy_snap) {
-            "; Secure"
-        } else {
-            ""
-        };
+    let secure_suffix = if should_set_secure_playback_cookie(&state, &headers, &uri, peer_addr) {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie_str = format!(
         "stream_pb={token}; Path=/streams/{id}; HttpOnly; SameSite=Lax; Max-Age={ttl}{secure_suffix}"
     );
@@ -377,17 +375,7 @@ fn should_set_secure_playback_cookie(
     headers: &HeaderMap,
     uri: &Uri,
     peer_addr: Option<std::net::SocketAddr>,
-    policy_snap: &stream_core::RuntimePolicySnapshot,
 ) -> bool {
-    let effective_hsts = if policy_snap.version > 0 {
-        policy_snap.security.enable_hsts
-    } else {
-        state.config.security.enable_hsts && policy_snap.security.enable_hsts
-    };
-    if !effective_hsts {
-        return false;
-    }
-
     let trust_proxy = super::is_trusted_proxy_ip(peer_addr, &state.config.server.trusted_proxies);
     if !super::is_https_request(headers, uri, trust_proxy) {
         return false;

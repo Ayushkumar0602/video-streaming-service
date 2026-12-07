@@ -62,6 +62,27 @@ async fn not_found_handler() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+fn is_token_query_key(raw_key: &str) -> bool {
+    let bytes = raw_key.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                decoded.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    decoded.eq_ignore_ascii_case(b"token")
+}
+
 /// Redacts `token` query parameter values from a request URI before logging or tracing.
 pub fn redact_uri_for_logs(uri: &str) -> String {
     let Some((path, rest)) = uri.split_once('?') else {
@@ -77,7 +98,7 @@ pub fn redact_uri_for_logs(uri: &str) -> String {
     let redacted_query: String = query
         .split('&')
         .map(|pair| match pair.split_once('=') {
-            Some(("token", _)) => "token=REDACTED".to_string(),
+            Some((key, _)) if is_token_query_key(key) => "token=REDACTED".to_string(),
             _ => pair.to_string(),
         })
         .collect::<Vec<_>>()

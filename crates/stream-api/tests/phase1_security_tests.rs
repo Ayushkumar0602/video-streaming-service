@@ -1632,6 +1632,62 @@ async fn private_playback_accepts_header_and_cookie_tokens() {
         .headers()
         .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
         .is_none());
+
+    // Disabling origin HSTS (e.g. when ALB/CloudFront terminates and sets HSTS) must STILL emit `; Secure`
+    // on non-loopback HTTPS requests.
+    let mut no_hsts_cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "sk-tenant-a".into(),
+                tenant_id: Some("tenant-a".into()),
+                roles: vec!["viewer".into()],
+            }],
+            allow_public_streams: false,
+            playback_signing_secret: Some("0123456789abcdef0123456789abcdef".into()),
+            playback_token_ttl_secs: 300,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    no_hsts_cfg.server.trusted_proxies = vec!["10.0.0.0/8".into()];
+    no_hsts_cfg.security.enable_hsts = false;
+    let (_nhdir, nhstate, nhapp, nhmeta) = setup_private_auth_test_env(no_hsts_cfg, None).await;
+    seed_private_playback_fixture(&nhmeta, &nhstate.storage, "vid-p1-nohsts", Some("tenant-a"))
+        .await;
+    let mut no_hsts_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/videos/vid-p1-nohsts/playback-session")
+        .header("x-api-key", "sk-tenant-a")
+        .header(header::HOST, "media.example.com")
+        .header(header::ORIGIN, "https://player.example.com")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    no_hsts_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            "10.1.2.3:45678".parse().unwrap(),
+        ));
+    let no_hsts_resp = nhapp.oneshot(no_hsts_req).await.unwrap();
+    assert_eq!(no_hsts_resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        no_hsts_resp
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .is_none(),
+        "enable_hsts = false must not emit HSTS header"
+    );
+    let no_hsts_cookie = no_hsts_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        no_hsts_cookie.contains("; Secure"),
+        "non-loopback HTTPS must still emit ; Secure when enable_hsts = false: {no_hsts_cookie}"
+    );
 }
 
 #[tokio::test]
@@ -1929,6 +1985,14 @@ fn redact_uri_for_logs_strips_playback_token() {
     assert_eq!(
         stream_api::redact_uri_for_logs("/streams/vid1/master.m3u8?token=a&profiles=360p&token=b#frag"),
         "/streams/vid1/master.m3u8?token=REDACTED&profiles=360p&token=REDACTED#frag"
+    );
+    assert_eq!(
+        stream_api::redact_uri_for_logs("/streams/vid1/master.m3u8?%74oken=123.abc&profiles=720p"),
+        "/streams/vid1/master.m3u8?token=REDACTED&profiles=720p"
+    );
+    assert_eq!(
+        stream_api::redact_uri_for_logs("/streams/vid1/master.m3u8?%54OKEN=123.abc&page_%74oken=keep"),
+        "/streams/vid1/master.m3u8?token=REDACTED&page_%74oken=keep"
     );
 }
 

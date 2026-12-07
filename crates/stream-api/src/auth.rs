@@ -965,6 +965,7 @@ pub struct DynamicAuthRuntime {
 pub struct HotReloadableAuthPolicy {
     base_config: AuthConfig,
     allow_private_oidc: bool,
+    require_auth: bool,
     metadata: Arc<dyn MetadataStore>,
     cipher: Arc<dyn SecretCipher>,
     enforced: AtomicBool,
@@ -1021,6 +1022,26 @@ impl HotReloadableAuthPolicy {
         cipher: Arc<dyn SecretCipher>,
         allow_private_oidc: bool,
     ) -> CoreResult<Self> {
+        Self::new_with_options_and_hardened(
+            base_config,
+            metadata,
+            cipher,
+            allow_private_oidc,
+            false,
+        )
+        .await
+    }
+
+    /// Constructs a [`HotReloadableAuthPolicy`] with explicit private-network OIDC allowance
+    /// and hardened `require_auth` enforcement (rejecting `AuthMode::Disabled` from both
+    /// startup config and persisted `auth_policy_state`).
+    pub async fn new_with_options_and_hardened(
+        base_config: AuthConfig,
+        metadata: Arc<dyn MetadataStore>,
+        cipher: Arc<dyn SecretCipher>,
+        allow_private_oidc: bool,
+        require_auth: bool,
+    ) -> CoreResult<Self> {
         let initial_policy = Self::build_runtime_from_parts(
             &base_config,
             None,
@@ -1028,6 +1049,7 @@ impl HotReloadableAuthPolicy {
             &metadata,
             &cipher,
             allow_private_oidc,
+            require_auth,
         )
         .await?;
         let enforced = initial_policy.mode != AuthMode::Disabled;
@@ -1036,6 +1058,7 @@ impl HotReloadableAuthPolicy {
         let holder = Self {
             base_config,
             allow_private_oidc,
+            require_auth,
             metadata,
             cipher,
             enforced: AtomicBool::new(enforced),
@@ -1059,6 +1082,7 @@ impl HotReloadableAuthPolicy {
             &self.metadata,
             &self.cipher,
             self.allow_private_oidc,
+            self.require_auth,
         )
         .await?;
         self.enforced
@@ -1151,6 +1175,7 @@ impl HotReloadableAuthPolicy {
         metadata: &Arc<dyn MetadataStore>,
         cipher: &Arc<dyn SecretCipher>,
         allow_private_oidc: bool,
+        require_auth: bool,
     ) -> CoreResult<DynamicAuthRuntime> {
         let secrets = match persisted {
             Some(p) => Self::decrypt_secrets(cipher.as_ref(), p).await?,
@@ -1161,6 +1186,16 @@ impl HotReloadableAuthPolicy {
             Some(p) => parse_auth_mode_str(&p.mode)?,
             None => base.mode,
         };
+        if require_auth && mode == AuthMode::Disabled {
+            let source = if persisted.is_some() {
+                "persisted auth_policy_state"
+            } else {
+                "auth.mode"
+            };
+            return Err(CoreError::Validation(format!(
+                "security.hardened = true requires auth.mode != 'disabled' or explicit security.allow_unauthenticated_ingest = true (got mode = 'disabled' from {source})"
+            )));
+        }
         let allow_public_streams = persisted
             .map(|p| p.allow_public_streams)
             .unwrap_or(base.allow_public_streams);
@@ -1656,6 +1691,135 @@ mod tests {
 
         assert_eq!(
             verify_playback_token(play_secret, "vid_1", "bad-token")
+                .unwrap_err()
+                .code(),
+            "unauthorized"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_reloadable_auth_policy_rejects_persisted_disabled_mode_when_require_auth() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("auth-hardened.db");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let metadata: Arc<dyn MetadataStore> = Arc::new(
+            stream_metadata::SqliteMetadataStore::connect_and_migrate(&db_url)
+                .await
+                .unwrap(),
+        );
+        let cipher: Arc<dyn SecretCipher> = Arc::new(stream_storage::NoopDevCipher);
+
+        let base_cfg = AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "sk-hardened-unit-test".into(),
+                tenant_id: Some("tenant-a".into()),
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        };
+
+        // Seed persisted auth_policy_state with mode = "disabled".
+        metadata
+            .upsert_auth_policy_state(&AuthPolicyState {
+                version: 1,
+                mode: "disabled".to_string(),
+                allow_public_streams: false,
+                playback_token_ttl_secs: 300,
+                jwt_issuer: None,
+                jwt_audience: None,
+                oidc_jwks_uri: None,
+                oidc_tenant_claim: None,
+                encrypted_secrets_json: None,
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        // 1. require_auth = true rejects persisted disabled state on startup.
+        let err = HotReloadableAuthPolicy::new_with_options_and_hardened(
+            base_cfg.clone(),
+            Arc::clone(&metadata),
+            Arc::clone(&cipher),
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "expected Validation error on startup with require_auth=true and persisted disabled mode, got {err:?}"
+        );
+
+        // 2. require_auth = false permits persisted disabled state on startup.
+        let non_hardened = HotReloadableAuthPolicy::new_with_options_and_hardened(
+            base_cfg.clone(),
+            Arc::clone(&metadata),
+            Arc::clone(&cipher),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!non_hardened.is_enforced());
+        assert_eq!(non_hardened.effective_mode(), AuthMode::Disabled);
+
+        // 3. Runtime sync_from_store() with require_auth = true refuses to flip enforced to false.
+        metadata
+            .upsert_auth_policy_state(&AuthPolicyState {
+                version: 2,
+                mode: "api_key".to_string(),
+                allow_public_streams: false,
+                playback_token_ttl_secs: 300,
+                jwt_issuer: None,
+                jwt_audience: None,
+                oidc_jwks_uri: None,
+                oidc_tenant_claim: None,
+                encrypted_secrets_json: None,
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let hardened = HotReloadableAuthPolicy::new_with_options_and_hardened(
+            base_cfg,
+            Arc::clone(&metadata),
+            cipher,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(hardened.is_enforced());
+        assert_eq!(hardened.effective_mode(), AuthMode::ApiKey);
+
+        metadata
+            .upsert_auth_policy_state(&AuthPolicyState {
+                version: 3,
+                mode: "disabled".to_string(),
+                allow_public_streams: false,
+                playback_token_ttl_secs: 300,
+                jwt_issuer: None,
+                jwt_audience: None,
+                oidc_jwks_uri: None,
+                oidc_tenant_claim: None,
+                encrypted_secrets_json: None,
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let sync_err = hardened.sync_from_store().await.unwrap_err();
+        assert!(
+            matches!(sync_err, CoreError::Validation(_)),
+            "expected Validation error on sync_from_store with require_auth=true, got {sync_err:?}"
+        );
+        assert!(hardened.is_enforced());
+        assert_eq!(hardened.effective_mode(), AuthMode::ApiKey);
+        assert_eq!(
+            hardened
+                .authorize(AuthContext::default())
+                .await
                 .unwrap_err()
                 .code(),
             "unauthorized"

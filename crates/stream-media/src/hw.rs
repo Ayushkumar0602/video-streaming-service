@@ -1,10 +1,9 @@
 //! Hardware encoder and external media binary capability detection.
 
 use std::collections::HashSet;
-use std::fmt;
 
-use serde::{Deserialize, Serialize};
 use stream_core::{AccelMode, CoreError, CoreResult, PackagerMode};
+pub use stream_core::{DetectedEncoder, MediaCapabilities};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -31,50 +30,6 @@ pub fn vaapi_device() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_VAAPI_DEVICE.to_string())
-}
-
-/// Selected H.264 video encoder backend for FFmpeg transcoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum DetectedEncoder {
-    #[serde(rename = "h264_videotoolbox")]
-    VideoToolbox,
-    #[serde(rename = "h264_nvenc")]
-    Nvenc,
-    #[serde(rename = "h264_qsv")]
-    Qsv,
-    #[serde(rename = "h264_vaapi")]
-    Vaapi,
-    #[default]
-    #[serde(rename = "libx264")]
-    Libx264,
-}
-
-impl DetectedEncoder {
-    /// Returns the FFmpeg `-c:v` encoder identifier.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::VideoToolbox => "h264_videotoolbox",
-            Self::Nvenc => "h264_nvenc",
-            Self::Qsv => "h264_qsv",
-            Self::Vaapi => "h264_vaapi",
-            Self::Libx264 => "libx264",
-        }
-    }
-}
-
-impl fmt::Display for DetectedEncoder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Runtime availability of external media tooling and the selected H.264 encoder.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct MediaCapabilities {
-    pub ffmpeg_available: bool,
-    pub ffprobe_available: bool,
-    pub shaka_available: bool,
-    pub encoder: DetectedEncoder,
 }
 
 /// Selects the best H.264 encoder from `ffmpeg -hide_banner -encoders` output, `AccelMode`,

@@ -238,13 +238,13 @@ pub async fn get_encryption_key(
     }
 
     let secret =
-        stream_worker::resolve_aes128_derivation_secret(&state.config, None).ok_or_else(|| {
+        stream_core::resolve_aes128_derivation_secret(&state.config, None).ok_or_else(|| {
             ApiError(CoreError::External(
                 "AES-128 encryption key derivation secret not configured".into(),
             ))
         })?;
 
-    let provider = stream_worker::StaticAes128KeyProvider::new(secret)?;
+    let provider = stream_core::StaticAes128KeyProvider::new(secret)?;
     let raw_key = provider.derive_raw_key(&id);
 
     Ok((
@@ -1183,14 +1183,14 @@ async fn is_aes128_enabled_for_video(
     policy: &RuntimePolicySnapshot,
 ) -> Result<bool, ApiError> {
     if let Some(ref mode) = video.encryption_mode {
-        return Ok(stream_worker::is_aes128_encryption_mode(mode));
+        return Ok(stream_core::is_aes128_encryption_mode(mode));
     }
     let global_mode = if policy.media.encryption_mode.trim().is_empty() {
         state.config.transcoder.encryption_mode.as_str()
     } else {
         policy.media.encryption_mode.as_str()
     };
-    if stream_worker::is_aes128_encryption_mode(global_mode) {
+    if stream_core::is_aes128_encryption_mode(global_mode) {
         return Ok(true);
     }
     let Ok(storage) =

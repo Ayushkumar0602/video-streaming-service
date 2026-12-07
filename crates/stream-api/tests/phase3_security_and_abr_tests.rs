@@ -15,16 +15,15 @@ use stream_api::{
     PrometheusMetricsRecorder, RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use stream_core::{
-    ApiKeyEntry, AppConfig, AuthMode, BoxAsyncRead, ByteStream, ClusterEvent, CoreResult,
-    InProcessControlBus, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, ObjectMeta,
-    SecretCipher, StorageBackend, StorageBackendKind, StorageKeys, StorageResolver, UploadHandle,
-    UploadSession, VideoAsset, VideoStatus,
+    ApiKeyEntry, AppConfig, AuthMode, BoxAsyncRead, ByteStream, CancellationRegistry, ClusterEvent,
+    CoreResult, DetectedEncoder, InProcessControlBus, MediaCapabilities, MetadataStore,
+    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher, ObjectMeta, SecretCipher,
+    StorageBackend, StorageBackendKind, StorageKeys, StorageResolver, UploadHandle, UploadSession,
+    VideoAsset, VideoStatus,
 };
-use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{ClusterStorageResolver, NoopDevCipher, OpenDalStorage};
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 use tower::ServiceExt;
@@ -97,7 +96,7 @@ async fn build_phase3_state(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus,
         runtime_policy,
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

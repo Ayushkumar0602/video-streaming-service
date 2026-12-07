@@ -11,16 +11,15 @@ use stream_api::{
     IdempotencyLockPool, TokenBucketRateLimiter,
 };
 use stream_core::{
-    AllowAllAuthPolicy, AppConfig, AuthConfig, AuthMode, AuthPolicy, CoreError, CoreResult,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, R2StatusSummary, StorageBackend,
+    AllowAllAuthPolicy, AppConfig, AuthConfig, AuthMode, AuthPolicy, CancellationRegistry,
+    CoreError, CoreResult, DetectedEncoder, MediaCapabilities, MetadataStore,
+    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher, R2StatusSummary, StorageBackend,
     StorageBackendKind, StorageKeys, StorageResolver, StorageRuntimeStatus, VideoAsset,
     VideoStatus,
 };
-use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{OpenDalStorage, RuntimeStorageResolver};
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tower::ServiceExt;
@@ -157,7 +156,7 @@ async fn storage_control_routes_mask_secrets_reject_ssrf_and_enforce_admin_role(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -307,7 +306,7 @@ async fn hybrid_storage_routes_existing_local_videos_and_new_r2_videos_independe
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,
@@ -585,7 +584,7 @@ async fn processing_202_and_video_detail_expose_stage_detail_and_presigned_targe
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

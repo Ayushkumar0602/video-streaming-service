@@ -6,16 +6,15 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use stream_core::{
     new_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord, AdminVideoRecord,
     AdminWorkerRecord, ClusterEvent, ComputeDispatchRequest, CoreError, CostOptimizationHint,
-    DeletionJobRecord, DeletionJobStatus, ExecutionLogEntry, ExecutionLogFilter, StagingDiskProbe,
-    StorageBackendKind, StorageKeys, StorageProfileSummary, TenantScope, UploadHandle, VideoStatus,
-    WebhookOutboxEntry,
+    DeletionJobRecord, DeletionJobStatus, ExecutionLogEntry, ExecutionLogFilter, OsStagingDiskProbe,
+    ServerMode, StagingDiskProbe, StorageBackendKind, StorageKeys, StorageProfileSummary,
+    TenantScope, UploadHandle, VideoStatus, WebhookOutboxEntry,
 };
-use stream_worker::OsStagingDiskProbe;
 
 use crate::error::ApiError;
 use crate::state::{
@@ -109,7 +108,7 @@ pub async fn get_admin_overview(
     let mut snapshot = state.metadata.get_admin_overview(now).await?;
     snapshot.server_mode = state.config.server.mode.as_str().to_string();
     snapshot.active_default_storage = state.storage_resolver.default_upload_location();
-    snapshot.staging_pressure_active = is_staging_under_pressure(&state);
+    snapshot.staging_pressure_active = is_staging_under_pressure(&state, now).await;
 
     if snapshot.runtime_policy_version.is_none() {
         let cached_policy = state.runtime_policy.get().await;
@@ -683,9 +682,18 @@ pub async fn replay_admin_outbox(
     Ok(Json(replayed))
 }
 
-fn is_staging_under_pressure(state: &AppState) -> bool {
+async fn is_staging_under_pressure(state: &AppState, now: DateTime<Utc>) -> bool {
     let min_free = state.config.transcoder.min_free_staging_bytes;
     if min_free == 0 {
+        return false;
+    }
+    if let Ok(workers) = state.metadata.list_active_workers(now, 90, 200).await {
+        let active: Vec<&AdminWorkerRecord> = workers.iter().filter(|w| !w.is_stale).collect();
+        if !active.is_empty() {
+            return active.iter().any(|w| w.free_staging_bytes < min_free);
+        }
+    }
+    if state.config.server.mode == ServerMode::Api {
         return false;
     }
     let path = Path::new(&state.config.transcoder.raw_staging_dir);

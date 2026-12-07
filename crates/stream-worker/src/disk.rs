@@ -3,12 +3,9 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use stream_core::{CoreError, CoreResult, StagingDiskProbe};
+use stream_core::{CoreResult, StagingDiskProbe};
+pub use stream_core::OsStagingDiskProbe;
 use tracing::warn;
-
-/// Default OS [`StagingDiskProbe`] querying `statvfs` on Unix filesystems.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OsStagingDiskProbe;
 
 /// Computes conservative staging disk requirement (`2.5x * source_bytes + headroom_bytes`)
 /// covering raw source staging plus multi-rendition CMAF outputs before upload.
@@ -32,86 +29,6 @@ pub fn has_staging_headroom_for_job(
     }
     let free = disk_probe.free_bytes(path)?;
     Ok(free >= required_scratch_bytes(expected_source_bytes, headroom_bytes))
-}
-
-impl StagingDiskProbe for OsStagingDiskProbe {
-    fn free_bytes(&self, path: &Path) -> CoreResult<u64> {
-        let probe_path = existing_ancestor(path);
-        #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-
-            let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
-                CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
-            })?;
-            // SAFETY: `c_path` is a valid NUL-terminated CString pointing to an existing directory
-            // ancestor, `stat` is a C POD struct zero-initialized on the stack, and return code
-            // `rc == 0` is checked immediately before reading any fields.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(CoreError::Storage(format!(
-                    "statvfs failed on staging directory '{}': {err}",
-                    probe_path.display()
-                )));
-            }
-            #[allow(clippy::unnecessary_cast)]
-            let block_size = (stat.f_frsize as u64).max(stat.f_bsize as u64);
-            #[allow(clippy::unnecessary_cast)]
-            let avail_blocks = stat.f_bavail as u64;
-            Ok(block_size.saturating_mul(avail_blocks))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = probe_path;
-            Ok(u64::MAX)
-        }
-    }
-
-    fn total_bytes(&self, path: &Path) -> CoreResult<u64> {
-        let probe_path = existing_ancestor(path);
-        #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-
-            let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
-                CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
-            })?;
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-            if rc != 0 {
-                return Ok(0);
-            }
-            #[allow(clippy::unnecessary_cast)]
-            let block_size = (stat.f_frsize as u64).max(stat.f_bsize as u64);
-            #[allow(clippy::unnecessary_cast)]
-            let total_blocks = stat.f_blocks as u64;
-            Ok(block_size.saturating_mul(total_blocks))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = probe_path;
-            Ok(0)
-        }
-    }
-}
-
-fn existing_ancestor(path: &Path) -> &Path {
-    let mut cur = path;
-    while !cur.exists() {
-        match cur.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
-            _ => return Path::new("."),
-        }
-    }
-    cur
 }
 
 /// Removes stale per-job temp staging directories inside `staging_root` older than `older_than`

@@ -14,16 +14,14 @@ use stream_api::{
     TokenBucketRateLimiter,
 };
 use stream_core::{
-    AllowAllAuthPolicy, AppConfig, BoxAsyncRead, ByteStream, CoreResult, EdgeUrlSigner,
-    ManifestMode, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopMetricsRecorder,
-    ObjectMeta, Rendition, SourceType, StorageBackend, StorageResolver, UploadHandle, VideoAsset,
-    VideoStatus,
+    AllowAllAuthPolicy, AppConfig, BoxAsyncRead, ByteStream, CancellationRegistry, CoreResult,
+    EdgeUrlSigner, ManifestMode, MediaCapabilities, MetadataStore, NoopDiagnosticsLogStore,
+    NoopEdgeUrlSigner, NoopJobDispatcher, NoopMetricsRecorder, ObjectMeta, Rendition, SourceType,
+    StorageBackend, StorageResolver, UploadHandle, VideoAsset, VideoStatus,
 };
-use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{CloudflareHmacSigner, OpenDalStorage, RuntimeStorageResolver};
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -154,7 +152,7 @@ async fn setup_test_env(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -879,7 +877,7 @@ async fn runtime_auth_policy_toggle_to_private_never_serves_cached_public_manife
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -1152,7 +1150,7 @@ async fn setup_private_auth_test_env(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

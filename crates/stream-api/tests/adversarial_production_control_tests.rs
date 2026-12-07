@@ -19,20 +19,18 @@ use stream_api::{
     TokenBucketRateLimiter,
 };
 use stream_core::{
-    ApiKeyEntry, AppConfig, AuthConfig, AuthMode, BoxAsyncRead, ByteStream, CoreResult,
-    EdgeSigningMode, EdgeUrlSigner, InProcessControlBus, MetadataStore, NoopDiagnosticsLogStore,
-    NoopEdgeUrlSigner, ObjectMeta, PresignedUploadTarget, StorageBackend, StorageBackendKind,
-    StorageDeliveryHints, StorageKeys, StorageResolver, UploadHandle, UploadPartRecord,
-    UploadSession, VideoAsset, VideoStatus,
+    ApiKeyEntry, AppConfig, AuthConfig, AuthMode, BoxAsyncRead, ByteStream, CancellationRegistry,
+    CoreResult, EdgeSigningMode, EdgeUrlSigner, InProcessControlBus, MediaCapabilities,
+    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher, ObjectMeta,
+    PresignedUploadTarget, StorageBackend, StorageBackendKind, StorageDeliveryHints, StorageKeys,
+    StorageResolver, UploadHandle, UploadPartRecord, UploadSession, VideoAsset, VideoStatus,
 };
-use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{
     CloudFrontSignedUrlSigner, CloudflareHmacSigner, ClusterStorageResolver, LocalAesGcmCipher,
     OpenDalStorage,
 };
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -235,7 +233,7 @@ async fn setup_adv_state(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus,
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

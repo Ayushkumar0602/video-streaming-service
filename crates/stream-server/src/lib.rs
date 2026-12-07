@@ -20,15 +20,15 @@ use stream_api::{
     PrometheusMetricsRecorder, RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use stream_core::{
-    is_loopback_host, new_id, AppConfig, AuthMode, AuthPolicy, ClusterControlBus,
-    ComputeDispatchRequest, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobQueue,
-    ManifestCache, MediaInspector, MetadataStore, MetricsRecorder, NoopMetricsRecorder, Packager,
-    ReadyStatusCache, RuntimePolicySnapshot, SecretCipher, ServerMode, StorageBackend,
-    StorageBackendKind, StorageResolver, TranscodeEngine, WebhookNotifier,
+    is_aes128_encryption_mode, is_loopback_host, new_id, resolve_aes128_derivation_secret as core_resolve_aes128_derivation_secret,
+    AppConfig, AuthMode, AuthPolicy, CancellationRegistry, ClusterControlBus,
+    ComputeDispatchRequest, CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner,
+    JobDispatcherPort, JobQueue, ManifestCache, MediaCapabilities, MediaInspector, MetadataStore,
+    MetricsRecorder, NoopMetricsRecorder, Packager, ReadyStatusCache, RuntimePolicySnapshot,
+    SecretCipher, ServerMode, StaticAes128KeyProvider, StorageBackend, StorageBackendKind,
+    StorageResolver, TranscodeEngine, WebhookNotifier,
 };
-use stream_media::{
-    detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector, MediaCapabilities,
-};
+use stream_media::{detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector};
 use stream_metadata::{connect_control_bus, connect_metadata_backend_for_mode};
 use stream_queue::connect_job_queue;
 use stream_storage::cipher::generate_random_token;
@@ -37,8 +37,8 @@ use stream_storage::{
     NoopDevCipher, OpenDalStorage,
 };
 use stream_worker::{
-    is_aes128_encryption_mode, CancellationRegistry, ComputeDispatchBridge, HttpWebhookNotifier,
-    MaintenanceCoordinator, OrchestratorDeps, PipelineOrchestrator, StaticAes128KeyProvider,
+    ComputeDispatchBridge, HttpWebhookNotifier, MaintenanceCoordinator, OrchestratorDeps,
+    PipelineOrchestrator,
 };
 pub use telemetry::{init_tracing, OtelGuard};
 use tokio::net::TcpListener;
@@ -152,7 +152,7 @@ pub async fn build_runtime_with_logs(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or(cfg.transcoder.encryption_mode.as_str());
     if is_aes128_encryption_mode(effective_encryption_mode)
-        && stream_worker::resolve_aes128_derivation_secret(&cfg, None).is_none()
+        && core_resolve_aes128_derivation_secret(&cfg, None).is_none()
     {
         return Err(CoreError::Validation(
             "encryption_mode = 'aes-128' requires shared STREAM_MASTER_KEY (>= 32 bytes) or [auth].jwt_hs256_secret (cannot fall back to ephemeral security.admin_bootstrap_token)".into(),
@@ -376,7 +376,7 @@ fn build_worker_orchestrator(
     )
     .with_control_bus(Arc::clone(&core.control_bus));
 
-    if let Some(secret) = stream_worker::resolve_aes128_derivation_secret(cfg, None) {
+    if let Some(secret) = core_resolve_aes128_derivation_secret(cfg, None) {
         if let Ok(provider) = StaticAes128KeyProvider::new(secret) {
             orchestrator = orchestrator.with_encryption_provider(Arc::new(provider));
         }
@@ -386,7 +386,7 @@ fn build_worker_orchestrator(
 
 /// Resolves the deterministic AES-128 content key derivation secret shared by `stream-worker` and `stream-api`.
 pub fn resolve_aes128_derivation_secret(cfg: &AppConfig) -> Option<String> {
-    stream_worker::resolve_aes128_derivation_secret(cfg, None)
+    core_resolve_aes128_derivation_secret(cfg, None)
 }
 
 async fn build_api_state(
@@ -409,7 +409,7 @@ async fn build_api_state(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| cfg.webhooks.secret.clone());
-    let dispatch_bridge = Arc::new(
+    let dispatch_bridge: Arc<dyn JobDispatcherPort> = Arc::new(
         ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
             .with_webhook_secret(dispatch_webhook_secret)
             .with_metrics(Arc::clone(&core.metrics)),

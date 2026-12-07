@@ -16,19 +16,18 @@ use stream_api::{
     TokenBucketRateLimiter,
 };
 use stream_core::{
-    AdminOverviewSnapshot, ApiKeyEntry, AppConfig, AuthMode, ClusterEvent, ComputeDispatchRequest,
-    DiagnosticLogEntry, DiagnosticsLogStore, InProcessControlBus, MetadataStore,
-    NoopDiagnosticsLogStore, NoopEdgeUrlSigner, PlaybackProbeReport, RuntimeR2Config, SecretCipher,
-    StorageBackendKind, StorageProfileRecord, StorageResolver, UploadSession, VideoAsset,
-    VideoStatus,
+    AdminOverviewSnapshot, ApiKeyEntry, AppConfig, AuthMode, CancellationRegistry, ClusterEvent,
+    ComputeDispatchRequest, DiagnosticLogEntry, DiagnosticsLogStore, InProcessControlBus,
+    MediaCapabilities, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner,
+    PlaybackProbeReport, RuntimeR2Config, SecretCipher, StorageBackendKind, StorageProfileRecord,
+    StorageResolver, UploadSession, VideoAsset, VideoStatus,
 };
-use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{
     ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage, RuntimeStorageResolver,
 };
-use stream_worker::{CancellationRegistry, ComputeDispatchBridge};
+use stream_worker::ComputeDispatchBridge;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -2992,4 +2991,103 @@ async fn test_admin_monitoring_endpoints_and_upload_progress_tracking() {
     assert_eq!(abort_up.status(), StatusCode::OK);
     let aborted_video = meta.get_video("vid_api_mon").await.unwrap();
     assert_eq!(aborted_video.status, stream_core::VideoStatus::Deleting);
+}
+
+#[tokio::test]
+async fn admin_overview_aggregates_staging_pressure_from_worker_heartbeats_in_api_mode() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.server.mode = stream_core::ServerMode::Api;
+    cfg.security.protect_admin_routes = true;
+    cfg.security.admin_bootstrap_token = Some("ops-worker-hb-secret-123".into());
+    cfg.transcoder.min_free_staging_bytes = 1_000_000_000;
+
+    let (_state, metadata, app) = setup_ops_state(&dir, cfg).await;
+    let now = Utc::now();
+
+    // 1. In ServerMode::Api with no active workers, staging_pressure_active stays false.
+    let resp_none = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/overview")
+                .header("x-admin-token", "ops-worker-hb-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_none.status(), StatusCode::OK);
+    let ov_none: AdminOverviewSnapshot =
+        serde_json::from_slice(&resp_none.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!ov_none.staging_pressure_active);
+
+    // 2. Active worker reporting low staging space triggers staging_pressure_active.
+    metadata
+        .upsert_worker_heartbeat(&stream_core::AdminWorkerRecord {
+            worker_id: "w-low-disk".into(),
+            hostname: "worker-1".into(),
+            server_mode: "worker".into(),
+            executor_kind: "embedded".into(),
+            accel: "cpu".into(),
+            active_jobs: 1,
+            max_concurrent_jobs: 2,
+            free_staging_bytes: 500_000,
+            total_staging_bytes: 10_000_000_000,
+            last_heartbeat_at: now,
+            started_at: now,
+            is_stale: false,
+        })
+        .await
+        .unwrap();
+
+    let resp_low = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/overview")
+                .header("x-admin-token", "ops-worker-hb-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_low.status(), StatusCode::OK);
+    let ov_low: AdminOverviewSnapshot =
+        serde_json::from_slice(&resp_low.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(ov_low.staging_pressure_active);
+
+    // 3. Healthy worker heartbeat clears staging_pressure_active.
+    metadata
+        .upsert_worker_heartbeat(&stream_core::AdminWorkerRecord {
+            worker_id: "w-low-disk".into(),
+            hostname: "worker-1".into(),
+            server_mode: "worker".into(),
+            executor_kind: "embedded".into(),
+            accel: "cpu".into(),
+            active_jobs: 0,
+            max_concurrent_jobs: 2,
+            free_staging_bytes: 5_000_000_000,
+            total_staging_bytes: 10_000_000_000,
+            last_heartbeat_at: Utc::now(),
+            started_at: now,
+            is_stale: false,
+        })
+        .await
+        .unwrap();
+
+    let resp_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/overview")
+                .header("x-admin-token", "ops-worker-hb-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let ov_ok: AdminOverviewSnapshot =
+        serde_json::from_slice(&resp_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!ov_ok.staging_pressure_active);
 }

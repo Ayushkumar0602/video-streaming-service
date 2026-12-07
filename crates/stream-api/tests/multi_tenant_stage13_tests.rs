@@ -22,17 +22,15 @@ use stream_api::{
 };
 use stream_core::{
     ApiKeyEntry, AppConfig, AuthConfig, AuthContext, AuthMode, AuthPolicy, BoxAsyncRead,
-    ByteStream, CoreError, CoreResult, DiagnosticLogEntry, DiagnosticsLogStore, EdgeUrlSigner,
-    IdempotencyRecord, MetadataStore, NoopEdgeUrlSigner, ObjectMeta, PresignedUploadTarget,
-    Rendition, ServerConfig, StorageBackend, StorageBackendKind, StorageKeys, TenantScope,
-    UploadHandle, UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus,
-    WebhookOutboxEntry,
+    ByteStream, CancellationRegistry, CoreError, CoreResult, DetectedEncoder, DiagnosticLogEntry,
+    DiagnosticsLogStore, EdgeUrlSigner, IdempotencyRecord, MediaCapabilities, MetadataStore,
+    NoopEdgeUrlSigner, NoopJobDispatcher, ObjectMeta, PresignedUploadTarget, Rendition,
+    ServerConfig, StorageBackend, StorageBackendKind, StorageKeys, TenantScope, UploadHandle,
+    UploadPartRecord, UploadSession, VideoAsset, VideoCursor, VideoStatus, WebhookOutboxEntry,
 };
-use stream_media::{DetectedEncoder, MediaCapabilities};
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::OpenDalStorage;
-use stream_worker::CancellationRegistry;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -99,7 +97,7 @@ async fn build_harness(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus: Arc::new(stream_core::InProcessControlBus::default()),
         runtime_policy: stream_api::RuntimePolicyCache::default(),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities {
             ffmpeg_available: true,
             ffprobe_available: true,

@@ -17,13 +17,14 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord,
     AdminVideoRecord, AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState,
-    Codec, ComputeDispatchReceipt, ComputeDispatchRequest, CoreError, CoreResult,
-    DeletionJobRecord, DeploymentManifestRecord, ExecutionLogEntry, ExecutionLogFilter,
-    ExpiredLeaseSweepReport, IdempotencyRecord, JobQueueSummary, ManifestMode, MediaEncryptionKey,
-    MediaProbe, PackagerMode, PackagingLayout, Rendition, RuntimePolicySnapshot,
-    StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch, StorageProfileSummary,
-    TranscodeJob, UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta, UploadSession,
-    VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
+    Codec, ComputeAttachmentSpec, ComputeDispatchReceipt, ComputeDispatchRequest, CoreError,
+    CoreResult, DeletionJobRecord, DeploymentManifestRecord, ExecutionLogEntry,
+    ExecutionLogFilter, ExpiredLeaseSweepReport, IdempotencyRecord, JobQueueSummary, ManifestMode,
+    MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
+    RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
+    StorageProfileSummary, TranscodeJob, UploadBacklogSummary, UploadPartRecord,
+    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
+    WebhookOutboxEntry,
 };
 
 /// Exclusive lease guard protecting periodic distributed maintenance sweeps.
@@ -1774,6 +1775,106 @@ pub trait StagingDiskProbe: Send + Sync {
     }
 }
 
+/// Default OS [`StagingDiskProbe`] querying `statvfs` on Unix filesystems.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsStagingDiskProbe;
+
+impl StagingDiskProbe for OsStagingDiskProbe {
+    fn free_bytes(&self, path: &Path) -> CoreResult<u64> {
+        let probe_path = existing_ancestor(path);
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
+                CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
+            })?;
+            // SAFETY: `c_path` is a valid NUL-terminated CString pointing to an existing directory
+            // ancestor, `stat` is a C POD struct zero-initialized on the stack, and return code
+            // `rc == 0` is checked immediately before reading any fields.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(CoreError::Storage(format!(
+                    "statvfs failed on staging directory '{}': {err}",
+                    probe_path.display()
+                )));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let block_size = (stat.f_frsize as u64).max(stat.f_bsize as u64);
+            #[allow(clippy::unnecessary_cast)]
+            let avail_blocks = stat.f_bavail as u64;
+            Ok(block_size.saturating_mul(avail_blocks))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = probe_path;
+            Ok(u64::MAX)
+        }
+    }
+
+    fn total_bytes(&self, path: &Path) -> CoreResult<u64> {
+        let probe_path = existing_ancestor(path);
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
+                CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
+            })?;
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+            if rc != 0 {
+                return Ok(0);
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let block_size = (stat.f_frsize as u64).max(stat.f_bsize as u64);
+            #[allow(clippy::unnecessary_cast)]
+            let total_blocks = stat.f_blocks as u64;
+            Ok(block_size.saturating_mul(total_blocks))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = probe_path;
+            Ok(0)
+        }
+    }
+}
+
+fn existing_ancestor(path: &Path) -> &Path {
+    let mut cur = path;
+    while !cur.exists() {
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => return Path::new("."),
+        }
+    }
+    cur
+}
+
+/// Non-blocking port for pushing newly queued transcode jobs to external compute backends.
+#[async_trait]
+pub trait JobDispatcherPort: Send + Sync {
+    /// Asynchronously dispatches `req` to the executor configured by `spec` after a job
+    /// has been durably committed to the queue. Never blocks or fails the caller.
+    fn notify_job_enqueued(&self, spec: ComputeAttachmentSpec, req: ComputeDispatchRequest);
+}
+
+/// No-op [`JobDispatcherPort`] used in tests or API deployments without eager push dispatch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopJobDispatcher;
+
+impl JobDispatcherPort for NoopJobDispatcher {
+    fn notify_job_enqueued(&self, _spec: ComputeAttachmentSpec, _req: ComputeDispatchRequest) {}
+}
+
 /// Strategy port for dispatching transcode execution onto Embedded workers, EKS K8s Jobs, ECS Tasks, or webhooks.
 #[async_trait]
 pub trait ComputeExecutor: Send + Sync {
@@ -1874,6 +1975,7 @@ mod tests {
         let _ready_cache: Option<Arc<dyn ReadyStatusCache>> = None;
         let _url_signer: Option<Arc<dyn EdgeUrlSigner>> = None;
         let _metrics: Option<Arc<dyn MetricsRecorder>> = None;
+        let _dispatcher: Option<Arc<dyn JobDispatcherPort>> = None;
     }
 
     #[test]

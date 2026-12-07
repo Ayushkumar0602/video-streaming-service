@@ -17,15 +17,14 @@ use stream_api::{
     IdempotencyLockPool, PrometheusMetricsRecorder, TokenBucketRateLimiter,
 };
 use stream_core::{
-    ApiKeyEntry, AppConfig, AuthConfig, AuthContext, AuthMode, ClusterEvent, InProcessControlBus,
-    ManifestMode, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, SourceType,
-    StorageBackendKind, StorageResolver, UploadSession, VideoAsset, VideoStatus,
+    ApiKeyEntry, AppConfig, AuthConfig, AuthContext, AuthMode, CancellationRegistry, ClusterEvent,
+    InProcessControlBus, ManifestMode, MediaCapabilities, MetadataStore, NoopDiagnosticsLogStore,
+    NoopEdgeUrlSigner, NoopJobDispatcher, SourceType, StaticAes128KeyProvider, StorageBackendKind,
+    StorageResolver, UploadSession, VideoAsset, VideoStatus,
 };
-use stream_media::MediaCapabilities;
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
 use stream_storage::{ClusterStorageResolver, LocalAesGcmCipher, OpenDalStorage};
-use stream_worker::{CancellationRegistry, StaticAes128KeyProvider};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -80,7 +79,7 @@ async fn setup_test_state(
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus,
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -1757,7 +1756,7 @@ async fn batch_apply_step4_failure_compensates_profiles_untouched_default_and_ma
         cancellations: Arc::new(CancellationRegistry::new()),
         control_bus,
         runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
-        dispatch_bridge: Arc::new(stream_worker::ComputeDispatchBridge::default()),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
         capabilities: MediaCapabilities::default(),
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

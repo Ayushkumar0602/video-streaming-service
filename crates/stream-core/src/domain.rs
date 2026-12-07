@@ -1419,6 +1419,50 @@ impl fmt::Debug for AuthPolicyState {
     }
 }
 
+/// Selected H.264 video encoder backend for FFmpeg transcoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DetectedEncoder {
+    #[serde(rename = "h264_videotoolbox")]
+    VideoToolbox,
+    #[serde(rename = "h264_nvenc")]
+    Nvenc,
+    #[serde(rename = "h264_qsv")]
+    Qsv,
+    #[serde(rename = "h264_vaapi")]
+    Vaapi,
+    #[default]
+    #[serde(rename = "libx264")]
+    Libx264,
+}
+
+impl DetectedEncoder {
+    /// Returns the FFmpeg `-c:v` encoder identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::VideoToolbox => "h264_videotoolbox",
+            Self::Nvenc => "h264_nvenc",
+            Self::Qsv => "h264_qsv",
+            Self::Vaapi => "h264_vaapi",
+            Self::Libx264 => "libx264",
+        }
+    }
+}
+
+impl fmt::Display for DetectedEncoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Runtime availability of external media tooling and the selected H.264 encoder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCapabilities {
+    pub ffmpeg_available: bool,
+    pub ffprobe_available: bool,
+    pub shaka_available: bool,
+    pub encoder: DetectedEncoder,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -50,8 +50,9 @@ pub struct PostgresMetadataStore {
 }
 
 impl PostgresMetadataStore {
-    /// Connects using [`DatabaseConfig`] pool/timeout settings and applies PostgreSQL migrations.
-    pub async fn connect_and_migrate(cfg: &DatabaseConfig) -> CoreResult<Self> {
+    /// Connects a PostgreSQL connection pool using [`DatabaseConfig`] pool/timeout settings
+    /// without running schema migrations (used by `stream-playback` and `stream-worker`).
+    pub async fn connect_pool_only(cfg: &DatabaseConfig) -> CoreResult<Self> {
         let statement_timeout_ms = cfg
             .statement_timeout_secs
             .saturating_mul(1000)
@@ -70,7 +71,25 @@ impl PostgresMetadataStore {
             .await
             .map_err(map_sqlx_err)?;
 
-        PG_MIGRATOR.run(&pool).await.map_err(|err| {
+        info!(
+            max_connections = cfg.max_connections,
+            acquire_timeout_secs = cfg.acquire_timeout_secs,
+            statement_timeout_secs = cfg.statement_timeout_secs,
+            "postgres metadata pool ready"
+        );
+        Ok(Self { pool })
+    }
+
+    /// Connects a read-only/pool-only PostgreSQL [`PostgresMetadataStore`] without running migrations.
+    pub async fn connect_readonly_or_pool(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        Self::connect_pool_only(cfg).await
+    }
+
+    /// Connects using [`DatabaseConfig`] pool/timeout settings and applies PostgreSQL migrations.
+    pub async fn connect_and_migrate(cfg: &DatabaseConfig) -> CoreResult<Self> {
+        let store = Self::connect_pool_only(cfg).await?;
+
+        PG_MIGRATOR.run(&store.pool).await.map_err(|err| {
             CoreError::Database(format!("failed to run postgres migrations: {err}"))
         })?;
 
@@ -78,9 +97,9 @@ impl PostgresMetadataStore {
             max_connections = cfg.max_connections,
             acquire_timeout_secs = cfg.acquire_timeout_secs,
             statement_timeout_secs = cfg.statement_timeout_secs,
-            "postgres metadata store ready"
+            "postgres metadata store migrated and ready"
         );
-        Ok(Self { pool })
+        Ok(store)
     }
 
     /// Convenience helper connecting directly from a PostgreSQL URL using default pool tuning.

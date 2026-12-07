@@ -3470,13 +3470,14 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "stream-core",
+ "stream-http-core",
  "stream-metadata",
+ "stream-playback-api",
  "stream-queue",
  "stream-storage",
  "stream-worker",
  "subtle",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-util",
  "tower",
@@ -3510,6 +3511,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "stream-http-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "hex",
+ "hmac 0.12.1",
+ "rand 0.8.8",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "stream-core",
+ "stream-metadata",
+ "stream-storage",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+]
+
+[[package]]
 name = "stream-media"
 version = "0.1.0"
 dependencies = [
@@ -3538,6 +3570,28 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "stream-playback-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "stream-core",
+ "stream-http-core",
+ "stream-metadata",
+ "stream-storage",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
  "tracing",
 ]
 
@@ -3575,8 +3629,10 @@ dependencies = [
  "serde_json",
  "stream-api",
  "stream-core",
+ "stream-http-core",
  "stream-media",
  "stream-metadata",
+ "stream-playback-api",
  "stream-queue",
  "stream-storage",
  "stream-worker",

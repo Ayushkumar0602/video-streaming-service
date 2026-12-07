@@ -26,7 +26,10 @@ use crate::client::{
 use crate::config::resolve_effective_connection;
 use crate::error::{CliError, CliResult};
 use crate::loader::{load_manifest_inputs, LoadedManifestBundle};
-use crate::{write_json, write_yaml, Cli, OutputFormat};
+use crate::{
+    check_local_tls_insecure_guard, emit_tls_insecure_warning, write_json, write_yaml, Cli,
+    OutputFormat,
+};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -483,12 +486,24 @@ struct BlueprintWriteOutput {
 }
 
 fn build_client(cli: &Cli, stderr: &mut dyn Write) -> CliResult<ControlPlaneClient> {
-    let conn = resolve_effective_connection(
+    let mut conn = resolve_effective_connection(
         cli.config.as_deref(),
         cli.context.as_deref(),
         cli.server.as_deref(),
         cli.token.as_deref(),
     )?;
+    if cli.tls_insecure {
+        conn.tls_insecure = true;
+    }
+    if conn.tls_insecure && conn.is_production {
+        let ctx_label = conn.context_name.as_deref().unwrap_or("production");
+        return Err(CliError::Validation(format!(
+            "refusing to disable TLS certificate verification for production context '{ctx_label}'"
+        )));
+    }
+    if conn.tls_insecure {
+        emit_tls_insecure_warning(stderr);
+    }
     if cli.verbose {
         let ctx_label = conn.context_name.as_deref().unwrap_or("<ephemeral>");
         let _ = writeln!(
@@ -928,6 +943,7 @@ pub(crate) async fn handle_blueprint(
     stderr: &mut dyn Write,
 ) -> CliResult<()> {
     if args.target.is_local_bundle() {
+        check_local_tls_insecure_guard(cli, stderr)?;
         let defaults = LocalBlueprintParams::default();
         let params = LocalBlueprintParams {
             api_image: args.api_image.clone().unwrap_or(defaults.api_image),

@@ -29,7 +29,7 @@ function renderWorkersGrid(workers) {
   if (!workers.length) {
     grid.innerHTML = `
       <div class="panel" style="grid-column: 1 / -1;">
-        <div class="muted">No active worker heartbeats registered yet. In serverless mode (`api` + `worker-http`/`worker-once`), ephemeral workers appear here while running jobs; long-running `--mode worker` or `--mode all` nodes report continuously every 20s.</div>
+        <div class="muted">No active worker heartbeats registered yet. In serverless mode (<code>api</code> + <code>worker-http</code>/<code>worker-once</code>), ephemeral workers appear here while running jobs; long-running <code>--mode worker</code> or <code>--mode all</code> nodes report continuously every 20s.</div>
       </div>`;
     return;
   }

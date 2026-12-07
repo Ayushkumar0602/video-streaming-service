@@ -231,9 +231,11 @@ impl MaintenanceCoordinator {
     /// Runs leader-elected periodic maintenance until `shutdown` is cancelled.
     pub async fn run_loop(&self, shutdown: CancellationToken) {
         let wake_deletions = Arc::new(Notify::new());
+        let wake_outbox = Arc::new(Notify::new());
         let bus_task = self.control_bus.as_ref().map(|bus| {
             let mut rx = bus.subscribe();
-            let wake = Arc::clone(&wake_deletions);
+            let wake_del = Arc::clone(&wake_deletions);
+            let wake_ob = Arc::clone(&wake_outbox);
             let resolver = Arc::clone(&self.storage_resolver);
             let token = shutdown.clone();
             tokio::spawn(async move {
@@ -243,7 +245,10 @@ impl MaintenanceCoordinator {
                         _ = token.cancelled() => break,
                         res = rx.recv() => match res {
                             Ok(ClusterEvent::VideoCancelled { .. }) => {
-                                wake.notify_one();
+                                wake_del.notify_one();
+                            }
+                            Ok(ClusterEvent::VideoInvalidated { .. }) => {
+                                wake_ob.notify_one();
                             }
                             Ok(ClusterEvent::StorageProfileChanged { .. })
                             | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -271,6 +276,11 @@ impl MaintenanceCoordinator {
                 _ = wake_deletions.notified() => {
                     if let Err(err) = self.run_deletion_sweep().await {
                         warn!(error = %err, "event-driven deletion sweep failed");
+                    }
+                }
+                _ = wake_outbox.notified() => {
+                    if let Err(err) = self.run_outbox_sweep().await {
+                        warn!(error = %err, "event-driven outbox sweep failed");
                     }
                 }
                 _ = fast_ticker.tick() => {

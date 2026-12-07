@@ -7,6 +7,7 @@ pub mod control_client;
 pub mod deletion;
 pub mod disk;
 pub mod dispatch;
+pub mod http_control_client;
 pub mod maintenance;
 pub mod media_runner;
 pub mod orchestrator;
@@ -23,6 +24,7 @@ pub use control_client::{
     DirectSqlTransferAdapter, DirectSqlWorkerClient, HttpObjectTransfer, PresignedUploadTarget,
     WorkerActiveState, WorkerControlClient, WorkerTransferAdapter,
 };
+pub use http_control_client::{resolve_worker_control_token_from_env, HttpWorkerControlClient};
 pub use disk::{cleanup_stale_staging_dirs, OsStagingDiskProbe};
 pub use dispatch::{ComputeDispatchBridge, DEFAULT_MAX_CONCURRENT_DISPATCHES};
 pub use maintenance::{

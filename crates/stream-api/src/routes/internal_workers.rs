@@ -1,45 +1,147 @@
-//! Vendor-neutral internal callback routes and stateless HTTP worker router
-//! supporting serverless/function/remote execution (`--mode worker-http` + `SignedExecutionEnvelope`).
+//! Control Plane Worker Protocol (`/v1/internal/workers/*`) and stateless HTTP worker
+//! router (`--mode worker-http` + `SignedExecutionEnvelope`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::Utc;
+use bytes::Bytes;
+use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use stream_core::{
-    verify_job_token, ClusterEvent, CoreError, CoreResult, Rendition, SignedExecutionEnvelope,
-    SignedJobClaims, VideoStatus, MIN_HMAC_SECRET_BYTES,
+    is_aes128_encryption_mode, mint_job_token, new_id, resolve_aes128_derivation_secret,
+    resolve_effective_packaging_layout, verify_job_token, AdminJobRecord, AdminWorkerRecord,
+    AppConfig, BoxAsyncRead, ClusterEvent, CoreError, CoreResult, EncryptionKeyProvider,
+    ExecutionLogEntry, HeartbeatOutcome, Rendition, SignedExecutionEnvelope, SignedJobClaims,
+    StaticAes128KeyProvider, StorageKeys, VideoAsset, VideoStatus, WebhookEvent, WebhookOutboxEntry,
+    WebhookOutboxStatus, WorkerCallbackUrls, WorkerCapabilities, WorkerEncryptionSpec,
+    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
+    WorkerPresignedUploadTarget, WorkerTranscodeOptions, MIN_HMAC_SECRET_BYTES,
 };
+use stream_http_core::resolve_storage_with_sync;
+use subtle::ConstantTimeEq;
+use tokio_util::io::StreamReader;
+use tracing::warn;
 
 use crate::error::ApiError;
 use crate::AppState;
 
-/// Routes mounted on the control plane for scoped remote/serverless worker callbacks.
+const DEFAULT_WORKER_LEASE_SECS: i64 = 60;
+const MIN_WORKER_LEASE_SECS: i64 = 5;
+const MAX_WORKER_LEASE_SECS: i64 = 3600;
+const DEFAULT_RETRY_AFTER_SECS: i64 = 10;
+const DEFAULT_OUTBOX_MAX_ATTEMPTS: u32 = 8;
+const MAX_PRESIGN_KEYS_PER_REQUEST: usize = 5000;
+
+/// Routes mounted on the Control Plane for DB-less remote workers and serverless callbacks.
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/v1/internal/workers/jobs/claim", post(claim_worker_job))
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/heartbeat",
+            post(heartbeat_worker_job),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/presign-uploads",
+            post(presign_worker_uploads),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/source",
+            get(download_worker_source),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/object/{*key}",
+            put(upload_worker_object).layer(DefaultBodyLimit::disable()),
+        )
         .route(
             "/v1/internal/workers/jobs/{job_id}/progress",
             post(report_worker_progress),
         )
         .route(
+            "/v1/internal/workers/jobs/{job_id}/stage-timing",
+            post(record_worker_stage_timing),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/status",
+            get(get_worker_job_status),
+        )
+        .route(
             "/v1/internal/workers/jobs/{job_id}/complete",
             post(report_worker_complete),
         )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/fail",
+            post(fail_worker_job),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/release",
+            post(release_worker_job),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/cleanup",
+            post(cleanup_worker_job),
+        )
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WorkerClaimRequest {
+    #[serde(flatten)]
+    pub capabilities: WorkerCapabilities,
+    pub job_id: Option<String>,
+    pub lease_secs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkerPresignUploadsRequest {
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerPresignUploadsResponse {
+    pub targets: Vec<WorkerPresignedUploadTarget>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WorkerObjectQuery {
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct WorkerProgressPayload {
     pub progress_pct: u8,
     pub stage_detail: Option<String>,
+    #[serde(default)]
+    pub stage_timing_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
+pub struct WorkerStageTimingPayload {
+    pub stage: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerJobStatusResponse {
+    pub state: &'static str,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct WorkerCompletePayload {
+    #[serde(default = "default_true")]
     pub ok: bool,
     pub error_message: Option<String>,
     pub duration_secs: Option<f64>,
@@ -47,11 +149,39 @@ pub struct WorkerCompletePayload {
     pub source_height: Option<u32>,
     pub has_dash: Option<bool>,
     pub poster_key: Option<String>,
+    #[serde(alias = "storyboard_key")]
     pub storyboard_vtt_key: Option<String>,
-    #[serde(default)]
     pub encryption_mode: Option<String>,
-    #[serde(default)]
     pub renditions: Vec<Rendition>,
+    pub stage_timings_ms: HashMap<String, u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WorkerFailPayload {
+    #[serde(alias = "error_message")]
+    pub error: String,
+    #[serde(default = "default_true")]
+    pub retryable: bool,
+    pub worker_id: Option<String>,
+    pub retry_after_secs: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WorkerReleasePayload {
+    pub reason: Option<String>,
+    pub defer_after_secs: Option<u64>,
+    pub worker_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WorkerCleanupPayload {
+    pub cmaf_only: bool,
+    pub cancel: bool,
+    pub reason: Option<String>,
+    pub worker_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,7 +192,11 @@ pub struct WorkerCallbackAck {
 }
 
 fn resolve_job_token_secret(state: &AppState) -> Option<String> {
-    for env_key in ["STREAM_MASTER_KEY", "STREAM_DISPATCH_WEBHOOK_SECRET"] {
+    for env_key in [
+        "STREAM_MASTER_KEY",
+        "STREAM_DISPATCH_WEBHOOK_SECRET",
+        "STREAM_WORKER_CONTROL_TOKEN",
+    ] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();
             if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
@@ -78,6 +212,105 @@ fn resolve_job_token_secret(state: &AppState) -> Option<String> {
         .map(str::trim)
         .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
         .map(ToOwned::to_owned)
+        .or_else(|| {
+            state
+                .config
+                .webhooks
+                .secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
+                .map(ToOwned::to_owned)
+        })
+}
+
+fn resolve_worker_control_secrets(state: &AppState) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for env_key in [
+        "STREAM_WORKER_CONTROL_TOKEN",
+        "STREAM_DISPATCH_WEBHOOK_SECRET",
+    ] {
+        if let Ok(v) = std::env::var(env_key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("STREAM_MASTER_KEY") {
+        let trimmed = v.trim();
+        if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
+            secrets.push(trimmed.to_string());
+        }
+    }
+    if let Some(s) = state
+        .config
+        .auth
+        .jwt_hs256_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
+    {
+        secrets.push(s.to_string());
+    }
+    if let Some(s) = state
+        .config
+        .webhooks
+        .secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        secrets.push(s.to_string());
+    }
+    secrets
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            trimmed
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                .map(|_| trimmed[7..].trim())
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn ct_eq_secret(expected: &str, candidate: &str) -> bool {
+    let expected_digest = Sha256::digest(expected.as_bytes());
+    let candidate_digest = Sha256::digest(candidate.as_bytes());
+    bool::from(expected_digest.ct_eq(&candidate_digest))
+}
+
+fn matches_worker_control_secret(state: &AppState, candidate: &str) -> bool {
+    resolve_worker_control_secrets(state)
+        .iter()
+        .any(|expected| ct_eq_secret(expected, candidate))
+}
+
+fn verify_worker_control_bearer(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let secrets = resolve_worker_control_secrets(state);
+    if secrets.is_empty() {
+        return Err(ApiError(CoreError::Unauthorized(
+            "worker control authentication secret is not configured".into(),
+        )));
+    }
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError(CoreError::Unauthorized(
+            "missing worker control bearer token".into(),
+        ))
+    })?;
+    if secrets.iter().any(|expected| ct_eq_secret(expected, token)) {
+        Ok(())
+    } else {
+        Err(ApiError(CoreError::Unauthorized(
+            "invalid worker control bearer token".into(),
+        )))
+    }
 }
 
 fn verify_worker_bearer(
@@ -90,24 +323,1021 @@ fn verify_worker_bearer(
             "worker job token verifier secret is not configured".into(),
         ))
     })?;
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| {
-            let trimmed = raw.trim();
-            trimmed
-                .get(..7)
-                .filter(|p| p.eq_ignore_ascii_case("bearer "))
-                .map(|_| trimmed[7..].trim())
-        })
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError(CoreError::Unauthorized(
-                "missing worker job bearer token".into(),
-            ))
-        })?;
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError(CoreError::Unauthorized(
+            "missing worker job bearer token".into(),
+        ))
+    })?;
 
     verify_job_token(&secret, token, job_id, Utc::now().timestamp()).map_err(ApiError)
+}
+
+enum WorkerCallerAuth {
+    JobToken {
+        claims: SignedJobClaims,
+        raw_token: String,
+    },
+    ControlSecret,
+}
+
+fn verify_worker_job_or_control(
+    state: &AppState,
+    headers: &HeaderMap,
+    job_id: &str,
+) -> Result<WorkerCallerAuth, ApiError> {
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError(CoreError::Unauthorized(
+            "missing worker job or control bearer token".into(),
+        ))
+    })?;
+    if matches_worker_control_secret(state, token) {
+        return Ok(WorkerCallerAuth::ControlSecret);
+    }
+    let claims = verify_worker_bearer(state, headers, job_id)?;
+    Ok(WorkerCallerAuth::JobToken {
+        claims,
+        raw_token: token.to_string(),
+    })
+}
+
+fn verify_scoped_job_token_header_or_query(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    job_id: &str,
+) -> Result<SignedJobClaims, ApiError> {
+    let secret = resolve_job_token_secret(state).ok_or_else(|| {
+        ApiError(CoreError::Unauthorized(
+            "worker job token verifier secret is not configured".into(),
+        ))
+    })?;
+    let token = extract_bearer_token(headers)
+        .or_else(|| query_token.map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or_else(|| {
+            ApiError(CoreError::Unauthorized(
+                "missing scoped worker job token".into(),
+            ))
+        })?;
+    verify_job_token(&secret, token, job_id, Utc::now().timestamp()).map_err(ApiError)
+}
+
+fn validate_job_id_segment(job_id: &str) -> Result<(), ApiError> {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        return Err(ApiError(CoreError::Validation(format!(
+            "invalid job_id '{job_id}'"
+        ))));
+    }
+    Ok(())
+}
+
+async fn resolve_job_context(
+    state: &AppState,
+    job_id: &str,
+    auth: &WorkerCallerAuth,
+) -> Result<(String, Option<AdminJobRecord>), ApiError> {
+    match auth {
+        WorkerCallerAuth::JobToken { claims, .. } => {
+            let jobs = state
+                .metadata
+                .list_admin_jobs_for_video(&claims.video_id, 50)
+                .await?;
+            let job = jobs.into_iter().find(|j| j.job_id == job_id);
+            Ok((claims.video_id.clone(), job))
+        }
+        WorkerCallerAuth::ControlSecret => {
+            let jobs = state.metadata.list_admin_jobs(None, 200).await?;
+            let job = jobs
+                .into_iter()
+                .find(|j| j.job_id == job_id)
+                .ok_or_else(|| ApiError(CoreError::NotFound(format!("job '{job_id}'"))))?;
+            Ok((job.video_id.clone(), Some(job)))
+        }
+    }
+}
+
+async fn resolve_control_plane_base_url(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> String {
+    let forwarded_host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('/')
+                && !s.contains('@')
+                && !s.chars().any(char::is_whitespace)
+        });
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('/')
+                && !s.contains('@')
+                && !s.chars().any(char::is_whitespace)
+        });
+
+    if let Some(host) = forwarded_host.or(host_header) {
+        let forwarded_proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+            .map(|s| s.to_ascii_lowercase());
+        let scheme = match uri.scheme_str() {
+            Some("https") => "https".to_string(),
+            Some("http") => "http".to_string(),
+            _ => forwarded_proto.unwrap_or_else(|| "http".to_string()),
+        };
+        return format!("{scheme}://{host}");
+    }
+
+    if let Ok(env_url) = std::env::var("STREAM_CONTROL_PLANE_URL") {
+        let trimmed = env_url.trim().trim_end_matches('/');
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return trimmed.to_string();
+        }
+    }
+
+    let fallback_host = match state.config.server.host.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        other => other,
+    };
+    format!("http://{fallback_host}:{}", state.config.server.port)
+}
+
+async fn resolve_transcode_and_encryption(
+    state: &AppState,
+    job_id: &str,
+    video: &VideoAsset,
+) -> CoreResult<(WorkerTranscodeOptions, Option<WorkerEncryptionSpec>)> {
+    let mut transcoder = state.config.transcoder.clone();
+    let mut gop_size = 0;
+    let effective_policy = match state.metadata.get_runtime_policy().await {
+        Ok(Some(policy)) => Some(policy),
+        Ok(None) => {
+            let cached = state.runtime_policy.get().await;
+            (cached.version > 0).then_some(cached)
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                job_id = %job_id,
+                "failed loading runtime policy; falling back to cached/static transcoder config"
+            );
+            let cached = state.runtime_policy.get().await;
+            (cached.version > 0).then_some(cached)
+        }
+    };
+    if let Some(policy) = effective_policy {
+        if !policy.media.profiles.is_empty() {
+            transcoder.profiles = policy.media.profiles;
+        }
+        transcoder.remux_if_compatible = policy.media.remux_if_compatible;
+        if !policy.media.encryption_mode.trim().is_empty() {
+            transcoder.encryption_mode = policy.media.encryption_mode;
+        }
+        if !policy.media.encode_preset.trim().is_empty() {
+            transcoder.encode_preset = policy.media.encode_preset;
+        }
+        transcoder.ffmpeg_threads = policy.media.ffmpeg_threads;
+        if policy.media.segment_duration_secs > 0 {
+            transcoder.segment_duration_secs = policy.media.segment_duration_secs;
+        }
+        gop_size = policy.media.gop_size;
+    }
+
+    let profiles = AppConfig::resolve_transcoder_profiles(&transcoder)?;
+    let packaging_layout = resolve_effective_packaging_layout(
+        video.manifest_mode,
+        state.config.transcoder.packaging_layout,
+    );
+    let opts = WorkerTranscodeOptions {
+        profiles,
+        remux_if_compatible: transcoder.remux_if_compatible,
+        encode_preset: transcoder.encode_preset.clone(),
+        ffmpeg_threads: transcoder.ffmpeg_threads,
+        segment_duration_secs: transcoder.segment_duration_secs,
+        gop_size,
+        keyframe_interval_secs: transcoder.keyframe_interval_secs,
+        packaging_layout,
+        manifest_mode: video.manifest_mode,
+        packager: state.config.transcoder.packager,
+        chunk_split_min_duration_secs: transcoder.chunk_split_min_duration_secs,
+        chunk_segment_secs: transcoder.chunk_segment_secs,
+        chunk_max_parallel: transcoder.chunk_max_parallel,
+        probe_timeout_secs: transcoder.probe_timeout_secs,
+        transcode_timeout_secs: transcoder.transcode_timeout_secs,
+    };
+
+    let encryption = if is_aes128_encryption_mode(&transcoder.encryption_mode) {
+        let secret = resolve_aes128_derivation_secret(&state.config, None).ok_or_else(|| {
+            CoreError::Validation(
+                "encryption_mode = 'aes-128' requires shared STREAM_MASTER_KEY or auth.jwt_hs256_secret on control plane".into(),
+            )
+        })?;
+        let provider = StaticAes128KeyProvider::new(secret)?;
+        provider
+            .issue_key(&video.id, &transcoder.encryption_mode)
+            .await?
+            .map(|k| WorkerEncryptionSpec::from_media_key(&transcoder.encryption_mode, &k))
+    } else {
+        None
+    };
+
+    Ok((opts, encryption))
+}
+
+fn resolve_source_key(job: &stream_core::TranscodeJob, video: &VideoAsset) -> CoreResult<String> {
+    let from_job = job.source_key.trim();
+    if !from_job.is_empty() {
+        return Ok(from_job.to_string());
+    }
+    if let Some(from_video) = video
+        .source_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(from_video.to_string());
+    }
+    let ext = resolve_extension(None, video.original_filename.as_deref());
+    StorageKeys::raw_source(&video.id, &ext)
+}
+
+fn resolve_extension(source_key: Option<&str>, original_filename: Option<&str>) -> String {
+    let candidate = source_key
+        .and_then(|s| std::path::Path::new(s).extension().and_then(|e| e.to_str()))
+        .or_else(|| {
+            original_filename
+                .and_then(|s| std::path::Path::new(s).extension().and_then(|e| e.to_str()))
+        });
+
+    match candidate {
+        Some(ext)
+            if !ext.is_empty()
+                && ext.len() <= 16
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            ext.to_ascii_lowercase()
+        }
+        _ => "mp4".to_string(),
+    }
+}
+
+fn build_webhook_outbox_entry(
+    cfg: &AppConfig,
+    event: WebhookEvent,
+) -> Option<WebhookOutboxEntry> {
+    let target_url = event
+        .override_url
+        .as_deref()
+        .or(cfg.webhooks.url.as_deref())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())?
+        .to_string();
+
+    let payload_json = serde_json::to_string(&event).ok()?;
+    let now = Utc::now();
+    Some(WebhookOutboxEntry {
+        id: new_id(),
+        video_id: event.video_id,
+        event_type: event.event_type,
+        target_url,
+        payload_json,
+        status: WebhookOutboxStatus::Pending,
+        attempts: 0,
+        max_attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+        next_attempt_at: now,
+        lease_token: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+async fn record_worker_log(
+    state: &AppState,
+    job_id: &str,
+    video_id: &str,
+    worker_id: Option<&str>,
+    level: &str,
+    stage: &str,
+    message: impl Into<String>,
+) {
+    let _ = state
+        .metadata
+        .append_execution_log(&ExecutionLogEntry {
+            id: new_id(),
+            occurred_at: Utc::now(),
+            level: level.to_string(),
+            component: "worker".to_string(),
+            target: "stream_api::internal_workers".to_string(),
+            video_id: Some(video_id.to_string()),
+            job_id: Some(job_id.to_string()),
+            upload_id: None,
+            worker_id: worker_id.map(ToOwned::to_owned),
+            stage: Some(stage.to_string()),
+            message: message.into(),
+            details_json: None,
+        })
+        .await;
+}
+
+async fn cleanup_published_artifacts(
+    state: &AppState,
+    storage_location: &str,
+    tenant_id: Option<&str>,
+    video_id: &str,
+    cmaf_only: bool,
+) {
+    let Ok(storage) = resolve_storage_with_sync(&state.storage_resolver, storage_location, tenant_id).await else {
+        return;
+    };
+    if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(video_id) {
+        if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
+            warn!(video_id = %video_id, error = %err, "failed cleaning up cmaf prefix");
+        }
+    }
+    if cmaf_only {
+        return;
+    }
+    for prefix in [
+        StorageKeys::poster_thumbnail(video_id),
+        StorageKeys::storyboard_sprite(video_id),
+        StorageKeys::storyboard_vtt(video_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Err(err) = storage.delete_prefix(&prefix).await {
+            warn!(video_id = %video_id, error = %err, "failed cleaning up artifact prefix");
+        }
+    }
+}
+
+enum PrepareHttpJobOutcome {
+    Ready(Box<WorkerJobManifest>),
+    Skipped,
+}
+
+async fn prepare_http_job_manifest(
+    state: &AppState,
+    job: &stream_core::TranscodeJob,
+    cap: &WorkerCapabilities,
+    worker_id: &str,
+    lease_secs: i64,
+    token_secret: &str,
+    base_url: &str,
+) -> Result<PrepareHttpJobOutcome, ApiError> {
+    record_worker_log(
+        state,
+        &job.id,
+        &job.video_id,
+        Some(worker_id),
+        "INFO",
+        "claim",
+        format!(
+            "remote worker '{}' claimed transcode job (attempt {}/{})",
+            worker_id, job.attempts, job.max_attempts
+        ),
+    )
+    .await;
+
+    let now = Utc::now();
+    let _ = state
+        .metadata
+        .upsert_worker_heartbeat(&AdminWorkerRecord {
+            worker_id: worker_id.to_string(),
+            hostname: if cap.hostname.trim().is_empty() {
+                "remote".to_string()
+            } else {
+                cap.hostname.trim().to_string()
+            },
+            server_mode: if cap.worker_mode.trim().is_empty() {
+                "worker-http".to_string()
+            } else {
+                cap.worker_mode.trim().to_string()
+            },
+            executor_kind: if cap.executor_kind.trim().is_empty() {
+                "remote_http".to_string()
+            } else {
+                cap.executor_kind.trim().to_string()
+            },
+            accel: if cap.accel.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                cap.accel.trim().to_string()
+            },
+            active_jobs: 1,
+            max_concurrent_jobs: cap.max_concurrent_jobs.max(1),
+            free_staging_bytes: cap.free_staging_bytes,
+            total_staging_bytes: cap.total_staging_bytes,
+            last_heartbeat_at: now,
+            started_at: now,
+            is_stale: false,
+        })
+        .await;
+
+    let video = match state.metadata.get_video(&job.video_id).await {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = state.queue.fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS).await;
+            return Err(ApiError(err));
+        }
+    };
+
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        let _ = state.queue.complete(&job.id, worker_id).await;
+        record_worker_log(
+            state,
+            &job.id,
+            &job.video_id,
+            Some(worker_id),
+            "WARN",
+            "cancelled",
+            "job cancelled or parent video deleted",
+        )
+        .await;
+        return Ok(PrepareHttpJobOutcome::Skipped);
+    }
+
+    if matches!(video.status, VideoStatus::Ready | VideoStatus::Failed) {
+        let _ = state.queue.complete(&job.id, worker_id).await;
+        return Ok(PrepareHttpJobOutcome::Skipped);
+    }
+
+    let storage = match resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = state
+                .queue
+                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+                .await;
+            return Err(ApiError(err));
+        }
+    };
+
+    if let Err(err) = state
+        .metadata
+        .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
+        .await
+    {
+        if matches!(err, CoreError::InvalidState { .. }) {
+            if let Ok(latest) = state.metadata.get_video(&job.video_id).await {
+                if matches!(
+                    latest.status,
+                    VideoStatus::Ready | VideoStatus::Deleting | VideoStatus::Deleted | VideoStatus::Failed
+                ) {
+                    let _ = state.queue.complete(&job.id, worker_id).await;
+                    return Ok(PrepareHttpJobOutcome::Skipped);
+                }
+            }
+        }
+        let _ = state
+            .queue
+            .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+            .await;
+        return Err(ApiError(err));
+    }
+
+    let source_key = match resolve_source_key(job, &video) {
+        Ok(k) => k,
+        Err(err) => {
+            let _ = state
+                .queue
+                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+                .await;
+            return Err(ApiError(err));
+        }
+    };
+    let source_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
+    let source_size_bytes = storage.stat(&source_key).await.ok().map(|m| m.size);
+
+    let (transcode, encryption) = match resolve_transcode_and_encryption(state, &job.id, &video).await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = state
+                .queue
+                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+                .await;
+            return Err(ApiError(err));
+        }
+    };
+
+    let token_ttl_secs = i64::try_from(state.config.transcoder.transcode_timeout_secs.max(3600))
+        .unwrap_or(7200)
+        .max(lease_secs * 2);
+    let exp_unix = Utc::now().timestamp() + token_ttl_secs;
+    let job_token = mint_job_token(
+        token_secret,
+        &SignedJobClaims {
+            job_id: job.id.clone(),
+            video_id: job.video_id.clone(),
+            tenant_id: video.tenant_id.clone(),
+            exp_unix,
+        },
+    )?;
+
+    let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
+    let source_get_url = match storage.presign_get(&source_key, presign_ttl).await? {
+        Some(url) => Some(url),
+        None => Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/source?token={job_token}",
+            job.id
+        )),
+    };
+
+    let delete_raw_after_ready = state
+        .storage_resolver
+        .delete_raw_after_ready(&video.storage_location)
+        .unwrap_or(state.config.storage.delete_raw_after_ready);
+
+    let callbacks = WorkerCallbackUrls {
+        heartbeat_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/heartbeat",
+            job.id
+        )),
+        presign_uploads_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/presign-uploads",
+            job.id
+        )),
+        progress_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/progress",
+            job.id
+        )),
+        complete_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/complete",
+            job.id
+        )),
+        fail_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/fail",
+            job.id
+        )),
+    };
+
+    Ok(PrepareHttpJobOutcome::Ready(Box::new(WorkerJobManifest {
+        job_id: job.id.clone(),
+        video_id: job.video_id.clone(),
+        tenant_id: video.tenant_id,
+        storage_location: video.storage_location,
+        source_key,
+        source_ext,
+        source_get_url,
+        source_size_bytes,
+        attempt: job.attempts.max(1),
+        max_attempts: job.max_attempts.max(1),
+        lease_token: job_token,
+        lease_expires_at: job.lease_expires_at,
+        lease_secs: u64::try_from(lease_secs).unwrap_or(60),
+        delete_raw_after_ready,
+        transcode,
+        encryption,
+        job_kind: "full".to_string(),
+        callbacks: Some(callbacks),
+    })))
+}
+
+async fn claim_worker_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    verify_worker_control_bearer(&state, &headers)?;
+    let token_secret = resolve_job_token_secret(&state).ok_or_else(|| {
+        ApiError(CoreError::Unauthorized(
+            "worker job token signing secret is not configured".into(),
+        ))
+    })?;
+
+    let req: WorkerClaimRequest = if body.is_empty() {
+        WorkerClaimRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            ApiError(CoreError::Validation(format!(
+                "invalid claim request payload: {err}"
+            )))
+        })?
+    };
+
+    let worker_id = if req.capabilities.worker_id.trim().is_empty() {
+        "worker-http-default".to_string()
+    } else {
+        req.capabilities.worker_id.trim().to_string()
+    };
+    let lease_secs = req
+        .lease_secs
+        .unwrap_or(DEFAULT_WORKER_LEASE_SECS)
+        .clamp(MIN_WORKER_LEASE_SECS, MAX_WORKER_LEASE_SECS);
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri).await;
+
+    if let Some(target_job_id) = req
+        .job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_job_id_segment(target_job_id)?;
+        let Some(job) = state
+            .queue
+            .claim_job_by_id(target_job_id, &worker_id, lease_secs)
+            .await?
+        else {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+        return match prepare_http_job_manifest(
+            &state,
+            &job,
+            &req.capabilities,
+            &worker_id,
+            lease_secs,
+            &token_secret,
+            &base_url,
+        )
+        .await?
+        {
+            PrepareHttpJobOutcome::Ready(manifest) => {
+                Ok((StatusCode::OK, Json(*manifest)).into_response())
+            }
+            PrepareHttpJobOutcome::Skipped => Ok(StatusCode::NO_CONTENT.into_response()),
+        };
+    }
+
+    for _ in 0..5 {
+        let Some(job) = state.queue.claim_next(&worker_id, lease_secs).await? else {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+        if let PrepareHttpJobOutcome::Ready(manifest) = prepare_http_job_manifest(
+            &state,
+            &job,
+            &req.capabilities,
+            &worker_id,
+            lease_secs,
+            &token_secret,
+            &base_url,
+        )
+        .await?
+        {
+            return Ok((StatusCode::OK, Json(*manifest)).into_response());
+        }
+    }
+
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn heartbeat_worker_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<WorkerHeartbeatRequest>,
+) -> Result<Json<WorkerHeartbeatResponse>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+
+    if let Some(lt) = req
+        .lease_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match &auth {
+            WorkerCallerAuth::JobToken { raw_token, .. } => {
+                if !ct_eq_secret(raw_token, lt) {
+                    let secret = resolve_job_token_secret(&state).ok_or_else(|| {
+                        ApiError(CoreError::Unauthorized(
+                            "worker job token verifier secret is not configured".into(),
+                        ))
+                    })?;
+                    verify_job_token(&secret, lt, &job_id, Utc::now().timestamp())
+                        .map_err(ApiError)?;
+                }
+            }
+            WorkerCallerAuth::ControlSecret => {
+                let secret = resolve_job_token_secret(&state).ok_or_else(|| {
+                    ApiError(CoreError::Unauthorized(
+                        "worker job token verifier secret is not configured".into(),
+                    ))
+                })?;
+                verify_job_token(&secret, lt, &job_id, Utc::now().timestamp()).map_err(ApiError)?;
+            }
+        }
+    }
+
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let worker_id = if !req.worker_id.trim().is_empty() {
+        req.worker_id.trim().to_string()
+    } else if let Some(ref claimed) = job_record.as_ref().and_then(|j| j.claimed_by.clone()) {
+        claimed.clone()
+    } else {
+        return Err(ApiError(CoreError::Validation(
+            "worker_id is required on heartbeat".into(),
+        )));
+    };
+
+    let lease_secs = i64::try_from(req.lease_secs)
+        .unwrap_or(DEFAULT_WORKER_LEASE_SECS)
+        .clamp(MIN_WORKER_LEASE_SECS, MAX_WORKER_LEASE_SECS);
+
+    let now = Utc::now();
+    let _ = state
+        .metadata
+        .upsert_worker_heartbeat(&AdminWorkerRecord {
+            worker_id: worker_id.clone(),
+            hostname: if req.hostname.trim().is_empty() {
+                "remote".to_string()
+            } else {
+                req.hostname.trim().to_string()
+            },
+            server_mode: if req.worker_mode.trim().is_empty() {
+                "worker-http".to_string()
+            } else {
+                req.worker_mode.trim().to_string()
+            },
+            executor_kind: if req.executor_kind.trim().is_empty() {
+                "remote_http".to_string()
+            } else {
+                req.executor_kind.trim().to_string()
+            },
+            accel: if req.accel.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                req.accel.trim().to_string()
+            },
+            active_jobs: req.active_jobs,
+            max_concurrent_jobs: req.max_concurrent_jobs.max(1),
+            free_staging_bytes: req.free_staging_bytes,
+            total_staging_bytes: req.total_staging_bytes,
+            last_heartbeat_at: now,
+            started_at: now,
+            is_stale: false,
+        })
+        .await;
+
+    match state
+        .queue
+        .heartbeat_checked(&job_id, &worker_id, lease_secs)
+        .await
+    {
+        Ok(HeartbeatOutcome::Continue) => Ok(Json(WorkerHeartbeatResponse {
+            status: WorkerHeartbeatStatus::Continue,
+            lease_expires_at: Some(now + ChronoDuration::seconds(lease_secs)),
+        })),
+        Ok(HeartbeatOutcome::CancelRequested) => Ok(Json(WorkerHeartbeatResponse {
+            status: WorkerHeartbeatStatus::Cancel,
+            lease_expires_at: None,
+        })),
+        Err(CoreError::Conflict(msg)) => {
+            let video_deleted = matches!(
+                state.metadata.get_video(&video_id).await.map(|v| v.status),
+                Ok(VideoStatus::Deleting | VideoStatus::Deleted)
+            );
+            let job_cancelled = job_record
+                .as_ref()
+                .is_some_and(|j| j.status.eq_ignore_ascii_case("cancelled"));
+            if video_deleted || job_cancelled {
+                Ok(Json(WorkerHeartbeatResponse {
+                    status: WorkerHeartbeatStatus::Cancel,
+                    lease_expires_at: None,
+                }))
+            } else {
+                Err(ApiError(CoreError::Conflict(msg)))
+            }
+        }
+        Err(err) => Err(ApiError(err)),
+    }
+}
+
+async fn presign_worker_uploads(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(req): Json<WorkerPresignUploadsRequest>,
+) -> Result<Json<WorkerPresignUploadsResponse>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    if req.keys.len() > MAX_PRESIGN_KEYS_PER_REQUEST {
+        return Err(ApiError(CoreError::Validation(format!(
+            "too many keys in presign-uploads request (max {MAX_PRESIGN_KEYS_PER_REQUEST})"
+        ))));
+    }
+
+    let (video_id, _) = resolve_job_context(&state, &job_id, &auth).await?;
+    let expected_prefix = StorageKeys::video_root(&video_id)?;
+
+    let mut validated_keys = Vec::with_capacity(req.keys.len());
+    for raw_key in &req.keys {
+        if raw_key.contains("..") {
+            return Err(ApiError(CoreError::Validation(format!(
+                "upload key '{raw_key}' contains forbidden traversal sequence"
+            ))));
+        }
+        let Some(rel) = raw_key.strip_prefix(&expected_prefix) else {
+            return Err(ApiError(CoreError::Validation(format!(
+                "upload key '{raw_key}' escapes video prefix '{expected_prefix}'"
+            ))));
+        };
+        let normalized_rel = StorageKeys::validate_relative_path(rel)?;
+        let canonical = format!("{expected_prefix}{normalized_rel}");
+        if canonical != *raw_key {
+            return Err(ApiError(CoreError::Validation(format!(
+                "upload key '{raw_key}' is not canonical under '{expected_prefix}'"
+            ))));
+        }
+        validated_keys.push((canonical, normalized_rel));
+    }
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "video '{video_id}' is deleting or deleted"
+        ))));
+    }
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
+
+    let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri).await;
+    let mut fallback_token: Option<String> = None;
+    let mut targets = Vec::with_capacity(validated_keys.len());
+
+    for (full_key, normalized_rel) in validated_keys {
+        if let Some(signed) = storage.presign_put(&full_key, presign_ttl).await? {
+            targets.push(WorkerPresignedUploadTarget {
+                key: full_key,
+                put_url: signed.url,
+                headers: signed.headers.into_iter().collect(),
+            });
+        } else {
+            let token = match &fallback_token {
+                Some(tok) => tok.clone(),
+                None => {
+                    let tok = match &auth {
+                        WorkerCallerAuth::JobToken { raw_token, .. } => raw_token.clone(),
+                        WorkerCallerAuth::ControlSecret => {
+                            let secret = resolve_job_token_secret(&state).ok_or_else(|| {
+                                ApiError(CoreError::Unauthorized(
+                                    "worker job token signing secret is not configured".into(),
+                                ))
+                            })?;
+                            mint_job_token(
+                                &secret,
+                                &SignedJobClaims {
+                                    job_id: job_id.clone(),
+                                    video_id: video_id.clone(),
+                                    tenant_id: video.tenant_id.clone(),
+                                    exp_unix: Utc::now().timestamp() + presign_ttl as i64,
+                                },
+                            )?
+                        }
+                    };
+                    fallback_token = Some(tok.clone());
+                    tok
+                }
+            };
+            targets.push(WorkerPresignedUploadTarget {
+                key: full_key,
+                put_url: format!("{base_url}/v1/internal/workers/jobs/{job_id}/object/{normalized_rel}"),
+                headers: HashMap::from([("authorization".to_string(), format!("Bearer {token}"))]),
+            });
+        }
+    }
+
+    Ok(Json(WorkerPresignUploadsResponse { targets }))
+}
+
+async fn download_worker_source(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    Query(query): Query<WorkerObjectQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let claims =
+        verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
+
+    let video = state.metadata.get_video(&claims.video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::NotFound(format!(
+            "video '{}'",
+            claims.video_id
+        ))));
+    }
+
+    let source_key = if let Some(key) = video
+        .source_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        key.to_string()
+    } else {
+        let ext = resolve_extension(None, video.original_filename.as_deref());
+        StorageKeys::raw_source(&video.id, &ext)?
+    };
+
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
+    let meta = storage.stat(&source_key).await?;
+    let byte_stream = storage
+        .open_read_known_size(&source_key, meta.size, None)
+        .await?;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.size));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    let content_type = meta
+        .content_type
+        .as_deref()
+        .and_then(|ct| HeaderValue::from_str(ct).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    resp_headers.insert(header::CONTENT_TYPE, content_type);
+
+    let body = Body::from_stream(
+        byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
+    );
+    Ok((StatusCode::OK, resp_headers, body).into_response())
+}
+
+async fn upload_worker_object(
+    State(state): State<AppState>,
+    AxumPath((job_id, key)): AxumPath<(String, String)>,
+    Query(query): Query<WorkerObjectQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let claims =
+        verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
+
+    if key.contains("..") {
+        return Err(ApiError(CoreError::Validation(format!(
+            "object key '{key}' contains forbidden traversal sequence"
+        ))));
+    }
+    let normalized_rel = StorageKeys::validate_relative_path(&key)?;
+    let full_key = format!(
+        "{}{normalized_rel}",
+        StorageKeys::video_root(&claims.video_id)?
+    );
+
+    let video = state.metadata.get_video(&claims.video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "video '{}' is deleting or deleted",
+            claims.video_id
+        ))));
+    }
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
+
+    let reader: BoxAsyncRead = Box::new(StreamReader::new(
+        body.into_data_stream()
+            .map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
+    ));
+    let written = storage.put_stream(&full_key, reader).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "key": full_key,
+        "bytes_written": written,
+    })))
 }
 
 async fn report_worker_progress(
@@ -116,17 +1346,121 @@ async fn report_worker_progress(
     headers: HeaderMap,
     Json(body): Json<WorkerProgressPayload>,
 ) -> Result<Json<WorkerCallbackAck>, ApiError> {
-    let claims = verify_worker_bearer(&state, &headers, &job_id)?;
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, _) = resolve_job_context(&state, &job_id, &auth).await?;
     let pct = body.progress_pct.min(100);
     state
         .metadata
-        .set_video_stage_progress(&claims.video_id, pct, body.stage_detail.as_deref())
+        .set_video_stage_progress(&video_id, pct, body.stage_detail.as_deref())
+        .await?;
+    if let (Some(stage), Some(elapsed_ms)) = (body.stage_detail.as_deref(), body.stage_timing_ms) {
+        let trimmed = stage.trim();
+        if !trimmed.is_empty() {
+            let _ = state
+                .metadata
+                .record_video_stage_timing(&video_id, trimmed, elapsed_ms, Utc::now())
+                .await;
+        }
+    }
+    Ok(Json(WorkerCallbackAck {
+        ok: true,
+        job_id,
+        video_id,
+    }))
+}
+
+async fn record_worker_stage_timing(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<WorkerStageTimingPayload>,
+) -> Result<Json<WorkerCallbackAck>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, _) = resolve_job_context(&state, &job_id, &auth).await?;
+    let stage = body.stage.trim();
+    if stage.is_empty() {
+        return Err(ApiError(CoreError::Validation(
+            "stage must not be empty".into(),
+        )));
+    }
+    state
+        .metadata
+        .record_video_stage_timing(&video_id, stage, body.elapsed_ms, Utc::now())
         .await?;
     Ok(Json(WorkerCallbackAck {
         ok: true,
         job_id,
-        video_id: claims.video_id,
+        video_id,
     }))
+}
+
+async fn get_worker_job_status(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<WorkerJobStatusResponse>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let video = state.metadata.get_video(&video_id).await?;
+    let job_cancelled = job_record
+        .as_ref()
+        .is_some_and(|j| j.status.eq_ignore_ascii_case("cancelled"));
+    let status = if job_cancelled || matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        "cancelled"
+    } else if video.status == VideoStatus::Ready {
+        "already_ready"
+    } else {
+        "active"
+    };
+    Ok(Json(WorkerJobStatusResponse { state: status }))
+}
+
+fn validate_optional_video_artifact_key(
+    video_id: &str,
+    key: Option<&str>,
+    field: &str,
+) -> CoreResult<()> {
+    let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if raw.contains("..") {
+        return Err(CoreError::Validation(format!(
+            "{field} '{raw}' contains forbidden traversal sequence"
+        )));
+    }
+    let expected_prefix = StorageKeys::video_root(video_id)?;
+    let rel = raw.strip_prefix(&expected_prefix).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "{field} '{raw}' escapes video prefix '{expected_prefix}'"
+        ))
+    })?;
+    StorageKeys::validate_relative_path(rel)?;
+    Ok(())
+}
+
+async fn complete_job_if_leased(
+    state: &AppState,
+    job_id: &str,
+    job_record: Option<&AdminJobRecord>,
+) {
+    let Some(worker_id) = job_record
+        .and_then(|j| j.claimed_by.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if let Err(err) = state.queue.complete(job_id, worker_id).await {
+        warn!(
+            job_id = %job_id,
+            worker_id = %worker_id,
+            error = %err,
+            "failed to mark transcode job complete"
+        );
+    }
 }
 
 async fn report_worker_complete(
@@ -135,67 +1469,444 @@ async fn report_worker_complete(
     headers: HeaderMap,
     Json(body): Json<WorkerCompletePayload>,
 ) -> Result<Json<WorkerCallbackAck>, ApiError> {
-    let claims = verify_worker_bearer(&state, &headers, &job_id)?;
-    if body.ok {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+
+    if !body.ok {
+        let msg = body
+            .error_message
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("remote worker execution failed");
+        fail_worker_job_inner(&state, &job_id, &video_id, job_record.as_ref(), msg, false, None, DEFAULT_RETRY_AFTER_SECS)
+            .await?;
+        return Ok(Json(WorkerCallbackAck {
+            ok: true,
+            job_id,
+            video_id,
+        }));
+    }
+
+    validate_optional_video_artifact_key(
+        &video_id,
+        body.storyboard_vtt_key.as_deref(),
+        "storyboard_key",
+    )?;
+    validate_optional_video_artifact_key(&video_id, body.poster_key.as_deref(), "poster_key")?;
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "video '{video_id}' is deleting or deleted"
+        ))));
+    }
+
+    if video.status == VideoStatus::Ready {
+        complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+        return Ok(Json(WorkerCallbackAck {
+            ok: true,
+            job_id,
+            video_id,
+        }));
+    }
+
+    let enc_mode = body
+        .encryption_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+
+    let commit_res: CoreResult<()> = async {
         if !body.renditions.is_empty() {
             state
                 .metadata
-                .save_renditions(&claims.video_id, &body.renditions)
+                .save_renditions(&video_id, &body.renditions)
                 .await?;
         }
         state
             .metadata
             .set_video_metadata(
-                &claims.video_id,
+                &video_id,
                 body.duration_secs.unwrap_or(0.0),
                 body.source_width.unwrap_or(0),
                 body.source_height.unwrap_or(0),
                 body.has_dash.unwrap_or(false),
             )
             .await?;
+        state
+            .metadata
+            .set_video_encryption_mode(&video_id, enc_mode)
+            .await?;
         if body.storyboard_vtt_key.is_some() {
             state
                 .metadata
-                .set_storyboard_key(&claims.video_id, body.storyboard_vtt_key.as_deref())
+                .set_storyboard_key(&video_id, body.storyboard_vtt_key.as_deref())
                 .await?;
         }
-        if let Some(ref mode) = body.encryption_mode {
-            let trimmed = mode.trim();
+        let now = Utc::now();
+        for (stage, elapsed_ms) in &body.stage_timings_ms {
+            let trimmed = stage.trim();
             if !trimmed.is_empty() {
-                state
+                let _ = state
                     .metadata
-                    .set_video_encryption_mode(&claims.video_id, trimmed)
-                    .await?;
+                    .record_video_stage_timing(&video_id, trimmed, *elapsed_ms, now)
+                    .await;
             }
         }
+        let outbox_entry = build_webhook_outbox_entry(
+            &state.config,
+            WebhookEvent::ready(&video_id, video.webhook_url.clone()),
+        );
         state
             .metadata
-            .transition_video_status(&claims.video_id, VideoStatus::Ready, Some(100), None)
+            .transition_video_status_with_outbox(
+                &video_id,
+                VideoStatus::Ready,
+                Some(100),
+                None,
+                outbox_entry.as_ref(),
+            )
             .await?;
-        state.ready_cache.invalidate(&claims.video_id);
-        state.manifest_cache.invalidate_video(&claims.video_id);
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = commit_res {
+        if let Ok(latest) = state.metadata.get_video(&video_id).await {
+            if latest.status == VideoStatus::Ready {
+                complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+                return Ok(Json(WorkerCallbackAck {
+                    ok: true,
+                    job_id,
+                    video_id,
+                }));
+            }
+        }
+        return Err(ApiError(err));
+    }
+
+    complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+
+    let delete_raw_after_ready = state
+        .storage_resolver
+        .delete_raw_after_ready(&video.storage_location)
+        .unwrap_or(state.config.storage.delete_raw_after_ready);
+    if delete_raw_after_ready {
+        if let Ok(job_storage) = resolve_storage_with_sync(
+            &state.storage_resolver,
+            &video.storage_location,
+            video.tenant_id.as_deref(),
+        )
+        .await
+        {
+            if let Ok(raw_prefix) = StorageKeys::raw_prefix(&video_id) {
+                if let Err(err) = job_storage.delete_prefix(&raw_prefix).await {
+                    warn!(
+                        job_id = %job_id,
+                        video_id = %video_id,
+                        error = %err,
+                        "failed deleting raw prefix after video became ready"
+                    );
+                }
+            }
+        }
+    }
+
+    state.ready_cache.invalidate(&video_id);
+    state.manifest_cache.invalidate_video(&video_id);
+    let _ = state
+        .control_bus
+        .publish(ClusterEvent::VideoInvalidated {
+            video_id: video_id.clone(),
+        })
+        .await;
+
+    record_worker_log(
+        &state,
+        &job_id,
+        &video_id,
+        job_record.as_ref().and_then(|j| j.claimed_by.as_deref()),
+        "INFO",
+        "completed",
+        "transcode pipeline completed cleanly",
+    )
+    .await;
+
+    Ok(Json(WorkerCallbackAck {
+        ok: true,
+        job_id,
+        video_id,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fail_worker_job_inner(
+    state: &AppState,
+    job_id: &str,
+    video_id: &str,
+    job_record: Option<&AdminJobRecord>,
+    error_message: &str,
+    retryable: bool,
+    explicit_worker_id: Option<&str>,
+    retry_after_secs: i64,
+) -> Result<(), ApiError> {
+    let video = state.metadata.get_video(video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        cleanup_published_artifacts(
+            state,
+            &video.storage_location,
+            video.tenant_id.as_deref(),
+            video_id,
+            false,
+        )
+        .await;
+        complete_job_if_leased(state, job_id, job_record).await;
+        return Err(ApiError(CoreError::Conflict(
+            "job cancelled or parent video deleted".into(),
+        )));
+    }
+
+    let worker_id = explicit_worker_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            job_record
+                .and_then(|j| j.claimed_by.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let attempts = job_record.map(|j| j.attempt).unwrap_or(1);
+    let max_attempts = job_record.map(|j| j.max_attempts).unwrap_or(1);
+    let permanent = !retryable || attempts >= max_attempts;
+
+    record_worker_log(
+        state,
+        job_id,
+        video_id,
+        worker_id,
+        "ERROR",
+        if permanent {
+            "dead_letter"
+        } else {
+            "retry_scheduled"
+        },
+        format!("pipeline attempt {attempts}/{max_attempts} failed: {error_message}"),
+    )
+    .await;
+
+    if let Some(w_id) = worker_id {
+        if let Err(err) = state
+            .queue
+            .fail(job_id, w_id, error_message, retry_after_secs.max(0))
+            .await
+        {
+            warn!(
+                job_id = %job_id,
+                worker_id = %w_id,
+                error = %err,
+                "failed recording job failure in queue"
+            );
+        }
+    }
+
+    if permanent {
+        let outbox_entry = build_webhook_outbox_entry(
+            &state.config,
+            WebhookEvent::failed(video_id, error_message, video.webhook_url.clone()),
+        );
+        state
+            .metadata
+            .transition_video_status_with_outbox(
+                video_id,
+                VideoStatus::Failed,
+                None,
+                Some(error_message),
+                outbox_entry.as_ref(),
+            )
+            .await?;
+        state.ready_cache.invalidate(video_id);
+        state.manifest_cache.invalidate_video(video_id);
         let _ = state
             .control_bus
             .publish(ClusterEvent::VideoInvalidated {
-                video_id: claims.video_id.clone(),
+                video_id: video_id.to_string(),
             })
             .await;
-    } else {
-        let msg = body
-            .error_message
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("remote worker execution failed");
-        state
+    } else if video.status == VideoStatus::Processing {
+        let _ = state
             .metadata
-            .transition_video_status(&claims.video_id, VideoStatus::Failed, None, Some(msg))
-            .await?;
+            .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
+            .await;
+    }
+
+    Ok(())
+}
+
+async fn fail_worker_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<WorkerFailPayload>,
+) -> Result<Json<WorkerCallbackAck>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let err_msg = if body.error.trim().is_empty() {
+        "remote worker execution failed"
+    } else {
+        body.error.trim()
+    };
+    let retry_after = body.retry_after_secs.unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+    fail_worker_job_inner(
+        &state,
+        &job_id,
+        &video_id,
+        job_record.as_ref(),
+        err_msg,
+        body.retryable,
+        body.worker_id.as_deref(),
+        retry_after,
+    )
+    .await?;
+    Ok(Json(WorkerCallbackAck {
+        ok: true,
+        job_id,
+        video_id,
+    }))
+}
+
+async fn release_worker_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<WorkerReleasePayload>,
+) -> Result<Json<WorkerCallbackAck>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        cleanup_published_artifacts(
+            &state,
+            &video.storage_location,
+            video.tenant_id.as_deref(),
+            &video_id,
+            false,
+        )
+        .await;
+        complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+        return Ok(Json(WorkerCallbackAck {
+            ok: true,
+            job_id,
+            video_id,
+        }));
+    }
+
+    let worker_id = body
+        .worker_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            job_record
+                .as_ref()
+                .and_then(|j| j.claimed_by.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    if video.status == VideoStatus::Processing {
+        let _ = state
+            .metadata
+            .transition_video_status(&video_id, VideoStatus::Queued, Some(0), None)
+            .await;
+    }
+
+    if let Some(w_id) = worker_id {
+        let release_res = match body.defer_after_secs.filter(|&s| s > 0) {
+            Some(secs) => {
+                state
+                    .queue
+                    .release_lease_after(&job_id, w_id, std::time::Duration::from_secs(secs))
+                    .await
+            }
+            None => state.queue.release_lease(&job_id, w_id).await,
+        };
+        if let Err(err) = release_res {
+            warn!(job_id = %job_id, worker_id = %w_id, error = %err, "failed releasing job lease");
+        }
+    }
+
+    let msg = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("released job lease back to pending queue (shutdown or staging deferral)");
+    record_worker_log(&state, &job_id, &video_id, worker_id, "WARN", "lease_released", msg).await;
+
+    Ok(Json(WorkerCallbackAck {
+        ok: true,
+        job_id,
+        video_id,
+    }))
+}
+
+async fn cleanup_worker_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<WorkerCleanupPayload>,
+) -> Result<Json<WorkerCallbackAck>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if video.status != VideoStatus::Ready {
+        cleanup_published_artifacts(
+            &state,
+            &video.storage_location,
+            video.tenant_id.as_deref(),
+            &video_id,
+            body.cmaf_only,
+        )
+        .await;
+    }
+
+    if body.cancel {
+        let worker_id = body
+            .worker_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                job_record
+                    .as_ref()
+                    .and_then(|j| j.claimed_by.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(w_id) = worker_id {
+            let _ = state.queue.complete(&job_id, w_id).await;
+        }
+        let msg = body
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("job cancelled or parent video deleted");
+        record_worker_log(&state, &job_id, &video_id, worker_id, "WARN", "cancelled", msg).await;
     }
 
     Ok(Json(WorkerCallbackAck {
         ok: true,
         job_id,
-        video_id: claims.video_id,
+        video_id,
     }))
 }
 
@@ -289,15 +2000,7 @@ async fn handle_worker_invoke(
             })),
         );
     };
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| {
-            let t = raw.trim();
-            t.get(..7)
-                .filter(|p| p.eq_ignore_ascii_case("bearer "))
-                .map(|_| t[7..].trim())
-        });
+    let bearer = extract_bearer_token(&headers);
     let tok_opt = maybe_token.as_deref().or(bearer);
     let Some(tok) = tok_opt else {
         return (

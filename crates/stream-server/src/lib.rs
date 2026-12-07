@@ -43,8 +43,9 @@ use stream_storage::{
     NoopDevCipher, OpenDalStorage,
 };
 use stream_worker::{
-    ComputeDispatchBridge, HttpWebhookNotifier, MaintenanceCoordinator, OrchestratorDeps,
-    PipelineOrchestrator,
+    resolve_worker_control_token_from_env, ComputeDispatchBridge, HttpWorkerControlClient,
+    HttpWebhookNotifier, MaintenanceCoordinator, MediaPipelineRunner, MediaRunnerConfig,
+    OrchestratorDeps, PipelineOrchestrator,
 };
 pub use telemetry::{init_tracing, OtelGuard};
 use tokio::net::TcpListener;
@@ -90,7 +91,8 @@ pub struct PlaybackRuntime {
 /// Dedicated worker-plane runtime (`stream-worker` binary).
 pub struct WorkerRuntime {
     pub config: AppConfig,
-    pub orchestrator: PipelineOrchestrator,
+    pub orchestrator: Option<PipelineOrchestrator>,
+    pub remote_runner: Option<MediaPipelineRunner>,
     pub maintenance: Option<MaintenanceCoordinator>,
     pub metrics: Arc<dyn MetricsRecorder>,
     pub capabilities: MediaCapabilities,
@@ -467,8 +469,20 @@ pub async fn build_playback_runtime(cfg: AppConfig) -> CoreResult<PlaybackRuntim
 
 /// Initializes the dedicated Worker Plane runtime (`stream-worker` binary).
 ///
-/// Never runs DB migrations and skips `HotReloadableAuthPolicy` initialization.
+/// When `STREAM_CONTROL_PLANE_URL` is configured, initializes a DB-less, secret-less
+/// [`MediaPipelineRunner`] backed by [`HttpWorkerControlClient`] without opening any database
+/// connection or requiring `STREAM_MASTER_KEY`. Otherwise uses direct SQL (`PipelineOrchestrator`)
+/// without running DB migrations or initializing `HotReloadableAuthPolicy`.
 pub async fn build_worker_runtime(cfg: AppConfig) -> CoreResult<WorkerRuntime> {
+    if let Some(control_plane_url) = std::env::var("STREAM_CONTROL_PLANE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let token = resolve_worker_control_token_from_env(&cfg);
+        return build_remote_worker_runtime(cfg, control_plane_url, token).await;
+    }
+
     if !matches!(
         cfg.server.mode,
         ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp
@@ -496,12 +510,95 @@ pub async fn build_worker_runtime(cfg: AppConfig) -> CoreResult<WorkerRuntime> {
 
     Ok(WorkerRuntime {
         config: cfg,
-        orchestrator,
+        orchestrator: Some(orchestrator),
+        remote_runner: None,
         maintenance,
         metrics: core.metrics,
         capabilities,
         shutting_down: core.shutting_down,
         control_bus_shutdown: core.control_bus_shutdown,
+    })
+}
+
+/// Initializes a DB-less, secret-less remote HTTP Worker Plane runtime targeting `control_plane_url`.
+pub async fn build_remote_worker_runtime(
+    cfg: AppConfig,
+    control_plane_url: String,
+    control_token: Option<String>,
+) -> CoreResult<WorkerRuntime> {
+    if !matches!(
+        cfg.server.mode,
+        ServerMode::Worker | ServerMode::WorkerOnce | ServerMode::WorkerHttp
+    ) {
+        return Err(CoreError::Validation(format!(
+            "stream-worker requires worker, worker-once, or worker-http mode (got '{}')",
+            cfg.server.mode.as_str()
+        )));
+    }
+    cfg.validate()?;
+
+    let metrics: Arc<dyn MetricsRecorder> = if cfg.observability.metrics_enabled {
+        Arc::new(PrometheusMetricsRecorder::new())
+    } else {
+        Arc::new(NoopMetricsRecorder)
+    };
+    let capabilities = detect_capabilities(cfg.transcoder.accel, cfg.transcoder.packager).await;
+    let worker_id = format!("worker-{}", new_id());
+    let control = Arc::new(
+        HttpWorkerControlClient::new(control_plane_url, control_token)?
+            .with_worker_id(worker_id.clone()),
+    );
+
+    let probe_timeout = Duration::from_secs(cfg.transcoder.probe_timeout_secs);
+    let transcode_timeout = Duration::from_secs(cfg.transcoder.transcode_timeout_secs);
+    let inspector: Arc<dyn MediaInspector> =
+        Arc::new(FfprobeInspector::new().with_timeout(probe_timeout));
+    let transcoder: Arc<dyn TranscodeEngine> = Arc::new(
+        FfmpegTranscoder::with_encoder(capabilities.encoder)
+            .with_probe_timeout(probe_timeout)
+            .with_timeout(transcode_timeout),
+    );
+    let packager: Arc<dyn Packager> = Arc::new(
+        AutoPackager::with_shaka_available(capabilities.shaka_available)
+            .with_timeout(transcode_timeout),
+    );
+
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    let runner_cfg = MediaRunnerConfig {
+        worker_id,
+        hostname,
+        worker_mode: cfg.server.mode.as_str().to_string(),
+        executor_kind: "remote_http".to_string(),
+        accel: cfg.transcoder.accel,
+        raw_staging_dir: PathBuf::from(&cfg.transcoder.raw_staging_dir),
+        min_free_staging_bytes: cfg.transcoder.min_free_staging_bytes,
+        max_concurrent_jobs: cfg.transcoder.max_concurrent_jobs.max(1) as u32,
+        lease_secs: 60,
+        heartbeat_interval: None,
+        progress_step_pct: 5,
+        retry_after_secs: 10,
+        poll_interval: Duration::from_millis(500),
+        shutdown_drain_timeout: None,
+        supports_ffmpeg: capabilities.ffmpeg_available,
+        supports_shaka: capabilities.shaka_available,
+        encoder: capabilities.encoder.as_str().to_string(),
+    };
+
+    let runner = MediaPipelineRunner::new(control, inspector, transcoder, packager, runner_cfg)
+        .with_metrics(Arc::clone(&metrics));
+
+    Ok(WorkerRuntime {
+        config: cfg,
+        orchestrator: None,
+        remote_runner: Some(runner),
+        maintenance: None,
+        metrics,
+        capabilities,
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        control_bus_shutdown: CancellationToken::new(),
     })
 }
 
@@ -994,25 +1091,206 @@ pub async fn run_worker_runtime(
 ) -> CoreResult<()> {
     info!(
         mode = runtime.config.server.mode.as_str(),
+        remote_http = runtime.remote_runner.is_some(),
         ffmpeg_available = runtime.capabilities.ffmpeg_available,
         ffprobe_available = runtime.capabilities.ffprobe_available,
         shaka_available = runtime.capabilities.shaka_available,
         encoder = runtime.capabilities.encoder.as_str(),
         "starting stream-worker"
     );
-    let res = run_worker_mode(
-        &runtime.config,
-        runtime.orchestrator,
-        runtime.maintenance,
-        runtime.metrics,
-        runtime.shutting_down,
-        job_id,
-        claim_next,
-        shutdown,
-    )
-    .await;
+    let res = if let Some(runner) = runtime.remote_runner {
+        run_remote_worker_mode(
+            &runtime.config,
+            runner,
+            runtime.metrics,
+            runtime.shutting_down,
+            job_id,
+            claim_next,
+            shutdown,
+        )
+        .await
+    } else {
+        let orchestrator = runtime.orchestrator.ok_or_else(|| {
+            CoreError::External("worker runtime missing both orchestrator and remote_runner".into())
+        })?;
+        run_worker_mode(
+            &runtime.config,
+            orchestrator,
+            runtime.maintenance,
+            runtime.metrics,
+            runtime.shutting_down,
+            job_id,
+            claim_next,
+            shutdown,
+        )
+        .await
+    };
     runtime.control_bus_shutdown.cancel();
     res
+}
+
+async fn run_remote_worker_mode(
+    cfg: &AppConfig,
+    runner: MediaPipelineRunner,
+    metrics: Arc<dyn MetricsRecorder>,
+    shutting_down: Arc<AtomicBool>,
+    job_id: Option<String>,
+    claim_next: bool,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    let grace_secs = cfg.server.shutdown_grace_secs;
+    match cfg.server.mode {
+        ServerMode::Worker => {
+            let metrics_task = if cfg.observability.metrics_enabled {
+                if let Some(addr) = cfg
+                    .observability
+                    .worker_metrics_listen_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let listener = bind_addr(addr).await?;
+                    let local_addr = listener
+                        .local_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|_| addr.to_string());
+                    info!(address = %local_addr, "Worker metrics HTTP server listening");
+                    let metrics_router = stream_api::build_worker_metrics_router(
+                        Arc::clone(&metrics),
+                        cfg.observability.metrics_enabled,
+                        cfg.observability.metrics_auth_token.clone(),
+                    );
+                    let metrics_shutdown = shutdown.clone();
+                    let metrics_shutting_down = Arc::clone(&shutting_down);
+                    Some(tokio::spawn(async move {
+                        serve_http(
+                            listener,
+                            metrics_router,
+                            metrics_shutdown,
+                            metrics_shutting_down,
+                            grace_secs,
+                        )
+                        .await
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            runner.run_worker_loop(shutdown, grace_secs).await;
+            if let Some(handle) = metrics_task {
+                match handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(err),
+                    Err(err) => {
+                        return Err(CoreError::External(format!(
+                            "worker metrics listener task failed: {err}"
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        }
+        ServerMode::WorkerOnce => {
+            let target = resolve_worker_once_target(job_id.as_deref(), claim_next)?;
+            match target {
+                WorkerOnceTarget::JobId(target_job) => {
+                    let _ = runner.execute_by_id(&target_job, shutdown).await?;
+                }
+                WorkerOnceTarget::ClaimNext => {
+                    let _ = runner.execute_next(shutdown).await?;
+                }
+            }
+            Ok(())
+        }
+        ServerMode::WorkerHttp => {
+            serve_remote_worker_http_listener(cfg, runner, metrics, shutdown).await
+        }
+        other => Err(CoreError::Validation(format!(
+            "unexpected worker mode '{}'",
+            other.as_str()
+        ))),
+    }
+}
+
+async fn serve_remote_worker_http_listener(
+    cfg: &AppConfig,
+    runner: MediaPipelineRunner,
+    metrics: Arc<dyn MetricsRecorder>,
+    shutdown: CancellationToken,
+) -> CoreResult<()> {
+    let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let listener = bind_addr(&addr).await?;
+    let local_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| addr.clone());
+    info!(address = %local_addr, "Remote HTTP Worker serverless listener active");
+
+    struct RemoteRunnerHttpHandler {
+        runner: MediaPipelineRunner,
+        shutdown: CancellationToken,
+    }
+
+    #[async_trait::async_trait]
+    impl stream_api::WorkerHttpHandler for RemoteRunnerHttpHandler {
+        async fn execute_job_id(&self, job_id: &str) -> CoreResult<String> {
+            let executed = self
+                .runner
+                .execute_by_id(job_id, self.shutdown.clone())
+                .await?;
+            Ok(format!("executed={executed}"))
+        }
+    }
+
+    let signing_secret = resolve_worker_http_signing_secret(cfg)?;
+    let router = stream_api::build_worker_http_router_with_metrics(
+        Arc::new(RemoteRunnerHttpHandler {
+            runner,
+            shutdown: shutdown.clone(),
+        }),
+        Some(signing_secret),
+        Some(metrics),
+        cfg.observability.metrics_enabled,
+        cfg.observability.metrics_auth_token.clone(),
+    );
+
+    serve_http(
+        listener,
+        router,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        cfg.server.shutdown_grace_secs,
+    )
+    .await
+}
+
+fn resolve_worker_http_signing_secret(cfg: &AppConfig) -> CoreResult<String> {
+    for env_key in [
+        "STREAM_MASTER_KEY",
+        "STREAM_DISPATCH_WEBHOOK_SECRET",
+        "STREAM_WORKER_CONTROL_TOKEN",
+    ] {
+        if let Ok(v) = std::env::var(env_key) {
+            let trimmed = v.trim();
+            if trimmed.len() >= stream_core::MIN_HMAC_SECRET_BYTES {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    cfg.auth
+        .jwt_hs256_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "--mode worker-http requires a >=32-byte signing secret via STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, STREAM_WORKER_CONTROL_TOKEN, or auth.jwt_hs256_secret"
+                    .into(),
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1307,30 +1585,7 @@ async fn serve_worker_http_listener(
         }
     }
 
-    let signing_secret = std::env::var("STREAM_MASTER_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-        .or_else(|| {
-            std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-        })
-        .or_else(|| {
-            cfg.auth
-                .jwt_hs256_secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-                .map(ToOwned::to_owned)
-        })
-        .ok_or_else(|| {
-            CoreError::Validation(
-                "--mode worker-http requires a >=32-byte signing secret via STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, or auth.jwt_hs256_secret"
-                    .into(),
-            )
-        })?;
+    let signing_secret = resolve_worker_http_signing_secret(cfg)?;
     let router = stream_api::build_worker_http_router_with_metrics(
         Arc::new(OrchestratorHttpHandler {
             orchestrator: Arc::new(orchestrator),
@@ -2452,5 +2707,31 @@ mod tests {
             worker_deps.auth.is_none(),
             "stream-worker must skip HotReloadableAuthPolicy initialization"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_worker_runtime_requires_zero_database_and_zero_master_key() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.server.mode = ServerMode::Worker;
+        // Point database.url at an unreachable/nonexistent DB; remote HTTP worker must NEVER connect to it.
+        cfg.database.url = format!(
+            "sqlite://{}?mode=ro",
+            dir.path().join("does-not-exist.db").display()
+        );
+        cfg.database.connect_retry_max_wait_secs = 0;
+        cfg.transcoder.raw_staging_dir = dir.path().join("staging").to_string_lossy().into_owned();
+        cfg.transcoder.encryption_mode = "aes128".to_string();
+
+        let rt = build_remote_worker_runtime(
+            cfg,
+            "https://control-plane.internal:8443".to_string(),
+            Some("worker-control-token-only".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(rt.orchestrator.is_none());
+        assert!(rt.remote_runner.is_some());
+        assert!(rt.maintenance.is_none());
     }
 }

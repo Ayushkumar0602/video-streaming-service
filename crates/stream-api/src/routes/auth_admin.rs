@@ -347,6 +347,7 @@ pub async fn update_policy(
     let saved = state.metadata.upsert_auth_policy_state(&next_state).await?;
     sync_dynamic_auth_if_present(&state).await?;
     sync_runtime_policy_auth_snapshot(&state, &saved).await?;
+    state.manifest_cache.invalidate_all();
     let _ = state
         .control_bus
         .publish(ClusterEvent::AuthPolicyChanged {
@@ -731,6 +732,7 @@ pub(crate) async fn sync_auth_policy_from_manifest(
     };
     let saved = state.metadata.upsert_auth_policy_state(&next_state).await?;
     sync_dynamic_auth_if_present(state).await?;
+    state.manifest_cache.invalidate_all();
     let _ = state
         .control_bus
         .publish(ClusterEvent::AuthPolicyChanged {

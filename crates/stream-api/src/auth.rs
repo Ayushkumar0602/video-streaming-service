@@ -1066,6 +1066,17 @@ impl HotReloadableAuthPolicy {
         Ok(())
     }
 
+    /// Reloads dynamic auth state from `MetadataStore`, returning `true` if policy version,
+    /// `allow_public_streams`, or `mode` changed since the previous snapshot.
+    pub async fn sync_from_store_changed(&self) -> CoreResult<bool> {
+        let prev = self.snapshot().await;
+        self.sync_from_store().await?;
+        let next = self.snapshot().await;
+        Ok(prev.version != next.version
+            || prev.allow_public_streams != next.allow_public_streams
+            || prev.mode != next.mode)
+    }
+
     /// Immediately evicts a revoked dynamic API key from live verification without waiting
     /// for periodic sync, and refreshes active keys from storage.
     pub async fn evict_api_key(&self, key_id: &str) {

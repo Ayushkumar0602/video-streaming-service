@@ -1433,6 +1433,10 @@ pub trait EdgeUrlSigner: Send + Sync {
     fn is_per_request_signed(&self) -> bool {
         false
     }
+    /// Returns `true` when this signer actively signs URLs (returns `false` for [`NoopEdgeUrlSigner`]).
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 /// Default pass-through [`EdgeUrlSigner`] that returns the unsigned public URL unchanged.
@@ -1443,6 +1447,10 @@ pub struct NoopEdgeUrlSigner;
 impl EdgeUrlSigner for NoopEdgeUrlSigner {
     async fn sign_url(&self, raw_url: &str, _expires_in_secs: u64) -> CoreResult<String> {
         Ok(raw_url.to_string())
+    }
+
+    fn is_active(&self) -> bool {
+        false
     }
 }
 

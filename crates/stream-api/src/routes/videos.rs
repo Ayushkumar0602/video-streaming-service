@@ -81,10 +81,15 @@ impl VideoResponse {
         renditions: Option<Vec<Rendition>>,
         playback_signer: Option<&PlaybackTokenSigner>,
     ) -> Result<Self, ApiError> {
-        let resolved_storage = state
-            .storage_resolver
-            .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
-            .ok();
+        let allow_public = state.effective_allow_public_streams();
+        let resolved_storage = if allow_public {
+            state
+                .storage_resolver
+                .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
+                .ok()
+        } else {
+            None
+        };
         let hls_key = StorageKeys::cmaf_master_hls(&video.id)?;
         let direct_hls_url = resolved_storage
             .as_ref()

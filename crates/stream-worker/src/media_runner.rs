@@ -529,7 +529,7 @@ impl MediaPipelineRunner {
         if manifest.attempt > 1 {
             let _ = self
                 .control
-                .cleanup_partial_uploads(&manifest.job_id, manifest)
+                .cleanup_partial_uploads(&manifest.job_id, manifest, true)
                 .await;
         }
 
@@ -991,7 +991,7 @@ impl MediaPipelineRunner {
         if upload_started || deleted_remotely {
             let _ = self
                 .control
-                .cleanup_partial_uploads(&manifest.job_id, manifest)
+                .cleanup_partial_uploads(&manifest.job_id, manifest, false)
                 .await;
         }
 

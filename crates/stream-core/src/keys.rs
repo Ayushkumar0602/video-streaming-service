@@ -102,6 +102,11 @@ impl StorageKeys {
         ))
     }
 
+    /// Validates a relative object path segment (rejecting traversal, empty segments, and control chars).
+    pub fn validate_relative_path(rel_path: &str) -> CoreResult<String> {
+        validate_relative_path(rel_path)
+    }
+
     /// Returns the staging object key for a presigned direct-to-object-store upload (`uploads/{upload_id}/presigned`).
     pub fn upload_presigned(upload_id: &str) -> CoreResult<String> {
         validate_id(upload_id, "upload_id")?;

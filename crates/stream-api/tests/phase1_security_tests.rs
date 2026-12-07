@@ -162,7 +162,7 @@ async fn setup_test_env(
         url_signer: url_signer.unwrap_or_else(|| Arc::new(NoopEdgeUrlSigner)),
         rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
         idempotency_locks: IdempotencyLockPool::default(),
-        playback_signer: None,
+        playback_signer: AppState::build_playback_signer(&cfg.auth),
         metrics: Arc::new(NoopMetricsRecorder),
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -508,4 +508,315 @@ async fn admin_bootstrap_token_fails_closed_and_writes_redacted_audit_events() {
     assert!(events
         .iter()
         .any(|e| e["action"] == "video.delete" && e["target_id"] == "vid-p1-audit"));
+}
+
+#[tokio::test]
+async fn private_video_metadata_suppresses_unsigned_direct_origin_urls() {
+    let mut cfg = AppConfig::default();
+    cfg.storage.public_base_url = Some("https://cdn.example.com".into());
+    cfg.auth.allow_public_streams = false;
+    cfg.auth.playback_signing_secret = Some("0123456789abcdef0123456789abcdef".into());
+
+    let (dir, app, metadata, _) = setup_test_env(cfg, None, false).await;
+    let local_store: Arc<dyn StorageBackend> = Arc::new(
+        OpenDalStorage::from_config(&stream_core::StorageConfig {
+            local_root: dir.path().join("storage").to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    seed_ready_video(&metadata, &local_store, "vid-p1-priv-nodirect").await;
+    local_store
+        .put_bytes(
+            "videos/vid-p1-priv-nodirect/cmaf/v_720p/playlist.m3u8",
+            Bytes::from_static(
+                b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n",
+            ),
+        )
+        .await
+        .unwrap();
+    local_store
+        .put_bytes(
+            "videos/vid-p1-priv-nodirect/cmaf/manifest.mpd",
+            Bytes::from_static(
+                b"<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period id=\"0\"/></MPD>",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // GET /v1/videos must omit direct_hls_url and direct_dash_url while issuing playback_token.
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let videos = list_json["videos"].as_array().unwrap();
+    assert_eq!(videos.len(), 1);
+    let list_item = &videos[0];
+    assert!(
+        list_item["playback_token"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty()),
+        "private video list response must include playback_token"
+    );
+    assert!(
+        list_item["direct_hls_url"].is_null(),
+        "private video must suppress direct_hls_url, got {:?}",
+        list_item["direct_hls_url"]
+    );
+    assert!(
+        list_item["direct_dash_url"].is_null(),
+        "private video must suppress direct_dash_url, got {:?}",
+        list_item["direct_dash_url"]
+    );
+
+    // GET /v1/videos/{id} must also omit direct_hls_url and direct_dash_url while issuing playback_token.
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos/vid-p1-priv-nodirect")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json: Value =
+        serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let playback_token = detail_json["playback_token"]
+        .as_str()
+        .expect("private video detail response must include playback_token")
+        .to_string();
+    assert!(
+        detail_json["direct_hls_url"].is_null(),
+        "private video detail must suppress direct_hls_url, got {:?}",
+        detail_json["direct_hls_url"]
+    );
+    assert!(
+        detail_json["direct_dash_url"].is_null(),
+        "private video detail must suppress direct_dash_url, got {:?}",
+        detail_json["direct_dash_url"]
+    );
+
+    // Manifest endpoints and abr-config must not leak unsigned public_base_url prefixes.
+    let master_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/streams/vid-p1-priv-nodirect/master.m3u8?token={playback_token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(master_resp.status(), StatusCode::OK);
+    let master_body = String::from_utf8(
+        master_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !master_body.contains("https://cdn.example.com"),
+        "private master.m3u8 leaked unsigned CDN URL: {master_body}"
+    );
+    assert!(master_body.contains("v_720p/playlist.m3u8"));
+
+    let mpd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/streams/vid-p1-priv-nodirect/manifest.mpd?token={playback_token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mpd_resp.status(), StatusCode::OK);
+    let mpd_body = String::from_utf8(
+        mpd_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !mpd_body.contains("https://cdn.example.com"),
+        "private manifest.mpd leaked unsigned CDN BaseURL: {mpd_body}"
+    );
+
+    let media_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/streams/vid-p1-priv-nodirect/v_720p/playlist.m3u8?token={playback_token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(media_resp.status(), StatusCode::OK);
+    let media_body = String::from_utf8(
+        media_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !media_body.contains("https://cdn.example.com"),
+        "private media playlist without edge signer leaked unsigned CDN URL: {media_body}"
+    );
+
+    let abr_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/videos/vid-p1-priv-nodirect/abr-config?token={playback_token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abr_resp.status(), StatusCode::OK);
+    let abr_json: Value =
+        serde_json::from_slice(&abr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        abr_json["direct_segment_uris"], false,
+        "private stream without edge signer or presigned URL must report direct_segment_uris=false"
+    );
+}
+
+#[tokio::test]
+async fn private_stream_with_edge_signer_allows_signed_segments_but_suppresses_unsigned_origin_urls(
+) {
+    let mut cfg = AppConfig::default();
+    cfg.storage.public_base_url = Some("https://cdn.example.com".into());
+    cfg.storage.edge_signing_mode = stream_core::EdgeSigningMode::CloudflareHmac;
+    cfg.auth.allow_public_streams = false;
+    cfg.auth.playback_signing_secret = Some("0123456789abcdef0123456789abcdef".into());
+
+    let hmac_signer: Arc<dyn EdgeUrlSigner> =
+        Arc::new(CloudflareHmacSigner::new(b"0123456789abcdef0123456789abcdef").unwrap());
+    let (dir, app, metadata, _) = setup_test_env(cfg, Some(hmac_signer), false).await;
+    let local_store: Arc<dyn StorageBackend> = Arc::new(
+        OpenDalStorage::from_config(&stream_core::StorageConfig {
+            local_root: dir.path().join("storage").to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    seed_ready_video(&metadata, &local_store, "vid-p1-priv-signed").await;
+    local_store
+        .put_bytes(
+            "videos/vid-p1-priv-signed/cmaf/v_720p/playlist.m3u8",
+            Bytes::from_static(
+                b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n",
+            ),
+        )
+        .await
+        .unwrap();
+    local_store
+        .put_bytes(
+            "videos/vid-p1-priv-signed/cmaf/manifest.mpd",
+            Bytes::from_static(
+                b"<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period id=\"0\"/></MPD>",
+            ),
+        )
+        .await
+        .unwrap();
+
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos/vid-p1-priv-signed")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json: Value =
+        serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let playback_token = detail_json["playback_token"].as_str().unwrap().to_string();
+    assert!(detail_json["direct_hls_url"].is_null());
+    assert!(detail_json["direct_dash_url"].is_null());
+
+    // Media playlist emits edge-signed segment URLs.
+    let media_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/streams/vid-p1-priv-signed/v_720p/playlist.m3u8?token={playback_token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(media_resp.status(), StatusCode::OK);
+    let media_body = String::from_utf8(
+        media_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(media_body.contains(
+        "https://cdn.example.com/videos/vid-p1-priv-signed/cmaf/v_720p/seg_00001.m4s?exp="
+    ));
+    assert!(media_body.contains("&sig="));
+
+    // abr-config reports direct_segment_uris=true when active edge signing is configured.
+    let abr_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/videos/vid-p1-priv-signed/abr-config?token={playback_token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abr_resp.status(), StatusCode::OK);
+    let abr_json: Value =
+        serde_json::from_slice(&abr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(abr_json["direct_segment_uris"], true);
 }

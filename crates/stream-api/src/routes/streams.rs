@@ -420,23 +420,24 @@ pub async fn get_stream_artifact(
                 .await?
                 .map(|url| (url, true))
         } else if let Some(ref base) = delivery.public_base_url {
+            let allow_public = state.effective_allow_public_streams();
             let clean_base = base.trim_end_matches('/');
             let raw_url = format!("{clean_base}/{storage_key}");
-            if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix {
+            let candidate = if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix {
                 let wildcard = format!("{clean_base}/videos/{id}/{scope_prefix}/*");
                 match state
                     .url_signer
                     .sign_prefix_query(&wildcard, ttl, delivery.cloudfront_prefix_bucket_secs)
                     .await?
                 {
-                    Some(prefix_q) => Some((
+                    Some(prefix_q) => (
                         state.url_signer.apply_prefix_query(&raw_url, &prefix_q),
                         false,
-                    )),
-                    None => Some((state.url_signer.sign_url(&raw_url, ttl).await?, true)),
+                    ),
+                    None => (state.url_signer.sign_url(&raw_url, ttl).await?, true),
                 }
             } else if delivery.edge_signing_mode == EdgeSigningMode::None {
-                Some((raw_url, false))
+                (raw_url.clone(), false)
             } else {
                 let signed_url = state.url_signer.sign_url(&raw_url, ttl).await?;
                 let per_req = matches!(
@@ -445,8 +446,9 @@ pub async fn get_stream_artifact(
                         | EdgeSigningMode::CloudflareHmac
                         | EdgeSigningMode::PresignedGet
                 ) || state.url_signer.is_per_request_signed();
-                Some((signed_url, per_req))
-            }
+                (signed_url, per_req)
+            };
+            Some(candidate).filter(|(url, _)| allow_public || url != &raw_url)
         } else {
             storage
                 .presign_get_for_edge(&storage_key, ttl)
@@ -980,15 +982,20 @@ impl EffectiveDeliveryConfig {
                 || state.url_signer.is_per_request_signed())
     }
 
-    fn static_media_rewrite_base(&self, _state: &AppState) -> Option<String> {
-        if !self.direct_segment_uris || self.is_proxy_forced() || self.is_presigned_forced() {
+    fn static_media_rewrite_base(&self, state: &AppState) -> Option<String> {
+        if !state.effective_allow_public_streams()
+            || !self.direct_segment_uris
+            || self.is_proxy_forced()
+            || self.is_presigned_forced()
+        {
             return None;
         }
         self.public_base_url.clone()
     }
 
     fn master_or_mpd_rewrite_base(&self, state: &AppState) -> Option<String> {
-        if !self.direct_segment_uris
+        if !state.effective_allow_public_streams()
+            || !self.direct_segment_uris
             || self.is_proxy_forced()
             || self.is_presigned_forced()
             || self.requires_dynamic_segment_signing(state)
@@ -1215,6 +1222,10 @@ async fn sign_unique_delivery_urls(
         return Ok((url_map, false));
     }
 
+    let allow_public = state.effective_allow_public_streams();
+    if !allow_public && delivery.edge_signing_mode == EdgeSigningMode::None {
+        return Ok((url_map, false));
+    }
     let Some(ref base) = delivery.public_base_url else {
         return Ok((url_map, false));
     };
@@ -1236,22 +1247,22 @@ async fn sign_unique_delivery_urls(
             .await?
         {
             for (orig_uri, full) in raw_urls {
-                url_map.insert(
-                    orig_uri,
-                    state.url_signer.apply_prefix_query(&full, &prefix_q),
-                );
+                let signed = state.url_signer.apply_prefix_query(&full, &prefix_q);
+                if allow_public || signed != full {
+                    url_map.insert(orig_uri, signed);
+                }
             }
             return Ok((url_map, true));
         }
     }
 
     let url_signer = Arc::clone(&state.url_signer);
-    let signed_pairs: Vec<(String, String)> = stream::iter(raw_urls)
+    let signed_pairs: Vec<(String, String, String)> = stream::iter(raw_urls)
         .map(|(orig_uri, full)| {
             let signer = Arc::clone(&url_signer);
             async move {
                 let signed = signer.sign_url(&full, ttl).await?;
-                Ok::<(String, String), CoreError>((orig_uri, signed))
+                Ok::<(String, String, String), CoreError>((orig_uri, full, signed))
             }
         })
         .buffer_unordered(16)
@@ -1260,8 +1271,10 @@ async fn sign_unique_delivery_urls(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
 
-    for (orig_uri, signed) in signed_pairs {
-        url_map.insert(orig_uri, signed);
+    for (orig_uri, full, signed) in signed_pairs {
+        if allow_public || signed != full {
+            url_map.insert(orig_uri, signed);
+        }
     }
     Ok((url_map, false))
 }
@@ -1689,6 +1702,12 @@ pub async fn get_video_abr_config(
         .collect();
     ladder.sort_by_key(|v| v["bitrate_kbps"].as_u64().unwrap_or(0));
 
+    let direct_segment_uris = delivery.direct_segment_uris
+        && !delivery.is_proxy_forced()
+        && (state.effective_allow_public_streams()
+            || delivery.is_presigned_forced()
+            || delivery.requires_dynamic_segment_signing(&state));
+
     let payload = serde_json::json!({
         "video_id": id,
         "strategy": abr.strategy,
@@ -1696,7 +1715,7 @@ pub async fn get_video_abr_config(
         "min_payload_sample_bytes": abr.min_payload_sample_bytes,
         "min_buffer_secs": abr.min_buffer_secs,
         "max_buffer_secs": abr.max_buffer_secs,
-        "direct_segment_uris": delivery.direct_segment_uris && !delivery.is_proxy_forced(),
+        "direct_segment_uris": direct_segment_uris,
         "renditions": ladder,
     });
     Ok((

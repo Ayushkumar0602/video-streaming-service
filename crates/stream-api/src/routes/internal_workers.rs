@@ -405,18 +405,21 @@ async fn resolve_job_context(
 ) -> Result<(String, Option<AdminJobRecord>), ApiError> {
     match auth {
         WorkerCallerAuth::JobToken { claims, .. } => {
-            let jobs = state
-                .metadata
-                .list_admin_jobs_for_video(&claims.video_id, 50)
-                .await?;
-            let job = jobs.into_iter().find(|j| j.job_id == job_id);
+            let job = state.metadata.get_admin_job(job_id).await?;
+            if let Some(ref j) = job {
+                if j.video_id != claims.video_id {
+                    return Err(ApiError(CoreError::Forbidden(
+                        "job token video_id does not match job record".into(),
+                    )));
+                }
+            }
             Ok((claims.video_id.clone(), job))
         }
         WorkerCallerAuth::ControlSecret => {
-            let jobs = state.metadata.list_admin_jobs(None, 200).await?;
-            let job = jobs
-                .into_iter()
-                .find(|j| j.job_id == job_id)
+            let job = state
+                .metadata
+                .get_admin_job(job_id)
+                .await?
                 .ok_or_else(|| ApiError(CoreError::NotFound(format!("job '{job_id}'"))))?;
             Ok((job.video_id.clone(), Some(job)))
         }
@@ -850,7 +853,7 @@ async fn prepare_http_job_manifest(
         .unwrap_or(7200)
         .max(lease_secs * 2);
     let exp_unix = Utc::now().timestamp() + token_ttl_secs;
-    let job_token = mint_job_token(
+    let job_token = match mint_job_token(
         token_secret,
         &SignedJobClaims {
             job_id: job.id.clone(),
@@ -858,15 +861,25 @@ async fn prepare_http_job_manifest(
             tenant_id: video.tenant_id.clone(),
             exp_unix,
         },
-    )?;
+    ) {
+        Ok(tok) => tok,
+        Err(err) => {
+            release_claimed_manifest_on_error(state, &job.id, &job.video_id, worker_id, &err).await;
+            return Err(ApiError(err));
+        }
+    };
 
     let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
-    let source_get_url = match storage.presign_get(&source_key, presign_ttl).await? {
-        Some(url) => Some(url),
-        None => Some(format!(
+    let source_get_url = match storage.presign_get(&source_key, presign_ttl).await {
+        Ok(Some(url)) => Some(url),
+        Ok(None) => Some(format!(
             "{base_url}/v1/internal/workers/jobs/{}/source?token={job_token}",
             job.id
         )),
+        Err(err) => {
+            release_claimed_manifest_on_error(state, &job.id, &job.video_id, worker_id, &err).await;
+            return Err(ApiError(err));
+        }
     };
 
     let delete_raw_after_ready = state
@@ -1418,6 +1431,32 @@ async fn get_worker_job_status(
     Ok(Json(WorkerJobStatusResponse { state: status }))
 }
 
+fn validate_video_artifact_key(
+    video_id: &str,
+    raw: &str,
+    field: &str,
+) -> CoreResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if trimmed.contains("..") {
+        return Err(CoreError::Validation(format!(
+            "{field} '{trimmed}' contains forbidden traversal sequence"
+        )));
+    }
+    let expected_prefix = StorageKeys::video_root(video_id)?;
+    let rel = trimmed.strip_prefix(&expected_prefix).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "{field} '{trimmed}' escapes video prefix '{expected_prefix}'"
+        ))
+    })?;
+    StorageKeys::validate_relative_path(rel)?;
+    Ok(())
+}
+
 fn validate_optional_video_artifact_key(
     video_id: &str,
     key: Option<&str>,
@@ -1426,40 +1465,59 @@ fn validate_optional_video_artifact_key(
     let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    if raw.contains("..") {
-        return Err(CoreError::Validation(format!(
-            "{field} '{raw}' contains forbidden traversal sequence"
-        )));
+    validate_video_artifact_key(video_id, raw, field)
+}
+
+async fn release_claimed_manifest_on_error(
+    state: &AppState,
+    job_id: &str,
+    video_id: &str,
+    worker_id: &str,
+    err: &CoreError,
+) {
+    let _ = state
+        .metadata
+        .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
+        .await;
+    if state.queue.release_lease(job_id, worker_id).await.is_err() {
+        let _ = state
+            .queue
+            .fail(job_id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+            .await;
     }
-    let expected_prefix = StorageKeys::video_root(video_id)?;
-    let rel = raw.strip_prefix(&expected_prefix).ok_or_else(|| {
-        CoreError::Validation(format!(
-            "{field} '{raw}' escapes video prefix '{expected_prefix}'"
-        ))
-    })?;
-    StorageKeys::validate_relative_path(rel)?;
-    Ok(())
 }
 
 async fn complete_job_if_leased(
     state: &AppState,
     job_id: &str,
+    video_already_ready: bool,
     job_record: Option<&AdminJobRecord>,
-) {
+) -> Result<(), ApiError> {
+    if job_record.is_some_and(|j| j.status.eq_ignore_ascii_case("completed")) {
+        return Ok(());
+    }
     let Some(worker_id) = job_record
         .and_then(|j| j.claimed_by.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return;
+        return Ok(());
     };
-    if let Err(err) = state.queue.complete(job_id, worker_id).await {
-        warn!(
-            job_id = %job_id,
-            worker_id = %worker_id,
-            error = %err,
-            "failed to mark transcode job complete"
-        );
+    match state.queue.complete(job_id, worker_id).await {
+        Ok(()) => Ok(()),
+        Err(CoreError::Conflict(msg)) => {
+            let latest_completed = state
+                .metadata
+                .get_admin_job(job_id)
+                .await?
+                .is_some_and(|j| j.status.eq_ignore_ascii_case("completed"));
+            if video_already_ready && latest_completed {
+                Ok(())
+            } else {
+                Err(ApiError(CoreError::Conflict(msg)))
+            }
+        }
+        Err(err) => Err(ApiError(err)),
     }
 }
 
@@ -1494,6 +1552,13 @@ async fn report_worker_complete(
         "storyboard_key",
     )?;
     validate_optional_video_artifact_key(&video_id, body.poster_key.as_deref(), "poster_key")?;
+    for (idx, rendition) in body.renditions.iter().enumerate() {
+        validate_video_artifact_key(
+            &video_id,
+            &rendition.playlist_key,
+            &format!("renditions[{idx}].playlist_key"),
+        )?;
+    }
 
     let video = state.metadata.get_video(&video_id).await?;
     if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
@@ -1503,7 +1568,7 @@ async fn report_worker_complete(
     }
 
     if video.status == VideoStatus::Ready {
-        complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+        complete_job_if_leased(&state, &job_id, true, job_record.as_ref()).await?;
         return Ok(Json(WorkerCallbackAck {
             ok: true,
             job_id,
@@ -1576,7 +1641,7 @@ async fn report_worker_complete(
     if let Err(err) = commit_res {
         if let Ok(latest) = state.metadata.get_video(&video_id).await {
             if latest.status == VideoStatus::Ready {
-                complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+                complete_job_if_leased(&state, &job_id, true, job_record.as_ref()).await?;
                 return Ok(Json(WorkerCallbackAck {
                     ok: true,
                     job_id,
@@ -1587,7 +1652,7 @@ async fn report_worker_complete(
         return Err(ApiError(err));
     }
 
-    complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+    complete_job_if_leased(&state, &job_id, true, job_record.as_ref()).await?;
 
     let delete_raw_after_ready = state
         .storage_resolver
@@ -1662,7 +1727,7 @@ async fn fail_worker_job_inner(
             false,
         )
         .await;
-        complete_job_if_leased(state, job_id, job_record).await;
+        let _ = complete_job_if_leased(state, job_id, false, job_record).await;
         return Err(ApiError(CoreError::Conflict(
             "job cancelled or parent video deleted".into(),
         )));
@@ -1798,7 +1863,7 @@ async fn release_worker_job(
             false,
         )
         .await;
-        complete_job_if_leased(&state, &job_id, job_record.as_ref()).await;
+        let _ = complete_job_if_leased(&state, &job_id, false, job_record.as_ref()).await;
         return Ok(Json(WorkerCallbackAck {
             ok: true,
             job_id,

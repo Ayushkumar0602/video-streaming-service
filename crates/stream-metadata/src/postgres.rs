@@ -2135,6 +2135,37 @@ impl MetadataStore for PostgresMetadataStore {
             .collect()
     }
 
+    async fn get_admin_job(&self, job_id: &str) -> CoreResult<Option<AdminJobRecord>> {
+        let now = Utc::now();
+        let row = sqlx::query(
+            "SELECT
+                j.id AS job_id,
+                j.video_id,
+                j.status,
+                j.attempts,
+                j.max_attempts,
+                j.claimed_by,
+                j.lease_expires_at,
+                j.last_error,
+                v.stage_detail,
+                COALESCE(v.progress_pct, 0) AS progress_pct,
+                j.created_at,
+                j.updated_at
+             FROM jobs j
+             LEFT JOIN videos v ON v.id = j.video_id
+             WHERE j.id = $1
+             LIMIT 1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        row.as_ref()
+            .map(|r| pg_row_to_admin_job_record(r, now))
+            .transpose()
+    }
+
     async fn retry_admin_job(
         &self,
         job_id: &str,

@@ -2464,3 +2464,55 @@ async fn pool_only_and_worker_mode_connect_without_running_migrations() {
     .expect("pool-only playback connect must read migrated schema");
     assert!(playback_pool.store().list_storage_profiles().await.is_ok());
 }
+
+#[tokio::test]
+async fn get_admin_job_returns_oldest_job_beyond_200_limit() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let base_ts = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+
+    for idx in 0..205i64 {
+        let video_id = format!("vid_205_{idx:03}");
+        let job_id = format!("job_205_{idx:03}");
+        let mut vid = VideoAsset::new_vod(&video_id, Some(format!("Video {idx}")), None, None);
+        vid.created_at = base_ts + chrono::Duration::seconds(idx);
+        vid.updated_at = vid.created_at;
+        store
+            .create_video(&vid, &test_upload(&format!("up_{idx:03}"), &video_id, 100))
+            .await
+            .unwrap();
+        let ts = (base_ts + chrono::Duration::seconds(idx)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO jobs (
+                id, video_id, source_key, status, attempts, max_attempts,
+                claimed_by, lease_expires_at, next_run_at, last_error,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'pending', 0, 3, NULL, NULL, ?4, NULL, ?4, ?4)",
+        )
+        .bind(&job_id)
+        .bind(&video_id)
+        .bind(format!("videos/{video_id}/raw/source.mp4"))
+        .bind(&ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
+    let capped = store.list_admin_jobs(None, 200).await.unwrap();
+    assert_eq!(capped.len(), 200);
+    assert!(
+        capped.iter().all(|j| j.job_id != "job_205_000"),
+        "oldest job must fall outside newest-200 list"
+    );
+
+    let found = store
+        .get_admin_job("job_205_000")
+        .await
+        .unwrap()
+        .expect("O(1) get_admin_job must find job beyond 200 limit");
+    assert_eq!(found.job_id, "job_205_000");
+    assert_eq!(found.video_id, "vid_205_000");
+    assert_eq!(found.status, "queued");
+    assert!(store.get_admin_job("missing_job_id").await.unwrap().is_none());
+}

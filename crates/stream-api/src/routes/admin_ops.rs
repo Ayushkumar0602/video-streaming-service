@@ -727,11 +727,16 @@ fn validate_non_negative_u64(raw: Option<i64>, field: &str) -> Result<Option<u64
 
 fn validate_non_negative_u32(raw: Option<i64>, field: &str) -> Result<Option<u32>, ApiError> {
     raw.map(|v| {
-        u32::try_from(v).map_err(|_| {
-            ApiError(CoreError::Validation(format!(
-                "{field} must be a non-negative 32-bit integer"
-            )))
-        })
+        i32::try_from(v)
+            .ok()
+            .filter(|&n| n >= 0)
+            .map(|n| n as u32)
+            .ok_or_else(|| {
+                ApiError(CoreError::Validation(format!(
+                    "{field} must be a non-negative 32-bit integer (0..={})",
+                    i32::MAX
+                )))
+            })
     })
     .transpose()
 }

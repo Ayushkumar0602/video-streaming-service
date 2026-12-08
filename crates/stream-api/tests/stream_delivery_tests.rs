@@ -65,6 +65,8 @@ async fn test_harness(
     };
 
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
+    let streams_rate_limiter =
+        Arc::new(TokenBucketRateLimiter::streams_from_config(&config.server));
     let state = AppState {
         config,
         storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
@@ -85,6 +87,7 @@ async fn test_harness(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(stream_core::NoopMetricsRecorder),
@@ -1471,6 +1474,8 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
     let queue = Arc::new(SqliteJobQueue::new(metadata_store.pool().clone()));
     let metadata: Arc<dyn MetadataStore> = Arc::new(metadata_store);
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
+    let streams_rate_limiter =
+        Arc::new(TokenBucketRateLimiter::streams_from_config(&config.server));
     let state = AppState {
         config,
         storage: counting_storage.clone(),
@@ -1496,6 +1501,7 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(stream_core::NoopMetricsRecorder),
@@ -2079,6 +2085,8 @@ async fn custom_harness(
     let counting_metadata = Arc::new(CountingMetadataStore::new(base_metadata));
 
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
+    let streams_rate_limiter =
+        Arc::new(TokenBucketRateLimiter::streams_from_config(&config.server));
     let state = AppState {
         config,
         storage: counting_storage.clone(),
@@ -2104,6 +2112,7 @@ async fn custom_harness(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: url_signer.unwrap_or_else(|| Arc::new(NoopEdgeUrlSigner)),
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(stream_core::NoopMetricsRecorder),

@@ -864,6 +864,7 @@ async fn build_api_state(
     let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
     let url_signer: Arc<dyn EdgeUrlSigner> = build_edge_url_signer(&cfg.storage)?;
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&cfg.server));
+    let streams_rate_limiter = Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server));
     let playback_signer = AppState::build_playback_signer(&cfg.auth);
     let initial_policy =
         persisted_policy.unwrap_or_else(|| RuntimePolicySnapshot::from_config(cfg));
@@ -887,6 +888,7 @@ async fn build_api_state(
         ready_cache,
         url_signer,
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer,
         metrics: Arc::clone(&core.metrics),

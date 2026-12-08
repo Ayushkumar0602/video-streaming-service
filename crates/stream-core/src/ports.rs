@@ -565,6 +565,19 @@ pub trait MetadataStore: Send + Sync {
         new_offset: u64,
         part: Option<&UploadPartRecord>,
     ) -> CoreResult<()>;
+    /// Records an upload chunk/write and enforces per-tenant `max_storage_bytes` atomically when
+    /// `new_offset` increases the upload's effective reserved byte footprint (e.g. unsized `PUT`).
+    async fn record_upload_chunk_with_quota_check(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.record_upload_chunk(upload_id, writer_token, expected_offset, new_offset, part)
+            .await
+    }
     async fn commit_upload_chunk_and_release(
         &self,
         upload_id: &str,
@@ -1191,6 +1204,16 @@ pub enum HeartbeatOutcome {
 #[async_trait]
 pub trait JobQueue: Send + Sync {
     async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String>;
+    /// Atomically checks per-tenant `max_active_jobs` quota, transitions `video_id` from
+    /// `uploading` to `queued`, and inserts a pending transcode job. Returns `Ok(None)` when
+    /// the video is already `ready`, `processing`, or `queued` with an existing active job.
+    async fn enqueue_admitted_job(
+        &self,
+        video_id: &str,
+        max_attempts: u32,
+    ) -> CoreResult<Option<String>> {
+        self.enqueue(video_id, max_attempts).await.map(Some)
+    }
     async fn claim_next(
         &self,
         worker_id: &str,
@@ -1226,6 +1249,18 @@ pub trait JobQueue: Send + Sync {
         error: &str,
         retry_after_secs: i64,
     ) -> CoreResult<()>;
+    /// Records a job failure, immediately transitioning to `dead` when `retryable == false`
+    /// even if `attempts < max_attempts`.
+    async fn fail_with_options(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        _retryable: bool,
+    ) -> CoreResult<()> {
+        self.fail(job_id, worker_id, error, retry_after_secs).await
+    }
     /// Releases a claimed lease cleanly back to `pending` (for SIGTERM / Spot / disk deferral)
     /// without consuming a retry attempt.
     async fn release_lease(&self, _job_id: &str, _worker_id: &str) -> CoreResult<()> {

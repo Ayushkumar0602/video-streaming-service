@@ -18,6 +18,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use stream_metadata::postgres::check_tenant_active_jobs_quota_pg_tx;
+
 use crate::{compute_future_ts, map_sqlx_err, validate_non_empty};
 
 const JOB_ENQUEUED_CHANNEL: &str = "job_enqueued";
@@ -151,9 +153,13 @@ fn spawn_listener_task(pool: PgPool, signal: Arc<PgJobSignal>, cancel: Cancellat
     }
 }
 
-#[async_trait]
-impl JobQueue for PostgresJobQueue {
-    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+impl PostgresJobQueue {
+    async fn enqueue_inner(
+        &self,
+        video_id: &str,
+        max_attempts: u32,
+        enforce_admission_quota: bool,
+    ) -> CoreResult<Option<String>> {
         validate_non_empty(video_id, "video_id")?;
         if max_attempts == 0 {
             return Err(CoreError::Validation(
@@ -163,16 +169,77 @@ impl JobQueue for PostgresJobQueue {
         let max_attempts_i32 = u32_to_i32(max_attempts, "max_attempts")?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let video_row = sqlx::query("SELECT status, source_key FROM videos WHERE id = $1")
-            .bind(video_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?
-            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+        let video_row = sqlx::query(
+            "SELECT status, source_key, tenant_id FROM videos WHERE id = $1 FOR UPDATE",
+        )
+        .bind(video_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
 
         let status_raw: String = video_row.try_get("status").map_err(map_sqlx_err)?;
         let status = VideoStatus::from_str(&status_raw)?;
-        if status == VideoStatus::Deleted {
+        let tenant_id: Option<String> = video_row.try_get("tenant_id").map_err(map_sqlx_err)?;
+
+        if enforce_admission_quota {
+            match status {
+                VideoStatus::Deleted | VideoStatus::Deleting => {
+                    return Err(CoreError::NotFound(format!("video '{video_id}'")));
+                }
+                VideoStatus::Ready | VideoStatus::Processing => {
+                    tx.commit().await.map_err(map_sqlx_err)?;
+                    return Ok(None);
+                }
+                VideoStatus::Failed => {
+                    return Err(CoreError::Conflict(format!(
+                        "video '{video_id}' cannot be queued from status 'failed'"
+                    )));
+                }
+                VideoStatus::Queued => {
+                    let existing_active: Option<String> = sqlx::query_scalar(
+                        "SELECT id FROM jobs WHERE video_id = $1 AND status IN ('pending', 'leased') LIMIT 1",
+                    )
+                    .bind(video_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    if existing_active.is_some() {
+                        tx.commit().await.map_err(map_sqlx_err)?;
+                        return Ok(None);
+                    }
+                }
+                VideoStatus::Uploading => {}
+            }
+
+            let lock_key = tenant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*");
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
+                .bind(lock_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            check_tenant_active_jobs_quota_pg_tx(&mut tx, tenant_id.as_deref()).await?;
+
+            if status == VideoStatus::Uploading {
+                sqlx::query(
+                    "UPDATE videos
+                     SET status = 'queued',
+                         progress_pct = 0,
+                         updated_at = $1
+                     WHERE id = $2 AND status = 'uploading'",
+                )
+                .bind(Utc::now())
+                .bind(video_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+        } else if status == VideoStatus::Deleted {
             return Err(CoreError::InvalidState {
                 from: VideoStatus::Deleted.as_str().to_string(),
                 to: VideoStatus::Queued.as_str().to_string(),
@@ -231,7 +298,27 @@ impl JobQueue for PostgresJobQueue {
 
         tx.commit().await.map_err(map_sqlx_err)?;
         debug!(job_id = %job_id, video_id = %video_id, max_attempts, "enqueued transcode job (pg)");
-        Ok(job_id)
+        Ok(Some(job_id))
+    }
+}
+
+#[async_trait]
+impl JobQueue for PostgresJobQueue {
+    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+        self.enqueue_inner(video_id, max_attempts, false)
+            .await?
+            .ok_or_else(|| CoreError::InvalidState {
+                from: "ready".into(),
+                to: "queued".into(),
+            })
+    }
+
+    async fn enqueue_admitted_job(
+        &self,
+        video_id: &str,
+        max_attempts: u32,
+    ) -> CoreResult<Option<String>> {
+        self.enqueue_inner(video_id, max_attempts, true).await
     }
 
     async fn claim_next(
@@ -431,6 +518,18 @@ impl JobQueue for PostgresJobQueue {
         error: &str,
         retry_after_secs: i64,
     ) -> CoreResult<()> {
+        self.fail_with_options(job_id, worker_id, error, retry_after_secs, true)
+            .await
+    }
+
+    async fn fail_with_options(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+    ) -> CoreResult<()> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -455,7 +554,7 @@ impl JobQueue for PostgresJobQueue {
         let max_attempts: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
 
         let now = Utc::now();
-        let (next_status, next_run_at) = if attempts < max_attempts {
+        let (next_status, next_run_at) = if retryable && attempts < max_attempts {
             ("pending", compute_future_ts(now, retry_after_secs))
         } else {
             ("dead", now)

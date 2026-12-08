@@ -172,6 +172,7 @@ struct ChunkCommit<'a> {
     completed_at: Option<DateTime<Utc>>,
     part: Option<&'a UploadPartRecord>,
     release_lease: bool,
+    enforce_storage_quota: bool,
 }
 
 /// Persistent SQLite metadata store implementing [`MetadataStore`].
@@ -276,6 +277,7 @@ impl SqliteMetadataStore {
             completed_at,
             part,
             release_lease,
+            enforce_storage_quota,
         } = commit;
         if writer_token.trim().is_empty() {
             return Err(CoreError::Validation(
@@ -295,11 +297,65 @@ impl SqliteMetadataStore {
             u64_to_i64(p.size_bytes, "size_bytes")?;
         }
 
+        let now = Utc::now();
         let completed_ts = completed_at.map(to_sqlite_ts);
-        let now_ts = to_sqlite_ts(Utc::now());
+        let now_ts = to_sqlite_ts(now);
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
+            if enforce_storage_quota {
+                let row = sqlx::query(
+                    "SELECT u.total_bytes, u.received_bytes, v.tenant_id
+                     FROM upload_sessions u
+                     INNER JOIN videos v ON v.id = u.video_id
+                     WHERE u.id = ?1",
+                )
+                .bind(upload_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+
+                if let Some(r) = row {
+                    let prev_total = i64_to_u64(
+                        r.try_get("total_bytes").map_err(map_sqlx_err)?,
+                        "total_bytes",
+                    )?;
+                    let prev_recv = i64_to_u64(
+                        r.try_get("received_bytes").map_err(map_sqlx_err)?,
+                        "received_bytes",
+                    )?;
+                    let tenant_opt: Option<String> =
+                        r.try_get("tenant_id").map_err(map_sqlx_err)?;
+                    let prev_reserved = prev_total.max(prev_recv);
+                    let additional_bytes = new_offset.saturating_sub(prev_reserved);
+                    if additional_bytes > 0 {
+                        let scoped = tenant_opt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(policy) =
+                            resolve_effective_tenant_quota_sqlite_tx(tx.conn(), scoped).await?
+                        {
+                            if let Some(max_bytes) = policy.max_storage_bytes {
+                                let usage =
+                                    get_tenant_usage_sqlite_tx(tx.conn(), scoped, now).await?;
+                                let projected =
+                                    usage.used_storage_bytes.saturating_add(additional_bytes);
+                                if projected > max_bytes {
+                                    return Err(CoreError::QuotaExceeded(format!(
+                                        "tenant '{}' storage usage ({} + {} = {} bytes) exceeds max_storage_bytes ({max_bytes} bytes)",
+                                        usage.tenant_id,
+                                        usage.used_storage_bytes,
+                                        additional_bytes,
+                                        projected
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let result = sqlx::query(
                 "UPDATE upload_sessions
                 SET received_bytes = ?1,
@@ -1109,6 +1165,28 @@ impl MetadataStore for SqliteMetadataStore {
             completed_at: None,
             part,
             release_lease: false,
+            enforce_storage_quota: false,
+        })
+        .await
+    }
+
+    async fn record_upload_chunk_with_quota_check(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_inner(ChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at: None,
+            part,
+            release_lease: false,
+            enforce_storage_quota: true,
         })
         .await
     }
@@ -1130,6 +1208,7 @@ impl MetadataStore for SqliteMetadataStore {
             completed_at,
             part,
             release_lease: true,
+            enforce_storage_quota: false,
         })
         .await
     }
@@ -3801,8 +3880,24 @@ impl MetadataStore for SqliteMetadataStore {
             .max_storage_bytes
             .map(|v| u64_to_i64(v, "max_storage_bytes"))
             .transpose()?;
-        let max_uploads = policy.max_concurrent_uploads.map(i64::from);
-        let max_jobs = policy.max_active_jobs.map(i64::from);
+        let max_uploads = policy
+            .max_concurrent_uploads
+            .map(|v| {
+                i32::try_from(v).map(i64::from).map_err(|_| {
+                    CoreError::Validation(format!(
+                        "max_concurrent_uploads value {v} exceeds i32::MAX"
+                    ))
+                })
+            })
+            .transpose()?;
+        let max_jobs = policy
+            .max_active_jobs
+            .map(|v| {
+                i32::try_from(v).map(i64::from).map_err(|_| {
+                    CoreError::Validation(format!("max_active_jobs value {v} exceeds i32::MAX"))
+                })
+            })
+            .transpose()?;
         let max_duration = policy
             .max_video_duration_secs
             .map(|v| u64_to_i64(v, "max_video_duration_secs"))
@@ -4050,6 +4145,56 @@ async fn resolve_effective_tenant_quota_sqlite_tx(
         }
     }
     get_tenant_quota_sqlite_tx(conn, "*").await
+}
+
+/// Checks whether `tenant_id` is below its effective `max_active_jobs` quota inside an active SQLite transaction.
+pub async fn check_tenant_active_jobs_quota_sqlite_tx(
+    conn: &mut SqliteConnection,
+    tenant_id: Option<&str>,
+) -> CoreResult<()> {
+    let scoped = tenant_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*");
+    let Some(policy) = resolve_effective_tenant_quota_sqlite_tx(conn, scoped).await? else {
+        return Ok(());
+    };
+    let Some(max_jobs) = policy.max_active_jobs else {
+        return Ok(());
+    };
+    let label = scoped.unwrap_or("*");
+    let active_jobs_i64: i64 = if let Some(tid) = scoped {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE v.tenant_id = ?1
+               AND v.status IN ('queued', 'processing')
+               AND j.status IN ('pending', 'leased')",
+        )
+        .bind(tid)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE v.tenant_id IS NULL
+               AND v.status IN ('queued', 'processing')
+               AND j.status IN ('pending', 'leased')",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    let active_jobs = i64_to_u32(active_jobs_i64, "active_jobs")?;
+    if active_jobs >= max_jobs {
+        return Err(CoreError::QuotaExceeded(format!(
+            "tenant '{label}' active jobs ({active_jobs}) reached max_active_jobs ({max_jobs})"
+        )));
+    }
+    Ok(())
 }
 
 async fn get_tenant_usage_sqlite_tx(

@@ -98,6 +98,7 @@ async fn setup_access_control_routers(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: AppState::build_playback_signer(&cfg.auth),
         metrics,

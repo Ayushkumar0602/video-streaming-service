@@ -858,6 +858,37 @@ impl DirectSqlWorkerClient {
             self.commit_already_ready(&job.id).await?;
             return Ok(PreparedSqlJob::AlreadyReady);
         }
+        if video.status == VideoStatus::Failed {
+            let _ = self
+                .queue
+                .fail_with_options(
+                    &job.id,
+                    worker_id,
+                    video
+                        .error_message
+                        .as_deref()
+                        .unwrap_or("parent video already failed"),
+                    0,
+                    false,
+                )
+                .await;
+            self.remove_context(&job.id);
+            return Ok(PreparedSqlJob::AlreadyReady);
+        }
+
+        // Resolve quota and storage before transitioning to Processing so errors never leave a
+        // claimed job leased against a transitioned video without cleanup.
+        let quota_policy = match self
+            .metadata
+            .resolve_effective_tenant_quota(video.tenant_id.as_deref())
+            .await
+        {
+            Ok(q) => q,
+            Err(err) => {
+                let _ = self.fail(&job.id, &err.to_string(), true).await;
+                return Err(err);
+            }
+        };
 
         // Ensure storage location resolves before transitioning to Processing.
         if let Err(err) = self
@@ -917,10 +948,6 @@ impl DirectSqlWorkerClient {
         };
 
         let lease_secs = u64::try_from(self.worker.lease_secs.max(1)).unwrap_or(60);
-        let quota_policy = self
-            .metadata
-            .resolve_effective_tenant_quota(video.tenant_id.as_deref())
-            .await?;
         Ok(PreparedSqlJob::Ready(Box::new(WorkerJobManifest {
             job_id: job.id.clone(),
             video_id: job.video_id.clone(),
@@ -1265,7 +1292,13 @@ impl WorkerControlClient for DirectSqlWorkerClient {
 
         if let Err(q_err) = self
             .queue
-            .fail(job_id, &ctx.worker_id, err, self.worker.retry_after_secs)
+            .fail_with_options(
+                job_id,
+                &ctx.worker_id,
+                err,
+                self.worker.retry_after_secs,
+                retryable,
+            )
             .await
         {
             warn!(

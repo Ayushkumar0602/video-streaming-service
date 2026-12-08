@@ -225,6 +225,11 @@ async fn create_video_inner(
         };
         Some(tid)
     };
+    if effective_tenant_id.as_deref().map(str::trim) == Some("*") {
+        return Err(ApiError(CoreError::Validation(
+            "tenant_id '*' is reserved for global quota defaults".into(),
+        )));
+    }
 
     let requested_strategy = json_req
         .upload_strategy
@@ -841,7 +846,9 @@ async fn patch_upload_inner(
     let (mut reader, exceeded, timed_out) =
         bounded_body_reader(body, remaining, idle_timeout, max_duration);
 
-    if video.status == VideoStatus::Queued {
+    let already_finalized = video.status == VideoStatus::Queued
+        || (offset == session.total_bytes && storage.stat(&session.target_key).await.is_ok());
+    if already_finalized {
         // Storage was already finalized in an earlier attempt before enqueue failed;
         // verify no extra payload bytes were sent and retry finalization/enqueue idempotently.
         if let Err(io_err) = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await {
@@ -1112,7 +1119,7 @@ pub async fn put_upload(
 
     if let Err(err) = state
         .metadata
-        .record_upload_chunk(&session.id, writer_lease.token(), 0, total_written, None)
+        .record_upload_chunk_with_quota_check(&session.id, writer_lease.token(), 0, total_written, None)
         .await
     {
         let _ = storage.delete_prefix(&session.target_key).await;
@@ -1429,14 +1436,25 @@ pub async fn complete_upload(
         .as_ref()
         .and_then(|m| m.multipart_upload_id.as_deref());
 
-    // If all declared bytes were already received via TUS or prior commit, idempotently finalize/enqueue.
-    if session.received_bytes == session.total_bytes && multipart_id.is_none() {
+    // If all declared bytes were already received via TUS or prior commit (including unsized PUT
+    // awaiting active job quota), idempotently finalize/enqueue.
+    if multipart_id.is_none()
+        && (session.received_bytes == session.total_bytes
+            || (session.total_bytes == 0
+                && session.received_bytes > 0
+                && storage.stat(&session.target_key).await.is_ok()))
+    {
+        let action = if session.total_bytes == 0 {
+            FinalizeStorageAction::AlreadyAtTarget
+        } else {
+            FinalizeStorageAction::TusParts(&handle)
+        };
         finalize_and_queue_upload(
             &state,
             &storage,
             &session,
             &mut writer_lease,
-            FinalizeStorageAction::TusParts(&handle),
+            action,
             session.received_bytes,
         )
         .await?;
@@ -1546,7 +1564,7 @@ pub async fn complete_upload(
         if session.received_bytes != final_meta.size {
             if let Err(err) = state
                 .metadata
-                .record_upload_chunk(
+                .record_upload_chunk_with_quota_check(
                     &session.id,
                     writer_lease.token(),
                     session.received_bytes,
@@ -1555,6 +1573,9 @@ pub async fn complete_upload(
                 )
                 .await
             {
+                if session.total_bytes == 0 {
+                    let _ = storage.delete_prefix(&session.target_key).await;
+                }
                 writer_lease.release().await;
                 return Err(ApiError(err));
             }
@@ -1919,78 +1940,47 @@ async fn finalize_and_queue_upload_inner(
         ))));
     }
 
-    let needs_enqueue = if video.status == VideoStatus::Uploading {
-        run_finalize_storage_action(
-            state,
-            storage,
-            session,
-            writer_lease.token(),
-            storage_action,
-        )
-        .await?;
-        ensure_video_not_deleted(state, session, storage).await?;
+    let enqueued_job_id = match video.status {
+        VideoStatus::Uploading | VideoStatus::Queued => {
+            match storage.stat(&session.target_key).await {
+                Ok(_) => {}
+                Err(CoreError::NotFound(_)) => {
+                    run_finalize_storage_action(
+                        state,
+                        storage,
+                        session,
+                        writer_lease.token(),
+                        storage_action,
+                    )
+                    .await?;
+                    ensure_video_not_deleted(state, session, storage).await?;
+                }
+                Err(err) => return Err(ApiError(err)),
+            }
 
-        match state
-            .metadata
-            .transition_video_status(&session.video_id, VideoStatus::Queued, Some(0), None)
-            .await
-        {
-            Ok(()) => true,
-            Err(CoreError::InvalidState { .. }) => {
-                let latest = state.metadata.get_video(&session.video_id).await?;
-                if matches!(latest.status, VideoStatus::Deleted | VideoStatus::Deleting) {
+            match state
+                .queue
+                .enqueue_admitted_job(&session.video_id, DEFAULT_JOB_MAX_ATTEMPTS)
+                .await
+            {
+                Ok(job_id) => job_id,
+                Err(CoreError::NotFound(_)) => {
                     cleanup_deleted_upload(storage, session).await;
                     return Err(ApiError(CoreError::NotFound(format!(
                         "video '{}'",
                         session.video_id
                     ))));
                 }
-                if matches!(
-                    latest.status,
-                    VideoStatus::Queued | VideoStatus::Processing | VideoStatus::Ready
-                ) {
-                    false
-                } else {
-                    return Err(ApiError(CoreError::Conflict(format!(
-                        "video '{}' cannot be queued from status '{}'",
-                        session.video_id, latest.status
-                    ))));
-                }
+                Err(err) => return Err(ApiError(err)),
             }
-            Err(err) => return Err(ApiError(err)),
         }
-    } else if video.status == VideoStatus::Queued && !session.completed {
-        match storage.stat(&session.target_key).await {
-            Ok(_) => {}
-            Err(CoreError::NotFound(_)) => {
-                run_finalize_storage_action(
-                    state,
-                    storage,
-                    session,
-                    writer_lease.token(),
-                    storage_action,
-                )
-                .await?;
-            }
-            Err(err) => return Err(ApiError(err)),
+        VideoStatus::Processing | VideoStatus::Ready => None,
+        _ => {
+            return Err(ApiError(CoreError::Conflict(format!(
+                "upload '{}' cannot be finalized in video status '{}'",
+                session.id, video.status
+            ))));
         }
-        true
-    } else {
-        return Err(ApiError(CoreError::Conflict(format!(
-            "upload '{}' cannot be finalized in video status '{}'",
-            session.id, video.status
-        ))));
-    };
-
-    let enqueued_job_id = if needs_enqueue {
-        Some(
-            state
-                .queue
-                .enqueue(&session.video_id, DEFAULT_JOB_MAX_ATTEMPTS)
-                .await?,
-        )
-    } else {
-        None
     };
 
     state

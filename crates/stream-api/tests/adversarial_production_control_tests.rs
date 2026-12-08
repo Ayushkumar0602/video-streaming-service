@@ -240,6 +240,7 @@ async fn setup_adv_state(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: url_signer.unwrap_or_else(|| Arc::new(NoopEdgeUrlSigner)),
         rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: AppState::build_playback_signer(&cfg.auth),
         metrics: Arc::new(PrometheusMetricsRecorder::new()),

@@ -1237,6 +1237,32 @@ impl JobQueue for BrokerBackedJobQueue {
         Ok(job_id)
     }
 
+    async fn enqueue_admitted_job(
+        &self,
+        video_id: &str,
+        max_attempts: u32,
+    ) -> CoreResult<Option<String>> {
+        let Some(job_id) = self
+            .durable
+            .enqueue_admitted_job(video_id, max_attempts)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let msg = BrokerJobMessage::new(job_id.clone(), video_id.to_string());
+        if let Err(err) = self.broker.publish_job(&msg).await {
+            tracing::warn!(
+                broker = self.broker.broker_name(),
+                job_id = %job_id,
+                error = %err,
+                "failed external broker push; SQL durable polling fallback remains intact"
+            );
+        } else {
+            self.wake.notify_waiters();
+        }
+        Ok(Some(job_id))
+    }
+
     async fn claim_next(
         &self,
         worker_id: &str,
@@ -1326,8 +1352,20 @@ impl JobQueue for BrokerBackedJobQueue {
         error: &str,
         retry_after_secs: i64,
     ) -> CoreResult<()> {
+        self.fail_with_options(job_id, worker_id, error, retry_after_secs, true)
+            .await
+    }
+
+    async fn fail_with_options(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+    ) -> CoreResult<()> {
         self.durable
-            .fail(job_id, worker_id, error, retry_after_secs)
+            .fail_with_options(job_id, worker_id, error, retry_after_secs, retryable)
             .await?;
         let receipt = self.pending_acks.lock().unwrap().remove(job_id);
         if let Some(receipt) = receipt {

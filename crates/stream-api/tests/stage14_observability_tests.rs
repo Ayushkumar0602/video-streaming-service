@@ -232,6 +232,8 @@ async fn setup(
     let storage: Arc<dyn StorageBackend> =
         Arc::new(OpenDalStorage::from_config(&config.storage).await.unwrap());
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
+    let streams_rate_limiter =
+        Arc::new(TokenBucketRateLimiter::streams_from_config(&config.server));
     let state = AppState {
         config,
         storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
@@ -257,6 +259,7 @@ async fn setup(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(PrometheusMetricsRecorder::new()),
@@ -723,6 +726,7 @@ async fn tus_uploads_and_unexpected_artifact_storage_errors_increment_metrics() 
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(PrometheusMetricsRecorder::new()),

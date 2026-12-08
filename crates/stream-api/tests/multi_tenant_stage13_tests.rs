@@ -82,6 +82,8 @@ async fn build_harness(
     let logs = Arc::new(DummyLogs);
     let auth = build_auth_policy(&config.auth).unwrap();
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
+    let streams_rate_limiter =
+        Arc::new(TokenBucketRateLimiter::streams_from_config(&config.server));
     let playback_signer = AppState::build_playback_signer(&config.auth);
 
     let state = AppState {
@@ -109,6 +111,7 @@ async fn build_harness(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: url_signer.unwrap_or_else(|| Arc::new(NoopEdgeUrlSigner)),
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer,
         metrics: Arc::new(stream_api::PrometheusMetricsRecorder::new()),

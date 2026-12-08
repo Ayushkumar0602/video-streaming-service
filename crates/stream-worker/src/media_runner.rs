@@ -565,11 +565,14 @@ impl MediaPipelineRunner {
             let display_pixels =
                 u64::from(probe.display_width).saturating_mul(u64::from(probe.display_height));
             let raw_pixels = u64::from(probe.width).saturating_mul(u64::from(probe.height));
-            let source_pixels = display_pixels.max(raw_pixels);
+            let (source_pixels, log_w, log_h) = if display_pixels >= raw_pixels {
+                (display_pixels, probe.display_width, probe.display_height)
+            } else {
+                (raw_pixels, probe.width, probe.height)
+            };
             if source_pixels > max_source_pixels {
                 return Err(RunnerFailure::plain(CoreError::QuotaExceeded(format!(
-                    "source resolution {}x{} ({source_pixels} pixels) exceeds tenant quota max_source_pixels ({max_source_pixels})",
-                    probe.display_width, probe.display_height
+                    "source resolution {log_w}x{log_h} ({source_pixels} pixels) exceeds tenant quota max_source_pixels ({max_source_pixels})"
                 ))));
             }
         }

@@ -80,6 +80,8 @@ async fn test_harness_with_logs(
     };
 
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
+    let streams_rate_limiter =
+        Arc::new(TokenBucketRateLimiter::streams_from_config(&config.server));
     let state = AppState {
         config,
         storage_resolver: Arc::new(stream_core::DefaultStorageResolver::new(
@@ -100,6 +102,7 @@ async fn test_harness_with_logs(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(stream_core::NoopMetricsRecorder),
@@ -2216,6 +2219,18 @@ async fn tus_final_patch_and_complete_retry_after_transient_finalize_and_enqueue
                 .fail(job_id, worker_id, error, retry_after_secs)
                 .await
         }
+        async fn fail_with_options(
+            &self,
+            job_id: &str,
+            worker_id: &str,
+            error: &str,
+            retry_after_secs: i64,
+            retryable: bool,
+        ) -> CoreResult<()> {
+            self.inner
+                .fail_with_options(job_id, worker_id, error, retry_after_secs, retryable)
+                .await
+        }
     }
 
     let mut h = test_harness(1024, None, None).await;
@@ -2289,7 +2304,7 @@ async fn tus_final_patch_and_complete_retry_after_transient_finalize_and_enqueue
     );
 
     // Attempt 2: retrying via POST /complete runs finalize_upload_from_parts (succeeds),
-    // transitions to Queued, then hits transient enqueue failure -> completed remains false!
+    // then hits transient enqueue failure -> video stays Uploading and completed remains false!
     let complete_fail = h
         .router
         .clone()
@@ -2313,7 +2328,7 @@ async fn tus_final_patch_and_complete_retry_after_transient_finalize_and_enqueue
     assert!(!after_enqueue_fail.completed);
     assert_eq!(
         h.state.metadata.get_video(&video_id).await.unwrap().status,
-        VideoStatus::Queued
+        VideoStatus::Uploading
     );
     assert_eq!(
         collect_storage_bytes(

@@ -239,6 +239,91 @@ pub fn supports_hw_scale_from_probes(
     has_filter(filters_output, filter) && has_hwaccel(hwaccels_output, hwaccel)
 }
 
+/// Builds a 1-frame `ffmpeg` null-sink probe command testing real GPU scale filter initialization
+/// (`scale_cuda`, `scale_qsv`, or `scale_vaapi`), returning `None` for CPU/VideoToolbox encoders.
+pub fn build_hw_scale_probe_args(enc: DetectedEncoder) -> Option<Vec<String>> {
+    let mut args = vec!["-v".to_string(), "error".to_string()];
+    let vf = match enc {
+        DetectedEncoder::Nvenc => {
+            args.extend([
+                "-init_hw_device".to_string(),
+                "cuda=cu:0".to_string(),
+                "-filter_hw_device".to_string(),
+                "cu".to_string(),
+            ]);
+            "format=yuv420p,hwupload_cuda,scale_cuda=w=32:h=32:format=yuv420p"
+        }
+        DetectedEncoder::Qsv => {
+            args.extend([
+                "-init_hw_device".to_string(),
+                "qsv=hw".to_string(),
+                "-filter_hw_device".to_string(),
+                "hw".to_string(),
+            ]);
+            "format=nv12,hwupload=extra_hw_frames=64,scale_qsv=w=32:h=32:format=nv12"
+        }
+        DetectedEncoder::Vaapi => {
+            args.extend(["-vaapi_device".to_string(), vaapi_device()]);
+            "format=nv12,hwupload,scale_vaapi=w=32:h=32:format=nv12"
+        }
+        DetectedEncoder::VideoToolbox | DetectedEncoder::Libx264 => return None,
+    };
+
+    args.extend([
+        "-protocol_whitelist".to_string(),
+        FILE_PIPE_LAVFI_PROTOCOL_WHITELIST.to_string(),
+        "-f".to_string(),
+        "lavfi".to_string(),
+        "-i".to_string(),
+        "nullsrc=s=64x64:d=0.1".to_string(),
+        "-vf".to_string(),
+        vf.to_string(),
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-c:v".to_string(),
+        enc.as_str().to_string(),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ]);
+    harden_ffmpeg_input_args_with_whitelist(&mut args, FILE_PIPE_LAVFI_PROTOCOL_WHITELIST);
+    Some(args)
+}
+
+pub(crate) async fn probe_hw_scale_init_with_cancel(
+    enc: DetectedEncoder,
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<bool> {
+    let Some(args) = build_hw_scale_probe_args(enc) else {
+        return Ok(false);
+    };
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(&args);
+
+    match run_sandboxed_command(cmd, SubprocessLimits::for_probe(timeout), cancel, None).await {
+        Ok(out) if out.status.success() => Ok(true),
+        Ok(out) => {
+            tracing::debug!(
+                encoder = enc.as_str(),
+                status = %out.status,
+                stderr = out.stderr_tail_joined().trim(),
+                "hardware scale filter probe failed; falling back to CPU scaling"
+            );
+            Ok(false)
+        }
+        Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+        Err(err) => {
+            tracing::debug!(
+                encoder = enc.as_str(),
+                error = %err,
+                "failed to run ffmpeg for hardware scale filter probe"
+            );
+            Ok(false)
+        }
+    }
+}
+
 pub(crate) async fn probe_hw_scale_support_with_cancel(
     enc: DetectedEncoder,
     timeout: std::time::Duration,
@@ -270,11 +355,11 @@ pub(crate) async fn probe_hw_scale_support_with_cancel(
         _ => return Ok(false),
     };
 
-    Ok(supports_hw_scale_from_probes(
-        &filters_output,
-        &hwaccels_output,
-        enc,
-    ))
+    if !supports_hw_scale_from_probes(&filters_output, &hwaccels_output, enc) {
+        return Ok(false);
+    }
+
+    probe_hw_scale_init_with_cancel(enc, timeout, cancel).await
 }
 
 /// Probes local binaries (`ffmpeg`, `ffprobe`, `packager`), selects the H.264 encoder,
@@ -335,8 +420,15 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
     } else {
         select_encoder(&encoders_output, accel, None)
     };
-    let supports_hw_scale =
-        ffmpeg_available && supports_hw_scale_from_probes(&filters_output, &hwaccels_output, encoder);
+    let supports_hw_scale = if ffmpeg_available
+        && supports_hw_scale_from_probes(&filters_output, &hwaccels_output, encoder)
+    {
+        probe_hw_scale_init_with_cancel(encoder, DEFAULT_PROBE_TIMEOUT, &cancel)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     MediaCapabilities {
         ffmpeg_available,

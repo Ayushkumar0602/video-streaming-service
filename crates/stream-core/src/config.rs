@@ -618,13 +618,14 @@ fn default_transcode_timeout_secs() -> u64 {
     7200
 }
 
-/// Validates and normalizes an x264/QSV encoding speed preset name.
+/// Validates and normalizes an x264/QSV/NVENC encoding speed preset name.
 pub fn validate_encode_preset(raw: &str) -> CoreResult<String> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium" => Ok(normalized),
+        "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium" | "slow"
+        | "slower" | "veryslow" => Ok(normalized),
         other => Err(CoreError::Validation(format!(
-            "unsupported encode_preset '{other}'; expected ultrafast, superfast, veryfast, faster, fast, or medium"
+            "unsupported encode_preset '{other}'; expected ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, or veryslow"
         ))),
     }
 }
@@ -3505,5 +3506,39 @@ audio_kbps = 128
         assert_eq!(loaded.kms.provider, KmsProviderKind::AwsKmsHttp);
         assert_eq!(loaded.kms.key_id.as_deref(), Some("alias/stream-prod"));
         assert_eq!(loaded.kms.aws_region.as_deref(), Some("ap-south-1"));
+    }
+
+    #[test]
+    fn validate_encode_preset_and_max_fps_bounds() {
+        for preset in [
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+            "slow",
+            "slower",
+            "veryslow",
+            " Slow ",
+        ] {
+            let normalized = validate_encode_preset(preset).expect("valid preset");
+            assert_eq!(normalized, preset.trim().to_ascii_lowercase());
+        }
+
+        assert!(matches!(
+            validate_encode_preset("bogus"),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(validate_max_fps(None).is_ok());
+        assert!(validate_max_fps(Some(30)).is_ok());
+        assert!(matches!(
+            validate_max_fps(Some(0)),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_max_fps(Some(241)),
+            Err(CoreError::Validation(_))
+        ));
     }
 }

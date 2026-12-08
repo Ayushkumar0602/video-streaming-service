@@ -414,6 +414,8 @@ pub struct MediaProbe {
     pub has_audio: bool,
     pub video_codec: String,
     pub audio_codec: Option<String>,
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
 }
 
 /// Top-level video asset record tracked through ingestion, transcoding, and delivery.

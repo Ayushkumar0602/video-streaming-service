@@ -9,9 +9,10 @@ pub mod splitter;
 pub mod transcoder;
 
 pub use hw::{
-    build_encoder_probe_args, detect_capabilities, has_filter, has_hwaccel, hw_scale_filter_name,
-    hwaccel_name, probe_encoder_usable, select_encoder, supports_hw_scale_from_filters,
-    supports_hw_scale_from_probes, DetectedEncoder, MediaCapabilities, DEFAULT_VAAPI_DEVICE,
+    build_encoder_probe_args, build_hw_scale_probe_args, detect_capabilities, has_filter,
+    has_hwaccel, hw_scale_filter_name, hwaccel_name, probe_encoder_usable, select_encoder,
+    supports_hw_scale_from_filters, supports_hw_scale_from_probes, DetectedEncoder,
+    MediaCapabilities, DEFAULT_VAAPI_DEVICE,
 };
 pub use packager::{
     build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout,
@@ -36,6 +37,7 @@ pub use transcoder::{
     build_remux_copy_args, build_storyboard_args, build_storyboard_vtt, build_thumbnail_args,
     build_video_ladder_args, build_video_ladder_args_with_hw_options, collect_sorted_chunks_with,
     collect_valid_chunks_parallel, collect_valid_chunks_parallel_with, compute_storyboard_plan,
-    map_nvenc_preset, parse_progress_line, resolve_per_chunk_threads, FfmpegTranscoder,
-    StoryboardPlan, VideoTranscodeOptions,
+    is_zero_copy_hw_compatible, map_nvenc_preset, max_fps_exceeds_cap, parse_progress_line,
+    resolve_effective_preset, resolve_per_chunk_threads, FfmpegTranscoder, StoryboardPlan,
+    VideoTranscodeOptions,
 };

@@ -751,6 +751,7 @@ impl MediaInspector for StubInspector {
             video_codec: "h264".into(),
             audio_codec: Some("aac".into()),
             has_audio: true,
+            pix_fmt: Some("yuv420p".into()),
         })
     }
 }

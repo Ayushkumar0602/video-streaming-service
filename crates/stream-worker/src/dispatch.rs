@@ -232,6 +232,15 @@ impl ComputeDispatchBridge {
                     CoreError::Validation("external_webhook executor requires webhook_url".into())
                 })?;
                 let bearer_token = env_non_empty("STREAM_DISPATCH_WEBHOOK_TOKEN");
+                let job_token_secret = [
+                    "STREAM_MASTER_KEY",
+                    "STREAM_DISPATCH_WEBHOOK_SECRET",
+                    "STREAM_WORKER_CONTROL_TOKEN",
+                ]
+                .into_iter()
+                .find_map(|key| {
+                    env_non_empty(key).filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
+                });
                 let executor = ExternalWebhookExecutor::new(
                     endpoint_url,
                     bearer_token,
@@ -241,8 +250,7 @@ impl ComputeDispatchBridge {
                 .with_signed_envelope_config(
                     spec.webhook_envelope_mode.clone(),
                     env_non_empty("STREAM_CONTROL_PLANE_INTERNAL_URL"),
-                    env_non_empty("STREAM_MASTER_KEY")
-                        .or_else(|| self.webhook_signing_secret.clone()),
+                    job_token_secret,
                 );
 
                 Ok(Arc::new(executor))

@@ -99,16 +99,12 @@ impl ExternalWebhookExecutor {
 
     fn serialize_payload(&self, req: &ComputeDispatchRequest) -> CoreResult<Vec<u8>> {
         if self.envelope_mode == "signed_stateless" {
-            let secret = self
-                .job_token_secret
-                .as_deref()
-                .or(self.hmac_secret.as_deref())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "signed_stateless worker envelope requires STREAM_MASTER_KEY or HMAC secret"
-                            .into(),
-                    )
-                })?;
+            let secret = self.job_token_secret.as_deref().ok_or_else(|| {
+                CoreError::Validation(
+                    "signed_stateless worker envelope requires >=32-byte STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, or STREAM_WORKER_CONTROL_TOKEN"
+                        .into(),
+                )
+            })?;
             let exp_unix = Utc::now().timestamp() + self.job_token_ttl_secs.max(60);
             let job_token = mint_job_token(
                 secret,
@@ -117,6 +113,8 @@ impl ExternalWebhookExecutor {
                     video_id: req.video_id.clone(),
                     tenant_id: req.tenant_id.clone(),
                     exp_unix,
+                    worker_id: None,
+                    attempt: None,
                 },
             )?;
             let progress_callback_url = self

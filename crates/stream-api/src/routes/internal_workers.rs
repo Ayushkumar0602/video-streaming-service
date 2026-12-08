@@ -17,14 +17,14 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stream_core::{
-    is_aes128_encryption_mode, mint_job_token, new_id, resolve_aes128_derivation_secret,
-    resolve_effective_packaging_layout, verify_job_token, AdminJobRecord, AdminWorkerRecord,
-    AppConfig, BoxAsyncRead, ClusterEvent, CoreError, CoreResult, EncryptionKeyProvider,
-    ExecutionLogEntry, HeartbeatOutcome, Rendition, SignedExecutionEnvelope, SignedJobClaims,
-    StaticAes128KeyProvider, StorageKeys, VideoAsset, VideoStatus, WebhookEvent, WebhookOutboxEntry,
-    WebhookOutboxStatus, WorkerCallbackUrls, WorkerCapabilities, WorkerEncryptionSpec,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
-    WorkerPresignedUploadTarget, WorkerTranscodeOptions, MIN_HMAC_SECRET_BYTES,
+    is_aes128_encryption_mode, mint_job_token_with_lease, new_id,
+    resolve_aes128_derivation_secret, resolve_effective_packaging_layout, verify_job_token,
+    AdminJobRecord, AdminWorkerRecord, AppConfig, BoxAsyncRead, ClusterEvent, CoreError, CoreResult,
+    EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, Rendition, SignedExecutionEnvelope,
+    SignedJobClaims, StaticAes128KeyProvider, StorageKeys, VideoAsset, VideoStatus, WebhookEvent,
+    WebhookOutboxEntry, WebhookOutboxStatus, WorkerCallbackUrls, WorkerCapabilities,
+    WorkerEncryptionSpec, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
+    WorkerJobManifest, WorkerPresignedUploadTarget, WorkerTranscodeOptions, MIN_HMAC_SECRET_BYTES,
 };
 use stream_http_core::resolve_storage_with_sync;
 use subtle::ConstantTimeEq;
@@ -103,6 +103,10 @@ pub struct WorkerClaimRequest {
 #[derive(Debug, Deserialize)]
 pub struct WorkerPresignUploadsRequest {
     pub keys: Vec<String>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,6 +158,10 @@ pub struct WorkerCompletePayload {
     pub encryption_mode: Option<String>,
     pub renditions: Vec<Rendition>,
     pub stage_timings_ms: HashMap<String, u64>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -164,6 +172,8 @@ pub struct WorkerFailPayload {
     #[serde(default = "default_true")]
     pub retryable: bool,
     pub worker_id: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i32>,
     pub retry_after_secs: Option<i64>,
 }
 
@@ -173,6 +183,8 @@ pub struct WorkerReleasePayload {
     pub reason: Option<String>,
     pub defer_after_secs: Option<u64>,
     pub worker_id: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -191,7 +203,7 @@ pub struct WorkerCallbackAck {
     pub video_id: String,
 }
 
-fn resolve_job_token_secret(state: &AppState) -> Option<String> {
+fn resolve_job_token_secret(_state: &AppState) -> Option<String> {
     for env_key in [
         "STREAM_MASTER_KEY",
         "STREAM_DISPATCH_WEBHOOK_SECRET",
@@ -202,66 +214,37 @@ fn resolve_job_token_secret(state: &AppState) -> Option<String> {
             if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
                 return Some(trimmed.to_string());
             }
+            if !trimmed.is_empty() {
+                warn!(
+                    env_var = env_key,
+                    min_bytes = MIN_HMAC_SECRET_BYTES,
+                    "ignoring worker job token secret shorter than minimum required bytes"
+                );
+            }
         }
     }
-    state
-        .config
-        .auth
-        .jwt_hs256_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            state
-                .config
-                .webhooks
-                .secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
-                .map(ToOwned::to_owned)
-        })
+    None
 }
 
-fn resolve_worker_control_secrets(state: &AppState) -> Vec<String> {
+fn resolve_worker_control_secrets(_state: &AppState) -> Vec<String> {
     let mut secrets = Vec::new();
     for env_key in [
         "STREAM_WORKER_CONTROL_TOKEN",
         "STREAM_DISPATCH_WEBHOOK_SECRET",
+        "STREAM_MASTER_KEY",
     ] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();
-            if !trimmed.is_empty() {
+            if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
                 secrets.push(trimmed.to_string());
+            } else if !trimmed.is_empty() {
+                warn!(
+                    env_var = env_key,
+                    min_bytes = MIN_HMAC_SECRET_BYTES,
+                    "ignoring worker control secret shorter than minimum required bytes"
+                );
             }
         }
-    }
-    if let Ok(v) = std::env::var("STREAM_MASTER_KEY") {
-        let trimmed = v.trim();
-        if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
-            secrets.push(trimmed.to_string());
-        }
-    }
-    if let Some(s) = state
-        .config
-        .auth
-        .jwt_hs256_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
-    {
-        secrets.push(s.to_string());
-    }
-    if let Some(s) = state
-        .config
-        .webhooks
-        .secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets.push(s.to_string());
     }
     secrets
 }
@@ -396,6 +379,152 @@ fn validate_job_id_segment(job_id: &str) -> Result<(), ApiError> {
         ))));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedLeaseOwner {
+    worker_id: String,
+    attempt: i32,
+}
+
+fn is_leased_job_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("running") || status.eq_ignore_ascii_case("leased")
+}
+
+fn verify_active_lease_ownership(
+    job_id: &str,
+    job_record: Option<&AdminJobRecord>,
+    auth: &WorkerCallerAuth,
+    payload_worker_id: Option<&str>,
+    payload_attempt: Option<i32>,
+    allow_already_completed_match: bool,
+) -> Result<VerifiedLeaseOwner, ApiError> {
+    let job =
+        job_record.ok_or_else(|| ApiError(CoreError::NotFound(format!("job '{job_id}'"))))?;
+    let status_ok = is_leased_job_status(&job.status)
+        || (allow_already_completed_match && job.status.eq_ignore_ascii_case("completed"));
+    if !status_ok {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "job '{job_id}' is not actively leased (status '{}')",
+            job.status
+        ))));
+    }
+
+    let active_worker_id = job
+        .claimed_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError(CoreError::Conflict(format!(
+                "job '{job_id}' has no active lease owner (status '{}')",
+                job.status
+            )))
+        })?;
+    let active_attempt = i32::try_from(job.attempt).unwrap_or(i32::MAX);
+
+    match auth {
+        WorkerCallerAuth::JobToken { claims, .. } => {
+            let token_worker = claims
+                .worker_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError(CoreError::Conflict(format!(
+                        "job token for '{job_id}' is missing lease worker_id claim"
+                    )))
+                })?;
+            let token_attempt = claims.attempt.ok_or_else(|| {
+                ApiError(CoreError::Conflict(format!(
+                    "job token for '{job_id}' is missing lease attempt claim"
+                )))
+            })?;
+            if token_worker != active_worker_id || token_attempt != active_attempt {
+                return Err(ApiError(CoreError::Conflict(format!(
+                    "stale job lease for '{job_id}': token=(worker='{token_worker}', attempt={token_attempt}), active=(worker='{active_worker_id}', attempt={active_attempt})"
+                ))));
+            }
+            if let Some(pa) = payload_attempt {
+                if pa != active_attempt {
+                    return Err(ApiError(CoreError::Conflict(format!(
+                        "stale job attempt for '{job_id}': payload attempt {pa} != active {active_attempt}"
+                    ))));
+                }
+            }
+            Ok(VerifiedLeaseOwner {
+                worker_id: token_worker.to_string(),
+                attempt: token_attempt,
+            })
+        }
+        WorkerCallerAuth::ControlSecret => {
+            if let Some(pw) = payload_worker_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if pw != active_worker_id {
+                    return Err(ApiError(CoreError::Conflict(format!(
+                        "stale worker lease for '{job_id}': caller worker '{pw}' != active '{active_worker_id}'"
+                    ))));
+                }
+            }
+            if let Some(pa) = payload_attempt {
+                if pa != active_attempt {
+                    return Err(ApiError(CoreError::Conflict(format!(
+                        "stale job attempt for '{job_id}': caller attempt {pa} != active {active_attempt}"
+                    ))));
+                }
+            }
+            Ok(VerifiedLeaseOwner {
+                worker_id: active_worker_id.to_string(),
+                attempt: active_attempt,
+            })
+        }
+    }
+}
+
+async fn mark_worker_job_finished_heartbeat(state: &AppState, worker_id: &str) {
+    let now = Utc::now();
+    if let Ok(workers) = state.metadata.list_active_workers(now, 3600, 200).await {
+        if let Some(mut record) = workers.into_iter().find(|w| w.worker_id == worker_id) {
+            record.active_jobs = record.active_jobs.saturating_sub(1);
+            record.last_heartbeat_at = now;
+            record.is_stale = false;
+            let _ = state.metadata.upsert_worker_heartbeat(&record).await;
+        }
+    }
+}
+
+async fn fail_pre_dispatch_job(
+    state: &AppState,
+    job: &stream_core::TranscodeJob,
+    video: &VideoAsset,
+    worker_id: &str,
+    err: &CoreError,
+) {
+    let err_msg = err.to_string();
+    let _ = state
+        .queue
+        .fail(&job.id, worker_id, &err_msg, DEFAULT_RETRY_AFTER_SECS)
+        .await;
+    if job.attempts >= job.max_attempts {
+        let outbox_entry = build_webhook_outbox_entry(
+            &state.config,
+            WebhookEvent::failed(&video.id, &err_msg, video.webhook_url.clone()),
+        );
+        let _ = state
+            .metadata
+            .transition_video_status_with_outbox(
+                &video.id,
+                VideoStatus::Failed,
+                None,
+                Some(&err_msg),
+                outbox_entry.as_ref(),
+            )
+            .await;
+    } else if video.status == VideoStatus::Processing {
+        let _ = state
+            .metadata
+            .transition_video_status(&video.id, VideoStatus::Queued, Some(0), None)
+            .await;
+    }
 }
 
 async fn resolve_job_context(
@@ -707,59 +836,13 @@ async fn prepare_http_job_manifest(
     token_secret: &str,
     base_url: &str,
 ) -> Result<PrepareHttpJobOutcome, ApiError> {
-    record_worker_log(
-        state,
-        &job.id,
-        &job.video_id,
-        Some(worker_id),
-        "INFO",
-        "claim",
-        format!(
-            "remote worker '{}' claimed transcode job (attempt {}/{})",
-            worker_id, job.attempts, job.max_attempts
-        ),
-    )
-    .await;
-
-    let now = Utc::now();
-    let _ = state
-        .metadata
-        .upsert_worker_heartbeat(&AdminWorkerRecord {
-            worker_id: worker_id.to_string(),
-            hostname: if cap.hostname.trim().is_empty() {
-                "remote".to_string()
-            } else {
-                cap.hostname.trim().to_string()
-            },
-            server_mode: if cap.worker_mode.trim().is_empty() {
-                "worker-http".to_string()
-            } else {
-                cap.worker_mode.trim().to_string()
-            },
-            executor_kind: if cap.executor_kind.trim().is_empty() {
-                "remote_http".to_string()
-            } else {
-                cap.executor_kind.trim().to_string()
-            },
-            accel: if cap.accel.trim().is_empty() {
-                "auto".to_string()
-            } else {
-                cap.accel.trim().to_string()
-            },
-            active_jobs: 1,
-            max_concurrent_jobs: cap.max_concurrent_jobs.max(1),
-            free_staging_bytes: cap.free_staging_bytes,
-            total_staging_bytes: cap.total_staging_bytes,
-            last_heartbeat_at: now,
-            started_at: now,
-            is_stale: false,
-        })
-        .await;
-
     let video = match state.metadata.get_video(&job.video_id).await {
         Ok(v) => v,
         Err(err) => {
-            let _ = state.queue.fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS).await;
+            let _ = state
+                .queue
+                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+                .await;
             return Err(ApiError(err));
         }
     };
@@ -793,44 +876,15 @@ async fn prepare_http_job_manifest(
     {
         Ok(s) => s,
         Err(err) => {
-            let _ = state
-                .queue
-                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
-                .await;
+            fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
             return Err(ApiError(err));
         }
     };
 
-    if let Err(err) = state
-        .metadata
-        .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
-        .await
-    {
-        if matches!(err, CoreError::InvalidState { .. }) {
-            if let Ok(latest) = state.metadata.get_video(&job.video_id).await {
-                if matches!(
-                    latest.status,
-                    VideoStatus::Ready | VideoStatus::Deleting | VideoStatus::Deleted | VideoStatus::Failed
-                ) {
-                    let _ = state.queue.complete(&job.id, worker_id).await;
-                    return Ok(PrepareHttpJobOutcome::Skipped);
-                }
-            }
-        }
-        let _ = state
-            .queue
-            .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
-            .await;
-        return Err(ApiError(err));
-    }
-
     let source_key = match resolve_source_key(job, &video) {
         Ok(k) => k,
         Err(err) => {
-            let _ = state
-                .queue
-                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
-                .await;
+            fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
             return Err(ApiError(err));
         }
     };
@@ -841,26 +895,31 @@ async fn prepare_http_job_manifest(
     {
         Ok(res) => res,
         Err(err) => {
-            let _ = state
-                .queue
-                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
-                .await;
+            fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
             return Err(ApiError(err));
         }
     };
+
+    let attempt = i32::try_from(job.attempts.max(1)).unwrap_or(i32::MAX);
+    let claimed_worker_id = job
+        .claimed_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(worker_id);
 
     let token_ttl_secs = i64::try_from(state.config.transcoder.transcode_timeout_secs.max(3600))
         .unwrap_or(7200)
         .max(lease_secs * 2);
     let exp_unix = Utc::now().timestamp() + token_ttl_secs;
-    let job_token = match mint_job_token(
+    let job_token = match mint_job_token_with_lease(
         token_secret,
-        &SignedJobClaims {
-            job_id: job.id.clone(),
-            video_id: job.video_id.clone(),
-            tenant_id: video.tenant_id.clone(),
-            exp_unix,
-        },
+        job.id.clone(),
+        job.video_id.clone(),
+        video.tenant_id.clone(),
+        exp_unix,
+        claimed_worker_id,
+        attempt,
     ) {
         Ok(tok) => tok,
         Err(err) => {
@@ -881,6 +940,75 @@ async fn prepare_http_job_manifest(
             return Err(ApiError(err));
         }
     };
+
+    if let Err(err) = state
+        .metadata
+        .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
+        .await
+    {
+        if matches!(err, CoreError::InvalidState { .. }) {
+            if let Ok(latest) = state.metadata.get_video(&job.video_id).await {
+                if matches!(
+                    latest.status,
+                    VideoStatus::Ready | VideoStatus::Deleting | VideoStatus::Deleted | VideoStatus::Failed
+                ) {
+                    let _ = state.queue.complete(&job.id, worker_id).await;
+                    return Ok(PrepareHttpJobOutcome::Skipped);
+                }
+            }
+        }
+        fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
+        return Err(ApiError(err));
+    }
+
+    let now = Utc::now();
+    let _ = state
+        .metadata
+        .upsert_worker_heartbeat(&AdminWorkerRecord {
+            worker_id: claimed_worker_id.to_string(),
+            hostname: if cap.hostname.trim().is_empty() {
+                "remote".to_string()
+            } else {
+                cap.hostname.trim().to_string()
+            },
+            server_mode: if cap.worker_mode.trim().is_empty() {
+                "worker-http".to_string()
+            } else {
+                cap.worker_mode.trim().to_string()
+            },
+            executor_kind: if cap.executor_kind.trim().is_empty() {
+                "remote_http".to_string()
+            } else {
+                cap.executor_kind.trim().to_string()
+            },
+            accel: if cap.accel.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                cap.accel.trim().to_string()
+            },
+            active_jobs: 1,
+            max_concurrent_jobs: cap.max_concurrent_jobs.max(1),
+            free_staging_bytes: cap.free_staging_bytes,
+            total_staging_bytes: cap.total_staging_bytes,
+            last_heartbeat_at: now,
+            started_at: now,
+            is_stale: false,
+        })
+        .await;
+
+    record_worker_log(
+        state,
+        &job.id,
+        &job.video_id,
+        Some(claimed_worker_id),
+        "INFO",
+        "claim",
+        format!(
+            "remote worker '{}' claimed transcode job (attempt {}/{})",
+            claimed_worker_id, job.attempts, job.max_attempts
+        ),
+    )
+    .await;
 
     let delete_raw_after_ready = state
         .storage_resolver
@@ -1157,7 +1285,15 @@ async fn presign_worker_uploads(
         ))));
     }
 
-    let (video_id, _) = resolve_job_context(&state, &job_id, &auth).await?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let verified = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        req.worker_id.as_deref(),
+        req.attempt,
+        false,
+    )?;
     let expected_prefix = StorageKeys::video_root(&video_id)?;
 
     let mut validated_keys = Vec::with_capacity(req.keys.len());
@@ -1219,14 +1355,14 @@ async fn presign_worker_uploads(
                                     "worker job token signing secret is not configured".into(),
                                 ))
                             })?;
-                            mint_job_token(
+                            mint_job_token_with_lease(
                                 &secret,
-                                &SignedJobClaims {
-                                    job_id: job_id.clone(),
-                                    video_id: video_id.clone(),
-                                    tenant_id: video.tenant_id.clone(),
-                                    exp_unix: Utc::now().timestamp() + presign_ttl as i64,
-                                },
+                                job_id.clone(),
+                                video_id.clone(),
+                                video.tenant_id.clone(),
+                                Utc::now().timestamp() + presign_ttl as i64,
+                                verified.worker_id.clone(),
+                                verified.attempt,
                             )?
                         }
                     };
@@ -1254,6 +1390,21 @@ async fn download_worker_source(
     validate_job_id_segment(&job_id)?;
     let claims =
         verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
+    if claims.worker_id.is_some() || claims.attempt.is_some() {
+        let job_record = state.metadata.get_admin_job(&job_id).await?;
+        let token_auth = WorkerCallerAuth::JobToken {
+            claims: claims.clone(),
+            raw_token: String::new(),
+        };
+        let _ = verify_active_lease_ownership(
+            &job_id,
+            job_record.as_ref(),
+            &token_auth,
+            None,
+            None,
+            false,
+        )?;
+    }
 
     let video = state.metadata.get_video(&claims.video_id).await?;
     if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
@@ -1315,6 +1466,21 @@ async fn upload_worker_object(
     validate_job_id_segment(&job_id)?;
     let claims =
         verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
+    if claims.worker_id.is_some() || claims.attempt.is_some() {
+        let job_record = state.metadata.get_admin_job(&job_id).await?;
+        let token_auth = WorkerCallerAuth::JobToken {
+            claims: claims.clone(),
+            raw_token: String::new(),
+        };
+        let _ = verify_active_lease_ownership(
+            &job_id,
+            job_record.as_ref(),
+            &token_auth,
+            None,
+            None,
+            false,
+        )?;
+    }
 
     if key.contains("..") {
         return Err(ApiError(CoreError::Validation(format!(
@@ -1361,7 +1527,8 @@ async fn report_worker_progress(
 ) -> Result<Json<WorkerCallbackAck>, ApiError> {
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
-    let (video_id, _) = resolve_job_context(&state, &job_id, &auth).await?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let _ = verify_active_lease_ownership(&job_id, job_record.as_ref(), &auth, None, None, false)?;
     let pct = body.progress_pct.min(100);
     state
         .metadata
@@ -1391,7 +1558,8 @@ async fn record_worker_stage_timing(
 ) -> Result<Json<WorkerCallbackAck>, ApiError> {
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
-    let (video_id, _) = resolve_job_context(&state, &job_id, &auth).await?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let _ = verify_active_lease_ownership(&job_id, job_record.as_ref(), &auth, None, None, false)?;
     let stage = body.stage.trim();
     if stage.is_empty() {
         return Err(ApiError(CoreError::Validation(
@@ -1492,27 +1660,30 @@ async fn complete_job_if_leased(
     job_id: &str,
     video_already_ready: bool,
     job_record: Option<&AdminJobRecord>,
-) -> Result<(), ApiError> {
-    if job_record.is_some_and(|j| j.status.eq_ignore_ascii_case("completed")) {
-        return Ok(());
+    verified_owner: &VerifiedLeaseOwner,
+) -> Result<bool, ApiError> {
+    if job_record.is_some_and(|j| {
+        j.status.eq_ignore_ascii_case("completed")
+            && j.claimed_by.as_deref().map(str::trim) == Some(verified_owner.worker_id.as_str())
+            && i32::try_from(j.attempt).unwrap_or(i32::MAX) == verified_owner.attempt
+    }) {
+        return Ok(false);
     }
-    let Some(worker_id) = job_record
-        .and_then(|j| j.claimed_by.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(());
-    };
-    match state.queue.complete(job_id, worker_id).await {
-        Ok(()) => Ok(()),
+    match state.queue.complete(job_id, &verified_owner.worker_id).await {
+        Ok(()) => Ok(true),
         Err(CoreError::Conflict(msg)) => {
-            let latest_completed = state
+            let latest_matching_completed = state
                 .metadata
                 .get_admin_job(job_id)
                 .await?
-                .is_some_and(|j| j.status.eq_ignore_ascii_case("completed"));
-            if video_already_ready && latest_completed {
-                Ok(())
+                .is_some_and(|j| {
+                    j.status.eq_ignore_ascii_case("completed")
+                        && j.claimed_by.as_deref().map(str::trim)
+                            == Some(verified_owner.worker_id.as_str())
+                        && i32::try_from(j.attempt).unwrap_or(i32::MAX) == verified_owner.attempt
+                });
+            if video_already_ready && latest_matching_completed {
+                Ok(false)
             } else {
                 Err(ApiError(CoreError::Conflict(msg)))
             }
@@ -1537,14 +1708,41 @@ async fn report_worker_complete(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("remote worker execution failed");
-        fail_worker_job_inner(&state, &job_id, &video_id, job_record.as_ref(), msg, false, None, DEFAULT_RETRY_AFTER_SECS)
-            .await?;
+        fail_worker_job_inner(
+            &state,
+            &job_id,
+            &video_id,
+            job_record.as_ref(),
+            &auth,
+            msg,
+            false,
+            body.worker_id.as_deref(),
+            body.attempt,
+            DEFAULT_RETRY_AFTER_SECS,
+        )
+        .await?;
         return Ok(Json(WorkerCallbackAck {
             ok: true,
             job_id,
             video_id,
         }));
     }
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "video '{video_id}' is deleting or deleted"
+        ))));
+    }
+
+    let verified = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        body.worker_id.as_deref(),
+        body.attempt,
+        video.status == VideoStatus::Ready,
+    )?;
 
     validate_optional_video_artifact_key(
         &video_id,
@@ -1560,15 +1758,12 @@ async fn report_worker_complete(
         )?;
     }
 
-    let video = state.metadata.get_video(&video_id).await?;
-    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
-        return Err(ApiError(CoreError::Conflict(format!(
-            "video '{video_id}' is deleting or deleted"
-        ))));
-    }
-
     if video.status == VideoStatus::Ready {
-        complete_job_if_leased(&state, &job_id, true, job_record.as_ref()).await?;
+        let transitioned =
+            complete_job_if_leased(&state, &job_id, true, job_record.as_ref(), &verified).await?;
+        if transitioned {
+            mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
+        }
         return Ok(Json(WorkerCallbackAck {
             ok: true,
             job_id,
@@ -1641,7 +1836,26 @@ async fn report_worker_complete(
     if let Err(err) = commit_res {
         if let Ok(latest) = state.metadata.get_video(&video_id).await {
             if latest.status == VideoStatus::Ready {
-                complete_job_if_leased(&state, &job_id, true, job_record.as_ref()).await?;
+                let latest_job = state.metadata.get_admin_job(&job_id).await?;
+                let latest_verified = verify_active_lease_ownership(
+                    &job_id,
+                    latest_job.as_ref(),
+                    &auth,
+                    body.worker_id.as_deref(),
+                    body.attempt,
+                    true,
+                )?;
+                let transitioned = complete_job_if_leased(
+                    &state,
+                    &job_id,
+                    true,
+                    latest_job.as_ref(),
+                    &latest_verified,
+                )
+                .await?;
+                if transitioned {
+                    mark_worker_job_finished_heartbeat(&state, &latest_verified.worker_id).await;
+                }
                 return Ok(Json(WorkerCallbackAck {
                     ok: true,
                     job_id,
@@ -1652,7 +1866,11 @@ async fn report_worker_complete(
         return Err(ApiError(err));
     }
 
-    complete_job_if_leased(&state, &job_id, true, job_record.as_ref()).await?;
+    let transitioned =
+        complete_job_if_leased(&state, &job_id, true, job_record.as_ref(), &verified).await?;
+    if transitioned {
+        mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
+    }
 
     let delete_raw_after_ready = state
         .storage_resolver
@@ -1692,7 +1910,7 @@ async fn report_worker_complete(
         &state,
         &job_id,
         &video_id,
-        job_record.as_ref().and_then(|j| j.claimed_by.as_deref()),
+        Some(verified.worker_id.as_str()),
         "INFO",
         "completed",
         "transcode pipeline completed cleanly",
@@ -1712,11 +1930,22 @@ async fn fail_worker_job_inner(
     job_id: &str,
     video_id: &str,
     job_record: Option<&AdminJobRecord>,
+    auth: &WorkerCallerAuth,
     error_message: &str,
     retryable: bool,
     explicit_worker_id: Option<&str>,
+    explicit_attempt: Option<i32>,
     retry_after_secs: i64,
 ) -> Result<(), ApiError> {
+    let verified = verify_active_lease_ownership(
+        job_id,
+        job_record,
+        auth,
+        explicit_worker_id,
+        explicit_attempt,
+        false,
+    )?;
+
     let video = state.metadata.get_video(video_id).await?;
     if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
         cleanup_published_artifacts(
@@ -1727,31 +1956,36 @@ async fn fail_worker_job_inner(
             false,
         )
         .await;
-        let _ = complete_job_if_leased(state, job_id, false, job_record).await;
+        if complete_job_if_leased(state, job_id, false, job_record, &verified)
+            .await
+            .is_ok_and(|t| t)
+        {
+            mark_worker_job_finished_heartbeat(state, &verified.worker_id).await;
+        }
         return Err(ApiError(CoreError::Conflict(
             "job cancelled or parent video deleted".into(),
         )));
     }
 
-    let worker_id = explicit_worker_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            job_record
-                .and_then(|j| j.claimed_by.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    if let Err(err) = state
+        .queue
+        .fail(job_id, &verified.worker_id, error_message, retry_after_secs.max(0))
+        .await
+    {
+        return Err(ApiError(err));
+    }
 
     let attempts = job_record.map(|j| j.attempt).unwrap_or(1);
     let max_attempts = job_record.map(|j| j.max_attempts).unwrap_or(1);
     let permanent = !retryable || attempts >= max_attempts;
 
+    mark_worker_job_finished_heartbeat(state, &verified.worker_id).await;
+
     record_worker_log(
         state,
         job_id,
         video_id,
-        worker_id,
+        Some(verified.worker_id.as_str()),
         "ERROR",
         if permanent {
             "dead_letter"
@@ -1761,21 +1995,6 @@ async fn fail_worker_job_inner(
         format!("pipeline attempt {attempts}/{max_attempts} failed: {error_message}"),
     )
     .await;
-
-    if let Some(w_id) = worker_id {
-        if let Err(err) = state
-            .queue
-            .fail(job_id, w_id, error_message, retry_after_secs.max(0))
-            .await
-        {
-            warn!(
-                job_id = %job_id,
-                worker_id = %w_id,
-                error = %err,
-                "failed recording job failure in queue"
-            );
-        }
-    }
 
     if permanent {
         let outbox_entry = build_webhook_outbox_entry(
@@ -1830,9 +2049,11 @@ async fn fail_worker_job(
         &job_id,
         &video_id,
         job_record.as_ref(),
+        &auth,
         err_msg,
         body.retryable,
         body.worker_id.as_deref(),
+        body.attempt,
         retry_after,
     )
     .await?;
@@ -1852,6 +2073,14 @@ async fn release_worker_job(
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let verified = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        body.worker_id.as_deref(),
+        body.attempt,
+        false,
+    )?;
 
     let video = state.metadata.get_video(&video_id).await?;
     if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
@@ -1863,7 +2092,12 @@ async fn release_worker_job(
             false,
         )
         .await;
-        let _ = complete_job_if_leased(&state, &job_id, false, job_record.as_ref()).await;
+        if complete_job_if_leased(&state, &job_id, false, job_record.as_ref(), &verified)
+            .await
+            .is_ok_and(|t| t)
+        {
+            mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
+        }
         return Ok(Json(WorkerCallbackAck {
             ok: true,
             job_id,
@@ -1871,18 +2105,22 @@ async fn release_worker_job(
         }));
     }
 
-    let worker_id = body
-        .worker_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            job_record
-                .as_ref()
-                .and_then(|j| j.claimed_by.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    let release_res = match body.defer_after_secs.filter(|&s| s > 0) {
+        Some(secs) => {
+            state
+                .queue
+                .release_lease_after(
+                    &job_id,
+                    &verified.worker_id,
+                    std::time::Duration::from_secs(secs),
+                )
+                .await
+        }
+        None => state.queue.release_lease(&job_id, &verified.worker_id).await,
+    };
+    if let Err(err) = release_res {
+        return Err(ApiError(err));
+    }
 
     if video.status == VideoStatus::Processing {
         let _ = state
@@ -1891,20 +2129,7 @@ async fn release_worker_job(
             .await;
     }
 
-    if let Some(w_id) = worker_id {
-        let release_res = match body.defer_after_secs.filter(|&s| s > 0) {
-            Some(secs) => {
-                state
-                    .queue
-                    .release_lease_after(&job_id, w_id, std::time::Duration::from_secs(secs))
-                    .await
-            }
-            None => state.queue.release_lease(&job_id, w_id).await,
-        };
-        if let Err(err) = release_res {
-            warn!(job_id = %job_id, worker_id = %w_id, error = %err, "failed releasing job lease");
-        }
-    }
+    mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
 
     let msg = body
         .reason
@@ -1912,7 +2137,16 @@ async fn release_worker_job(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("released job lease back to pending queue (shutdown or staging deferral)");
-    record_worker_log(&state, &job_id, &video_id, worker_id, "WARN", "lease_released", msg).await;
+    record_worker_log(
+        &state,
+        &job_id,
+        &video_id,
+        Some(verified.worker_id.as_str()),
+        "WARN",
+        "lease_released",
+        msg,
+    )
+    .await;
 
     Ok(Json(WorkerCallbackAck {
         ok: true,
@@ -2145,6 +2379,8 @@ mod tests {
                 video_id: "vid_1".into(),
                 tenant_id: None,
                 exp_unix: 100,
+                worker_id: None,
+                attempt: None,
             },
         )
         .unwrap();
@@ -2182,6 +2418,8 @@ mod tests {
                 video_id: "vid_1".into(),
                 tenant_id: None,
                 exp_unix: Utc::now().timestamp() + 300,
+                worker_id: None,
+                attempt: None,
             },
         )
         .unwrap();

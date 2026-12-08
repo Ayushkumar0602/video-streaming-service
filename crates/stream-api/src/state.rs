@@ -89,6 +89,7 @@ pub struct AppState {
     pub ready_cache: Arc<dyn ReadyStatusCache>,
     pub url_signer: Arc<dyn EdgeUrlSigner>,
     pub rate_limiter: Arc<TokenBucketRateLimiter>,
+    pub streams_rate_limiter: Arc<TokenBucketRateLimiter>,
     pub idempotency_locks: IdempotencyLockPool,
     pub playback_signer: Option<PlaybackTokenSigner>,
     pub metrics: Arc<dyn MetricsRecorder>,
@@ -143,9 +144,7 @@ impl AppState {
             ready_cache: Arc::clone(&self.ready_cache),
             url_signer: Arc::clone(&self.url_signer),
             playback_signer: self.playback_signer.clone(),
-            streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(
-                &self.config.server,
-            )),
+            streams_rate_limiter: Arc::clone(&self.streams_rate_limiter),
             metrics: Arc::clone(&self.metrics),
             shutting_down: Arc::clone(&self.shutting_down),
         }
@@ -468,6 +467,7 @@ mod tests {
             ready_cache: Arc::new(crate::cache::BoundedReadyStatusCache::default()),
             url_signer: Arc::new(NoopEdgeUrlSigner),
             rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+            streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
             idempotency_locks: IdempotencyLockPool::default(),
             playback_signer: None,
             metrics: Arc::new(NoopMetricsRecorder),

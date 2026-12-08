@@ -17,7 +17,7 @@ use stream_core::{
     CoreError, CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, QueueBackendKind,
     QueueConfig, TranscodeJob, VideoStatus,
 };
-use stream_metadata::MetadataBackend;
+use stream_metadata::{check_tenant_active_jobs_quota_sqlite_tx, MetadataBackend};
 use tracing::debug;
 
 /// Creates the backend-appropriate [`JobQueue`] sharing the pool owned by [`MetadataBackend`].
@@ -80,11 +80,13 @@ impl SqliteJobQueue {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
-}
 
-#[async_trait]
-impl JobQueue for SqliteJobQueue {
-    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+    async fn enqueue_inner(
+        &self,
+        video_id: &str,
+        max_attempts: u32,
+        enforce_admission_quota: bool,
+    ) -> CoreResult<Option<String>> {
         validate_non_empty(video_id, "video_id")?;
         if max_attempts == 0 {
             return Err(CoreError::Validation(
@@ -94,16 +96,64 @@ impl JobQueue for SqliteJobQueue {
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
-            let video_row = sqlx::query("SELECT status, source_key FROM videos WHERE id = ?1")
-                .bind(video_id)
-                .fetch_optional(tx.conn())
-                .await
-                .map_err(map_sqlx_err)?
-                .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+            let video_row =
+                sqlx::query("SELECT status, source_key, tenant_id FROM videos WHERE id = ?1")
+                    .bind(video_id)
+                    .fetch_optional(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
 
             let status_raw: String = video_row.try_get("status").map_err(map_sqlx_err)?;
             let status = VideoStatus::from_str(&status_raw)?;
-            if status == VideoStatus::Deleted {
+            let tenant_id: Option<String> = video_row.try_get("tenant_id").map_err(map_sqlx_err)?;
+
+            if enforce_admission_quota {
+                match status {
+                    VideoStatus::Deleted | VideoStatus::Deleting => {
+                        return Err(CoreError::NotFound(format!("video '{video_id}'")));
+                    }
+                    VideoStatus::Ready | VideoStatus::Processing => {
+                        return Ok(None);
+                    }
+                    VideoStatus::Failed => {
+                        return Err(CoreError::Conflict(format!(
+                            "video '{video_id}' cannot be queued from status 'failed'"
+                        )));
+                    }
+                    VideoStatus::Queued => {
+                        let existing_active: Option<String> = sqlx::query_scalar(
+                            "SELECT id FROM jobs WHERE video_id = ?1 AND status IN ('pending', 'leased') LIMIT 1",
+                        )
+                        .bind(video_id)
+                        .fetch_optional(tx.conn())
+                        .await
+                        .map_err(map_sqlx_err)?;
+                        if existing_active.is_some() {
+                            return Ok(None);
+                        }
+                    }
+                    VideoStatus::Uploading => {}
+                }
+
+                check_tenant_active_jobs_quota_sqlite_tx(tx.conn(), tenant_id.as_deref()).await?;
+
+                if status == VideoStatus::Uploading {
+                    let now_ts = to_sqlite_ts(Utc::now());
+                    sqlx::query(
+                        "UPDATE videos
+                         SET status = 'queued',
+                             progress_pct = 0,
+                             updated_at = ?1
+                         WHERE id = ?2 AND status = 'uploading'",
+                    )
+                    .bind(&now_ts)
+                    .bind(video_id)
+                    .execute(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+                }
+            } else if status == VideoStatus::Deleted {
                 return Err(CoreError::InvalidState {
                     from: VideoStatus::Deleted.as_str().to_string(),
                     to: VideoStatus::Queued.as_str().to_string(),
@@ -154,7 +204,7 @@ impl JobQueue for SqliteJobQueue {
             .map_err(map_sqlx_err)?;
 
             debug!(job_id = %job_id, video_id = %video_id, max_attempts, "enqueued transcode job");
-            Ok(job_id)
+            Ok(Some(job_id))
         }
         .await;
 
@@ -168,6 +218,28 @@ impl JobQueue for SqliteJobQueue {
                 Err(err)
             }
         }
+    }
+}
+
+#[async_trait]
+impl JobQueue for SqliteJobQueue {
+    async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
+        self.enqueue_inner(video_id, max_attempts, false)
+            .await?
+            .ok_or_else(|| {
+                CoreError::InvalidState {
+                    from: "ready".into(),
+                    to: "queued".into(),
+                }
+            })
+    }
+
+    async fn enqueue_admitted_job(
+        &self,
+        video_id: &str,
+        max_attempts: u32,
+    ) -> CoreResult<Option<String>> {
+        self.enqueue_inner(video_id, max_attempts, true).await
     }
 
     async fn claim_next(
@@ -437,6 +509,18 @@ impl JobQueue for SqliteJobQueue {
         error: &str,
         retry_after_secs: i64,
     ) -> CoreResult<()> {
+        self.fail_with_options(job_id, worker_id, error, retry_after_secs, true)
+            .await
+    }
+
+    async fn fail_with_options(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+    ) -> CoreResult<()> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
@@ -463,7 +547,7 @@ impl JobQueue for SqliteJobQueue {
 
             let now = Utc::now();
             let now_ts = to_sqlite_ts(now);
-            let (next_status, next_run_ts) = if attempts < max_attempts {
+            let (next_status, next_run_ts) = if retryable && attempts < max_attempts {
                 (
                     "pending",
                     to_sqlite_ts(compute_future_ts(now, retry_after_secs)),

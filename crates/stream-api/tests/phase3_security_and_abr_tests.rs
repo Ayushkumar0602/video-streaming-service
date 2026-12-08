@@ -84,6 +84,7 @@ async fn build_phase3_state(
             .unwrap(),
     );
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&cfg.server));
+    let streams_rate_limiter = Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server));
     let runtime_policy = RuntimePolicyCache::from_config(&cfg);
 
     let state = AppState {
@@ -108,6 +109,7 @@ async fn build_phase3_state(
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter,
+        streams_rate_limiter,
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(PrometheusMetricsRecorder::new()),

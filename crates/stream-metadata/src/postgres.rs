@@ -42,6 +42,7 @@ struct PgChunkCommit<'a> {
     completed_at: Option<DateTime<Utc>>,
     part: Option<&'a UploadPartRecord>,
     release_lease: bool,
+    enforce_storage_quota: bool,
 }
 
 /// Persistent PostgreSQL metadata store implementing [`MetadataStore`].
@@ -130,6 +131,7 @@ impl PostgresMetadataStore {
             completed_at,
             part,
             release_lease,
+            enforce_storage_quota,
         } = commit;
 
         if writer_token.trim().is_empty() {
@@ -153,6 +155,64 @@ impl PostgresMetadataStore {
 
         let now = Utc::now();
         let mut tx = self.begin_tx().await?;
+
+        if enforce_storage_quota {
+            let row = sqlx::query(
+                "SELECT u.total_bytes, u.received_bytes, v.tenant_id
+                 FROM upload_sessions u
+                 INNER JOIN videos v ON v.id = u.video_id
+                 WHERE u.id = $1
+                 FOR UPDATE OF u",
+            )
+            .bind(upload_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if let Some(r) = row {
+                let prev_total = i64_to_u64(
+                    r.try_get("total_bytes").map_err(map_sqlx_err)?,
+                    "total_bytes",
+                )?;
+                let prev_recv = i64_to_u64(
+                    r.try_get("received_bytes").map_err(map_sqlx_err)?,
+                    "received_bytes",
+                )?;
+                let tenant_opt: Option<String> = r.try_get("tenant_id").map_err(map_sqlx_err)?;
+                let prev_reserved = prev_total.max(prev_recv);
+                let additional_bytes = new_offset.saturating_sub(prev_reserved);
+                if additional_bytes > 0 {
+                    let scoped = tenant_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let lock_key = scoped.unwrap_or("*");
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
+                        .bind(lock_key)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_sqlx_err)?;
+
+                    if let Some(policy) =
+                        resolve_effective_tenant_quota_pg_tx(&mut tx, scoped).await?
+                    {
+                        if let Some(max_bytes) = policy.max_storage_bytes {
+                            let usage = get_tenant_usage_pg_tx(&mut tx, scoped, now).await?;
+                            let projected = usage.used_storage_bytes.saturating_add(additional_bytes);
+                            if projected > max_bytes {
+                                return Err(CoreError::QuotaExceeded(format!(
+                                    "tenant '{}' storage usage ({} + {} = {} bytes) exceeds max_storage_bytes ({max_bytes} bytes)",
+                                    usage.tenant_id,
+                                    usage.used_storage_bytes,
+                                    additional_bytes,
+                                    projected
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let result = sqlx::query(
             "UPDATE upload_sessions
@@ -911,6 +971,28 @@ impl MetadataStore for PostgresMetadataStore {
             completed_at: None,
             part,
             release_lease: false,
+            enforce_storage_quota: false,
+        })
+        .await
+    }
+
+    async fn record_upload_chunk_with_quota_check(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&UploadPartRecord>,
+    ) -> CoreResult<()> {
+        self.commit_upload_chunk_inner(PgChunkCommit {
+            upload_id,
+            writer_token,
+            expected_offset,
+            new_offset,
+            completed_at: None,
+            part,
+            release_lease: false,
+            enforce_storage_quota: true,
         })
         .await
     }
@@ -932,6 +1014,7 @@ impl MetadataStore for PostgresMetadataStore {
             completed_at,
             part,
             release_lease: true,
+            enforce_storage_quota: false,
         })
         .await
     }
@@ -3602,6 +3685,58 @@ async fn resolve_effective_tenant_quota_pg_tx(
         }
     }
     get_tenant_quota_pg_tx(conn, "*").await
+}
+
+/// Checks whether `tenant_id` is below its effective `max_active_jobs` quota inside an active PostgreSQL transaction.
+pub async fn check_tenant_active_jobs_quota_pg_tx(
+    conn: &mut PgConnection,
+    tenant_id: Option<&str>,
+) -> CoreResult<()> {
+    let scoped = tenant_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*");
+    let Some(policy) = resolve_effective_tenant_quota_pg_tx(conn, scoped).await? else {
+        return Ok(());
+    };
+    let Some(max_jobs) = policy.max_active_jobs else {
+        return Ok(());
+    };
+    let label = scoped.unwrap_or("*");
+    let active_jobs_i64: i64 = if let Some(tid) = scoped {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE v.tenant_id = $1
+               AND v.status IN ('queued', 'processing')
+               AND j.status IN ('pending', 'leased')",
+        )
+        .bind(tid)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE v.tenant_id IS NULL
+               AND v.status IN ('queued', 'processing')
+               AND j.status IN ('pending', 'leased')",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    let active_jobs = u32::try_from(active_jobs_i64).map_err(|_| {
+        CoreError::Database(format!("out-of-range u32 in 'active_jobs': {active_jobs_i64}"))
+    })?;
+    if active_jobs >= max_jobs {
+        return Err(CoreError::QuotaExceeded(format!(
+            "tenant '{label}' active jobs ({active_jobs}) reached max_active_jobs ({max_jobs})"
+        )));
+    }
+    Ok(())
 }
 
 async fn get_tenant_usage_pg_tx(

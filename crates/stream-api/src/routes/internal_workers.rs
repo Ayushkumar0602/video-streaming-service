@@ -862,8 +862,24 @@ async fn prepare_http_job_manifest(
         return Ok(PrepareHttpJobOutcome::Skipped);
     }
 
-    if matches!(video.status, VideoStatus::Ready | VideoStatus::Failed) {
+    if video.status == VideoStatus::Ready {
         let _ = state.queue.complete(&job.id, worker_id).await;
+        return Ok(PrepareHttpJobOutcome::Skipped);
+    }
+    if video.status == VideoStatus::Failed {
+        let _ = state
+            .queue
+            .fail_with_options(
+                &job.id,
+                worker_id,
+                video
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("parent video already failed"),
+                0,
+                false,
+            )
+            .await;
         return Ok(PrepareHttpJobOutcome::Skipped);
     }
 
@@ -894,6 +910,17 @@ async fn prepare_http_job_manifest(
     let (transcode, encryption) = match resolve_transcode_and_encryption(state, &job.id, &video).await
     {
         Ok(res) => res,
+        Err(err) => {
+            fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
+            return Err(ApiError(err));
+        }
+    };
+    let quota_policy = match state
+        .metadata
+        .resolve_effective_tenant_quota(video.tenant_id.as_deref())
+        .await
+    {
+        Ok(q) => q,
         Err(err) => {
             fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
             return Err(ApiError(err));
@@ -948,9 +975,25 @@ async fn prepare_http_job_manifest(
     {
         if matches!(err, CoreError::InvalidState { .. }) {
             if let Ok(latest) = state.metadata.get_video(&job.video_id).await {
+                if latest.status == VideoStatus::Failed {
+                    let _ = state
+                        .queue
+                        .fail_with_options(
+                            &job.id,
+                            worker_id,
+                            latest
+                                .error_message
+                                .as_deref()
+                                .unwrap_or("parent video already failed"),
+                            0,
+                            false,
+                        )
+                        .await;
+                    return Ok(PrepareHttpJobOutcome::Skipped);
+                }
                 if matches!(
                     latest.status,
-                    VideoStatus::Ready | VideoStatus::Deleting | VideoStatus::Deleted | VideoStatus::Failed
+                    VideoStatus::Ready | VideoStatus::Deleting | VideoStatus::Deleted
                 ) {
                     let _ = state.queue.complete(&job.id, worker_id).await;
                     return Ok(PrepareHttpJobOutcome::Skipped);
@@ -1014,10 +1057,6 @@ async fn prepare_http_job_manifest(
         .storage_resolver
         .delete_raw_after_ready(&video.storage_location)
         .unwrap_or(state.config.storage.delete_raw_after_ready);
-    let quota_policy = state
-        .metadata
-        .resolve_effective_tenant_quota(video.tenant_id.as_deref())
-        .await?;
 
     let callbacks = WorkerCallbackUrls {
         heartbeat_url: Some(format!(
@@ -1977,7 +2016,13 @@ async fn fail_worker_job_inner(
 
     if let Err(err) = state
         .queue
-        .fail(job_id, &verified.worker_id, error_message, retry_after_secs.max(0))
+        .fail_with_options(
+            job_id,
+            &verified.worker_id,
+            error_message,
+            retry_after_secs.max(0),
+            retryable,
+        )
         .await
     {
         return Err(ApiError(err));

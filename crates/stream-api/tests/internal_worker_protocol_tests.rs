@@ -142,6 +142,7 @@ where
         ready_cache: Arc::new(BoundedReadyStatusCache::default()),
         url_signer: Arc::new(NoopEdgeUrlSigner),
         rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
         idempotency_locks: IdempotencyLockPool::default(),
         playback_signer: None,
         metrics: Arc::new(PrometheusMetricsRecorder::new()),
@@ -1147,6 +1148,18 @@ impl JobQueue for FailingOnceQueue {
         retry_after_secs: i64,
     ) -> CoreResult<()> {
         self.inner.fail(job_id, worker_id, error, retry_after_secs).await
+    }
+    async fn fail_with_options(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+    ) -> CoreResult<()> {
+        self.inner
+            .fail_with_options(job_id, worker_id, error, retry_after_secs, retryable)
+            .await
     }
     async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
         self.inner.release_lease(job_id, worker_id).await

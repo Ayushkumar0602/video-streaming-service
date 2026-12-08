@@ -654,3 +654,82 @@ async fn sqlite_reclaim_or_deadletter_expired_leases_recovers_and_deadletters_zo
         .unwrap();
     assert_eq!(j_ready_status, "completed");
 }
+
+#[tokio::test]
+async fn sqlite_fail_with_options_non_retryable_marks_job_dead_and_enqueue_admitted_enforces_quota() {
+    use stream_core::TenantQuotaPolicy;
+
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+    meta.upsert_tenant_quota(&TenantQuotaPolicy {
+        tenant_id: "tenant-q".into(),
+        max_storage_bytes: None,
+        max_concurrent_uploads: Some(5),
+        max_active_jobs: Some(1),
+        max_video_duration_secs: None,
+        max_source_pixels: None,
+        updated_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+
+    for vid in ["vid_q_1", "vid_q_2"] {
+        let mut asset = VideoAsset::new_vod(vid, None, Some("clip.mp4".into()), None);
+        asset.tenant_id = Some("tenant-q".into());
+        meta.create_video(&asset, &test_upload(&format!("up_{vid}"), vid, 100))
+            .await
+            .unwrap();
+    }
+
+    // First admitted enqueue transitions vid_q_1 to Queued and inserts job 1
+    let j1 = queue
+        .enqueue_admitted_job("vid_q_1", 3)
+        .await
+        .unwrap()
+        .expect("first job admitted");
+    assert_eq!(
+        meta.get_video("vid_q_1").await.unwrap().status,
+        VideoStatus::Queued
+    );
+
+    // Second admitted enqueue hits max_active_jobs=1 and keeps vid_q_2 in Uploading
+    let err = queue
+        .enqueue_admitted_job("vid_q_2", 3)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::QuotaExceeded(_)));
+    assert_eq!(
+        meta.get_video("vid_q_2").await.unwrap().status,
+        VideoStatus::Uploading
+    );
+
+    // Claim j1 (attempt 1 of 3) and fail non-retryably -> immediately dead (NOT pending)
+    let claimed = queue.claim_next("worker-q", 30).await.unwrap().unwrap();
+    assert_eq!(claimed.id, j1);
+    queue
+        .fail_with_options(&j1, "worker-q", "quota exceeded", 0, false)
+        .await
+        .unwrap();
+
+    let j1_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?1")
+        .bind(&j1)
+        .fetch_one(meta.pool())
+        .await
+        .unwrap();
+    assert_eq!(j1_status, "dead");
+    assert!(queue.claim_next("worker-q-2", 30).await.unwrap().is_none());
+
+    // Now active_jobs == 0, so vid_q_2 can be admitted cleanly
+    let j2 = queue
+        .enqueue_admitted_job("vid_q_2", 3)
+        .await
+        .unwrap()
+        .expect("second job admitted after j1 dead-lettered");
+    assert!(!j2.is_empty());
+    assert_eq!(
+        meta.get_video("vid_q_2").await.unwrap().status,
+        VideoStatus::Queued
+    );
+}

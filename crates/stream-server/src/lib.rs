@@ -36,7 +36,7 @@ use stream_metadata::{
 use stream_playback_api::{
     build_playback_router, spawn_playback_control_bus_listener, PlaybackState,
 };
-use stream_queue::connect_job_queue;
+use stream_queue::connect_job_queue_with_config;
 use stream_storage::cipher::generate_random_token;
 use stream_storage::{
     build_edge_url_signer, validate_cipher_for_config, ClusterStorageResolver, LocalAesGcmCipher,
@@ -731,7 +731,11 @@ async fn build_core_deps_with_options(
         control_bus_shutdown.clone(),
     )
     .await?;
-    let queue = init_queue.then(|| connect_job_queue(&db_backend));
+    let queue = if init_queue {
+        Some(connect_job_queue_with_config(&db_backend, &cfg.queue)?)
+    } else {
+        None
+    };
     let metadata = db_backend.store();
     let control_bus = connect_control_bus(&db_backend, control_bus_shutdown.clone());
 

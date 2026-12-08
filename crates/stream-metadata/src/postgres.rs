@@ -8,26 +8,27 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use stream_core::{
-    new_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord, AdminVideoRecord,
-    AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState, Codec, CoreError,
-    CoreResult, DatabaseConfig, DeletionJobRecord, DeletionJobStatus, DeploymentManifestRecord,
-    ExecutionLogEntry, ExecutionLogFilter, IdempotencyRecord, JobQueueSummary,
-    MaintenanceLockGuard, ManifestMode, MetadataStore, Rendition, RuntimePolicySnapshot,
-    SourceType, StorageKeys, StorageProfileRecord, UploadBacklogSummary, UploadPartRecord,
-    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
-    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    new_id, validate_tenant_quota_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord,
+    AdminVideoRecord, AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState,
+    Codec, CoreError, CoreResult, DatabaseConfig, DeletionJobRecord, DeletionJobStatus,
+    DeploymentManifestRecord, ExecutionLogEntry, ExecutionLogFilter, IdempotencyRecord,
+    JobQueueSummary, MaintenanceLockGuard, ManifestMode, MetadataStore, Rendition,
+    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, TenantQuotaPolicy,
+    TenantUsageSummary, UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta,
+    UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent,
+    WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
 use crate::{
-    compute_oldest_queued_age_secs, compute_upload_stalled_expired, deserialize_auth_policy_json,
-    deserialize_roles_json, deserialize_runtime_policy_parts, i64_to_u64, is_lease_expired_at,
-    map_sqlx_err, merge_stage_timing_json, normalize_admin_job_status,
-    normalize_admin_upload_status_filter, normalize_log_level, parse_admin_job_status_filter,
-    serialize_auth_policy_json, serialize_roles_json, serialize_runtime_policy_parts, u64_to_i64,
-    upload_expiry_cutoff, validate_admin_job_cancel_preconditions,
-    validate_admin_job_retry_preconditions, validate_create_video_inputs, validate_stage_key,
-    MAINTENANCE_LEASE_SECS, OUTBOX_LEASE_SECS,
+    check_tenant_quota_admission, compute_oldest_queued_age_secs, compute_upload_stalled_expired,
+    deserialize_auth_policy_json, deserialize_roles_json, deserialize_runtime_policy_parts,
+    i64_to_u64, is_lease_expired_at, map_sqlx_err, merge_stage_timing_json,
+    normalize_admin_job_status, normalize_admin_upload_status_filter, normalize_log_level,
+    parse_admin_job_status_filter, serialize_auth_policy_json, serialize_roles_json,
+    serialize_runtime_policy_parts, u64_to_i64, upload_expiry_cutoff,
+    validate_admin_job_cancel_preconditions, validate_admin_job_retry_preconditions,
+    validate_create_video_inputs, validate_stage_key, MAINTENANCE_LEASE_SECS, OUTBOX_LEASE_SECS,
 };
 
 static PG_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations_postgres");
@@ -227,12 +228,9 @@ impl PostgresMetadataStore {
 #[async_trait]
 impl MetadataStore for PostgresMetadataStore {
     async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
-        validate_create_video_inputs(asset, upload)?;
-        let mut tx = self.begin_tx().await?;
-        insert_video_and_upload_tx(&mut tx, asset, upload).await?;
-        tx.commit().await.map_err(map_sqlx_err)?;
-        debug!(video_id = %asset.id, upload_id = %upload.id, "created video and upload session (pg)");
-        Ok(())
+        self.check_and_reserve_tenant_quota(asset, upload, None)
+            .await
+            .map(|_| ())
     }
 
     async fn create_video_idempotent(
@@ -241,63 +239,8 @@ impl MetadataStore for PostgresMetadataStore {
         upload: &UploadSession,
         idempotency: &IdempotencyRecord,
     ) -> CoreResult<Option<IdempotencyRecord>> {
-        validate_create_video_inputs(asset, upload)?;
-
-        let now = Utc::now();
-        let mut tx = self.begin_tx().await?;
-
-        let existing_row = sqlx::query(
-            "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
-            FROM idempotency_keys
-            WHERE tenant_scope = $1 AND idempotency_key = $2
-            FOR UPDATE",
-        )
-        .bind(&idempotency.tenant_scope)
-        .bind(&idempotency.idempotency_key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        if let Some(row) = existing_row {
-            let existing = row_to_idempotency_record(&row)?;
-            if existing.expires_at > now {
-                if existing.request_hash != idempotency.request_hash {
-                    return Err(CoreError::Conflict(
-                        "idempotency key already used with different request parameters"
-                            .to_string(),
-                    ));
-                }
-                tx.commit().await.map_err(map_sqlx_err)?;
-                return Ok(Some(existing));
-            }
-            sqlx::query(
-                "DELETE FROM idempotency_keys WHERE tenant_scope = $1 AND idempotency_key = $2",
-            )
-            .bind(&idempotency.tenant_scope)
-            .bind(&idempotency.idempotency_key)
-            .execute(&mut *tx)
+        self.check_and_reserve_tenant_quota(asset, upload, Some(idempotency))
             .await
-            .map_err(map_sqlx_err)?;
-        }
-
-        if !upsert_idempotency_record_tx(&mut tx, idempotency, now).await? {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            let winning = self
-                .get_idempotency_record(&idempotency.tenant_scope, &idempotency.idempotency_key)
-                .await?
-                .ok_or_else(|| {
-                    CoreError::Conflict("concurrent idempotency key conflict".to_string())
-                })?;
-            if winning.request_hash != idempotency.request_hash {
-                return Err(CoreError::Conflict(
-                    "idempotency key already used with different request parameters".to_string(),
-                ));
-            }
-            return Ok(Some(winning));
-        }
-        insert_video_and_upload_tx(&mut tx, asset, upload).await?;
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(None)
     }
 
     async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
@@ -3407,6 +3350,394 @@ impl MetadataStore for PostgresMetadataStore {
             Ok(None)
         }
     }
+
+    async fn get_tenant_quota(&self, tenant_id: &str) -> CoreResult<Option<TenantQuotaPolicy>> {
+        let tid = validate_tenant_quota_id(tenant_id)?;
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_err)?;
+        get_tenant_quota_pg_tx(&mut conn, &tid).await
+    }
+
+    async fn list_tenant_quotas(&self) -> CoreResult<Vec<TenantQuotaPolicy>> {
+        let rows = sqlx::query(
+            "SELECT tenant_id, max_storage_bytes, max_concurrent_uploads, max_active_jobs,
+                    max_video_duration_secs, max_source_pixels, updated_at
+             FROM tenant_quotas
+             ORDER BY tenant_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_tenant_quota_pg).collect()
+    }
+
+    async fn upsert_tenant_quota(
+        &self,
+        policy: &TenantQuotaPolicy,
+    ) -> CoreResult<TenantQuotaPolicy> {
+        let tid = validate_tenant_quota_id(&policy.tenant_id)?;
+        let max_storage = policy
+            .max_storage_bytes
+            .map(|v| u64_to_i64(v, "max_storage_bytes"))
+            .transpose()?;
+        let max_uploads = policy
+            .max_concurrent_uploads
+            .map(|v| u32_to_i32(v, "max_concurrent_uploads"))
+            .transpose()?;
+        let max_jobs = policy
+            .max_active_jobs
+            .map(|v| u32_to_i32(v, "max_active_jobs"))
+            .transpose()?;
+        let max_duration = policy
+            .max_video_duration_secs
+            .map(|v| u64_to_i64(v, "max_video_duration_secs"))
+            .transpose()?;
+        let max_pixels = policy
+            .max_source_pixels
+            .map(|v| u64_to_i64(v, "max_source_pixels"))
+            .transpose()?;
+
+        sqlx::query(
+            "INSERT INTO tenant_quotas (
+                tenant_id, max_storage_bytes, max_concurrent_uploads, max_active_jobs,
+                max_video_duration_secs, max_source_pixels, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (tenant_id) DO UPDATE SET
+                max_storage_bytes = EXCLUDED.max_storage_bytes,
+                max_concurrent_uploads = EXCLUDED.max_concurrent_uploads,
+                max_active_jobs = EXCLUDED.max_active_jobs,
+                max_video_duration_secs = EXCLUDED.max_video_duration_secs,
+                max_source_pixels = EXCLUDED.max_source_pixels,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&tid)
+        .bind(max_storage)
+        .bind(max_uploads)
+        .bind(max_jobs)
+        .bind(max_duration)
+        .bind(max_pixels)
+        .bind(policy.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(TenantQuotaPolicy {
+            tenant_id: tid,
+            max_storage_bytes: policy.max_storage_bytes,
+            max_concurrent_uploads: policy.max_concurrent_uploads,
+            max_active_jobs: policy.max_active_jobs,
+            max_video_duration_secs: policy.max_video_duration_secs,
+            max_source_pixels: policy.max_source_pixels,
+            updated_at: policy.updated_at,
+        })
+    }
+
+    async fn delete_tenant_quota(&self, tenant_id: &str) -> CoreResult<bool> {
+        let tid = validate_tenant_quota_id(tenant_id)?;
+        let res = sqlx::query("DELETE FROM tenant_quotas WHERE tenant_id = $1")
+            .bind(&tid)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn get_tenant_usage(&self, tenant_id: &str) -> CoreResult<TenantUsageSummary> {
+        let tid = validate_tenant_quota_id(tenant_id)?;
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_err)?;
+        let scoped = (tid != "*").then_some(tid.as_str());
+        get_tenant_usage_pg_tx(&mut conn, scoped, Utc::now()).await
+    }
+
+    async fn check_and_reserve_tenant_quota(
+        &self,
+        asset: &VideoAsset,
+        upload: &UploadSession,
+        idempotency: Option<&IdempotencyRecord>,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        validate_create_video_inputs(asset, upload)?;
+
+        let now = Utc::now();
+        let mut tx = self.begin_tx().await?;
+
+        let scoped_tenant = asset
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lock_key = scoped_tenant.unwrap_or("*");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        if let Some(idem) = idempotency {
+            let existing_row = sqlx::query(
+                "SELECT tenant_scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+                 FROM idempotency_keys
+                 WHERE tenant_scope = $1 AND idempotency_key = $2
+                 FOR UPDATE",
+            )
+            .bind(&idem.tenant_scope)
+            .bind(&idem.idempotency_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if let Some(row) = existing_row {
+                let existing = row_to_idempotency_record(&row)?;
+                if existing.expires_at > now {
+                    if existing.request_hash != idem.request_hash {
+                        return Err(CoreError::Conflict(
+                            "idempotency key already used with different request parameters"
+                                .to_string(),
+                        ));
+                    }
+                    tx.commit().await.map_err(map_sqlx_err)?;
+                    return Ok(Some(existing));
+                }
+                sqlx::query(
+                    "DELETE FROM idempotency_keys WHERE tenant_scope = $1 AND idempotency_key = $2",
+                )
+                .bind(&idem.tenant_scope)
+                .bind(&idem.idempotency_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+        }
+
+        if let Some(policy) = resolve_effective_tenant_quota_pg_tx(&mut tx, scoped_tenant).await? {
+            let usage = get_tenant_usage_pg_tx(&mut tx, scoped_tenant, now).await?;
+            let additional_bytes = upload.total_bytes.max(upload.received_bytes);
+            let additional_uploads =
+                u32::from(asset.status == VideoStatus::Uploading && !upload.completed);
+            check_tenant_quota_admission(&policy, &usage, additional_bytes, additional_uploads)?;
+        }
+
+        if let Some(idem) = idempotency {
+            if !upsert_idempotency_record_tx(&mut tx, idem, now).await? {
+                tx.rollback().await.map_err(map_sqlx_err)?;
+                let winning = self
+                    .get_idempotency_record(&idem.tenant_scope, &idem.idempotency_key)
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::Conflict("concurrent idempotency key conflict".to_string())
+                    })?;
+                if winning.request_hash != idem.request_hash {
+                    return Err(CoreError::Conflict(
+                        "idempotency key already used with different request parameters"
+                            .to_string(),
+                    ));
+                }
+                return Ok(Some(winning));
+            }
+        }
+
+        insert_video_and_upload_tx(&mut tx, asset, upload).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        debug!(video_id = %asset.id, upload_id = %upload.id, "created video and upload session (pg)");
+        Ok(None)
+    }
+}
+
+fn row_to_tenant_quota_pg(row: &PgRow) -> CoreResult<TenantQuotaPolicy> {
+    let max_storage: Option<i64> = row.try_get("max_storage_bytes").map_err(map_sqlx_err)?;
+    let max_uploads: Option<i32> = row
+        .try_get("max_concurrent_uploads")
+        .map_err(map_sqlx_err)?;
+    let max_jobs: Option<i32> = row.try_get("max_active_jobs").map_err(map_sqlx_err)?;
+    let max_duration: Option<i64> = row
+        .try_get("max_video_duration_secs")
+        .map_err(map_sqlx_err)?;
+    let max_pixels: Option<i64> = row.try_get("max_source_pixels").map_err(map_sqlx_err)?;
+
+    Ok(TenantQuotaPolicy {
+        tenant_id: row.try_get("tenant_id").map_err(map_sqlx_err)?,
+        max_storage_bytes: max_storage
+            .map(|v| i64_to_u64(v, "max_storage_bytes"))
+            .transpose()?,
+        max_concurrent_uploads: max_uploads
+            .map(|v| i32_to_u32(v, "max_concurrent_uploads"))
+            .transpose()?,
+        max_active_jobs: max_jobs
+            .map(|v| i32_to_u32(v, "max_active_jobs"))
+            .transpose()?,
+        max_video_duration_secs: max_duration
+            .map(|v| i64_to_u64(v, "max_video_duration_secs"))
+            .transpose()?,
+        max_source_pixels: max_pixels
+            .map(|v| i64_to_u64(v, "max_source_pixels"))
+            .transpose()?,
+        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
+    })
+}
+
+async fn get_tenant_quota_pg_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+) -> CoreResult<Option<TenantQuotaPolicy>> {
+    let row = sqlx::query(
+        "SELECT tenant_id, max_storage_bytes, max_concurrent_uploads, max_active_jobs,
+                max_video_duration_secs, max_source_pixels, updated_at
+         FROM tenant_quotas
+         WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    row.as_ref().map(row_to_tenant_quota_pg).transpose()
+}
+
+async fn resolve_effective_tenant_quota_pg_tx(
+    conn: &mut PgConnection,
+    tenant_id: Option<&str>,
+) -> CoreResult<Option<TenantQuotaPolicy>> {
+    if let Some(tid) = tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(specific) = get_tenant_quota_pg_tx(conn, tid).await? {
+            return Ok(Some(specific));
+        }
+    }
+    get_tenant_quota_pg_tx(conn, "*").await
+}
+
+async fn get_tenant_usage_pg_tx(
+    conn: &mut PgConnection,
+    tenant_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> CoreResult<TenantUsageSummary> {
+    let scoped = tenant_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*");
+    let label = scoped.unwrap_or("*").to_string();
+
+    let (source_bytes, rendition_bytes, active_uploads, active_jobs): (i64, i64, i64, i64) =
+        if let Some(tid) = scoped {
+            let sb: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(
+                    GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))
+                ), 0)::BIGINT
+                 FROM videos v
+                 LEFT JOIN upload_sessions u ON u.video_id = v.id
+                 WHERE v.tenant_id = $1
+                   AND v.status NOT IN ('deleting', 'deleted')",
+            )
+            .bind(tid)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let rb: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(COALESCE(r.size_bytes, 0)), 0)::BIGINT
+                 FROM videos v
+                 INNER JOIN renditions r ON r.video_id = v.id
+                 WHERE v.tenant_id = $1
+                   AND v.status NOT IN ('deleting', 'deleted')",
+            )
+            .bind(tid)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let au: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT
+                 FROM upload_sessions u
+                 INNER JOIN videos v ON v.id = u.video_id
+                 WHERE v.tenant_id = $1
+                   AND v.status = 'uploading'
+                   AND u.completed = FALSE
+                   AND (u.expires_at IS NULL OR u.expires_at > $2)",
+            )
+            .bind(tid)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let aj: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE v.tenant_id = $1
+                   AND v.status IN ('queued', 'processing')
+                   AND j.status IN ('pending', 'leased')",
+            )
+            .bind(tid)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            (sb, rb, au, aj)
+        } else {
+            let sb: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(
+                    GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))
+                ), 0)::BIGINT
+                 FROM videos v
+                 LEFT JOIN upload_sessions u ON u.video_id = v.id
+                 WHERE v.tenant_id IS NULL
+                   AND v.status NOT IN ('deleting', 'deleted')",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let rb: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(COALESCE(r.size_bytes, 0)), 0)::BIGINT
+                 FROM videos v
+                 INNER JOIN renditions r ON r.video_id = v.id
+                 WHERE v.tenant_id IS NULL
+                   AND v.status NOT IN ('deleting', 'deleted')",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let au: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT
+                 FROM upload_sessions u
+                 INNER JOIN videos v ON v.id = u.video_id
+                 WHERE v.tenant_id IS NULL
+                   AND v.status = 'uploading'
+                   AND u.completed = FALSE
+                   AND (u.expires_at IS NULL OR u.expires_at > $1)",
+            )
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let aj: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE v.tenant_id IS NULL
+                   AND v.status IN ('queued', 'processing')
+                   AND j.status IN ('pending', 'leased')",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            (sb, rb, au, aj)
+        };
+
+    let used_storage_bytes = i64_to_u64(source_bytes, "source_bytes")?
+        .saturating_add(i64_to_u64(rendition_bytes, "rendition_bytes")?);
+
+    Ok(TenantUsageSummary {
+        tenant_id: label,
+        used_storage_bytes,
+        active_uploads: u32::try_from(active_uploads).map_err(|_| {
+            CoreError::Database(format!("out-of-range u32 in 'active_uploads': {active_uploads}"))
+        })?,
+        active_jobs: u32::try_from(active_jobs).map_err(|_| {
+            CoreError::Database(format!("out-of-range u32 in 'active_jobs': {active_jobs}"))
+        })?,
+    })
 }
 
 struct PgMaintenanceLock {

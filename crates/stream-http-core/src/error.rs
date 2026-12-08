@@ -31,6 +31,7 @@ impl IntoResponse for ApiError {
             CoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             CoreError::Forbidden(_) => StatusCode::FORBIDDEN,
             CoreError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            CoreError::QuotaExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
             CoreError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
             CoreError::Storage(_)
             | CoreError::Database(_)

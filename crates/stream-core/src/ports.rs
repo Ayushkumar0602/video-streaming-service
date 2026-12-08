@@ -22,9 +22,9 @@ use crate::{
     ExecutionLogFilter, ExpiredLeaseSweepReport, IdempotencyRecord, JobQueueSummary, ManifestMode,
     MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
     RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
-    StorageProfileSummary, TranscodeJob, UploadBacklogSummary, UploadPartRecord,
-    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
-    WebhookOutboxEntry,
+    StorageProfileSummary, TenantQuotaPolicy, TenantUsageSummary, TranscodeJob,
+    UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset,
+    VideoCursor, VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
 };
 
 /// Exclusive lease guard protecting periodic distributed maintenance sweeps.
@@ -1111,6 +1111,71 @@ pub trait MetadataStore: Send + Sync {
         _lock_key: i64,
     ) -> CoreResult<Option<Box<dyn MaintenanceLockGuard>>> {
         Ok(None)
+    }
+
+    /// Loads an explicit [`TenantQuotaPolicy`] row for `tenant_id` (`"*"` for global default).
+    async fn get_tenant_quota(&self, _tenant_id: &str) -> CoreResult<Option<TenantQuotaPolicy>> {
+        Ok(None)
+    }
+
+    /// Resolves the effective [`TenantQuotaPolicy`] for `tenant_id`, falling back to `"*"` if present.
+    async fn resolve_effective_tenant_quota(
+        &self,
+        tenant_id: Option<&str>,
+    ) -> CoreResult<Option<TenantQuotaPolicy>> {
+        if let Some(tid) = tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(specific) = self.get_tenant_quota(tid).await? {
+                return Ok(Some(specific));
+            }
+        }
+        self.get_tenant_quota("*").await
+    }
+
+    /// Lists all configured [`TenantQuotaPolicy`] rows ordered by `tenant_id`.
+    async fn list_tenant_quotas(&self) -> CoreResult<Vec<TenantQuotaPolicy>> {
+        Ok(Vec::new())
+    }
+
+    /// Creates or updates a [`TenantQuotaPolicy`] for `policy.tenant_id`.
+    async fn upsert_tenant_quota(
+        &self,
+        _policy: &TenantQuotaPolicy,
+    ) -> CoreResult<TenantQuotaPolicy> {
+        Err(CoreError::Validation(
+            "tenant_quotas registry is not supported on this metadata store".into(),
+        ))
+    }
+
+    /// Deletes a custom [`TenantQuotaPolicy`] row for `tenant_id`, returning `true` if a row existed.
+    async fn delete_tenant_quota(&self, _tenant_id: &str) -> CoreResult<bool> {
+        Ok(false)
+    }
+
+    /// Computes current storage bytes, active uploads, and active jobs for `tenant_id`.
+    async fn get_tenant_usage(&self, tenant_id: &str) -> CoreResult<TenantUsageSummary> {
+        Ok(TenantUsageSummary {
+            tenant_id: tenant_id.to_string(),
+            used_storage_bytes: 0,
+            active_uploads: 0,
+            active_jobs: 0,
+        })
+    }
+
+    /// Atomically checks the tenant's effective quota and inserts `asset` + `upload` (and optional `idempotency`),
+    /// returning `Ok(Some(existing))` on idempotency hit without double-counting quota.
+    async fn check_and_reserve_tenant_quota(
+        &self,
+        asset: &VideoAsset,
+        upload: &UploadSession,
+        idempotency: Option<&IdempotencyRecord>,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
+        match idempotency {
+            Some(record) => self.create_video_idempotent(asset, upload, record).await,
+            None => {
+                self.create_video(asset, upload).await?;
+                Ok(None)
+            }
+        }
     }
 }
 

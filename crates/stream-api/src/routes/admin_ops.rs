@@ -3,23 +3,24 @@
 use std::path::Path;
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    new_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord, AdminVideoRecord,
-    AdminWorkerRecord, ClusterEvent, ComputeDispatchRequest, CoreError, CostOptimizationHint,
-    DeletionJobRecord, DeletionJobStatus, ExecutionLogEntry, ExecutionLogFilter, OsStagingDiskProbe,
-    ServerMode, StagingDiskProbe, StorageBackendKind, StorageKeys, StorageProfileSummary,
-    TenantScope, UploadHandle, VideoStatus, WebhookOutboxEntry,
+    new_id, validate_tenant_quota_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord,
+    AdminVideoRecord, AdminWorkerRecord, ClusterEvent, ComputeDispatchRequest, CoreError,
+    CostOptimizationHint, DeletionJobRecord, DeletionJobStatus, ExecutionLogEntry,
+    ExecutionLogFilter, OsStagingDiskProbe, ServerMode, StagingDiskProbe, StorageBackendKind,
+    StorageKeys, StorageProfileSummary, TenantQuotaPolicy, TenantScope, TenantUsageSummary,
+    UploadHandle, VideoStatus, WebhookOutboxEntry,
 };
 
 use crate::error::ApiError;
 use crate::state::{
-    authorize_admin_or_request, record_control_audit_event, require_operator_access,
-    resolve_storage_with_sync, AuditRecordInput,
+    authorize_admin_or_request, record_control_audit_event, require_admin_access,
+    require_operator_access, resolve_storage_with_sync, AuditRecordInput,
 };
 use crate::AppState;
 
@@ -48,9 +49,33 @@ pub struct AdminVideoTimelineResponse {
     pub logs: Vec<ExecutionLogEntry>,
 }
 
+/// Combined quota policy and live usage view returned by `GET /v1/admin/quotas*`.
+#[derive(Debug, Serialize)]
+pub struct AdminTenantQuotaView {
+    pub tenant_id: String,
+    pub policy: Option<TenantQuotaPolicy>,
+    pub effective_policy: Option<TenantQuotaPolicy>,
+    pub usage: TenantUsageSummary,
+}
+
+/// Request payload for `PUT /v1/admin/quotas/{tenant_id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpsertTenantQuotaRequest {
+    #[serde(default)]
+    pub max_storage_bytes: Option<i64>,
+    #[serde(default)]
+    pub max_concurrent_uploads: Option<i64>,
+    #[serde(default)]
+    pub max_active_jobs: Option<i64>,
+    #[serde(default)]
+    pub max_video_duration_secs: Option<i64>,
+    #[serde(default)]
+    pub max_source_pixels: Option<i64>,
+}
+
 /// Registers `/v1/admin/overview`, `/v1/admin/jobs*`, `/v1/admin/uploads*`,
 /// `/v1/admin/videos*`, `/v1/admin/workers`, `/v1/admin/deletions*`,
-/// `/v1/admin/webhooks/outbox*`, and `/v1/admin/blueprints/{target}` endpoints.
+/// `/v1/admin/webhooks/outbox*`, `/v1/admin/quotas*`, and `/v1/admin/blueprints/{target}` endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/admin/overview", get(get_admin_overview))
@@ -71,6 +96,13 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/admin/webhooks/outbox/{id}/replay",
             post(replay_admin_outbox),
+        )
+        .route("/v1/admin/quotas", get(list_admin_quotas))
+        .route(
+            "/v1/admin/quotas/{tenant_id}",
+            get(get_admin_quota)
+                .put(upsert_admin_quota)
+                .delete(delete_admin_quota),
         )
         .route(
             "/v1/admin/blueprints/{target}",
@@ -680,6 +712,185 @@ pub async fn replay_admin_outbox(
     )
     .await;
     Ok(Json(replayed))
+}
+
+fn validate_non_negative_u64(raw: Option<i64>, field: &str) -> Result<Option<u64>, ApiError> {
+    raw.map(|v| {
+        u64::try_from(v).map_err(|_| {
+            ApiError(CoreError::Validation(format!(
+                "{field} must be a non-negative integer"
+            )))
+        })
+    })
+    .transpose()
+}
+
+fn validate_non_negative_u32(raw: Option<i64>, field: &str) -> Result<Option<u32>, ApiError> {
+    raw.map(|v| {
+        u32::try_from(v).map_err(|_| {
+            ApiError(CoreError::Validation(format!(
+                "{field} must be a non-negative 32-bit integer"
+            )))
+        })
+    })
+    .transpose()
+}
+
+/// `GET /v1/admin/quotas` lists configured tenant quota policies with live usage summaries.
+pub async fn list_admin_quotas(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<Vec<AdminTenantQuotaView>>, ApiError> {
+    let _scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "list tenant quotas",
+    )
+    .await?;
+
+    let policies = state.metadata.list_tenant_quotas().await?;
+    let mut views = Vec::with_capacity(policies.len());
+    for policy in policies {
+        let usage = state.metadata.get_tenant_usage(&policy.tenant_id).await?;
+        views.push(AdminTenantQuotaView {
+            tenant_id: policy.tenant_id.clone(),
+            effective_policy: Some(policy.clone()),
+            policy: Some(policy),
+            usage,
+        });
+    }
+    Ok(Json(views))
+}
+
+/// `GET /v1/admin/quotas/{tenant_id}` returns the custom/effective quota policy and live usage for `tenant_id`.
+pub async fn get_admin_quota(
+    State(state): State<AppState>,
+    AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<Json<AdminTenantQuotaView>, ApiError> {
+    let _scope = authorize_admin_operator(
+        &state,
+        &headers,
+        cached_scope.as_ref(),
+        "inspect tenant quota",
+    )
+    .await?;
+
+    let tid = validate_tenant_quota_id(&tenant_id)?;
+    let policy = state.metadata.get_tenant_quota(&tid).await?;
+    let effective_policy = if policy.is_some() {
+        policy.clone()
+    } else {
+        state.metadata.get_tenant_quota("*").await?
+    };
+    let usage = state.metadata.get_tenant_usage(&tid).await?;
+
+    Ok(Json(AdminTenantQuotaView {
+        tenant_id: tid,
+        policy,
+        effective_policy,
+        usage,
+    }))
+}
+
+/// `PUT /v1/admin/quotas/{tenant_id}` upserts per-tenant (or `"*"` global default) quota ceilings.
+pub async fn upsert_admin_quota(
+    State(state): State<AppState>,
+    AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+    Json(req): Json<UpsertTenantQuotaRequest>,
+) -> Result<Json<TenantQuotaPolicy>, ApiError> {
+    let scope = authorize_admin_or_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    require_admin_access(&state, &headers, &scope, "update tenant quota")?;
+
+    let tid = validate_tenant_quota_id(&tenant_id)?;
+    let policy = TenantQuotaPolicy {
+        tenant_id: tid.clone(),
+        max_storage_bytes: validate_non_negative_u64(req.max_storage_bytes, "max_storage_bytes")?,
+        max_concurrent_uploads: validate_non_negative_u32(
+            req.max_concurrent_uploads,
+            "max_concurrent_uploads",
+        )?,
+        max_active_jobs: validate_non_negative_u32(req.max_active_jobs, "max_active_jobs")?,
+        max_video_duration_secs: validate_non_negative_u64(
+            req.max_video_duration_secs,
+            "max_video_duration_secs",
+        )?,
+        max_source_pixels: validate_non_negative_u64(req.max_source_pixels, "max_source_pixels")?,
+        updated_at: Utc::now(),
+    };
+    let saved = state.metadata.upsert_tenant_quota(&policy).await?;
+
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "admin.quota.upsert",
+            target_type: "tenant_quota",
+            target_id: Some(&tid),
+            outcome: "ok",
+            metadata: serde_json::json!({
+                "max_storage_bytes": saved.max_storage_bytes,
+                "max_concurrent_uploads": saved.max_concurrent_uploads,
+                "max_active_jobs": saved.max_active_jobs,
+                "max_video_duration_secs": saved.max_video_duration_secs,
+                "max_source_pixels": saved.max_source_pixels,
+            }),
+        },
+    )
+    .await;
+
+    Ok(Json(saved))
+}
+
+/// `DELETE /v1/admin/quotas/{tenant_id}` removes a custom quota override for `tenant_id`.
+pub async fn delete_admin_quota(
+    State(state): State<AppState>,
+    AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
+    cached_scope: Option<Extension<TenantScope>>,
+) -> Result<StatusCode, ApiError> {
+    let scope = authorize_admin_or_request(
+        &state,
+        &headers,
+        cached_scope.as_ref().map(|Extension(s)| s),
+    )
+    .await?;
+    require_admin_access(&state, &headers, &scope, "delete tenant quota")?;
+
+    let tid = validate_tenant_quota_id(&tenant_id)?;
+    let deleted = state.metadata.delete_tenant_quota(&tid).await?;
+    if !deleted {
+        return Err(ApiError(CoreError::NotFound(format!(
+            "tenant quota '{tid}'"
+        ))));
+    }
+
+    record_control_audit_event(
+        &state,
+        &headers,
+        &scope,
+        AuditRecordInput {
+            action: "admin.quota.delete",
+            target_type: "tenant_quota",
+            target_id: Some(&tid),
+            outcome: "ok",
+            metadata: serde_json::json!({}),
+        },
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn is_staging_under_pressure(state: &AppState, now: DateTime<Utc>) -> bool {

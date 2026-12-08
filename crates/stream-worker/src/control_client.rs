@@ -917,6 +917,10 @@ impl DirectSqlWorkerClient {
         };
 
         let lease_secs = u64::try_from(self.worker.lease_secs.max(1)).unwrap_or(60);
+        let quota_policy = self
+            .metadata
+            .resolve_effective_tenant_quota(video.tenant_id.as_deref())
+            .await?;
         Ok(PreparedSqlJob::Ready(Box::new(WorkerJobManifest {
             job_id: job.id.clone(),
             video_id: job.video_id.clone(),
@@ -936,6 +940,10 @@ impl DirectSqlWorkerClient {
             encryption,
             job_kind: "full".to_string(),
             callbacks: None,
+            max_video_duration_secs: quota_policy
+                .as_ref()
+                .and_then(|q| q.max_video_duration_secs),
+            max_source_pixels: quota_policy.as_ref().and_then(|q| q.max_source_pixels),
         })))
     }
 }
@@ -1222,7 +1230,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         Ok(())
     }
 
-    async fn fail(&self, job_id: &str, err: &str, _retryable: bool) -> CoreResult<()> {
+    async fn fail(&self, job_id: &str, err: &str, retryable: bool) -> CoreResult<()> {
         let ctx = self.get_context(job_id)?;
         let video_id = &ctx.job.video_id;
 
@@ -1236,12 +1244,14 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             }
         }
 
+        let permanent = !retryable || ctx.job.attempts >= ctx.job.max_attempts;
+
         self.record_job_log(
             job_id,
             video_id,
             &ctx.worker_id,
             "ERROR",
-            if ctx.job.attempts >= ctx.job.max_attempts {
+            if permanent {
                 "dead_letter"
             } else {
                 "retry_scheduled"
@@ -1266,7 +1276,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             );
         }
 
-        if ctx.job.attempts >= ctx.job.max_attempts {
+        if permanent {
             let outbox_entry = build_webhook_outbox_entry(
                 &self.config,
                 WebhookEvent::failed(video_id, err, ctx.webhook_url.clone()),

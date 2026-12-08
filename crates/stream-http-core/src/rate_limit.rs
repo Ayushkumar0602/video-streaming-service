@@ -1,4 +1,17 @@
 //! Bounded in-memory token-bucket rate limiter and trusted-proxy client IP extraction.
+//!
+//! ## Per-Instance Overload Protection vs. Distributed Quotas
+//! - [`TokenBucketRateLimiter`] provides zero-round-trip, per-instance overload protection
+//!   using bounded LRU token buckets (`max_buckets = 10_000` default):
+//!   - Control-plane `/v1/*` routes use `server.rate_limit_rps` / `server.rate_limit_burst`.
+//!   - Playback-plane `/streams/*` routes optionally use a separate high-throughput tier
+//!     (`server.streams_rate_limit_rps` / `server.streams_rate_limit_burst`, disabled by default).
+//! - For multi-pod deployments requiring strict global RPS ceilings across pods, an optional
+//!   distributed Redis token/sliding-window counter (or upstream CDN/WAF rate limiting) can
+//!   complement this local overload guard without blocking hot segment delivery.
+//! - Persistent business/resource limits (storage bytes, concurrent uploads, active jobs,
+//!   duration, and source resolution) are enforced cluster-wide via [`stream_core::TenantQuotaPolicy`]
+//!   and atomic SQL transactions in `MetadataStore`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -38,7 +51,7 @@ pub struct TokenBucketRateLimiter {
 }
 
 impl TokenBucketRateLimiter {
-    /// Creates a [`TokenBucketRateLimiter`] from [`ServerConfig`].
+    /// Creates a [`TokenBucketRateLimiter`] from [`ServerConfig`] for control-plane `/v1/*` routes.
     pub fn from_config(cfg: &ServerConfig) -> Self {
         let trusted_proxies = cfg
             .trusted_proxies
@@ -48,6 +61,21 @@ impl TokenBucketRateLimiter {
         Self::new(
             cfg.rate_limit_rps,
             cfg.rate_limit_burst,
+            DEFAULT_MAX_BUCKETS,
+        )
+        .with_trusted_proxies(trusted_proxies)
+    }
+
+    /// Creates a separate high-throughput [`TokenBucketRateLimiter`] for `/streams/*` burst protection.
+    pub fn streams_from_config(cfg: &ServerConfig) -> Self {
+        let trusted_proxies = cfg
+            .trusted_proxies
+            .iter()
+            .filter_map(|raw| IpCidr::from_str(raw.trim()).ok())
+            .collect();
+        Self::new(
+            cfg.streams_rate_limit_rps,
+            cfg.streams_rate_limit_burst,
             DEFAULT_MAX_BUCKETS,
         )
         .with_trusted_proxies(trusted_proxies)

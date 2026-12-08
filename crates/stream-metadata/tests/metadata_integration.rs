@@ -2516,3 +2516,121 @@ async fn get_admin_job_returns_oldest_job_beyond_200_limit() {
     assert_eq!(found.status, "queued");
     assert!(store.get_admin_job("missing_job_id").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn sqlite_tenant_quotas_crud_wildcard_fallback_and_atomic_reservation() {
+    use stream_core::{IdempotencyRecord, TenantQuotaPolicy};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("quota_meta.db");
+    let store = SqliteMetadataStore::connect_and_migrate(&format!(
+        "sqlite://{}?mode=rwc",
+        db_path.display()
+    ))
+    .await
+    .unwrap();
+    let now = Utc::now();
+
+    assert!(store.list_tenant_quotas().await.unwrap().is_empty());
+    assert!(store.get_tenant_quota("tenant-x").await.unwrap().is_none());
+
+    // Global wildcard default
+    let wildcard = TenantQuotaPolicy {
+        tenant_id: "*".into(),
+        max_storage_bytes: Some(5_000),
+        max_concurrent_uploads: Some(1),
+        max_active_jobs: Some(1),
+        max_video_duration_secs: Some(120),
+        max_source_pixels: Some(1_000_000),
+        updated_at: now,
+    };
+    let saved_wild = store.upsert_tenant_quota(&wildcard).await.unwrap();
+    assert_eq!(saved_wild.tenant_id, "*");
+    assert_eq!(saved_wild.max_storage_bytes, Some(5_000));
+
+    let eff = store
+        .resolve_effective_tenant_quota(Some("tenant-x"))
+        .await
+        .unwrap()
+        .expect("wildcard fallback");
+    assert_eq!(eff.tenant_id, "*");
+
+    // Specific override takes precedence
+    let custom = TenantQuotaPolicy {
+        tenant_id: "tenant-x".into(),
+        max_storage_bytes: Some(10_000),
+        max_concurrent_uploads: Some(2),
+        max_active_jobs: None,
+        max_video_duration_secs: Some(600),
+        max_source_pixels: None,
+        updated_at: now,
+    };
+    store.upsert_tenant_quota(&custom).await.unwrap();
+    let eff_custom = store
+        .resolve_effective_tenant_quota(Some("tenant-x"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(eff_custom.tenant_id, "tenant-x");
+    assert_eq!(eff_custom.max_concurrent_uploads, Some(2));
+    assert_eq!(store.list_tenant_quotas().await.unwrap().len(), 2);
+
+    // Concurrent check_and_reserve_tenant_quota race on file-backed WAL SQLite
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..6 {
+        let s = store.clone();
+        set.spawn(async move {
+            let vid_id = format!("vid_q_{i}");
+            let up_id = format!("up_q_{i}");
+            let mut vid = VideoAsset::new_vod(&vid_id, None, None, None);
+            vid.tenant_id = Some("tenant-x".into());
+            let up = test_upload(&up_id, &vid_id, 2_000);
+            s.check_and_reserve_tenant_quota(&vid, &up, None).await
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        results.push(joined.unwrap());
+    }
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let quota_err_count = results
+        .iter()
+        .filter(|r| matches!(r, Err(CoreError::QuotaExceeded(_))))
+        .count();
+    assert_eq!(ok_count, 2);
+    assert_eq!(quota_err_count, 4);
+
+    let usage = store.get_tenant_usage("tenant-x").await.unwrap();
+    assert_eq!(usage.active_uploads, 2);
+    assert_eq!(usage.used_storage_bytes, 4_000);
+
+    // Idempotency replay does not trigger quota failure
+    let mut vid_idem = VideoAsset::new_vod("vid_idem_q", None, None, None);
+    vid_idem.tenant_id = Some("tenant-x".into());
+    let up_idem = test_upload("up_idem_q", "vid_idem_q", 100);
+    let idem_rec = IdempotencyRecord {
+        tenant_scope: "tenant:tenant-x".into(),
+        idempotency_key: "k-replay".into(),
+        request_hash: "hash-1".into(),
+        response_status: 201,
+        response_body: "{}".into(),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(1),
+    };
+    store.put_idempotency_record(&idem_rec).await.unwrap();
+    let replay = store
+        .check_and_reserve_tenant_quota(&vid_idem, &up_idem, Some(&idem_rec))
+        .await
+        .unwrap();
+    assert!(replay.is_some());
+
+    // Delete override reverts to wildcard
+    assert!(store.delete_tenant_quota("tenant-x").await.unwrap());
+    assert!(!store.delete_tenant_quota("tenant-x").await.unwrap());
+    let eff_reverted = store
+        .resolve_effective_tenant_quota(Some("tenant-x"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(eff_reverted.tenant_id, "*");
+}

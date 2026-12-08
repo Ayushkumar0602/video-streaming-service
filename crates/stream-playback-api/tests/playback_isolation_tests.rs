@@ -13,7 +13,7 @@ use stream_core::{
 };
 use stream_http_core::{
     build_auth_policy, sign_playback_token_at, BoundedManifestCache, BoundedReadyStatusCache,
-    RuntimePolicyCache,
+    RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use stream_metadata::SqliteMetadataStore;
 use stream_playback_api::{build_playback_router, PlaybackState};
@@ -81,6 +81,7 @@ async fn setup_playback_state(
         ready_cache,
         url_signer,
         playback_signer,
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
         metrics,
         shutting_down: Arc::new(AtomicBool::new(false)),
     };
@@ -277,4 +278,59 @@ async fn playback_router_enforces_401_on_private_streams_and_accepts_signed_play
         .await
         .unwrap();
     assert_eq!(abr_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn streams_burst_rate_limiter_enforces_independent_stream_ceiling() {
+    let (_dir, mut state, storage) = setup_playback_state(true, AuthMode::Disabled, None).await;
+    seed_ready_video(state.metadata.as_ref(), storage.as_ref(), "vid_pb_burst").await;
+
+    state.config.server.streams_rate_limit_rps = 5;
+    state.config.server.streams_rate_limit_burst = 2;
+    state.streams_rate_limiter =
+        Arc::new(TokenBucketRateLimiter::streams_from_config(&state.config.server));
+
+    let app = build_playback_router(state);
+
+    for attempt in 0..2 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/streams/vid_pb_burst/master.m3u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "burst attempt {attempt} allowed");
+    }
+
+    let limited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_burst/master.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers().get("retry-after").unwrap(), "1");
+
+    // Non-/streams/* route (/watch/{id}) is unaffected by the /streams/* burst limiter
+    let watch = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/watch/vid_pb_burst")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(watch.status(), StatusCode::TEMPORARY_REDIRECT);
 }

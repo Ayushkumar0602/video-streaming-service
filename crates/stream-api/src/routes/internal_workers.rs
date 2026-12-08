@@ -1014,6 +1014,10 @@ async fn prepare_http_job_manifest(
         .storage_resolver
         .delete_raw_after_ready(&video.storage_location)
         .unwrap_or(state.config.storage.delete_raw_after_ready);
+    let quota_policy = state
+        .metadata
+        .resolve_effective_tenant_quota(video.tenant_id.as_deref())
+        .await?;
 
     let callbacks = WorkerCallbackUrls {
         heartbeat_url: Some(format!(
@@ -1057,6 +1061,10 @@ async fn prepare_http_job_manifest(
         encryption,
         job_kind: "full".to_string(),
         callbacks: Some(callbacks),
+        max_video_duration_secs: quota_policy
+            .as_ref()
+            .and_then(|q| q.max_video_duration_secs),
+        max_source_pixels: quota_policy.as_ref().and_then(|q| q.max_source_pixels),
     })))
 }
 

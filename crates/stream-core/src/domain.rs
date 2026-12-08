@@ -1753,6 +1753,12 @@ pub struct WorkerJobManifest {
     #[serde(default = "default_worker_job_kind")]
     pub job_kind: String,
     pub callbacks: Option<WorkerCallbackUrls>,
+    /// Optional per-tenant maximum source video duration enforced post-probe before transcode.
+    #[serde(default)]
+    pub max_video_duration_secs: Option<u64>,
+    /// Optional per-tenant maximum source frame pixels (`width * height`) enforced post-probe before transcode.
+    #[serde(default)]
+    pub max_source_pixels: Option<u64>,
 }
 
 impl Default for WorkerJobManifest {
@@ -1776,6 +1782,8 @@ impl Default for WorkerJobManifest {
             encryption: None,
             job_kind: default_worker_job_kind(),
             callbacks: None,
+            max_video_duration_secs: None,
+            max_source_pixels: None,
         }
     }
 }
@@ -1810,6 +1818,8 @@ impl fmt::Debug for WorkerJobManifest {
             .field("job_kind", &self.job_kind)
             .field("has_encryption", &self.encryption.is_some())
             .field("has_callbacks", &self.callbacks.is_some())
+            .field("max_video_duration_secs", &self.max_video_duration_secs)
+            .field("max_source_pixels", &self.max_source_pixels)
             .finish()
     }
 }
@@ -1895,6 +1905,54 @@ impl fmt::Debug for WorkerPresignedUploadTarget {
             .field("header_count", &self.headers.len())
             .finish()
     }
+}
+
+/// Per-tenant admission and media processing quota ceilings (`tenant_id = "*"` acts as global default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantQuotaPolicy {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub max_storage_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_concurrent_uploads: Option<u32>,
+    #[serde(default)]
+    pub max_active_jobs: Option<u32>,
+    #[serde(default)]
+    pub max_video_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub max_source_pixels: Option<u64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Real-time tenant resource usage computed from non-deleted videos, active uploads, and active jobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantUsageSummary {
+    pub tenant_id: String,
+    pub used_storage_bytes: u64,
+    pub active_uploads: u32,
+    pub active_jobs: u32,
+}
+
+/// Validates and normalizes a tenant quota identifier (`"*"` global default or `[A-Za-z0-9._:-]+`, max 128 chars).
+pub fn validate_tenant_quota_id(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CoreError::Validation(
+            "tenant_id must be between 1 and 128 characters".into(),
+        ));
+    }
+    if trimmed == "*" {
+        return Ok("*".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid tenant_id '{trimmed}'; expected '*' or [A-Za-z0-9._:-]+"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Final pipeline metadata and timing summary submitted by a worker on job completion.

@@ -276,6 +276,10 @@ fn default_rate_limit_burst() -> u32 {
     60
 }
 
+fn default_streams_rate_limit_burst() -> u32 {
+    300
+}
+
 fn default_shutdown_grace_secs() -> u64 {
     15
 }
@@ -304,6 +308,10 @@ pub struct ServerConfig {
     pub rate_limit_rps: u32,
     #[serde(default = "default_rate_limit_burst")]
     pub rate_limit_burst: u32,
+    #[serde(default)]
+    pub streams_rate_limit_rps: u32,
+    #[serde(default = "default_streams_rate_limit_burst")]
+    pub streams_rate_limit_burst: u32,
     #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub trusted_proxies: Vec<String>,
     #[serde(default = "default_shutdown_grace_secs")]
@@ -325,6 +333,8 @@ impl Default for ServerConfig {
             enable_upload_resumption: default_enable_upload_resumption(),
             rate_limit_rps: 0,
             rate_limit_burst: default_rate_limit_burst(),
+            streams_rate_limit_rps: 0,
+            streams_rate_limit_burst: default_streams_rate_limit_burst(),
             trusted_proxies: Vec::new(),
             shutdown_grace_secs: default_shutdown_grace_secs(),
             readiness_timeout_ms: default_readiness_timeout_ms(),
@@ -1202,6 +1212,12 @@ impl AppConfig {
         if self.server.rate_limit_rps > 0 && self.server.rate_limit_burst == 0 {
             return Err(CoreError::Validation(
                 "server.rate_limit_burst must be greater than 0 when server.rate_limit_rps > 0"
+                    .to_string(),
+            ));
+        }
+        if self.server.streams_rate_limit_rps > 0 && self.server.streams_rate_limit_burst == 0 {
+            return Err(CoreError::Validation(
+                "server.streams_rate_limit_burst must be greater than 0 when server.streams_rate_limit_rps > 0"
                     .to_string(),
             ));
         }
@@ -2447,6 +2463,8 @@ mod tests {
         assert_eq!(cfg.server.upload_expiry_secs, 172_800);
         assert_eq!(cfg.server.rate_limit_rps, 0);
         assert_eq!(cfg.server.rate_limit_burst, 60);
+        assert_eq!(cfg.server.streams_rate_limit_rps, 0);
+        assert_eq!(cfg.server.streams_rate_limit_burst, 300);
         assert!(cfg.server.trusted_proxies.is_empty());
 
         assert_eq!(cfg.storage.backend, StorageBackendKind::Local);
@@ -2504,6 +2522,11 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.rate_limit_rps = 10;
         cfg.server.rate_limit_burst = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.server.streams_rate_limit_rps = 50;
+        cfg.server.streams_rate_limit_burst = 0;
         assert!(cfg.validate().is_err());
 
         // Trusted proxies CIDR/IP validation

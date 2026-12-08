@@ -143,6 +143,9 @@ impl AppState {
             ready_cache: Arc::clone(&self.ready_cache),
             url_signer: Arc::clone(&self.url_signer),
             playback_signer: self.playback_signer.clone(),
+            streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(
+                &self.config.server,
+            )),
             metrics: Arc::clone(&self.metrics),
             shutting_down: Arc::clone(&self.shutting_down),
         }

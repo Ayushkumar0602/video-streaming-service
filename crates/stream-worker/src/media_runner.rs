@@ -237,7 +237,8 @@ impl MediaPipelineRunner {
         job_id: &str,
         shutdown: CancellationToken,
     ) -> CoreResult<bool> {
-        let Some(manifest) = self.control.claim_by_id(job_id).await? else {
+        let cap = self.capabilities();
+        let Some(manifest) = self.control.claim_by_id(job_id, &cap).await? else {
             return Ok(false);
         };
         self.execute_manifest(manifest, shutdown).await?;

@@ -10,14 +10,14 @@ use chrono::Utc;
 use stream_core::{
     built_in_profiles, AudioCodec, Codec, CoreError, CoreResult, EncryptionSpec, ManifestMode,
     MediaInspector, MediaProbe, PackageArtifacts, PackageRequest, Packager, PackagerMode,
-    PackagingLayout, ProgressSink, Rendition, StorageKeys, TranscodeArtifacts, TranscodeEngine,
-    TranscodeRequest, WorkerCapabilities, WorkerCompletionReport, WorkerEncryptionSpec,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
-    WorkerPresignedUploadTarget, WorkerTranscodeOptions,
+    PackagingLayout, ProgressSink, Rendition, StagingDiskProbe, StorageKeys, TranscodeArtifacts,
+    TranscodeEngine, TranscodeRequest, WorkerCapabilities, WorkerCompletionReport,
+    WorkerEncryptionSpec, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
+    WorkerJobManifest, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
 };
 use stream_worker::{
-    HttpObjectTransfer, MediaPipelineRunner, MediaRunnerConfig, PresignedUploadTarget,
-    WorkerControlClient, WorkerTransferAdapter,
+    HttpObjectTransfer, HttpWorkerControlClient, MediaPipelineRunner, MediaRunnerConfig,
+    PresignedUploadTarget, WorkerControlClient, WorkerTransferAdapter,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -150,7 +150,11 @@ impl WorkerControlClient for InMemoryMockControlClient {
         Ok(None)
     }
 
-    async fn claim_by_id(&self, _job_id: &str) -> CoreResult<Option<WorkerJobManifest>> {
+    async fn claim_by_id(
+        &self,
+        _job_id: &str,
+        _cap: &WorkerCapabilities,
+    ) -> CoreResult<Option<WorkerJobManifest>> {
         Ok(None)
     }
 
@@ -673,6 +677,120 @@ async fn http_object_transfer_streams_large_file_upload_with_content_length() {
         .unwrap();
     assert_eq!(uploaded.len(), payload.len());
     assert_eq!(uploaded, payload);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn execute_by_id_sends_real_worker_capabilities_over_http_control_client() {
+    struct StubProbe;
+    impl StagingDiskProbe for StubProbe {
+        fn free_bytes(&self, _path: &Path) -> CoreResult<u64> {
+            Ok(42_000_000_000)
+        }
+        fn total_bytes(&self, _path: &Path) -> CoreResult<u64> {
+            Ok(100_000_000_000)
+        }
+    }
+
+    let captured_claim_bodies: Arc<Mutex<Vec<serde_json::Value>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let server_bodies = Arc::clone(&captured_claim_bodies);
+    let server_handle = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len: usize = header_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_json: serde_json::Value =
+            serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+        server_bodies.lock().unwrap().push(body_json);
+        let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes()).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let control = Arc::new(
+        HttpWorkerControlClient::new(base_url, Some("worker-secret-token".into()))
+            .unwrap()
+            .with_worker_id("remote-once-1"),
+    );
+    let cfg = MediaRunnerConfig {
+        worker_id: "remote-once-1".into(),
+        hostname: "k8s-pod-9".into(),
+        worker_mode: "worker-once".into(),
+        executor_kind: "worker-once".into(),
+        raw_staging_dir: tmp.path().join("staging"),
+        max_concurrent_jobs: 1,
+        ..Default::default()
+    };
+
+    let runner = MediaPipelineRunner::new(
+        control,
+        Arc::new(SyntheticInspector),
+        Arc::new(SyntheticTranscoder {
+            fail_with: None,
+            wait_cancel_notify: None,
+        }),
+        Arc::new(CapturingPackager {
+            captured_encryption: Mutex::new(Vec::new()),
+        }),
+        cfg,
+    )
+    .with_disk_probe(Arc::new(StubProbe));
+
+    let executed = runner
+        .execute_by_id("job_by_id_cap", CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!executed);
+
+    let bodies = captured_claim_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let cap = &bodies[0];
+    assert_eq!(cap["job_id"], "job_by_id_cap");
+    assert_eq!(cap["worker_id"], "remote-once-1");
+    assert_eq!(cap["hostname"], "k8s-pod-9");
+    assert_eq!(cap["worker_mode"], "worker-once");
+    assert_eq!(cap["executor_kind"], "worker-once");
+    assert_eq!(cap["max_concurrent_jobs"], 1);
+    assert_eq!(cap["free_staging_bytes"], 42_000_000_000u64);
+    assert_eq!(cap["total_staging_bytes"], 100_000_000_000u64);
 
     server_handle.abort();
 }

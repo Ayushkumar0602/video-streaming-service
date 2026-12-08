@@ -1,22 +1,36 @@
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
 use std::collections::VecDeque;
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "redis-queue")]
 use std::time::Duration;
 
 use chrono::Utc;
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
+use stream_core::JobQueue;
 use stream_core::{
-    JobQueue, ManifestMode, MetadataStore, QueueBackendKind, QueueConfig, SourceType,
-    UploadSession, VideoAsset, VideoStatus,
+    ManifestMode, MetadataStore, QueueBackendKind, QueueConfig, SourceType, UploadSession,
+    VideoAsset, VideoStatus,
 };
 use stream_metadata::{MetadataBackend, SqliteMetadataStore};
-use stream_queue::broker::{
-    BrokerBackedJobQueue, BrokerJobMessage, HttpQueueBridgeBroker, QueueBrokerTransport,
-    RedisStreamsBroker,
-};
-use stream_queue::{connect_job_queue_with_config, SqliteJobQueue};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
+use stream_queue::broker::BrokerBackedJobQueue;
+#[cfg(feature = "redis-queue")]
+use stream_queue::broker::{BrokerJobMessage, QueueBrokerTransport, RedisStreamsBroker};
+#[cfg(feature = "http-bridge")]
+use stream_queue::broker::HttpQueueBridgeBroker;
+use stream_queue::connect_job_queue_with_config;
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
+use stream_queue::SqliteJobQueue;
+#[cfg(feature = "redis-queue")]
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
 use tokio::net::TcpListener;
 
 // Test-only self-signed localhost/127.0.0.1 ECDSA P-256 certificate & PKCS#8 key in DER format.
+#[cfg(feature = "redis-queue")]
 const TEST_CERT_DER: &[u8] = &[
     48, 130, 1, 70, 48, 129, 238, 160, 3, 2, 1, 2, 2, 20, 84, 59, 162, 98, 152, 106, 102, 93, 58,
     100, 212, 249, 239, 81, 131, 43, 43, 213, 134, 237, 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3,
@@ -35,6 +49,7 @@ const TEST_CERT_DER: &[u8] = &[
     39, 205, 122, 207, 191, 86, 132, 95, 106, 104, 182, 99, 208, 153, 217, 147,
 ];
 
+#[cfg(feature = "redis-queue")]
 const TEST_KEY_DER: &[u8] = &[
     48, 129, 135, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61,
     3, 1, 7, 4, 109, 48, 107, 2, 1, 1, 4, 32, 123, 22, 152, 209, 68, 223, 235, 147, 109, 129, 64,
@@ -99,6 +114,7 @@ async fn setup_sqlite_video(
     meta
 }
 
+#[cfg(feature = "redis-queue")]
 async fn read_resp_command<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Option<Vec<Vec<u8>>> {
@@ -123,6 +139,7 @@ async fn read_resp_command<R: tokio::io::AsyncBufRead + Unpin>(
     Some(args)
 }
 
+#[cfg(feature = "redis-queue")]
 async fn serve_mock_redis_conn<S>(
     socket: S,
     cmds: Arc<Mutex<Vec<Vec<String>>>>,
@@ -198,6 +215,7 @@ async fn serve_mock_redis_conn<S>(
     }
 }
 
+#[cfg(feature = "redis-queue")]
 #[tokio::test]
 async fn redis_streams_broker_handles_auth_crlf_bulk_framing_and_streams_roundtrip() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -271,6 +289,7 @@ async fn redis_streams_broker_handles_auth_crlf_bulk_framing_and_streams_roundtr
     }));
 }
 
+#[cfg(feature = "redis-queue")]
 #[tokio::test]
 async fn redis_streams_broker_tls_roundtrip_over_rediss() {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -347,6 +366,7 @@ async fn redis_streams_broker_tls_roundtrip_over_rediss() {
     assert!(cmds.iter().any(|c| c == &vec!["AUTH", "tls_secret"]));
 }
 
+#[cfg(feature = "redis-queue")]
 #[tokio::test]
 async fn redis_streams_broker_fails_closed_on_err_reply() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -381,6 +401,136 @@ async fn redis_streams_broker_fails_closed_on_err_reply() {
     server.abort();
 }
 
+#[cfg(feature = "redis-queue")]
+#[tokio::test]
+async fn redis_streams_broker_cancellation_mid_xreadgroup_reconnects_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let xreadgroup_calls = Arc::new(AtomicUsize::new(0));
+    let entered_first_xreadgroup = Arc::new(Notify::new());
+    let release_first_xreadgroup = Arc::new(Notify::new());
+
+    let accepted_clone = Arc::clone(&accepted_conns);
+    let xread_clone = Arc::clone(&xreadgroup_calls);
+    let entered_clone = Arc::clone(&entered_first_xreadgroup);
+    let release_clone = Arc::clone(&release_first_xreadgroup);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            accepted_clone.fetch_add(1, Ordering::SeqCst);
+            let xread_inner = Arc::clone(&xread_clone);
+            let entered_inner = Arc::clone(&entered_clone);
+            let release_inner = Arc::clone(&release_clone);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = socket.into_split();
+                let mut reader = BufReader::new(read_half);
+                while let Some(args) = read_resp_command(&mut reader).await {
+                    let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "XGROUP" => {
+                            let _ = write_half.write_all(b"+OK\r\n").await;
+                        }
+                        "XADD" => {
+                            let id = "1700000000001-0";
+                            let resp = format!("${}\r\n{id}\r\n", id.len());
+                            let _ = write_half.write_all(resp.as_bytes()).await;
+                        }
+                        "XREADGROUP" => {
+                            let call_num = xread_inner.fetch_add(1, Ordering::SeqCst);
+                            if call_num == 0 {
+                                entered_inner.notify_one();
+                                // Hold response open until notified; if client reused the socket,
+                                // this delayed partial/unexpected reply would corrupt framing.
+                                release_inner.notified().await;
+                                let _ = write_half.write_all(b"+STALE_REPLY\r\n").await;
+                            } else {
+                                let msg_id = "1700000000001-0";
+                                let job_id = "job_after_cancel";
+                                let resp = format!(
+                                    "*1\r\n*2\r\n${}\r\n{}\r\n*1\r\n*2\r\n${}\r\n{}\r\n*2\r\n$6\r\njob_id\r\n${}\r\n{}\r\n",
+                                    "stream:transcode:jobs".len(),
+                                    "stream:transcode:jobs",
+                                    msg_id.len(),
+                                    msg_id,
+                                    job_id.len(),
+                                    job_id,
+                                );
+                                let _ = write_half.write_all(resp.as_bytes()).await;
+                            }
+                        }
+                        _ => {
+                            let _ = write_half.write_all(b":1\r\n").await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let broker = Arc::new(
+        RedisStreamsBroker::new(
+            format!("redis://{addr}"),
+            "stream:transcode:jobs",
+            "stream-workers",
+            "worker-cancel",
+            false,
+        )
+        .unwrap(),
+    );
+
+    // Cancel receive_job mid-XREADGROUP via tokio::select! (exact pattern used in wait_until_ready).
+    let cancel = Arc::new(Notify::new());
+    let cancel_wait = Arc::clone(&cancel);
+    let broker_for_select = Arc::clone(&broker);
+    let entered_wait = Arc::clone(&entered_first_xreadgroup);
+
+    let cancel_trigger = tokio::spawn(async move {
+        entered_wait.notified().await;
+        cancel_wait.notify_one();
+    });
+
+    let was_cancelled = tokio::select! {
+        biased;
+        _ = cancel.notified() => true,
+        res = broker_for_select.receive_job(Duration::from_secs(5)) => {
+            panic!("expected receive_job to be cancelled mid-XREADGROUP, got {res:?}");
+        }
+    };
+    assert!(was_cancelled);
+    cancel_trigger.await.unwrap();
+    release_first_xreadgroup.notify_one();
+
+    // Next receive_job must open a fresh socket (not reuse the cancelled one) and decode cleanly.
+    let next_msg = broker
+        .receive_job(Duration::from_millis(200))
+        .await
+        .unwrap()
+        .expect("expected clean reconnect after cancellation");
+    assert_eq!(next_msg.job_id, "job_after_cancel");
+    assert_eq!(next_msg.receipt_handle.as_deref(), Some("1700000000001-0"));
+    // cmd_conn (1) + cancelled read_conn (1) + fresh read_conn (1) == 3 connections.
+    assert_eq!(accepted_conns.load(Ordering::SeqCst), 3);
+
+    // Also verify BrokerBackedJobQueue::wait_until_ready wakes cleanly and publish works.
+    let dir = tempfile::tempdir().unwrap();
+    let meta = setup_sqlite_video(&dir, "cancel.db", "vid_cancel").await;
+    let durable = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+    let queue = BrokerBackedJobQueue::new(durable, broker);
+    let enqueued_id = queue.enqueue("vid_cancel", 2).await.unwrap();
+    assert!(!enqueued_id.is_empty());
+
+    server.abort();
+}
+
+#[cfg(feature = "http-bridge")]
 #[derive(Default)]
 struct MockHttpBridgeState {
     published: Vec<serde_json::Value>,
@@ -390,6 +540,7 @@ struct MockHttpBridgeState {
     inject_duplicate_on_publish: bool,
 }
 
+#[cfg(feature = "http-bridge")]
 async fn start_mock_http_bridge(
     inject_duplicate_on_publish: bool,
 ) -> (
@@ -501,6 +652,7 @@ async fn start_mock_http_bridge(
     (addr, state, handle)
 }
 
+#[cfg(feature = "http-bridge")]
 #[tokio::test]
 async fn http_queue_bridge_roundtrip_and_broker_backed_cas_ack() {
     let (addr, state, server) = start_mock_http_bridge(true).await;
@@ -578,6 +730,7 @@ async fn http_queue_bridge_roundtrip_and_broker_backed_cas_ack() {
     server.abort();
 }
 
+#[cfg(feature = "http-bridge")]
 #[test]
 fn http_queue_bridge_rejects_ssrf_urls() {
     assert!(HttpQueueBridgeBroker::new(
@@ -610,33 +763,39 @@ async fn connect_job_queue_with_config_wires_sql_redis_and_http_bridge() {
     let j1 = sql_q.enqueue("vid_cfg", 2).await.unwrap();
     assert_eq!(sql_q.claim_next("w-sql", 30).await.unwrap().unwrap().id, j1);
 
-    let (addr, state, server) = start_mock_http_bridge(false).await;
-    let http_cfg = QueueConfig {
-        backend: QueueBackendKind::HttpBridge,
-        bridge_publish_url: Some(format!("http://{addr}/publish")),
-        bridge_receive_url: Some(format!("http://{addr}/receive")),
-        bridge_ack_url: Some(format!("http://{addr}/ack")),
-        bridge_auth_token: Some("tok-123".into()),
-        allow_private_endpoints: true,
-        ..Default::default()
-    };
-    let http_q = connect_job_queue_with_config(&backend, &http_cfg).unwrap();
-    let j2 = http_q.enqueue("vid_cfg", 2).await.unwrap();
-    assert_eq!(http_q.claim_next("w-http", 30).await.unwrap().unwrap().id, j2);
-    http_q.complete(&j2, "w-http").await.unwrap();
-    assert!(state
-        .lock()
-        .unwrap()
-        .acked
-        .contains(&format!("rcpt-{j2}-1")));
-    server.abort();
+    #[cfg(feature = "http-bridge")]
+    {
+        let (addr, state, server) = start_mock_http_bridge(false).await;
+        let http_cfg = QueueConfig {
+            backend: QueueBackendKind::HttpBridge,
+            bridge_publish_url: Some(format!("http://{addr}/publish")),
+            bridge_receive_url: Some(format!("http://{addr}/receive")),
+            bridge_ack_url: Some(format!("http://{addr}/ack")),
+            bridge_auth_token: Some("tok-123".into()),
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+        let http_q = connect_job_queue_with_config(&backend, &http_cfg).unwrap();
+        let j2 = http_q.enqueue("vid_cfg", 2).await.unwrap();
+        assert_eq!(http_q.claim_next("w-http", 30).await.unwrap().unwrap().id, j2);
+        http_q.complete(&j2, "w-http").await.unwrap();
+        assert!(state
+            .lock()
+            .unwrap()
+            .acked
+            .contains(&format!("rcpt-{j2}-1")));
+        server.abort();
+    }
 
-    let redis_cfg = QueueConfig {
-        backend: QueueBackendKind::RedisStreams,
-        redis_url: Some("redis://127.0.0.1:6379/0".into()),
-        ..Default::default()
-    };
-    assert!(connect_job_queue_with_config(&backend, &redis_cfg).is_ok());
+    #[cfg(feature = "redis-queue")]
+    {
+        let redis_cfg = QueueConfig {
+            backend: QueueBackendKind::RedisStreams,
+            redis_url: Some("redis://127.0.0.1:6379/0".into()),
+            ..Default::default()
+        };
+        assert!(connect_job_queue_with_config(&backend, &redis_cfg).is_ok());
+    }
 }
 
 #[test]

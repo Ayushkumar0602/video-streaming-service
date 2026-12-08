@@ -2,6 +2,7 @@
 //! backed by durable SQL lease CAS so duplicate broker deliveries never cause double-transcoding.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
 use std::fmt;
 #[cfg(feature = "redis-queue")]
 use std::pin::Pin;
@@ -17,7 +18,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 #[cfg(feature = "http-bridge")]
 use reqwest::redirect;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
+#[cfg(any(feature = "redis-queue", feature = "http-bridge", test))]
 use stream_core::CoreError;
 #[cfg(feature = "http-bridge")]
 use stream_core::{resolve_validated_socket_addrs, validate_webhook_target_url, QueueConfig};
@@ -342,6 +343,7 @@ fn encode_resp_command(args: &[&[u8]]) -> Vec<u8> {
 async fn read_crlf_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> CoreResult<Vec<u8>> {
     let mut line = Vec::new();
     let n = reader
+        .take((MAX_RESP_LINE_BYTES + 1) as u64)
         .read_until(b'\n', &mut line)
         .await
         .map_err(|err| CoreError::External(format!("failed reading RESP2 line: {err}")))?;
@@ -741,8 +743,16 @@ impl RedisStreamsBroker {
                 }
             }
             .map_err(|_| CoreError::External("Redis AUTH timed out".to_string()))??;
-            if let RespValue::Error(msg) = resp {
-                return Err(CoreError::External(format!("Redis AUTH failed: {msg}")));
+            match resp {
+                RespValue::SimpleString(_) => {}
+                RespValue::Error(msg) => {
+                    return Err(CoreError::External(format!("Redis AUTH failed: {msg}")));
+                }
+                other => {
+                    return Err(CoreError::External(format!(
+                        "unexpected Redis AUTH reply: {other:?}"
+                    )));
+                }
             }
         }
 
@@ -754,8 +764,16 @@ impl RedisStreamsBroker {
             )
             .await
             .map_err(|_| CoreError::External("Redis SELECT timed out".to_string()))??;
-            if let RespValue::Error(msg) = resp {
-                return Err(CoreError::External(format!("Redis SELECT failed: {msg}")));
+            match resp {
+                RespValue::SimpleString(_) => {}
+                RespValue::Error(msg) => {
+                    return Err(CoreError::External(format!("Redis SELECT failed: {msg}")));
+                }
+                other => {
+                    return Err(CoreError::External(format!(
+                        "unexpected Redis SELECT reply: {other:?}"
+                    )));
+                }
             }
         }
 
@@ -770,20 +788,25 @@ impl RedisStreamsBroker {
     ) -> CoreResult<RespValue> {
         let mut guard = slot.lock().await;
         for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.connect_and_auth().await?);
-            }
-            let conn = guard.as_mut().expect("connection initialized above");
+            // Take ownership before awaiting I/O so future cancellation drops and closes the socket
+            // rather than leaving an unread/partial RESP2 response in the slot.
+            let mut conn = match guard.take() {
+                Some(c) => c,
+                None => self.connect_and_auth().await?,
+            };
             match tokio::time::timeout(timeout, conn.send_command(args)).await {
-                Ok(Ok(val)) => return Ok(val),
+                Ok(Ok(val)) => {
+                    *guard = Some(conn);
+                    return Ok(val);
+                }
                 Ok(Err(err)) => {
-                    *guard = None;
+                    drop(conn);
                     if attempt == 1 {
                         return Err(err);
                     }
                 }
                 Err(_) => {
-                    *guard = None;
+                    drop(conn);
                     return Err(CoreError::External(format!(
                         "Redis command timed out after {}ms",
                         timeout.as_millis()

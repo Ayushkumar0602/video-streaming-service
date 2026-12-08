@@ -491,16 +491,19 @@ impl WorkerControlClient for HttpWorkerControlClient {
         self.parse_claim_response(resp).await
     }
 
-    async fn claim_by_id(&self, job_id: &str) -> CoreResult<Option<WorkerJobManifest>> {
+    async fn claim_by_id(
+        &self,
+        job_id: &str,
+        cap: &WorkerCapabilities,
+    ) -> CoreResult<Option<WorkerJobManifest>> {
         validate_job_id(job_id)?;
         let url = self.endpoint("/v1/internal/workers/jobs/claim");
-        let cap = WorkerCapabilities {
-            worker_id: self.worker_id.clone(),
-            executor_kind: crate::media_runner::resolve_executor_kind("embedded"),
-            ..Default::default()
-        };
+        let mut effective_cap = cap.clone();
+        if effective_cap.worker_id.trim().is_empty() && !self.worker_id.trim().is_empty() {
+            effective_cap.worker_id = self.worker_id.clone();
+        }
         let body = ClaimByIdBody {
-            capabilities: &cap,
+            capabilities: &effective_cap,
             job_id,
             lease_secs: self.lease_secs,
         };

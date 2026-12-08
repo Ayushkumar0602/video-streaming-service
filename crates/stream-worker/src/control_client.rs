@@ -41,7 +41,11 @@ pub enum WorkerActiveState {
 #[async_trait]
 pub trait WorkerControlClient: Send + Sync {
     async fn claim_next(&self, cap: &WorkerCapabilities) -> CoreResult<Option<WorkerJobManifest>>;
-    async fn claim_by_id(&self, job_id: &str) -> CoreResult<Option<WorkerJobManifest>>;
+    async fn claim_by_id(
+        &self,
+        job_id: &str,
+        cap: &WorkerCapabilities,
+    ) -> CoreResult<Option<WorkerJobManifest>>;
     async fn heartbeat(
         &self,
         job_id: &str,
@@ -954,9 +958,17 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         }
     }
 
-    async fn claim_by_id(&self, job_id: &str) -> CoreResult<Option<WorkerJobManifest>> {
+    async fn claim_by_id(
+        &self,
+        job_id: &str,
+        cap: &WorkerCapabilities,
+    ) -> CoreResult<Option<WorkerJobManifest>> {
         let lease_secs = self.worker.lease_secs.max(1);
-        let worker_id = self.worker.worker_id.as_str();
+        let worker_id = if cap.worker_id.trim().is_empty() {
+            self.worker.worker_id.as_str()
+        } else {
+            cap.worker_id.as_str()
+        };
         let Some(job) = self
             .queue
             .claim_job_by_id(job_id, worker_id, lease_secs)
@@ -1712,14 +1724,14 @@ mod tests {
         assert_eq!(client.active_job_context_count(), 0);
 
         // 4) claim_by_id -> cancel_job evicts context
-        let _ = client.claim_by_id(&job_rel).await.unwrap().unwrap();
+        let _ = client.claim_by_id(&job_rel, &cap).await.unwrap().unwrap();
         assert_eq!(client.active_job_context_count(), 1);
         client.cancel_job(&job_rel, "cancelled").await.unwrap();
         assert_eq!(client.active_job_context_count(), 0);
 
         // 5) cleanup_partial_uploads(cmaf_only = true) removes only CMAF prefix
         let job_retry = seed_queued_video_and_job(&meta, &queue, "vid_cmaf_only").await;
-        let manifest_retry = client.claim_by_id(&job_retry).await.unwrap().unwrap();
+        let manifest_retry = client.claim_by_id(&job_retry, &cap).await.unwrap().unwrap();
         client
             .cleanup_partial_uploads(&job_retry, &manifest_retry, true)
             .await

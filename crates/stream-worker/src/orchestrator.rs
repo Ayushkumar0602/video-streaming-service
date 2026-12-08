@@ -842,7 +842,21 @@ mod tests {
 
     #[test]
     fn resolve_executor_kind_prefers_non_empty_env_and_falls_back() {
-        let prev = std::env::var("STREAM_WORKER__EXECUTOR_KIND").ok();
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvRestoreGuard(Option<String>);
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                if let Some(ref val) = self.0 {
+                    std::env::set_var("STREAM_WORKER__EXECUTOR_KIND", val);
+                } else {
+                    std::env::remove_var("STREAM_WORKER__EXECUTOR_KIND");
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestoreGuard(std::env::var("STREAM_WORKER__EXECUTOR_KIND").ok());
+
         std::env::remove_var("STREAM_WORKER__EXECUTOR_KIND");
         assert_eq!(resolve_executor_kind("worker-once"), "worker-once");
 
@@ -851,11 +865,5 @@ mod tests {
 
         std::env::set_var("STREAM_WORKER__EXECUTOR_KIND", "kubernetes_job");
         assert_eq!(resolve_executor_kind("worker-once"), "kubernetes_job");
-
-        if let Some(val) = prev {
-            std::env::set_var("STREAM_WORKER__EXECUTOR_KIND", val);
-        } else {
-            std::env::remove_var("STREAM_WORKER__EXECUTOR_KIND");
-        }
     }
 }

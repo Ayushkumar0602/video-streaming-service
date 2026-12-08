@@ -583,11 +583,16 @@ pub async fn build_remote_worker_runtime(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "local".to_string());
+    let default_executor = if cfg.server.mode == ServerMode::WorkerOnce {
+        "worker-once"
+    } else {
+        "remote_http"
+    };
     let executor_kind = std::env::var("STREAM_WORKER__EXECUTOR_KIND")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "remote_http".to_string());
+        .unwrap_or_else(|| default_executor.to_string());
     let max_concurrent_jobs = if cfg.server.mode == ServerMode::WorkerOnce {
         1
     } else {
@@ -2775,14 +2780,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            remote_once
-                .remote_runner
-                .as_ref()
-                .unwrap()
-                .capabilities()
-                .max_concurrent_jobs,
-            1
-        );
+        let remote_caps = remote_once.remote_runner.as_ref().unwrap().capabilities();
+        assert_eq!(remote_caps.max_concurrent_jobs, 1);
+        assert_eq!(remote_caps.worker_mode, "worker-once");
+        assert_eq!(remote_caps.executor_kind, "worker-once");
     }
 }

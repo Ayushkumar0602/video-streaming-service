@@ -3077,6 +3077,7 @@ async fn admin_overview_aggregates_staging_pressure_from_worker_heartbeats_in_ap
         .unwrap();
 
     let resp_ok = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/v1/admin/overview")
@@ -3090,4 +3091,81 @@ async fn admin_overview_aggregates_staging_pressure_from_worker_heartbeats_in_ap
     let ov_ok: AdminOverviewSnapshot =
         serde_json::from_slice(&resp_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(!ov_ok.staging_pressure_active);
+
+    // 4. Stale low-disk worker heartbeat does NOT trigger pressure once stale, while a second
+    //    fresh low-disk worker alongside a healthy worker DOES trigger pressure.
+    metadata
+        .upsert_worker_heartbeat(&stream_core::AdminWorkerRecord {
+            worker_id: "w-stale-low".into(),
+            hostname: "worker-stale".into(),
+            server_mode: "worker-once".into(),
+            executor_kind: "worker-once".into(),
+            accel: "cpu".into(),
+            active_jobs: 1,
+            max_concurrent_jobs: 1,
+            free_staging_bytes: 100_000,
+            total_staging_bytes: 10_000_000_000,
+            last_heartbeat_at: now - chrono::Duration::seconds(180),
+            started_at: now - chrono::Duration::seconds(240),
+            is_stale: true,
+        })
+        .await
+        .unwrap();
+
+    let resp_stale_ignored = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/overview")
+                .header("x-admin-token", "ops-worker-hb-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_stale_ignored.status(), StatusCode::OK);
+    let ov_stale_ignored: AdminOverviewSnapshot = serde_json::from_slice(
+        &resp_stale_ignored
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert!(!ov_stale_ignored.staging_pressure_active);
+
+    metadata
+        .upsert_worker_heartbeat(&stream_core::AdminWorkerRecord {
+            worker_id: "w-fresh-low".into(),
+            hostname: "worker-fresh-low".into(),
+            server_mode: "worker-once".into(),
+            executor_kind: "worker-once".into(),
+            accel: "cpu".into(),
+            active_jobs: 1,
+            max_concurrent_jobs: 1,
+            free_staging_bytes: 250_000,
+            total_staging_bytes: 10_000_000_000,
+            last_heartbeat_at: Utc::now(),
+            started_at: Utc::now(),
+            is_stale: false,
+        })
+        .await
+        .unwrap();
+
+    let resp_mixed = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/overview")
+                .header("x-admin-token", "ops-worker-hb-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_mixed.status(), StatusCode::OK);
+    let ov_mixed: AdminOverviewSnapshot =
+        serde_json::from_slice(&resp_mixed.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(ov_mixed.staging_pressure_active);
 }

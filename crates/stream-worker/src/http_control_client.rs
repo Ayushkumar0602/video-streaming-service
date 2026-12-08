@@ -496,6 +496,7 @@ impl WorkerControlClient for HttpWorkerControlClient {
         let url = self.endpoint("/v1/internal/workers/jobs/claim");
         let cap = WorkerCapabilities {
             worker_id: self.worker_id.clone(),
+            executor_kind: crate::media_runner::resolve_executor_kind("embedded"),
             ..Default::default()
         };
         let body = ClaimByIdBody {

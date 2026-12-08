@@ -10,11 +10,11 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
 use stream_core::{
-    new_id, AppConfig, BoxAsyncRead, CoreError, CoreResult, EncryptionKeyProvider,
-    ExecutionLogEntry, HeartbeatOutcome, JobQueue, MetadataStore, ProgressSink, StorageBackend,
-    StorageKeys, StorageResolver, TranscodeJob, VideoAsset, VideoStatus, WebhookEvent,
-    WorkerCapabilities, WorkerCompletionReport, WorkerEncryptionSpec, WorkerHeartbeatRequest,
-    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
+    new_id, AdminWorkerRecord, AppConfig, BoxAsyncRead, CoreError, CoreResult,
+    EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, JobQueue, MetadataStore,
+    ProgressSink, StorageBackend, StorageKeys, StorageResolver, TranscodeJob, VideoAsset,
+    VideoStatus, WebhookEvent, WorkerCapabilities, WorkerCompletionReport, WorkerEncryptionSpec,
+    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
     WorkerPresignedUploadTarget, WorkerTranscodeOptions,
 };
 use tokio::io::AsyncWriteExt;
@@ -980,11 +980,63 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             .map(|c| c.worker_id)
             .unwrap_or_else(|_| req.worker_id.clone());
         let lease_secs = i64::try_from(req.lease_secs.max(1)).unwrap_or(60);
-        match self
+        let outcome = self
             .queue
             .heartbeat_checked(job_id, &worker_id, lease_secs)
-            .await?
-        {
+            .await?;
+
+        // Single-shot / worker-once / worker-http runs do not spawn the outer loop's 20s
+        // heartbeat task, so keep worker_heartbeats fresh on every job lease tick.
+        if !self.worker_loop_active.load(Ordering::Acquire) {
+            let now = Utc::now();
+            let hostname = if req.hostname.trim().is_empty() {
+                "local".to_string()
+            } else {
+                req.hostname.trim().to_string()
+            };
+            let server_mode = if req.worker_mode.trim().is_empty() {
+                self.config.server.mode.as_str().to_string()
+            } else {
+                req.worker_mode.trim().to_string()
+            };
+            let executor_kind = if req.executor_kind.trim().is_empty() {
+                "embedded".to_string()
+            } else {
+                req.executor_kind.trim().to_string()
+            };
+            let accel = if req.accel.trim().is_empty() {
+                self.config.transcoder.accel.as_str().to_string()
+            } else {
+                req.accel.trim().to_string()
+            };
+            if let Err(err) = self
+                .metadata
+                .upsert_worker_heartbeat(&AdminWorkerRecord {
+                    worker_id: worker_id.clone(),
+                    hostname,
+                    server_mode,
+                    executor_kind,
+                    accel,
+                    active_jobs: req.active_jobs.max(1),
+                    max_concurrent_jobs: req.max_concurrent_jobs.max(1),
+                    free_staging_bytes: req.free_staging_bytes,
+                    total_staging_bytes: req.total_staging_bytes,
+                    last_heartbeat_at: now,
+                    started_at: now,
+                    is_stale: false,
+                })
+                .await
+            {
+                debug!(
+                    worker_id = %worker_id,
+                    job_id = %job_id,
+                    error = %err,
+                    "failed upserting worker heartbeat during job lease renewal"
+                );
+            }
+        }
+
+        match outcome {
             HeartbeatOutcome::Continue => Ok(WorkerHeartbeatResponse {
                 status: WorkerHeartbeatStatus::Continue,
                 lease_expires_at: Some(

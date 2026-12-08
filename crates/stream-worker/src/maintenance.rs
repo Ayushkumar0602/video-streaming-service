@@ -69,9 +69,18 @@ impl MaintenanceCoordinator {
         self
     }
 
-    pub fn with_dispatch_bridge(mut self, bridge: Arc<dyn JobDispatcherPort>) -> Self {
-        self.dispatch_bridge = Some(bridge);
+    pub fn with_dispatch_bridge(self, bridge: Arc<dyn JobDispatcherPort>) -> Self {
+        self.with_dispatcher(bridge)
+    }
+
+    pub fn with_dispatcher(mut self, dispatcher: Arc<dyn JobDispatcherPort>) -> Self {
+        self.dispatch_bridge = Some(dispatcher);
         self
+    }
+
+    /// Returns whether a compute dispatch bridge is attached for split-plane wakeup.
+    pub fn has_dispatcher(&self) -> bool {
+        self.dispatch_bridge.is_some()
     }
 
     /// Reclaims expired leases with remaining retries and dead-letters exhausted zombie tasks.
@@ -82,19 +91,17 @@ impl MaintenanceCoordinator {
             .reclaim_or_deadletter_expired_leases(now, 0)
             .await?;
 
-        let dispatch_policy = match self.metadata.get_runtime_policy().await {
-            Ok(Some(policy)) => policy.dispatch,
-            _ => stream_core::DispatchPolicySpec::default(),
+        let dispatch_policy = if !report.requeued.is_empty() && self.dispatch_bridge.is_some() {
+            match self.metadata.get_runtime_policy().await {
+                Ok(Some(policy)) => Some(policy.dispatch),
+                _ => Some(stream_core::DispatchPolicySpec::default()),
+            }
+        } else {
+            None
         };
-        let should_dispatch = self.dispatch_bridge.is_some()
-            && !matches!(
-                dispatch_policy
-                    .worker_executor
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "" | "embedded" | "none"
-            );
+        let should_dispatch = dispatch_policy.as_ref().is_some_and(|p| {
+            !p.worker_executor.trim().eq_ignore_ascii_case("none")
+        });
 
         for (job_id, video_id) in &report.requeued {
             warn!(
@@ -121,12 +128,13 @@ impl MaintenanceCoordinator {
                 .await;
 
             if should_dispatch {
-                if let (Some(ref bridge), Ok(video)) = (
+                if let (Some(ref bridge), Some(ref policy), Ok(video)) = (
                     &self.dispatch_bridge,
+                    &dispatch_policy,
                     self.metadata.get_video(video_id).await,
                 ) {
                     bridge.notify_job_enqueued(
-                        dispatch_policy.clone(),
+                        policy.clone(),
                         ComputeDispatchRequest {
                             job_id: job_id.clone(),
                             video_id: video_id.clone(),

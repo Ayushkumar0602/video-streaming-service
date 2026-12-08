@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -12,6 +13,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use stream_core::{AppConfig, KmsConfig, KmsProviderKind, SecretCipher};
 use stream_storage::kms::{
     build_kms_secret_cipher, AwsKmsCredentials, AwsKmsHttpWrapper, VaultTransitKmsWrapper,
@@ -24,6 +26,20 @@ type RecordedRequest = (String, String, HashMap<String, String>, Value);
 async fn spawn_mock_kms_server<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
 where
     F: Fn(String, String, HashMap<String, String>, Value) -> (StatusCode, Value)
+        + Send
+        + Sync
+        + 'static,
+{
+    spawn_mock_kms_server_raw(move |method, path, headers, body_bytes| {
+        let json_body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+        handler(method, path, headers, json_body)
+    })
+    .await
+}
+
+async fn spawn_mock_kms_server_raw<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
+where
+    F: Fn(String, String, HashMap<String, String>, Vec<u8>) -> (StatusCode, Value)
         + Send
         + Sync
         + 'static,
@@ -61,17 +77,18 @@ where
                             .collect()
                             .await
                             .map(|b| b.to_bytes())
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .to_vec();
                         let json_body: Value =
                             serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
                         requests_inner.lock().unwrap().push((
                             method.clone(),
                             path.clone(),
                             headers.clone(),
-                            json_body.clone(),
+                            json_body,
                         ));
 
-                        let (status, resp_json) = handler_inner(method, path, headers, json_body);
+                        let (status, resp_json) = handler_inner(method, path, headers, body_bytes);
                         let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
                         let mut builder = Response::builder()
                             .status(status)
@@ -404,4 +421,149 @@ async fn kms_enforces_ssrf_guards_rejects_redirects_and_builds_from_config() {
     assert_eq!(built.provider_name(), "kms_envelope_aes_256_gcm");
     let blob = built.encrypt("ctx:1", b"hello-kms").await.unwrap();
     assert_eq!(built.decrypt("ctx:1", &blob).await.unwrap(), b"hello-kms");
+}
+
+fn verify_sigv4_authorization(
+    method: &str,
+    canonical_uri: &str,
+    headers: &HashMap<String, String>,
+    body_bytes: &[u8],
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+) -> String {
+    let amz_date = headers.get("x-amz-date").expect("x-amz-date").as_str();
+    let date_stamp = &amz_date[..8];
+    let payload_hash = hex::encode(Sha256::digest(body_bytes));
+    let canonical_headers = format!(
+        "content-type:{}\nhost:{}\nx-amz-date:{amz_date}\nx-amz-target:{}\n",
+        headers.get("content-type").expect("content-type"),
+        headers.get("host").expect("host"),
+        headers.get("x-amz-target").expect("x-amz-target"),
+    );
+    let signed_headers = "content-type;host;x-amz-date;x-amz-target";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date_stamp}/{region}/kms/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+
+    let hmac_sha256 = |key: &[u8], data: &[u8]| -> Vec<u8> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    };
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"kms");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+    )
+}
+
+#[tokio::test]
+async fn aws_kms_http_signs_non_root_path_prefix_and_rejects_query_strings() {
+    let access_key = "AKIATESTPREFIX123";
+    let secret_key = "synthetic-secret-key-for-prefix-sigv4-test";
+    let region = "eu-west-1";
+    let dek_b64 = BASE64_STANDARD.encode([0x5Au8; 32]);
+    let cipher_b64 = BASE64_STANDARD.encode(b"wrapped-custom-prefix-dek");
+
+    let (base_url, requests) = spawn_mock_kms_server_raw(move |method, path, headers, raw_body| {
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/custom-kms");
+
+        let expected_auth = verify_sigv4_authorization(
+            &method,
+            "/custom-kms",
+            &headers,
+            &raw_body,
+            access_key,
+            secret_key,
+            region,
+        );
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some(expected_auth.as_str()),
+            "SigV4 Authorization must sign canonical URI /custom-kms"
+        );
+
+        let target = headers
+            .get("x-amz-target")
+            .map(String::as_str)
+            .unwrap_or_default();
+        match target {
+            "TrentService.GenerateDataKey" => (
+                StatusCode::OK,
+                json!({
+                    "KeyId": "alias/prefix-test",
+                    "Plaintext": dek_b64,
+                    "CiphertextBlob": cipher_b64,
+                }),
+            ),
+            "TrentService.Decrypt" => (
+                StatusCode::OK,
+                json!({
+                    "KeyId": "alias/prefix-test",
+                    "Plaintext": dek_b64,
+                }),
+            ),
+            other => (
+                StatusCode::BAD_REQUEST,
+                json!({ "message": format!("unexpected target {other}") }),
+            ),
+        }
+    })
+    .await;
+
+    let creds = AwsKmsCredentials {
+        access_key_id: access_key.into(),
+        secret_access_key: secret_key.into(),
+        session_token: None,
+    };
+
+    // Query strings on aws_kms_http endpoints must be rejected cleanly.
+    let err = AwsKmsHttpWrapper::new(
+        Some(format!("{base_url}/custom-kms?foo=bar")),
+        region,
+        "alias/prefix-test",
+        creds.clone(),
+        10,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("query string"),
+        "expected query-string rejection, got: {err}"
+    );
+
+    let wrapper = AwsKmsHttpWrapper::new(
+        Some(format!("{base_url}/custom-kms")),
+        region,
+        "alias/prefix-test",
+        creds,
+        10,
+        true,
+    )
+    .expect("construct AwsKmsHttpWrapper with non-root path prefix");
+
+    let cipher = EnvelopeSecretCipher::new(wrapper);
+    let sealed = cipher
+        .encrypt("tenant:prefix-test", b"prefix-secret-payload")
+        .await
+        .expect("encrypt against /custom-kms");
+    let opened = cipher
+        .decrypt("tenant:prefix-test", &sealed)
+        .await
+        .expect("decrypt against /custom-kms");
+    assert_eq!(opened, b"prefix-secret-payload");
+    assert_eq!(requests.lock().unwrap().len(), 2);
 }

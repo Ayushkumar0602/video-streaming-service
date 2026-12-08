@@ -5,10 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["azblob", "gcs", "kms"]
+default = ["azblob", "gcs"]
 azblob = []
 gcs = []
-kms = []
 
 [dependencies]
 async-trait = { workspace = true }

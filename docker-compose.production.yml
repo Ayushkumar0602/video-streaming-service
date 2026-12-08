@@ -1,3 +1,9 @@
+# Production 3-plane deployment (PostgreSQL + control-plane + playback + stateless worker).
+# Hardened mode (`STREAM_SECURITY__HARDENED: "true"`) requires secret encryption on BOTH
+# `control-plane` and `playback`: set either `STREAM_MASTER_KEY` OR `STREAM_KMS__PROVIDER`
+# (`vault_transit` or `aws_kms_http`) with matching KMS endpoint, key ID, and credentials
+# forwarded identically to both services.
+
 services:
   postgres:
     image: postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
@@ -48,11 +54,14 @@ services:
     mem_limit: 1g
     cpus: 1.0
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=0700,uid=10001,gid=10001
     ports:
       - "8080:8080"
       - "127.0.0.1:9090:9090"
     environment:
+      # Hardened mode requires EITHER `STREAM_MASTER_KEY` OR `STREAM_KMS__PROVIDER`
+      # (plus KMS endpoint, key ID, and credentials) configured identically on both
+      # `control-plane` and `playback`.
       STREAM_SERVER__HOST: 0.0.0.0
       STREAM_SERVER__PORT: "8080"
       STREAM_SERVER__CORS_ALLOWED_ORIGINS: ${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}
@@ -105,10 +114,13 @@ services:
     mem_limit: 1g
     cpus: 1.0
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=0700,uid=10001,gid=10001
     ports:
       - "8081:8080"
     environment:
+      # Hardened mode requires EITHER `STREAM_MASTER_KEY` OR `STREAM_KMS__PROVIDER`
+      # (plus KMS endpoint, key ID, and credentials) forwarded identically to `playback`
+      # and `control-plane` so both planes can unwrap stored secret ciphertexts.
       STREAM_SERVER__HOST: 0.0.0.0
       STREAM_SERVER__PORT: "8080"
       STREAM_SERVER__CORS_ALLOWED_ORIGINS: ${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}
@@ -154,8 +166,8 @@ services:
     mem_limit: 4g
     cpus: 2.0
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=128m
-      - /data/tmp:rw,noexec,nosuid,nodev,size=4g
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=0700,uid=10001,gid=10001
+      - /data/tmp:rw,noexec,nosuid,nodev,size=4g,mode=0700,uid=10001,gid=10001
     environment:
       STREAM_CONTROL_PLANE_URL: http://control-plane:8080
       STREAM_WORKER_CONTROL_TOKEN: ${STREAM_WORKER_CONTROL_TOKEN:?set STREAM_WORKER_CONTROL_TOKEN}

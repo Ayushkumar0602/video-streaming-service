@@ -111,7 +111,8 @@ async fn spawn_mock_http_store(
                     let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes()).await;
                 } else {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes()).await;
                 }
             });
@@ -273,9 +274,7 @@ impl TranscodeEngine for SyntheticTranscoder {
         tokio::fs::write(&sprite_path, b"sprite-bytes")
             .await
             .unwrap();
-        tokio::fs::write(&vtt_path, b"WEBVTT\n")
-            .await
-            .unwrap();
+        tokio::fs::write(&vtt_path, b"WEBVTT\n").await.unwrap();
 
         let mut tracks = Vec::new();
         for p in &req.profiles {
@@ -330,15 +329,19 @@ impl Packager for CapturingPackager {
         for t in &req.tracks {
             let dir = req.output_dir.join(format!("v_{}", t.profile_name));
             tokio::fs::create_dir_all(&dir).await.unwrap();
-            tokio::fs::write(dir.join("init.mp4"), b"init").await.unwrap();
+            tokio::fs::write(dir.join("init.mp4"), b"init")
+                .await
+                .unwrap();
             tokio::fs::write(dir.join("seg_00001.m4s"), b"seg")
                 .await
                 .unwrap();
             tokio::fs::write(dir.join("prog_index.m3u8"), b"#EXTM3U\n")
                 .await
                 .unwrap();
-            let playlist_key =
-                StorageKeys::cmaf_file(&req.video_id, &format!("v_{}/prog_index.m3u8", t.profile_name))?;
+            let playlist_key = StorageKeys::cmaf_file(
+                &req.video_id,
+                &format!("v_{}/prog_index.m3u8", t.profile_name),
+            )?;
             renditions.push(Rendition {
                 id: format!("ren_{}", t.profile_name),
                 video_id: req.video_id.clone(),
@@ -381,7 +384,9 @@ fn synthetic_manifest(base_url: &str, with_aes128: bool) -> WorkerJobManifest {
         storage_location: "s3".into(),
         source_key: "videos/vid_runner_1/raw/source.mp4".into(),
         source_ext: "mp4".into(),
-        source_get_url: Some(format!("{base_url}/source/vid_runner_1.mp4?X-Amz-Signature=topsecret")),
+        source_get_url: Some(format!(
+            "{base_url}/source/vid_runner_1.mp4?X-Amz-Signature=topsecret"
+        )),
         source_size_bytes: Some(12),
         attempt: 1,
         max_attempts: 3,
@@ -427,7 +432,8 @@ fn synthetic_manifest(base_url: &str, with_aes128: bool) -> WorkerJobManifest {
 
 #[tokio::test]
 async fn media_pipeline_runner_executes_job_via_http_and_control_client_without_db_or_master_key() {
-    let (base_url, http_store, server_handle) = spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+    let (base_url, http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
     let control = Arc::new(InMemoryMockControlClient::new(base_url.clone(), false));
     let packager = Arc::new(CapturingPackager {
         captured_encryption: Mutex::new(Vec::new()),
@@ -454,7 +460,10 @@ async fn media_pipeline_runner_executes_job_via_http_and_control_client_without_
     );
 
     let report = runner
-        .execute_manifest(synthetic_manifest(&base_url, true), CancellationToken::new())
+        .execute_manifest(
+            synthetic_manifest(&base_url, true),
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
 
@@ -486,7 +495,10 @@ async fn media_pipeline_runner_executes_job_via_http_and_control_client_without_
     let captured_enc = packager.captured_encryption.lock().unwrap();
     let enc = captured_enc[0].as_ref().unwrap();
     assert_eq!(enc.scheme, "aes-128");
-    assert_eq!(enc.key_hex.as_deref(), Some("00112233445566778899aabbccddeeff"));
+    assert_eq!(
+        enc.key_hex.as_deref(),
+        Some("00112233445566778899aabbccddeeff")
+    );
     assert_eq!(
         enc.license_url.as_deref(),
         Some("/streams/vid_runner_1/encryption.key")
@@ -532,7 +544,8 @@ async fn media_pipeline_runner_executes_job_via_http_and_control_client_without_
 
 #[tokio::test]
 async fn media_pipeline_runner_cancels_on_heartbeat_cancel_response() {
-    let (base_url, _http_store, server_handle) = spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+    let (base_url, _http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
     let control = Arc::new(InMemoryMockControlClient::new(base_url.clone(), true));
     let notify = Arc::new(Notify::new());
     let tmp = TempDir::new().unwrap();
@@ -557,7 +570,10 @@ async fn media_pipeline_runner_cancels_on_heartbeat_cancel_response() {
     );
 
     let err = runner
-        .execute_manifest(synthetic_manifest(&base_url, false), CancellationToken::new())
+        .execute_manifest(
+            synthetic_manifest(&base_url, false),
+            CancellationToken::new(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::Cancelled), "unexpected err: {err}");
@@ -569,7 +585,8 @@ async fn media_pipeline_runner_cancels_on_heartbeat_cancel_response() {
 
 #[tokio::test]
 async fn media_pipeline_runner_reports_failure_on_transcode_error() {
-    let (base_url, _http_store, server_handle) = spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+    let (base_url, _http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
     let control = Arc::new(InMemoryMockControlClient::new(base_url.clone(), false));
     let tmp = TempDir::new().unwrap();
 
@@ -592,7 +609,10 @@ async fn media_pipeline_runner_reports_failure_on_transcode_error() {
     );
 
     let err = runner
-        .execute_manifest(synthetic_manifest(&base_url, false), CancellationToken::new())
+        .execute_manifest(
+            synthetic_manifest(&base_url, false),
+            CancellationToken::new(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::Media(_)));
@@ -800,9 +820,10 @@ async fn execute_by_id_sends_real_worker_capabilities_over_http_control_client()
 }
 
 #[tokio::test]
-async fn media_pipeline_runner_rejects_oversized_duration_and_pixels_post_probe_with_quota_exceeded()
-{
-    let (base_url, _http_store, server_handle) = spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+async fn media_pipeline_runner_rejects_oversized_duration_and_pixels_post_probe_with_quota_exceeded(
+) {
+    let (base_url, _http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
 
     // 1. Duration exceeds max_video_duration_secs -> fails non-retryably before transcode
     let control_dur = Arc::new(InMemoryMockControlClient::new(base_url.clone(), false));
@@ -837,7 +858,10 @@ async fn media_pipeline_runner_rejects_oversized_duration_and_pixels_post_probe_
     {
         let fails_dur = control_dur.failures.lock().unwrap();
         assert_eq!(fails_dur.len(), 1);
-        assert!(!fails_dur[0].2, "quota_exceeded failure must not be retryable");
+        assert!(
+            !fails_dur[0].2,
+            "quota_exceeded failure must not be retryable"
+        );
     }
 
     // 2. Resolution exceeds max_source_pixels -> fails non-retryably before transcode
@@ -867,7 +891,10 @@ async fn media_pipeline_runner_rejects_oversized_duration_and_pixels_post_probe_
     );
     let fails_px = control_px.failures.lock().unwrap();
     assert_eq!(fails_px.len(), 1);
-    assert!(!fails_px[0].2, "quota_exceeded failure must not be retryable");
+    assert!(
+        !fails_px[0].2,
+        "quota_exceeded failure must not be retryable"
+    );
 
     server_handle.abort();
 }
@@ -913,9 +940,7 @@ impl WorkerTransferAdapter for RecordingTransferAdapter {
             + 1;
         self.peak_active
             .fetch_max(cur, std::sync::atomic::Ordering::AcqRel);
-        let start_seq = self
-            .seq
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let start_seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.events
             .lock()
             .unwrap()
@@ -950,9 +975,7 @@ impl WorkerTransferAdapter for RecordingTransferAdapter {
             }
         };
 
-        let end_seq = self
-            .seq
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let end_seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.events
             .lock()
             .unwrap()
@@ -1269,7 +1292,10 @@ async fn media_pipeline_runner_overlaps_thumbnail_upload_with_packaging() {
     );
 
     let report = runner
-        .execute_manifest(synthetic_manifest(&base_url, false), CancellationToken::new())
+        .execute_manifest(
+            synthetic_manifest(&base_url, false),
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1384,6 +1410,283 @@ async fn media_pipeline_runner_cleans_up_cmaf_before_overlapped_retry_uploads() 
     assert_eq!(
         events[0], "cleanup:cmaf_only=true",
         "attempt > 1 must clean up stale CMAF prefix before any presign/upload: {events:?}"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn media_pipeline_runner_attempt_one_skips_cleanup_when_no_thumbnails_and_packaging_fails() {
+    struct NoThumbnailTranscoder;
+    #[async_trait]
+    impl TranscodeEngine for NoThumbnailTranscoder {
+        async fn transcode(
+            &self,
+            req: TranscodeRequest,
+            progress: ProgressSink,
+            _cancel: CancellationToken,
+        ) -> CoreResult<TranscodeArtifacts> {
+            tokio::fs::create_dir_all(&req.output_dir).await.unwrap();
+            progress(100);
+            let mut tracks = Vec::new();
+            for p in &req.profiles {
+                let track_path = req.output_dir.join(format!("{}.mp4", p.name));
+                tokio::fs::write(&track_path, b"encoded").await.unwrap();
+                tracks.push(stream_core::EncodedTrack {
+                    profile_name: p.name.clone(),
+                    codec: Codec::H264,
+                    audio_codec: Some(AudioCodec::Aac),
+                    width: p.max_width,
+                    height: p.max_height,
+                    fps: Some(30.0),
+                    bitrate_kbps: p.maxrate_kbps,
+                    audio_kbps: Some(p.audio_kbps),
+                    file_path: track_path,
+                    size_bytes: Some(7),
+                });
+            }
+            Ok(TranscodeArtifacts {
+                tracks,
+                poster_path: None,
+                storyboard_sprite_path: None,
+                storyboard_vtt_path: None,
+            })
+        }
+    }
+
+    struct FailingPackager;
+    #[async_trait]
+    impl Packager for FailingPackager {
+        async fn package(
+            &self,
+            _req: PackageRequest,
+            _cancel: CancellationToken,
+        ) -> CoreResult<PackageArtifacts> {
+            Err(CoreError::Media("simulated packaging error".into()))
+        }
+    }
+
+    struct TrackingCleanupControl {
+        inner: InMemoryMockControlClient,
+        cleanup_calls: Mutex<Vec<bool>>,
+    }
+    #[async_trait]
+    impl WorkerControlClient for TrackingCleanupControl {
+        async fn claim_next(
+            &self,
+            cap: &WorkerCapabilities,
+        ) -> CoreResult<Option<WorkerJobManifest>> {
+            self.inner.claim_next(cap).await
+        }
+        async fn claim_by_id(
+            &self,
+            job_id: &str,
+            cap: &WorkerCapabilities,
+        ) -> CoreResult<Option<WorkerJobManifest>> {
+            self.inner.claim_by_id(job_id, cap).await
+        }
+        async fn heartbeat(
+            &self,
+            job_id: &str,
+            req: &WorkerHeartbeatRequest,
+        ) -> CoreResult<WorkerHeartbeatResponse> {
+            self.inner.heartbeat(job_id, req).await
+        }
+        async fn presign_uploads(
+            &self,
+            job_id: &str,
+            keys: &[String],
+        ) -> CoreResult<Vec<PresignedUploadTarget>> {
+            self.inner.presign_uploads(job_id, keys).await
+        }
+        async fn report_progress(&self, job_id: &str, pct: u8, stage: &str) -> CoreResult<()> {
+            self.inner.report_progress(job_id, pct, stage).await
+        }
+        async fn complete(&self, job_id: &str, report: &WorkerCompletionReport) -> CoreResult<()> {
+            self.inner.complete(job_id, report).await
+        }
+        async fn fail(&self, job_id: &str, err: &str, retryable: bool) -> CoreResult<()> {
+            self.inner.fail(job_id, err, retryable).await
+        }
+        async fn cleanup_partial_uploads(
+            &self,
+            _job_id: &str,
+            _manifest: &WorkerJobManifest,
+            cmaf_only: bool,
+        ) -> CoreResult<()> {
+            self.cleanup_calls.lock().unwrap().push(cmaf_only);
+            Ok(())
+        }
+    }
+
+    let (base_url, _http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+    let control = Arc::new(TrackingCleanupControl {
+        inner: InMemoryMockControlClient::new(base_url.clone(), false),
+        cleanup_calls: Mutex::new(Vec::new()),
+    });
+    let tmp = TempDir::new().unwrap();
+    let cfg = MediaRunnerConfig {
+        raw_staging_dir: tmp.path().join("staging"),
+        ..Default::default()
+    };
+    let runner = MediaPipelineRunner::new(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::new(SyntheticInspector),
+        Arc::new(NoThumbnailTranscoder),
+        Arc::new(FailingPackager),
+        cfg,
+    );
+
+    let err = runner
+        .execute_manifest(
+            synthetic_manifest(&base_url, false),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Media(ref m) if m.contains("simulated packaging error")));
+    assert!(
+        control.cleanup_calls.lock().unwrap().is_empty(),
+        "attempt=1 with zero Stage 3/4 uploads must not invoke cleanup_partial_uploads on Stage 4 failure"
+    );
+    assert!(
+        control.inner.presigned_keys.lock().unwrap().is_empty(),
+        "presign_uploads must not be called when no thumbnails exist and Stage 4 fails"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn stream_artifact_uploader_finish_still_returns_err_after_enqueue_consumed_handle() {
+    let tmp = TempDir::new().unwrap();
+    let control = Arc::new(InMemoryMockControlClient::new(
+        "http://127.0.0.1:1".into(),
+        false,
+    ));
+    let transfer = Arc::new(RecordingTransferAdapter {
+        fail_key: Some("videos/vid_runner_1/thumbnails/poster.jpg".into()),
+        ..Default::default()
+    });
+    let manifest = Arc::new(synthetic_manifest("http://127.0.0.1:1", false));
+
+    let mut uploader = StreamArtifactUploader::spawn(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::clone(&transfer) as Arc<dyn WorkerTransferAdapter>,
+        manifest,
+        StreamUploaderConfig {
+            max_concurrency: 1,
+            channel_capacity: 1,
+            presign_batch_size: 1,
+        },
+        CancellationToken::new(),
+    );
+
+    let poster = tmp.path().join("poster.jpg");
+    tokio::fs::write(&poster, b"poster").await.unwrap();
+    uploader
+        .enqueue(ArtifactUploadItem {
+            key: "videos/vid_runner_1/thumbnails/poster.jpg".into(),
+            path: poster.clone(),
+            phase: UploadPhase::Media,
+        })
+        .await
+        .unwrap();
+
+    // Give the coordinator time to fail and close `rx` before next `enqueue`.
+    let mut saw_enqueue_err = false;
+    for i in 0..20 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let res = uploader
+            .enqueue(ArtifactUploadItem {
+                key: format!("videos/vid_runner_1/cmaf/seg_{i}.m4s"),
+                path: poster.clone(),
+                phase: UploadPhase::Media,
+            })
+            .await;
+        if let Err(err) = res {
+            assert!(
+                matches!(err, CoreError::Storage(ref msg) if msg.contains("simulated upload error")),
+                "unexpected enqueue err: {err:?}"
+            );
+            saw_enqueue_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_enqueue_err,
+        "expected enqueue to observe coordinator failure"
+    );
+
+    // Even after `enqueue` consumed the coordinator handle, `finish()` MUST still return Err.
+    let finish_err = uploader.finish().await.unwrap_err();
+    assert!(
+        matches!(finish_err, CoreError::Storage(ref msg) if msg.contains("simulated upload error")),
+        "finish() must preserve failure after enqueue consumed handle, got {finish_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn media_pipeline_runner_does_not_emit_uploading_90_when_overlapped_thumbnail_fails() {
+    struct DelayingPackager;
+    #[async_trait]
+    impl Packager for DelayingPackager {
+        async fn package(
+            &self,
+            req: PackageRequest,
+            cancel: CancellationToken,
+        ) -> CoreResult<PackageArtifacts> {
+            // Allow background poster upload enough time to fail before Stage 4 returns.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            CapturingPackager {
+                captured_encryption: Mutex::new(Vec::new()),
+            }
+            .package(req, cancel)
+            .await
+        }
+    }
+
+    let (base_url, _http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+    let control = Arc::new(InMemoryMockControlClient::new(base_url.clone(), false));
+    let transfer = Arc::new(RecordingTransferAdapter {
+        fail_key: Some("videos/vid_runner_1/thumbnails/poster.jpg".into()),
+        ..Default::default()
+    });
+    let tmp = TempDir::new().unwrap();
+    let cfg = MediaRunnerConfig {
+        raw_staging_dir: tmp.path().join("staging"),
+        ..Default::default()
+    };
+
+    let runner = MediaPipelineRunner::new(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::new(SyntheticInspector),
+        Arc::new(SyntheticTranscoder {
+            fail_with: None,
+            wait_cancel_notify: None,
+        }),
+        Arc::new(DelayingPackager),
+        cfg,
+    )
+    .with_transfer_adapter(transfer);
+
+    let err = runner
+        .execute_manifest(
+            synthetic_manifest(&base_url, false),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(ref msg) if msg.contains("simulated upload error")),
+        "expected poster upload failure, got {err:?}"
+    );
+    let progress = control.progress_events.lock().unwrap();
+    assert!(
+        !progress.iter().any(|(_, stage)| stage == "uploading_artifacts"),
+        "must not emit bogus 90% uploading_artifacts progress when overlapped thumbnail upload already failed: {progress:?}"
     );
 
     server_handle.abort();

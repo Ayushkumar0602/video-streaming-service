@@ -17,19 +17,19 @@ pub mod webhook;
 pub use cancellation::CancellationRegistry;
 pub use compute::{
     is_aes128_encryption_mode, resolve_aes128_derivation_secret, EcsTaskExecutor,
-    EmbeddedWorkerExecutor, ExternalWebhookExecutor, KubernetesJobExecutor,
-    KubernetesTokenSource, StaticAes128KeyProvider,
+    EmbeddedWorkerExecutor, ExternalWebhookExecutor, KubernetesJobExecutor, KubernetesTokenSource,
+    StaticAes128KeyProvider,
 };
 pub use control_client::{
     DirectSqlTransferAdapter, DirectSqlWorkerClient, HttpObjectTransfer, PresignedUploadTarget,
     WorkerActiveState, WorkerControlClient, WorkerTransferAdapter,
 };
-pub use http_control_client::{resolve_worker_control_token_from_env, HttpWorkerControlClient};
 pub use disk::{cleanup_stale_staging_dirs, OsStagingDiskProbe};
 pub use dispatch::{
     AwsCredentialChain, ComputeDispatchBridge, ResolvedAwsCredentials,
     DEFAULT_MAX_CONCURRENT_DISPATCHES,
 };
+pub use http_control_client::{resolve_worker_control_token_from_env, HttpWorkerControlClient};
 pub use maintenance::{
     cleanup_expired_uploads_with, MaintenanceCoordinator, MAINTENANCE_LEADER_LOCK_ID,
 };

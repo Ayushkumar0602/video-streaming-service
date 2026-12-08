@@ -15,8 +15,8 @@ services:
     mem_limit: 2g
     cpus: 2.0
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=128m
-      - /data/tmp:rw,noexec,nosuid,nodev,size=2g
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=0700,uid=10001,gid=10001
+      - /data/tmp:rw,noexec,nosuid,nodev,size=2g,mode=0700,uid=10001,gid=10001
     volumes:
       - stream_data:/data
       # Uncomment to mount a custom configuration file:

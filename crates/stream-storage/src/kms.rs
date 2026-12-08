@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use stream_core::{
     validate_webhook_target_url, CoreError, CoreResult, KmsConfig, KmsProviderKind, SecretCipher,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cipher::{EnvelopeSecretCipher, GeneratedDataKey, KmsKeyWrapper};
 use crate::ssrf::build_ssrf_safe_http_client;
@@ -157,15 +157,14 @@ impl VaultTransitKmsWrapper {
 #[async_trait]
 impl KmsKeyWrapper for VaultTransitKmsWrapper {
     async fn generate_data_key(&self, _context: &str) -> CoreResult<GeneratedDataKey> {
-        let mut plaintext_dek = [0u8; AES_256_KEY_LEN];
+        let mut plaintext_dek = Zeroizing::new([0u8; AES_256_KEY_LEN]);
         self.rng
-            .fill(&mut plaintext_dek)
+            .fill(&mut *plaintext_dek)
             .map_err(|_| CoreError::External("failed to generate CSPRNG DEK".into()))?;
 
-        let mut plaintext_b64 = BASE64_STANDARD.encode(plaintext_dek);
-        let payload = json!({ "plaintext": plaintext_b64 });
+        let plaintext_b64 = Zeroizing::new(BASE64_STANDARD.encode(plaintext_dek.as_slice()));
+        let payload = json!({ "plaintext": &*plaintext_b64 });
         let req = self.post_vault("encrypt", &payload)?;
-        plaintext_b64.zeroize();
 
         let resp = req.send().await.map_err(|err| {
             CoreError::External(format!("Vault Transit encrypt request failed: {err}"))
@@ -173,14 +172,12 @@ impl KmsKeyWrapper for VaultTransitKmsWrapper {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
-            plaintext_dek.zeroize();
             return Err(CoreError::External(format!(
                 "Vault Transit encrypt returned HTTP {status}: {err_body}"
             )));
         }
 
         let json_resp: Value = resp.json().await.map_err(|err| {
-            plaintext_dek.zeroize();
             CoreError::External(format!(
                 "Vault Transit encrypt returned invalid JSON: {err}"
             ))
@@ -191,13 +188,11 @@ impl KmsKeyWrapper for VaultTransitKmsWrapper {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                plaintext_dek.zeroize();
                 CoreError::External("Vault Transit encrypt response missing data.ciphertext".into())
             })?
             .to_string();
 
-        if ciphertext.as_bytes() == plaintext_dek.as_slice() {
-            plaintext_dek.zeroize();
+        if ciphertext == *plaintext_b64 || ciphertext.as_bytes() == plaintext_dek.as_slice() {
             return Err(CoreError::External(
                 "Vault Transit returned unwrapped DEK".into(),
             ));
@@ -205,7 +200,7 @@ impl KmsKeyWrapper for VaultTransitKmsWrapper {
 
         Ok(GeneratedDataKey {
             key_id: format!("vault:{}:{}", self.mount, self.key_id),
-            plaintext_dek,
+            plaintext_dek: *plaintext_dek,
             wrapped_dek: ciphertext.into_bytes(),
         })
     }
@@ -395,6 +390,7 @@ impl AwsKmsHttpWrapper {
             .unwrap_or_else(|| format!("https://kms.{clean_region}.amazonaws.com"));
 
         validate_webhook_target_url("kms.endpoint", &resolved_endpoint, allow_private_endpoints)?;
+        let _ = extract_sigv4_endpoint_parts(&resolved_endpoint)?;
         let timeout = Duration::from_secs(timeout_secs.max(1));
         let http = build_ssrf_safe_http_client(Some(timeout), allow_private_endpoints)?;
 
@@ -686,16 +682,59 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-fn extract_host_from_url(url: &str) -> CoreResult<String> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| CoreError::Validation(format!("invalid HTTP URL '{url}'")))?;
-    let host = rest.split('/').next().unwrap_or(rest).trim();
-    if host.is_empty() {
-        return Err(CoreError::Validation(format!("missing host in '{url}'")));
+fn extract_sigv4_endpoint_parts(url: &str) -> CoreResult<(String, String)> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| CoreError::Validation(format!("invalid KMS endpoint URL '{url}': {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::Validation(format!(
+            "KMS endpoint URL must use http or https: '{url}'"
+        )));
     }
-    Ok(host.to_string())
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CoreError::Validation(format!(
+            "aws_kms_http endpoint must not contain query string or fragment: '{url}'"
+        )));
+    }
+    let host_str = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| CoreError::Validation(format!("missing host in '{url}'")))?;
+    let host = match parsed.port() {
+        Some(port) => format!("{host_str}:{port}"),
+        None => host_str.to_string(),
+    };
+    let canonical_uri = normalize_sigv4_path(parsed.path());
+    Ok((host, canonical_uri))
+}
+
+fn normalize_sigv4_path(path: &str) -> String {
+    if path.is_empty() || path == "/" {
+        return "/".to_string();
+    }
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push((bytes[i + 1] as char).to_ascii_uppercase());
+            out.push((bytes[i + 2] as char).to_ascii_uppercase());
+            i += 3;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+        i += 1;
+    }
+    out
 }
 
 fn build_kms_sigv4_headers(
@@ -705,8 +744,18 @@ fn build_kms_sigv4_headers(
     amz_target: &str,
     payload: &[u8],
 ) -> CoreResult<(String, String)> {
-    let host = extract_host_from_url(endpoint_url)?;
-    let now = Utc::now();
+    build_kms_sigv4_headers_at(creds, region, endpoint_url, amz_target, payload, Utc::now())
+}
+
+fn build_kms_sigv4_headers_at(
+    creds: &AwsKmsCredentials,
+    region: &str,
+    endpoint_url: &str,
+    amz_target: &str,
+    payload: &[u8],
+    now: chrono::DateTime<Utc>,
+) -> CoreResult<(String, String)> {
+    let (host, canonical_uri) = extract_sigv4_endpoint_parts(endpoint_url)?;
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now.format("%Y%m%d").to_string();
     let payload_hash = sha256_hex(payload);
@@ -734,7 +783,7 @@ fn build_kms_sigv4_headers(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request =
-        format!("POST\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        format!("POST\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
     let scope = format!("{date_stamp}/{}/kms/aws4_request", region.trim());
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
@@ -758,4 +807,93 @@ fn build_kms_sigv4_headers(
         creds.access_key_id.trim()
     );
     Ok((amz_date, authorization))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn extract_sigv4_endpoint_parts_strips_default_ports_preserves_path_and_rejects_query() {
+        assert_eq!(
+            extract_sigv4_endpoint_parts("https://kms.us-east-1.amazonaws.com:443").unwrap(),
+            ("kms.us-east-1.amazonaws.com".to_string(), "/".to_string())
+        );
+        assert_eq!(
+            extract_sigv4_endpoint_parts("https://kms.us-east-1.amazonaws.com:443/prefix").unwrap(),
+            (
+                "kms.us-east-1.amazonaws.com".to_string(),
+                "/prefix".to_string()
+            )
+        );
+        assert_eq!(
+            extract_sigv4_endpoint_parts("https://proxy.internal:443/aws-kms").unwrap(),
+            ("proxy.internal".to_string(), "/aws-kms".to_string())
+        );
+        assert_eq!(
+            extract_sigv4_endpoint_parts("http://127.0.0.1:80/custom-kms").unwrap(),
+            ("127.0.0.1".to_string(), "/custom-kms".to_string())
+        );
+        assert_eq!(
+            extract_sigv4_endpoint_parts("http://127.0.0.1:4566/custom-kms").unwrap(),
+            ("127.0.0.1:4566".to_string(), "/custom-kms".to_string())
+        );
+        assert_eq!(
+            extract_sigv4_endpoint_parts("https://[::1]:443/kms").unwrap(),
+            ("[::1]".to_string(), "/kms".to_string())
+        );
+        assert!(extract_sigv4_endpoint_parts("https://proxy.internal/aws-kms?foo=bar").is_err());
+    }
+
+    #[test]
+    fn build_kms_sigv4_headers_signs_non_root_canonical_path_and_strips_default_port() {
+        let creds = AwsKmsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+        };
+        let ts = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+        let payload = br#"{"KeyId":"alias/test"}"#;
+
+        let (amz_date_default_port, auth_default_port) = build_kms_sigv4_headers_at(
+            &creds,
+            "us-east-1",
+            "https://proxy.internal:443/aws-kms",
+            "TrentService.GenerateDataKey",
+            payload,
+            ts,
+        )
+        .unwrap();
+        let (amz_date_implicit_port, auth_implicit_port) = build_kms_sigv4_headers_at(
+            &creds,
+            "us-east-1",
+            "https://proxy.internal/aws-kms",
+            "TrentService.GenerateDataKey",
+            payload,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(amz_date_default_port, "20261208T120000Z");
+        assert_eq!(amz_date_default_port, amz_date_implicit_port);
+        assert_eq!(
+            auth_default_port, auth_implicit_port,
+            "explicit :443 and implicit 443 must yield identical SigV4 signature"
+        );
+
+        let (_, auth_root) = build_kms_sigv4_headers_at(
+            &creds,
+            "us-east-1",
+            "https://proxy.internal",
+            "TrentService.GenerateDataKey",
+            payload,
+            ts,
+        )
+        .unwrap();
+        assert_ne!(
+            auth_implicit_port, auth_root,
+            "non-root path /aws-kms must produce distinct canonical SigV4 signature from /"
+        );
+    }
 }

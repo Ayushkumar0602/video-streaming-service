@@ -4,6 +4,7 @@ pub mod cipher;
 pub mod cluster;
 pub mod edge;
 pub mod factory;
+pub mod kms;
 pub mod multipart;
 pub mod playback_probe;
 pub mod runtime;
@@ -28,6 +29,9 @@ pub use factory::{
     AzureBlobSasSigner, CustomObjectPresigner, GcsV4SignedUrlSigner, StorageProviderFactory,
 };
 use futures_util::StreamExt;
+pub use kms::{
+    build_kms_secret_cipher, AwsKmsCredentials, AwsKmsHttpWrapper, VaultTransitKmsWrapper,
+};
 pub use multipart::S3MultipartSigner;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Fs, S3};

@@ -21,30 +21,28 @@ use stream_api::{
 };
 use stream_core::{
     is_aes128_encryption_mode, is_loopback_host, new_id,
-    resolve_aes128_derivation_secret as core_resolve_aes128_derivation_secret, AppConfig,
-    AuthMode, AuthPolicy, CancellationRegistry, ClusterControlBus, ComputeDispatchRequest,
-    CoreError, CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobDispatcherPort, JobQueue,
-    ManifestCache, MediaCapabilities, MediaInspector, MetadataStore, MetricsRecorder,
-    NoopMetricsRecorder, Packager, ReadyStatusCache, RuntimePolicySnapshot, SecretCipher,
-    ServerMode, StaticAes128KeyProvider, StorageBackend, StorageBackendKind, StorageResolver,
-    TranscodeEngine, WebhookNotifier,
+    resolve_aes128_derivation_secret as core_resolve_aes128_derivation_secret, AppConfig, AuthMode,
+    AuthPolicy, CancellationRegistry, ClusterControlBus, ComputeDispatchRequest, CoreError,
+    CoreResult, DiagnosticsLogStore, EdgeUrlSigner, JobDispatcherPort, JobQueue, ManifestCache,
+    MediaCapabilities, MediaInspector, MetadataStore, MetricsRecorder, NoopMetricsRecorder,
+    Packager, ReadyStatusCache, RuntimePolicySnapshot, SecretCipher, ServerMode,
+    StaticAes128KeyProvider, StorageBackend, StorageBackendKind, StorageResolver, TranscodeEngine,
+    WebhookNotifier,
 };
 use stream_media::{detect_capabilities, AutoPackager, FfmpegTranscoder, FfprobeInspector};
-use stream_metadata::{
-    connect_control_bus, connect_metadata_backend_for_mode_with_migrations,
-};
+use stream_metadata::{connect_control_bus, connect_metadata_backend_for_mode_with_migrations};
 use stream_playback_api::{
     build_playback_router, spawn_playback_control_bus_listener, PlaybackState,
 };
 use stream_queue::connect_job_queue_with_config;
 use stream_storage::cipher::generate_random_token;
 use stream_storage::{
-    build_edge_url_signer, validate_cipher_for_config, ClusterStorageResolver, LocalAesGcmCipher,
-    NoopDevCipher, OpenDalStorage,
+    build_edge_url_signer, build_kms_secret_cipher, validate_cipher_for_config,
+    ClusterStorageResolver, LocalAesGcmCipher, NoopDevCipher, OpenDalStorage,
 };
 use stream_worker::{
-    resolve_worker_control_token_from_env, ComputeDispatchBridge, HttpWorkerControlClient,
-    HttpWebhookNotifier, MaintenanceCoordinator, MediaPipelineRunner, MediaRunnerConfig,
+    resolve_worker_control_token_from_env, ComputeDispatchBridge, HttpWebhookNotifier,
+    HttpWorkerControlClient, MaintenanceCoordinator, MediaPipelineRunner, MediaRunnerConfig,
     OrchestratorDeps, PipelineOrchestrator,
 };
 pub use telemetry::{init_tracing, OtelGuard};
@@ -271,11 +269,11 @@ fn build_maintenance_coordinator(
     core: &CoreRuntimeDeps,
     dispatch_bridge: Option<Arc<dyn JobDispatcherPort>>,
 ) -> CoreResult<MaintenanceCoordinator> {
-    let queue = core
-        .queue
-        .as_ref()
-        .ok_or_else(|| CoreError::External("job queue missing for maintenance coordinator".into()))?;
-    let webhook: Arc<dyn WebhookNotifier> = Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
+    let queue = core.queue.as_ref().ok_or_else(|| {
+        CoreError::External("job queue missing for maintenance coordinator".into())
+    })?;
+    let webhook: Arc<dyn WebhookNotifier> =
+        Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
     let bridge =
         dispatch_bridge.unwrap_or_else(|| build_dispatch_bridge(cfg, Arc::clone(&core.metrics)));
     let m = MaintenanceCoordinator::new(
@@ -356,11 +354,13 @@ pub async fn build_runtime_with_logs(
     };
 
     let maintenance = match cfg.server.mode {
-        ServerMode::Api | ServerMode::Worker | ServerMode::All => Some(build_maintenance_coordinator(
-            &cfg,
-            &core,
-            state.as_ref().map(|s| Arc::clone(&s.dispatch_bridge)),
-        )?),
+        ServerMode::Api | ServerMode::Worker | ServerMode::All => {
+            Some(build_maintenance_coordinator(
+                &cfg,
+                &core,
+                state.as_ref().map(|s| Arc::clone(&s.dispatch_bridge)),
+            )?)
+        }
         ServerMode::WorkerOnce | ServerMode::WorkerHttp => None,
     };
 
@@ -441,8 +441,7 @@ pub async fn build_playback_runtime(cfg: AppConfig) -> CoreResult<PlaybackRuntim
         );
     }
 
-    let core =
-        build_core_deps_with_mode_options(&cfg, ServerMode::Api, false, true, false).await?;
+    let core = build_core_deps_with_mode_options(&cfg, ServerMode::Api, false, true, false).await?;
     let persisted_policy = core.metadata.get_runtime_policy().await?;
     validate_aes128_secret(&cfg, persisted_policy.as_ref())?;
 
@@ -512,8 +511,7 @@ pub async fn build_worker_runtime(cfg: AppConfig) -> CoreResult<WorkerRuntime> {
     cfg.validate()?;
     warn_split_local_storage("stream-worker", &cfg);
 
-    let core =
-        build_core_deps_with_mode_options(&cfg, cfg.server.mode, false, false, true).await?;
+    let core = build_core_deps_with_mode_options(&cfg, cfg.server.mode, false, false, true).await?;
     let persisted_policy = core.metadata.get_runtime_policy().await?;
     validate_aes128_secret(&cfg, persisted_policy.as_ref())?;
 
@@ -644,10 +642,64 @@ fn resolve_r2_runtime_path(cfg: &AppConfig) -> PathBuf {
     PathBuf::from("./data/r2-runtime.json")
 }
 
+/// Resolves the local HTTP port for `--healthcheck` probes from `STREAM_SERVER__PORT`,
+/// optional config file, or the default `8080`.
+pub fn resolve_healthcheck_port(config_path: Option<&std::path::Path>) -> u16 {
+    if let Ok(raw) = std::env::var("STREAM_SERVER__PORT") {
+        if let Ok(port) = raw.trim().parse::<u16>() {
+            if port > 0 {
+                return port;
+            }
+        }
+    }
+    AppConfig::load(config_path)
+        .map(|cfg| cfg.server.port)
+        .unwrap_or(8080)
+}
+
+/// Performs an in-binary HTTP `/healthz` liveness check against `127.0.0.1:<port>`,
+/// allowing slim container images to run `HEALTHCHECK` without `curl` or a shell.
+pub async fn run_local_healthcheck(port: u16) -> CoreResult<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let fut = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.map_err(|err| {
+            CoreError::External(format!("healthcheck connect {addr} failed: {err}"))
+        })?;
+        let req =
+            format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|err| CoreError::External(format!("healthcheck write failed: {err}")))?;
+        let mut buf = [0u8; 512];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|err| CoreError::External(format!("healthcheck read failed: {err}")))?;
+        let head = std::str::from_utf8(&buf[..n]).unwrap_or_default();
+        let status_line = head.lines().next().unwrap_or_default().trim();
+        let status_code = status_line.split_whitespace().nth(1);
+        if status_line.starts_with("HTTP/1.") && status_code == Some("200") {
+            Ok(())
+        } else {
+            Err(CoreError::External(format!(
+                "healthcheck returned unhealthy status: '{status_line}'"
+            )))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), fut)
+        .await
+        .map_err(|_| CoreError::External(format!("healthcheck timed out probing {addr}/healthz")))?
+}
+
 fn build_secret_cipher(
     cfg: &AppConfig,
     r2_config_path: &std::path::Path,
 ) -> CoreResult<Arc<dyn SecretCipher>> {
+    if let Some(kms_cipher) = build_kms_secret_cipher(&cfg.kms)? {
+        return Ok(kms_cipher);
+    }
     if let Some(env_cipher) = LocalAesGcmCipher::from_env()? {
         return Ok(Arc::new(env_cipher));
     }
@@ -658,7 +710,7 @@ fn build_secret_cipher(
     }
     if cfg.security.hardened {
         return Err(CoreError::Validation(
-            "security.hardened = true requires STREAM_MASTER_KEY env var for encrypting stored credentials".into(),
+            "security.hardened = true requires STREAM_MASTER_KEY env var or [kms] provider for encrypting stored credentials".into(),
         ));
     }
     let keyfile_path = r2_config_path
@@ -852,14 +904,12 @@ async fn build_api_state(
     diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
     persisted_policy: Option<RuntimePolicySnapshot>,
 ) -> CoreResult<AppState> {
-    let queue = core
-        .queue
-        .as_ref()
-        .ok_or_else(|| CoreError::External("job queue missing in control-plane API state".into()))?;
-    let auth = core
-        .auth
-        .as_ref()
-        .ok_or_else(|| CoreError::External("auth policy missing in control-plane API state".into()))?;
+    let queue = core.queue.as_ref().ok_or_else(|| {
+        CoreError::External("job queue missing in control-plane API state".into())
+    })?;
+    let auth = core.auth.as_ref().ok_or_else(|| {
+        CoreError::External("auth policy missing in control-plane API state".into())
+    })?;
     let manifest_cache: Arc<dyn ManifestCache> = Arc::new(BoundedManifestCache::default());
     let ready_cache: Arc<dyn ReadyStatusCache> = Arc::new(BoundedReadyStatusCache::default());
     let url_signer: Arc<dyn EdgeUrlSigner> = build_edge_url_signer(&cfg.storage)?;
@@ -1090,7 +1140,10 @@ pub async fn run_playback_runtime(
 ) -> CoreResult<()> {
     let grace_secs = runtime.config.server.shutdown_grace_secs;
     let shutting_down = Arc::clone(&runtime.shutting_down);
-    let public_addr = format!("{}:{}", runtime.config.server.host, runtime.config.server.port);
+    let public_addr = format!(
+        "{}:{}",
+        runtime.config.server.host, runtime.config.server.port
+    );
     let listener = bind_addr(&public_addr).await?;
     let public_local: SocketAddr = listener
         .local_addr()
@@ -2482,9 +2535,7 @@ mod tests {
 
     #[tokio::test]
     async fn split_plane_runtimes_enforce_migration_auth_and_route_isolation() {
-        use stream_core::{
-            AuthMode, ClusterEvent, UploadSession, VideoAsset, VideoStatus,
-        };
+        use stream_core::{AuthMode, ClusterEvent, UploadSession, VideoAsset, VideoStatus};
 
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("split_planes.db");
@@ -2494,8 +2545,7 @@ mod tests {
         base_cfg.storage.backend = StorageBackendKind::Local;
         base_cfg.storage.local_root = storage_root.to_string_lossy().into_owned();
         base_cfg.database.url = format!("sqlite://{}?mode=rwc", db_path.display());
-        base_cfg.transcoder.raw_staging_dir =
-            dir.path().join("tmp").to_string_lossy().into_owned();
+        base_cfg.transcoder.raw_staging_dir = dir.path().join("tmp").to_string_lossy().into_owned();
 
         // 1. Playback & Worker MUST NOT run migrations on an unmigrated database.
         let mut no_retry_cfg = base_cfg.clone();
@@ -2550,7 +2600,12 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        cp_runtime.state.metadata.create_video(&vid, &upload).await.unwrap();
+        cp_runtime
+            .state
+            .metadata
+            .create_video(&vid, &upload)
+            .await
+            .unwrap();
         cp_runtime
             .state
             .storage
@@ -2669,9 +2724,10 @@ mod tests {
 
         // 4. Worker runtime boots against migrated DB and skips HotReloadableAuthPolicy init
         //    (even under hardened mode with a disabled persisted auth_policy_state row).
-        let meta = stream_metadata::SqliteMetadataStore::connect_and_migrate(&base_cfg.database.url)
-            .await
-            .unwrap();
+        let meta =
+            stream_metadata::SqliteMetadataStore::connect_and_migrate(&base_cfg.database.url)
+                .await
+                .unwrap();
         meta.upsert_auth_policy_state(&stream_core::AuthPolicyState {
             version: 1,
             mode: "disabled".to_string(),
@@ -2688,15 +2744,15 @@ mod tests {
         .unwrap();
         drop(meta);
 
-        worker_cfg.database.connect_retry_max_wait_secs = base_cfg.database.connect_retry_max_wait_secs;
+        worker_cfg.database.connect_retry_max_wait_secs =
+            base_cfg.database.connect_retry_max_wait_secs;
         let worker_rt = build_worker_runtime(worker_cfg.clone()).await.unwrap();
         assert_eq!(worker_rt.config.server.mode, ServerMode::Worker);
 
         let mut hardened_worker_cfg = worker_cfg;
         hardened_worker_cfg.server.host = "0.0.0.0".to_string();
         hardened_worker_cfg.server.rate_limit_rps = 100;
-        hardened_worker_cfg.server.cors_allowed_origins =
-            vec!["https://player.example.com".into()];
+        hardened_worker_cfg.server.cors_allowed_origins = vec!["https://player.example.com".into()];
         hardened_worker_cfg.security.hardened = true;
         hardened_worker_cfg.security.allow_plaintext_dev_secrets = false;
         hardened_worker_cfg.security.admin_bootstrap_token =
@@ -2783,5 +2839,71 @@ mod tests {
         assert_eq!(remote_caps.max_concurrent_jobs, 1);
         assert_eq!(remote_caps.worker_mode, "worker-once");
         assert_eq!(remote_caps.executor_kind, "worker-once");
+    }
+
+    #[tokio::test]
+    async fn build_secret_cipher_uses_kms_even_under_hardened_without_master_key() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Api, "stream_kms_hardened.db");
+        cfg.server.host = "0.0.0.0".to_string();
+        cfg.server.rate_limit_rps = 50;
+        cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
+        cfg.security.hardened = true;
+        cfg.security.allow_plaintext_dev_secrets = false;
+        cfg.security.admin_bootstrap_token = Some("bootstrap-secret-at-least-32-bytes!".into());
+        cfg.auth.mode = AuthMode::ApiKey;
+        cfg.auth.api_keys = vec![stream_core::ApiKeyEntry {
+            key: "sk-kms-hardened-key-1234567890".into(),
+            tenant_id: Some("t1".into()),
+            roles: vec!["admin".into()],
+        }];
+        cfg.auth.playback_signing_secret = Some("0123456789abcdef0123456789abcdef".into());
+        cfg.kms = stream_core::KmsConfig {
+            provider: stream_core::KmsProviderKind::VaultTransit,
+            endpoint: Some("https://vault.example.com".into()),
+            key_id: Some("stream-master".into()),
+            vault_mount: "transit".into(),
+            vault_token: Some("hvs.test-server-token".into()),
+            vault_namespace: None,
+            aws_region: None,
+            timeout_secs: 5,
+            allow_private_endpoints: false,
+        };
+        cfg.validate().unwrap();
+
+        let cipher = build_secret_cipher(&cfg, &dir.path().join("r2-runtime.json"))
+            .expect("KMS config must satisfy hardened mode without STREAM_MASTER_KEY");
+        assert_eq!(cipher.provider_name(), "kms_envelope_aes_256_gcm");
+    }
+
+    #[tokio::test]
+    async fn local_healthcheck_probe_verifies_200_and_rejects_503() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_ok = listener_ok.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_ok.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        run_local_healthcheck(port_ok).await.unwrap();
+
+        let listener_503 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_503 = listener_503.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_503.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        assert!(run_local_healthcheck(port_503).await.is_err());
     }
 }

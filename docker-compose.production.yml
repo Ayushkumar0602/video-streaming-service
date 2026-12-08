@@ -1,0 +1,178 @@
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=16m
+    environment:
+      POSTGRES_USER: stream
+      POSTGRES_PASSWORD: ${STREAM_DB_PASSWORD:?set STREAM_DB_PASSWORD}
+      POSTGRES_DB: stream
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stream -d stream"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - stream-net
+    restart: unless-stopped
+
+  control-plane:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: control-plane
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:9090:9090"
+    environment:
+      STREAM_SERVER__HOST: 0.0.0.0
+      STREAM_SERVER__PORT: "8080"
+      STREAM_SERVER__CORS_ALLOWED_ORIGINS: ${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}
+      STREAM_SERVER__RATE_LIMIT_RPS: ${STREAM_RATE_LIMIT_RPS:-50}
+      STREAM_DATABASE__URL: postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream
+      STREAM_STORAGE__BACKEND: ${STREAM_STORAGE__BACKEND:-s3}
+      STREAM_STORAGE__S3_BUCKET: ${STREAM_STORAGE__S3_BUCKET:?set STREAM_STORAGE__S3_BUCKET}
+      STREAM_STORAGE__S3_REGION: ${STREAM_STORAGE__S3_REGION:-us-east-1}
+      STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL: "true"
+      STREAM_MASTER_KEY: ${STREAM_MASTER_KEY:-}
+      STREAM_KMS__PROVIDER: ${STREAM_KMS__PROVIDER:-local}
+      VAULT_TOKEN: ${VAULT_TOKEN:-}
+      STREAM_SECURITY__HARDENED: "true"
+      STREAM_SECURITY__ADMIN_LISTEN_ADDR: 0.0.0.0:9090
+      STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN: "false"
+      STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN: ${STREAM_ADMIN_BOOTSTRAP_TOKEN:?set STREAM_ADMIN_BOOTSTRAP_TOKEN}
+      STREAM_AUTH__MODE: ${STREAM_AUTH__MODE:-jwt}
+      STREAM_AUTH__ALLOW_PUBLIC_STREAMS: ${STREAM_AUTH__ALLOW_PUBLIC_STREAMS:-false}
+      STREAM_AUTH__JWT_HS256_SECRET: ${STREAM_AUTH__JWT_HS256_SECRET:?set STREAM_AUTH__JWT_HS256_SECRET}
+      STREAM_AUTH__PLAYBACK_SIGNING_SECRET: ${STREAM_AUTH__PLAYBACK_SIGNING_SECRET:?set STREAM_AUTH__PLAYBACK_SIGNING_SECRET}
+      STREAM_WORKER_CONTROL_TOKEN: ${STREAM_WORKER_CONTROL_TOKEN:?set STREAM_WORKER_CONTROL_TOKEN}
+      RUST_LOG: info
+      # Optional overrides (pass via `.env` or environment when needed; never leave blank `""` for Option<String> URLs):
+      # STREAM_STORAGE__S3_ENDPOINT, STREAM_STORAGE__PUBLIC_BASE_URL, STREAM_KMS__ENDPOINT, STREAM_KMS__KEY_ID,
+      # STREAM_KMS__VAULT_MOUNT, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "stream-control-plane", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - stream-net
+    restart: unless-stopped
+
+  playback:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: playback
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    ports:
+      - "8081:8080"
+    environment:
+      STREAM_SERVER__HOST: 0.0.0.0
+      STREAM_SERVER__PORT: "8080"
+      STREAM_SERVER__CORS_ALLOWED_ORIGINS: ${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}
+      STREAM_SERVER__RATE_LIMIT_RPS: ${STREAM_RATE_LIMIT_RPS:-50}
+      STREAM_DATABASE__URL: postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream
+      STREAM_STORAGE__BACKEND: ${STREAM_STORAGE__BACKEND:-s3}
+      STREAM_STORAGE__S3_BUCKET: ${STREAM_STORAGE__S3_BUCKET:?set STREAM_STORAGE__S3_BUCKET}
+      STREAM_STORAGE__S3_REGION: ${STREAM_STORAGE__S3_REGION:-us-east-1}
+      STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL: "true"
+      STREAM_MASTER_KEY: ${STREAM_MASTER_KEY:-}
+      STREAM_KMS__PROVIDER: ${STREAM_KMS__PROVIDER:-local}
+      VAULT_TOKEN: ${VAULT_TOKEN:-}
+      STREAM_SECURITY__HARDENED: "true"
+      STREAM_AUTH__MODE: ${STREAM_AUTH__MODE:-jwt}
+      STREAM_AUTH__ALLOW_PUBLIC_STREAMS: ${STREAM_AUTH__ALLOW_PUBLIC_STREAMS:-false}
+      STREAM_AUTH__JWT_HS256_SECRET: ${STREAM_AUTH__JWT_HS256_SECRET:?set STREAM_AUTH__JWT_HS256_SECRET}
+      STREAM_AUTH__PLAYBACK_SIGNING_SECRET: ${STREAM_AUTH__PLAYBACK_SIGNING_SECRET:?set STREAM_AUTH__PLAYBACK_SIGNING_SECRET}
+      RUST_LOG: info
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "stream-playback", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - stream-net
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 4g
+    cpus: 2.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+      - /data/tmp:rw,noexec,nosuid,nodev,size=4g
+    environment:
+      STREAM_CONTROL_PLANE_URL: http://control-plane:8080
+      STREAM_WORKER_CONTROL_TOKEN: ${STREAM_WORKER_CONTROL_TOKEN:?set STREAM_WORKER_CONTROL_TOKEN}
+      STREAM_TRANSCODER__ACCEL: ${STREAM_TRANSCODER__ACCEL:-cpu}
+      STREAM_TRANSCODER__MAX_CONCURRENT_JOBS: ${STREAM_TRANSCODER__MAX_CONCURRENT_JOBS:-2}
+      STREAM_TRANSCODER__RAW_STAGING_DIR: /data/tmp
+      RUST_LOG: info
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    networks:
+      - stream-net
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+
+networks:
+  stream-net:
+    name: stream-net

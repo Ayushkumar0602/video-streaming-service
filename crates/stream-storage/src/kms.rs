@@ -1,0 +1,761 @@
+//! External KMS key-wrapping adapters (`VaultTransitKmsWrapper`, `AwsKmsHttpWrapper`)
+//! implementing [`crate::cipher::KmsKeyWrapper`] for [`crate::cipher::EnvelopeSecretCipher`].
+//!
+//! All outbound HTTP requests use [`crate::ssrf::build_ssrf_safe_http_client`] with redirects
+//! disabled and [`validate_webhook_target_url`] SSRF checks (blocking cloud IMDS unconditionally,
+//! and blocking loopback/RFC1918 unless `allow_private_endpoints = true`).
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use reqwest::Client;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use stream_core::{
+    validate_webhook_target_url, CoreError, CoreResult, KmsConfig, KmsProviderKind, SecretCipher,
+};
+use zeroize::Zeroize;
+
+use crate::cipher::{EnvelopeSecretCipher, GeneratedDataKey, KmsKeyWrapper};
+use crate::ssrf::build_ssrf_safe_http_client;
+
+const AES_256_KEY_LEN: usize = 32;
+type HmacSha256 = Hmac<Sha256>;
+
+struct ZeroizingSecret(String);
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// HashiCorp Vault Transit secrets engine key-wrapping adapter.
+///
+/// Calls `POST /v1/{mount}/encrypt/{key}` and `POST /v1/{mount}/decrypt/{key}` with
+/// `X-Vault-Token` to wrap/unwrap locally generated 256-bit CSPRNG data encryption keys.
+pub struct VaultTransitKmsWrapper {
+    endpoint: String,
+    mount: String,
+    key_id: String,
+    token: ZeroizingSecret,
+    namespace: Option<String>,
+    http: Client,
+    rng: SystemRandom,
+    allow_private_endpoints: bool,
+}
+
+impl fmt::Debug for VaultTransitKmsWrapper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultTransitKmsWrapper")
+            .field("endpoint", &self.endpoint)
+            .field("mount", &self.mount)
+            .field("key_id", &self.key_id)
+            .field("token", &"[redacted]")
+            .field("namespace", &self.namespace)
+            .field("allow_private_endpoints", &self.allow_private_endpoints)
+            .finish()
+    }
+}
+
+impl VaultTransitKmsWrapper {
+    /// Constructs a [`VaultTransitKmsWrapper`] enforcing SSRF validation on `endpoint`.
+    pub fn new(
+        endpoint: &str,
+        mount: &str,
+        key_id: &str,
+        token: &str,
+        namespace: Option<String>,
+        timeout_secs: u64,
+        allow_private_endpoints: bool,
+    ) -> CoreResult<Self> {
+        let clean_endpoint = endpoint.trim().trim_end_matches('/').to_string();
+        if clean_endpoint.is_empty() {
+            return Err(CoreError::Validation(
+                "Vault Transit kms.endpoint must not be empty".into(),
+            ));
+        }
+        validate_webhook_target_url("kms.endpoint", &clean_endpoint, allow_private_endpoints)?;
+
+        let clean_mount = mount.trim().trim_matches('/').to_string();
+        if clean_mount.is_empty()
+            || clean_mount.contains("..")
+            || clean_mount
+                .bytes()
+                .any(|b| matches!(b, b'?' | b'#' | b'\\' | b'@') || b.is_ascii_control())
+            || clean_mount.chars().any(char::is_whitespace)
+        {
+            return Err(CoreError::Validation(
+                "Vault Transit kms.vault_mount contains invalid path characters".into(),
+            ));
+        }
+
+        let clean_key = key_id.trim().to_string();
+        if clean_key.is_empty()
+            || clean_key.contains('/')
+            || clean_key.contains("..")
+            || clean_key
+                .bytes()
+                .any(|b| matches!(b, b'?' | b'#' | b'\\' | b'@') || b.is_ascii_control())
+            || clean_key.chars().any(char::is_whitespace)
+        {
+            return Err(CoreError::Validation(
+                "Vault Transit kms.key_id must be a single non-empty key name".into(),
+            ));
+        }
+
+        let clean_token = token.trim().to_string();
+        if clean_token.is_empty() {
+            return Err(CoreError::Validation(
+                "Vault Transit token must not be empty (set kms.vault_token or VAULT_TOKEN)".into(),
+            ));
+        }
+
+        let clean_ns = namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        let http = build_ssrf_safe_http_client(Some(timeout), allow_private_endpoints)?;
+
+        Ok(Self {
+            endpoint: clean_endpoint,
+            mount: clean_mount,
+            key_id: clean_key,
+            token: ZeroizingSecret(clean_token),
+            namespace: clean_ns,
+            http,
+            rng: SystemRandom::new(),
+            allow_private_endpoints,
+        })
+    }
+
+    fn post_vault(&self, op: &str, payload: &Value) -> CoreResult<reqwest::RequestBuilder> {
+        let url = format!("{}/v1/{}/{op}/{}", self.endpoint, self.mount, self.key_id);
+        validate_webhook_target_url("kms.endpoint", &url, self.allow_private_endpoints)?;
+        let mut req = self
+            .http
+            .post(url)
+            .header("X-Vault-Token", &self.token.0)
+            .header("content-type", "application/json");
+        if let Some(ref ns) = self.namespace {
+            req = req.header("X-Vault-Namespace", ns);
+        }
+        Ok(req.json(payload))
+    }
+}
+
+#[async_trait]
+impl KmsKeyWrapper for VaultTransitKmsWrapper {
+    async fn generate_data_key(&self, _context: &str) -> CoreResult<GeneratedDataKey> {
+        let mut plaintext_dek = [0u8; AES_256_KEY_LEN];
+        self.rng
+            .fill(&mut plaintext_dek)
+            .map_err(|_| CoreError::External("failed to generate CSPRNG DEK".into()))?;
+
+        let mut plaintext_b64 = BASE64_STANDARD.encode(plaintext_dek);
+        let payload = json!({ "plaintext": plaintext_b64 });
+        let req = self.post_vault("encrypt", &payload)?;
+        plaintext_b64.zeroize();
+
+        let resp = req.send().await.map_err(|err| {
+            CoreError::External(format!("Vault Transit encrypt request failed: {err}"))
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            plaintext_dek.zeroize();
+            return Err(CoreError::External(format!(
+                "Vault Transit encrypt returned HTTP {status}: {err_body}"
+            )));
+        }
+
+        let json_resp: Value = resp.json().await.map_err(|err| {
+            plaintext_dek.zeroize();
+            CoreError::External(format!(
+                "Vault Transit encrypt returned invalid JSON: {err}"
+            ))
+        })?;
+        let ciphertext = json_resp
+            .pointer("/data/ciphertext")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                plaintext_dek.zeroize();
+                CoreError::External("Vault Transit encrypt response missing data.ciphertext".into())
+            })?
+            .to_string();
+
+        if ciphertext.as_bytes() == plaintext_dek.as_slice() {
+            plaintext_dek.zeroize();
+            return Err(CoreError::External(
+                "Vault Transit returned unwrapped DEK".into(),
+            ));
+        }
+
+        Ok(GeneratedDataKey {
+            key_id: format!("vault:{}:{}", self.mount, self.key_id),
+            plaintext_dek,
+            wrapped_dek: ciphertext.into_bytes(),
+        })
+    }
+
+    async fn decrypt_data_key(&self, _context: &str, wrapped_dek: &[u8]) -> CoreResult<[u8; 32]> {
+        let ciphertext = std::str::from_utf8(wrapped_dek)
+            .map_err(|_| {
+                CoreError::Validation("Vault Transit wrapped_dek is not valid UTF-8".into())
+            })?
+            .trim();
+        if ciphertext.is_empty() {
+            return Err(CoreError::Validation(
+                "Vault Transit wrapped_dek must not be empty".into(),
+            ));
+        }
+
+        let payload = json!({ "ciphertext": ciphertext });
+        let req = self.post_vault("decrypt", &payload)?;
+        let resp = req.send().await.map_err(|err| {
+            CoreError::External(format!("Vault Transit decrypt request failed: {err}"))
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::External(format!(
+                "Vault Transit decrypt returned HTTP {status}: {err_body}"
+            )));
+        }
+
+        let json_resp: Value = resp.json().await.map_err(|err| {
+            CoreError::External(format!(
+                "Vault Transit decrypt returned invalid JSON: {err}"
+            ))
+        })?;
+        let mut plaintext_b64 = json_resp
+            .pointer("/data/plaintext")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::External("Vault Transit decrypt response missing data.plaintext".into())
+            })?
+            .to_string();
+
+        let mut raw = BASE64_STANDARD.decode(&plaintext_b64).map_err(|err| {
+            plaintext_b64.zeroize();
+            CoreError::External(format!(
+                "Vault Transit decrypt invalid base64 plaintext: {err}"
+            ))
+        })?;
+        plaintext_b64.zeroize();
+
+        if raw.len() != AES_256_KEY_LEN {
+            let len = raw.len();
+            raw.zeroize();
+            return Err(CoreError::External(format!(
+                "Vault Transit decrypt expected {AES_256_KEY_LEN}-byte DEK, got {len} bytes"
+            )));
+        }
+
+        let mut dek = [0u8; AES_256_KEY_LEN];
+        dek.copy_from_slice(&raw);
+        raw.zeroize();
+        Ok(dek)
+    }
+}
+
+/// AWS SigV4 credentials for [`AwsKmsHttpWrapper`].
+#[derive(Clone)]
+pub struct AwsKmsCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+impl Drop for AwsKmsCredentials {
+    fn drop(&mut self) {
+        self.secret_access_key.zeroize();
+        if let Some(ref mut tok) = self.session_token {
+            tok.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for AwsKmsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsKmsCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+impl AwsKmsCredentials {
+    /// Loads AWS credentials from standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+    /// optional `AWS_SESSION_TOKEN` environment variables.
+    pub fn from_env() -> CoreResult<Self> {
+        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "aws_kms_http requires AWS_ACCESS_KEY_ID environment variable".into(),
+                )
+            })?;
+        let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "aws_kms_http requires AWS_SECRET_ACCESS_KEY environment variable".into(),
+                )
+            })?;
+        let session_token = std::env::var("AWS_SESSION_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(Self {
+            access_key_id,
+            secret_access_key,
+            session_token,
+        })
+    }
+}
+
+/// Pure-Rust AWS KMS JSON 1.1 HTTP client signed with AWS SigV4 (`kms` service scope).
+pub struct AwsKmsHttpWrapper {
+    endpoint: String,
+    region: String,
+    key_id: String,
+    creds: AwsKmsCredentials,
+    http: Client,
+    allow_private_endpoints: bool,
+}
+
+impl fmt::Debug for AwsKmsHttpWrapper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsKmsHttpWrapper")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("key_id", &self.key_id)
+            .field("creds", &self.creds)
+            .field("allow_private_endpoints", &self.allow_private_endpoints)
+            .finish()
+    }
+}
+
+impl AwsKmsHttpWrapper {
+    /// Constructs an [`AwsKmsHttpWrapper`] targeting `endpoint` (or `https://kms.{region}.amazonaws.com`).
+    pub fn new(
+        endpoint: Option<String>,
+        region: &str,
+        key_id: &str,
+        creds: AwsKmsCredentials,
+        timeout_secs: u64,
+        allow_private_endpoints: bool,
+    ) -> CoreResult<Self> {
+        let clean_region = region.trim().to_string();
+        if clean_region.is_empty() {
+            return Err(CoreError::Validation(
+                "aws_kms_http region must not be empty".into(),
+            ));
+        }
+        let clean_key = key_id.trim().to_string();
+        if clean_key.is_empty() {
+            return Err(CoreError::Validation(
+                "aws_kms_http key_id must not be empty".into(),
+            ));
+        }
+        if creds.access_key_id.trim().is_empty() || creds.secret_access_key.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "aws_kms_http credentials must not be empty".into(),
+            ));
+        }
+
+        let resolved_endpoint = endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| format!("https://kms.{clean_region}.amazonaws.com"));
+
+        validate_webhook_target_url("kms.endpoint", &resolved_endpoint, allow_private_endpoints)?;
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        let http = build_ssrf_safe_http_client(Some(timeout), allow_private_endpoints)?;
+
+        Ok(Self {
+            endpoint: resolved_endpoint,
+            region: clean_region,
+            key_id: clean_key,
+            creds,
+            http,
+            allow_private_endpoints,
+        })
+    }
+
+    async fn call_kms(&self, amz_target: &str, payload_val: &Value) -> CoreResult<Value> {
+        validate_webhook_target_url("kms.endpoint", &self.endpoint, self.allow_private_endpoints)?;
+        let payload = serde_json::to_vec(payload_val)
+            .map_err(|err| CoreError::External(format!("failed serializing KMS request: {err}")))?;
+
+        let (amz_date, authorization) = build_kms_sigv4_headers(
+            &self.creds,
+            &self.region,
+            &self.endpoint,
+            amz_target,
+            &payload,
+        )?;
+
+        let mut builder = self
+            .http
+            .post(&self.endpoint)
+            .header("content-type", "application/x-amz-json-1.1")
+            .header("x-amz-target", amz_target)
+            .header("x-amz-date", amz_date)
+            .header("authorization", authorization);
+
+        if let Some(tok) = self
+            .creds
+            .session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            builder = builder.header("x-amz-security-token", tok);
+        }
+
+        let resp =
+            builder.body(payload).send().await.map_err(|err| {
+                CoreError::External(format!("AWS KMS HTTP request failed: {err}"))
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::External(format!(
+                "AWS KMS {amz_target} returned HTTP {status}: {err_body}"
+            )));
+        }
+        resp.json::<Value>().await.map_err(|err| {
+            CoreError::External(format!("AWS KMS {amz_target} returned invalid JSON: {err}"))
+        })
+    }
+}
+
+#[async_trait]
+impl KmsKeyWrapper for AwsKmsHttpWrapper {
+    async fn generate_data_key(&self, context: &str) -> CoreResult<GeneratedDataKey> {
+        let req_body = json!({
+            "KeyId": self.key_id,
+            "KeySpec": "AES_256",
+            "EncryptionContext": { "stream_context": context },
+        });
+        let resp = self
+            .call_kms("TrentService.GenerateDataKey", &req_body)
+            .await?;
+
+        let mut plaintext_b64 = resp
+            .get("Plaintext")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::External("AWS KMS GenerateDataKey response missing Plaintext".into())
+            })?
+            .to_string();
+        let mut raw_plain = BASE64_STANDARD.decode(&plaintext_b64).map_err(|err| {
+            plaintext_b64.zeroize();
+            CoreError::External(format!("AWS KMS GenerateDataKey invalid Plaintext: {err}"))
+        })?;
+        plaintext_b64.zeroize();
+
+        if raw_plain.len() != AES_256_KEY_LEN {
+            let len = raw_plain.len();
+            raw_plain.zeroize();
+            return Err(CoreError::External(format!(
+                "AWS KMS GenerateDataKey expected {AES_256_KEY_LEN}-byte DEK, got {len} bytes"
+            )));
+        }
+        let mut plaintext_dek = [0u8; AES_256_KEY_LEN];
+        plaintext_dek.copy_from_slice(&raw_plain);
+        raw_plain.zeroize();
+
+        let wrapped_b64 = resp
+            .get("CiphertextBlob")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                plaintext_dek.zeroize();
+                CoreError::External(
+                    "AWS KMS GenerateDataKey response missing CiphertextBlob".into(),
+                )
+            })?;
+        let wrapped_dek = BASE64_STANDARD.decode(wrapped_b64).map_err(|err| {
+            plaintext_dek.zeroize();
+            CoreError::External(format!(
+                "AWS KMS GenerateDataKey invalid CiphertextBlob: {err}"
+            ))
+        })?;
+
+        if wrapped_dek.is_empty() || wrapped_dek.as_slice() == plaintext_dek.as_slice() {
+            plaintext_dek.zeroize();
+            return Err(CoreError::External(
+                "AWS KMS GenerateDataKey returned invalid/unwrapped CiphertextBlob".into(),
+            ));
+        }
+
+        let key_id = resp
+            .get("KeyId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.key_id)
+            .to_string();
+
+        Ok(GeneratedDataKey {
+            key_id,
+            plaintext_dek,
+            wrapped_dek,
+        })
+    }
+
+    async fn decrypt_data_key(&self, context: &str, wrapped_dek: &[u8]) -> CoreResult<[u8; 32]> {
+        if wrapped_dek.is_empty() {
+            return Err(CoreError::Validation(
+                "AWS KMS wrapped_dek must not be empty".into(),
+            ));
+        }
+        let req_body = json!({
+            "CiphertextBlob": BASE64_STANDARD.encode(wrapped_dek),
+            "KeyId": self.key_id,
+            "EncryptionContext": { "stream_context": context },
+        });
+        let resp = self.call_kms("TrentService.Decrypt", &req_body).await?;
+
+        let mut plaintext_b64 = resp
+            .get("Plaintext")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::External("AWS KMS Decrypt response missing Plaintext".into())
+            })?
+            .to_string();
+        let mut raw_plain = BASE64_STANDARD.decode(&plaintext_b64).map_err(|err| {
+            plaintext_b64.zeroize();
+            CoreError::External(format!("AWS KMS Decrypt invalid Plaintext: {err}"))
+        })?;
+        plaintext_b64.zeroize();
+
+        if raw_plain.len() != AES_256_KEY_LEN {
+            let len = raw_plain.len();
+            raw_plain.zeroize();
+            return Err(CoreError::External(format!(
+                "AWS KMS Decrypt expected {AES_256_KEY_LEN}-byte DEK, got {len} bytes"
+            )));
+        }
+
+        let mut dek = [0u8; AES_256_KEY_LEN];
+        dek.copy_from_slice(&raw_plain);
+        raw_plain.zeroize();
+        Ok(dek)
+    }
+}
+
+/// Builds an [`EnvelopeSecretCipher`] from [`KmsConfig`], returning `Ok(None)` when
+/// `cfg.provider == KmsProviderKind::Local`.
+pub fn build_kms_secret_cipher(cfg: &KmsConfig) -> CoreResult<Option<Arc<dyn SecretCipher>>> {
+    match cfg.provider {
+        KmsProviderKind::Local => Ok(None),
+        KmsProviderKind::VaultTransit => {
+            let endpoint = cfg
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "kms.endpoint is required when kms.provider = 'vault_transit'".into(),
+                    )
+                })?;
+            let key_id = cfg
+                .key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "kms.key_id is required when kms.provider = 'vault_transit'".into(),
+                    )
+                })?;
+            let token = cfg
+                .vault_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    std::env::var("VAULT_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "vault_transit requires kms.vault_token or VAULT_TOKEN environment variable"
+                            .into(),
+                    )
+                })?;
+            let wrapper = VaultTransitKmsWrapper::new(
+                endpoint,
+                &cfg.vault_mount,
+                key_id,
+                &token,
+                cfg.vault_namespace.clone(),
+                cfg.timeout_secs,
+                cfg.allow_private_endpoints,
+            )?;
+            Ok(Some(Arc::new(EnvelopeSecretCipher::new(wrapper))))
+        }
+        KmsProviderKind::AwsKmsHttp => {
+            let key_id = cfg
+                .key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "kms.key_id is required when kms.provider = 'aws_kms_http'".into(),
+                    )
+                })?;
+            let region = cfg
+                .aws_region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    std::env::var("AWS_REGION")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    std::env::var("AWS_DEFAULT_REGION")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "us-east-1".to_string());
+            let creds = AwsKmsCredentials::from_env()?;
+            let wrapper = AwsKmsHttpWrapper::new(
+                cfg.endpoint.clone(),
+                &region,
+                key_id,
+                creds,
+                cfg.timeout_secs,
+                cfg.allow_private_endpoints,
+            )?;
+            Ok(Some(Arc::new(EnvelopeSecretCipher::new(wrapper))))
+        }
+    }
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn extract_host_from_url(url: &str) -> CoreResult<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| CoreError::Validation(format!("invalid HTTP URL '{url}'")))?;
+    let host = rest.split('/').next().unwrap_or(rest).trim();
+    if host.is_empty() {
+        return Err(CoreError::Validation(format!("missing host in '{url}'")));
+    }
+    Ok(host.to_string())
+}
+
+fn build_kms_sigv4_headers(
+    creds: &AwsKmsCredentials,
+    region: &str,
+    endpoint_url: &str,
+    amz_target: &str,
+    payload: &[u8],
+) -> CoreResult<(String, String)> {
+    let host = extract_host_from_url(endpoint_url)?;
+    let now = Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let payload_hash = sha256_hex(payload);
+
+    let mut headers = vec![
+        ("content-type", "application/x-amz-json-1.1"),
+        ("host", host.as_str()),
+        ("x-amz-date", amz_date.as_str()),
+    ];
+    let session_token = creds
+        .session_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(tok) = session_token {
+        headers.push(("x-amz-security-token", tok));
+    }
+    headers.push(("x-amz-target", amz_target));
+    headers.sort_by(|a, b| a.0.cmp(b.0));
+
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed_headers: String = headers
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_request =
+        format!("POST\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date_stamp}/{}/kms/aws4_request", region.trim());
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let mut root_secret = format!("AWS4{}", creds.secret_access_key.trim()).into_bytes();
+    let mut k_date = hmac_sha256(&root_secret, date_stamp.as_bytes());
+    root_secret.zeroize();
+    let mut k_region = hmac_sha256(&k_date, region.trim().as_bytes());
+    k_date.zeroize();
+    let mut k_service = hmac_sha256(&k_region, b"kms");
+    k_region.zeroize();
+    let mut k_signing = hmac_sha256(&k_service, b"aws4_request");
+    k_service.zeroize();
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    k_signing.zeroize();
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        creds.access_key_id.trim()
+    );
+    Ok((amz_date, authorization))
+}

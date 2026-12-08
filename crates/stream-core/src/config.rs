@@ -718,6 +718,135 @@ impl Default for WebhookConfig {
     }
 }
 
+/// Optional external queue broker backend (`[queue].backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueBackendKind {
+    #[default]
+    Sql,
+    RedisStreams,
+    HttpBridge,
+}
+
+impl QueueBackendKind {
+    /// Returns the canonical snake_case queue backend identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sql => "sql",
+            Self::RedisStreams => "redis_streams",
+            Self::HttpBridge => "http_bridge",
+        }
+    }
+}
+
+impl fmt::Display for QueueBackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for QueueBackendKind {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sql" | "sql_poll" => Ok(Self::Sql),
+            "redis_streams" | "redis" => Ok(Self::RedisStreams),
+            "http_bridge" | "http" => Ok(Self::HttpBridge),
+            other => Err(CoreError::Validation(format!(
+                "unknown queue backend '{other}'"
+            ))),
+        }
+    }
+}
+
+fn default_redis_stream_key() -> String {
+    "stream:transcode:jobs".to_string()
+}
+
+fn default_redis_consumer_group() -> String {
+    "stream-workers".to_string()
+}
+
+/// Optional external queue push/pop transport configuration (`[queue]`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueConfig {
+    pub backend: QueueBackendKind,
+    pub redis_url: Option<String>,
+    #[serde(default = "default_redis_stream_key")]
+    pub redis_stream_key: String,
+    #[serde(default = "default_redis_consumer_group")]
+    pub redis_consumer_group: String,
+    pub redis_consumer_name: Option<String>,
+    #[serde(default)]
+    pub redis_tls: bool,
+    pub bridge_publish_url: Option<String>,
+    pub bridge_receive_url: Option<String>,
+    pub bridge_ack_url: Option<String>,
+    pub bridge_auth_token: Option<String>,
+    #[serde(default)]
+    pub allow_private_endpoints: bool,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            backend: QueueBackendKind::Sql,
+            redis_url: None,
+            redis_stream_key: default_redis_stream_key(),
+            redis_consumer_group: default_redis_consumer_group(),
+            redis_consumer_name: None,
+            redis_tls: false,
+            bridge_publish_url: None,
+            bridge_receive_url: None,
+            bridge_ack_url: None,
+            bridge_auth_token: None,
+            allow_private_endpoints: false,
+        }
+    }
+}
+
+/// Redacts embedded `userinfo@` credentials from a URL string before logging or `Debug` formatting.
+pub fn redact_url_userinfo(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return match raw.split_once('@') {
+            Some((_, after)) => format!("[redacted]@{after}"),
+            None => raw.to_string(),
+        };
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_, host_port)) => format!("{scheme}://[redacted]@{host_port}{suffix}"),
+        None => raw.to_string(),
+    }
+}
+
+impl fmt::Debug for QueueConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueConfig")
+            .field("backend", &self.backend)
+            .field(
+                "redis_url",
+                &self.redis_url.as_deref().map(redact_url_userinfo),
+            )
+            .field("redis_stream_key", &self.redis_stream_key)
+            .field("redis_consumer_group", &self.redis_consumer_group)
+            .field("redis_consumer_name", &self.redis_consumer_name)
+            .field("redis_tls", &self.redis_tls)
+            .field("bridge_publish_url", &self.bridge_publish_url)
+            .field("bridge_receive_url", &self.bridge_receive_url)
+            .field("bridge_ack_url", &self.bridge_ack_url)
+            .field(
+                "bridge_auth_token",
+                &self.bridge_auth_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("allow_private_endpoints", &self.allow_private_endpoints)
+            .finish()
+    }
+}
+
 /// Authentication mode for API and playback endpoints (`[auth].mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -994,6 +1123,8 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub transcoder: TranscoderConfig,
     pub webhooks: WebhookConfig,
+    #[serde(default)]
+    pub queue: QueueConfig,
     pub auth: AuthConfig,
     pub observability: ObservabilityConfig,
     pub security: SecurityConfig,
@@ -1255,6 +1386,8 @@ impl AppConfig {
                 "webhooks.timeout_secs must be greater than 0".to_string(),
             ));
         }
+
+        self.validate_queue_config()?;
 
         match self.auth.mode {
             AuthMode::Disabled => {}
@@ -1602,6 +1735,139 @@ impl AppConfig {
         let max_safe = (self.server.upload_expiry_secs / 2).max(1);
         self.storage.signed_url_ttl_secs.min(max_safe).max(1)
     }
+
+    fn validate_queue_config(&self) -> CoreResult<()> {
+        if self.queue.redis_stream_key.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "queue.redis_stream_key must not be empty".to_string(),
+            ));
+        }
+        if self.queue.redis_consumer_group.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "queue.redis_consumer_group must not be empty".to_string(),
+            ));
+        }
+        if let Some(name) = &self.queue.redis_consumer_name {
+            if name.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "queue.redis_consumer_name must not be empty when set".to_string(),
+                ));
+            }
+        }
+        if let Some(url) = &self.queue.redis_url {
+            validate_redis_url("queue.redis_url", url)?;
+        }
+        if let Some(url) = &self.queue.bridge_publish_url {
+            validate_webhook_target_url(
+                "queue.bridge_publish_url",
+                url,
+                self.queue.allow_private_endpoints,
+            )?;
+        }
+        if let Some(url) = &self.queue.bridge_receive_url {
+            validate_webhook_target_url(
+                "queue.bridge_receive_url",
+                url,
+                self.queue.allow_private_endpoints,
+            )?;
+        }
+        if let Some(url) = &self.queue.bridge_ack_url {
+            validate_webhook_target_url(
+                "queue.bridge_ack_url",
+                url,
+                self.queue.allow_private_endpoints,
+            )?;
+        }
+        if let Some(tok) = &self.queue.bridge_auth_token {
+            if tok.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "queue.bridge_auth_token must not be empty when set".to_string(),
+                ));
+            }
+        }
+
+        match self.queue.backend {
+            QueueBackendKind::Sql => {}
+            QueueBackendKind::RedisStreams => {
+                if self
+                    .queue
+                    .redis_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    return Err(CoreError::Validation(
+                        "queue.redis_url is required when queue.backend = 'redis_streams'"
+                            .to_string(),
+                    ));
+                }
+            }
+            QueueBackendKind::HttpBridge => {
+                if self
+                    .queue
+                    .bridge_publish_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                    || self
+                        .queue
+                        .bridge_receive_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                {
+                    return Err(CoreError::Validation(
+                        "queue.bridge_publish_url and queue.bridge_receive_url are required when queue.backend = 'http_bridge'"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_redis_url(field: &str, value: &str) -> CoreResult<()> {
+    let trimmed = value.trim();
+    let rest = trimmed
+        .strip_prefix("redis://")
+        .or_else(|| trimmed.strip_prefix("rediss://"))
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{field} must start with 'redis://' or 'rediss://'"
+            ))
+        })?;
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} contains forbidden whitespace or control characters"
+        )));
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if !is_valid_http_authority(host_port) {
+        return Err(CoreError::Validation(format!(
+            "{field} must contain a valid non-empty host[:port]"
+        )));
+    }
+    if let Some(path) = suffix.strip_prefix('/') {
+        let db_part = path.split(['?', '#']).next().unwrap_or("");
+        if !db_part.is_empty() && db_part.parse::<u32>().is_err() {
+            return Err(CoreError::Validation(format!(
+                "{field} database index path '/{db_part}' must be a non-negative integer"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_custom_profile(name: &str, custom: &CustomProfileConfig) -> CoreResult<()> {
@@ -2889,5 +3155,46 @@ audio_kbps = 128
 
         cfg.validate()
             .expect("explicitly opted-in unmetered hardened config passes");
+    }
+
+    #[test]
+    fn queue_config_validates_backends_ssrf_and_redacts_debug() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.queue.backend, QueueBackendKind::Sql);
+        cfg.validate().unwrap();
+
+        cfg.queue.backend = QueueBackendKind::RedisStreams;
+        assert!(cfg.validate().is_err());
+
+        cfg.queue.redis_url = Some("http://wrong-scheme:6379".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.queue.redis_url = Some("rediss://user:secret_pass@redis.example.com:6380/0".into());
+        cfg.validate().unwrap();
+
+        cfg.queue.backend = QueueBackendKind::HttpBridge;
+        assert!(cfg.validate().is_err());
+
+        cfg.queue.bridge_publish_url = Some("https://queue.example.com/publish".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.queue.bridge_receive_url = Some("http://127.0.0.1:8080/receive".into());
+        assert!(cfg.validate().is_err(), "private loopback URL blocked when allow_private_endpoints = false");
+
+        cfg.queue.allow_private_endpoints = true;
+        cfg.validate().unwrap();
+
+        // Metadata IP is always rejected even when allow_private_endpoints = true.
+        cfg.queue.bridge_ack_url = Some("http://169.254.169.254/latest/meta-data".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.queue.bridge_ack_url = Some("http://127.0.0.1:8080/ack".into());
+        cfg.queue.bridge_auth_token = Some("super-secret-token".into());
+        cfg.validate().unwrap();
+
+        let dbg = format!("{:?}", cfg.queue);
+        assert!(!dbg.contains("secret_pass"));
+        assert!(!dbg.contains("super-secret-token"));
+        assert!(dbg.contains("[redacted]"));
     }
 }

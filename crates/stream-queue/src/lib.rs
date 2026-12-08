@@ -7,15 +7,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-pub use broker::{BrokerBackedJobQueue, QueueBrokerTransport};
+pub use broker::{BrokerBackedJobQueue, BrokerJobMessage, QueueBrokerTransport};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 pub use postgres::PostgresJobQueue;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    CoreError, CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, TranscodeJob,
-    VideoStatus,
+    CoreError, CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, QueueBackendKind,
+    QueueConfig, TranscodeJob, VideoStatus,
 };
 use stream_metadata::MetadataBackend;
 use tracing::debug;
@@ -25,6 +25,47 @@ pub fn connect_job_queue(backend: &MetadataBackend) -> Arc<dyn JobQueue> {
     match backend {
         MetadataBackend::Sqlite(store) => Arc::new(SqliteJobQueue::new(store.pool().clone())),
         MetadataBackend::Postgres(store) => Arc::new(PostgresJobQueue::new(store.pool().clone())),
+    }
+}
+
+/// Composes the durable SQL [`JobQueue`] with any configured external queue broker (`RedisStreams` or `HttpBridge`).
+pub fn connect_job_queue_with_config(
+    backend: &MetadataBackend,
+    queue_cfg: &QueueConfig,
+) -> CoreResult<Arc<dyn JobQueue>> {
+    let durable = connect_job_queue(backend);
+    match queue_cfg.backend {
+        QueueBackendKind::Sql => Ok(durable),
+        QueueBackendKind::RedisStreams => {
+            #[cfg(feature = "redis-queue")]
+            {
+                let broker = Arc::new(broker::RedisStreamsBroker::from_config(queue_cfg)?);
+                Ok(Arc::new(BrokerBackedJobQueue::new(durable, broker)))
+            }
+            #[cfg(not(feature = "redis-queue"))]
+            {
+                let _ = queue_cfg;
+                Err(CoreError::Validation(
+                    "queue.backend = 'redis_streams' requires the 'redis-queue' feature on stream-queue"
+                        .to_string(),
+                ))
+            }
+        }
+        QueueBackendKind::HttpBridge => {
+            #[cfg(feature = "http-bridge")]
+            {
+                let broker = Arc::new(broker::HttpQueueBridgeBroker::from_config(queue_cfg)?);
+                Ok(Arc::new(BrokerBackedJobQueue::new(durable, broker)))
+            }
+            #[cfg(not(feature = "http-bridge"))]
+            {
+                let _ = queue_cfg;
+                Err(CoreError::Validation(
+                    "queue.backend = 'http_bridge' requires the 'http-bridge' feature on stream-queue"
+                        .to_string(),
+                ))
+            }
+        }
     }
 }
 

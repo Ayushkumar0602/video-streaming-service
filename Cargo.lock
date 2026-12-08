@@ -3602,6 +3602,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sqlx",
@@ -3609,8 +3611,10 @@ dependencies = [
  "stream-metadata",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

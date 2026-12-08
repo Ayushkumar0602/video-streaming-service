@@ -1,0 +1,780 @@
+//! Native AWS credential resolution chain (static env -> ECS container -> EKS IRSA -> EC2 IMDSv2)
+//! with `RwLock`-backed caching and automatic pre-expiry refresh.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeZone, Utc};
+use reqwest::redirect;
+use serde_json::Value;
+use stream_core::{validate_webhook_target_url, CoreError, CoreResult};
+use tokio::sync::RwLock;
+
+use crate::webhook::SsrfSafeDnsResolver;
+
+const DEFAULT_ECS_METADATA_BASE_URL: &str = "http://169.254.170.2";
+const DEFAULT_IMDS_BASE_URL: &str = "http://169.254.169.254";
+const IMDSV2_TOKEN_TTL_SECONDS: &str = "21600";
+const CREDENTIAL_REFRESH_WINDOW_SECS: i64 = 60;
+
+/// Resolved temporary or static AWS SigV4 credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedAwsCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for ResolvedAwsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedAwsCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Asynchronous AWS credential chain resolving credentials in strict precedence:
+/// 1. Static environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`)
+/// 2. ECS Task Role / Pod Identity container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`)
+/// 3. EKS IRSA Web Identity (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` via STS `AssumeRoleWithWebIdentity`)
+/// 4. EC2 IMDSv2 (`PUT /latest/api/token` + `GET /latest/meta-data/iam/security-credentials/...`)
+#[derive(Clone)]
+pub struct AwsCredentialChain {
+    default_region: String,
+    ecs_metadata_base_url: String,
+    sts_endpoint_override: Option<String>,
+    imds_base_url: String,
+    imds_disabled: bool,
+    static_override: Option<ResolvedAwsCredentials>,
+    http: reqwest::Client,
+    ssrf_http: reqwest::Client,
+    imds_http: reqwest::Client,
+    cache: Arc<RwLock<Option<ResolvedAwsCredentials>>>,
+}
+
+impl fmt::Debug for AwsCredentialChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsCredentialChain")
+            .field("default_region", &self.default_region)
+            .field("ecs_metadata_base_url", &self.ecs_metadata_base_url)
+            .field("sts_endpoint_override", &self.sts_endpoint_override)
+            .field("imds_base_url", &self.imds_base_url)
+            .field("imds_disabled", &self.imds_disabled)
+            .field("has_static_override", &self.static_override.is_some())
+            .finish()
+    }
+}
+
+impl Default for AwsCredentialChain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AwsCredentialChain {
+    /// Creates an [`AwsCredentialChain`] configured with standard AWS metadata/STS endpoints.
+    pub fn new() -> Self {
+        let default_region = env_non_empty("AWS_REGION")
+            .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| "us-east-1".to_string());
+        let imds_disabled = env_non_empty("AWS_EC2_METADATA_DISABLED")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let ssrf_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(redirect::Policy::none())
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let imds_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(2))
+            .redirect(redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            default_region,
+            ecs_metadata_base_url: DEFAULT_ECS_METADATA_BASE_URL.to_string(),
+            sts_endpoint_override: None,
+            imds_base_url: DEFAULT_IMDS_BASE_URL.to_string(),
+            imds_disabled,
+            static_override: None,
+            http,
+            ssrf_http,
+            imds_http,
+            cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Creates a chain pinned to explicit static credentials (useful for tests).
+    pub fn from_static(creds: ResolvedAwsCredentials) -> Self {
+        let mut chain = Self::new();
+        chain.static_override = Some(creds);
+        chain
+    }
+
+    /// Overrides the default AWS region used for regional STS endpoints.
+    pub fn with_default_region(mut self, region: impl Into<String>) -> Self {
+        if let Some(r) = non_empty(Some(&region.into())) {
+            self.default_region = r;
+        }
+        self
+    }
+
+    /// Overrides the ECS container metadata base URL (defaults to `http://169.254.170.2`).
+    pub fn with_ecs_metadata_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            self.ecs_metadata_base_url = trimmed;
+        }
+        self
+    }
+
+    /// Overrides the STS endpoint URL used for `AssumeRoleWithWebIdentity` (e.g., mock STS in tests).
+    pub fn with_sts_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.sts_endpoint_override = non_empty(Some(&endpoint.into()));
+        self
+    }
+
+    /// Overrides the EC2 IMDSv2 base URL (defaults to `http://169.254.169.254`).
+    pub fn with_imds_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            self.imds_base_url = trimmed;
+        }
+        self
+    }
+
+    /// Disables or enables the EC2 IMDSv2 fallback provider.
+    pub fn with_imds_disabled(mut self, disabled: bool) -> Self {
+        self.imds_disabled = disabled;
+        self
+    }
+
+    /// Resolves valid AWS credentials using `self.default_region` for STS calls.
+    pub async fn resolve(&self) -> CoreResult<ResolvedAwsCredentials> {
+        self.resolve_for_region(&self.default_region).await
+    }
+
+    /// Resolves valid AWS credentials using `region` for regional STS endpoints, caching
+    /// dynamic credentials and refreshing automatically when `now >= expires_at - 60s`.
+    pub async fn resolve_for_region(&self, region: &str) -> CoreResult<ResolvedAwsCredentials> {
+        if let Some(ref creds) = self.static_override {
+            return Ok(creds.clone());
+        }
+
+        // 1. Static environment credentials take highest precedence.
+        if let Some(env_creds) = resolve_static_env_credentials() {
+            return Ok(env_creds);
+        }
+
+        // Fast-path: return cached dynamic credentials if outside the 60s refresh window.
+        {
+            let guard = self.cache.read().await;
+            if let Some(ref cached) = *guard {
+                if !needs_refresh(cached, Utc::now()) {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let mut write_guard = self.cache.write().await;
+        if let Some(ref cached) = *write_guard {
+            if !needs_refresh(cached, Utc::now()) {
+                return Ok(cached.clone());
+            }
+        }
+
+        let resolved = self.resolve_uncached_dynamic(region).await?;
+        *write_guard = Some(resolved.clone());
+        Ok(resolved)
+    }
+
+    async fn resolve_uncached_dynamic(&self, region: &str) -> CoreResult<ResolvedAwsCredentials> {
+        let mut errors = Vec::new();
+
+        // 2. ECS Task Role / Pod Identity container credentials.
+        if has_ecs_container_env() {
+            match self.resolve_ecs_container_credentials().await {
+                Ok(creds) => return Ok(creds),
+                Err(err) => {
+                    // Fail immediately on explicit SSRF/validation violations.
+                    if matches!(err, CoreError::Validation(_)) {
+                        return Err(err);
+                    }
+                    errors.push(format!("ecs_container: {err}"));
+                }
+            }
+        }
+
+        // 3. EKS IRSA Web Identity (`AssumeRoleWithWebIdentity`).
+        if let (Some(token_file), Some(role_arn)) = (
+            env_non_empty("AWS_WEB_IDENTITY_TOKEN_FILE"),
+            env_non_empty("AWS_ROLE_ARN"),
+        ) {
+            match self
+                .resolve_irsa_credentials(&token_file, &role_arn, region)
+                .await
+            {
+                Ok(creds) => return Ok(creds),
+                Err(err) => errors.push(format!("irsa: {err}")),
+            }
+        }
+
+        // 4. EC2 IMDSv2 fallback.
+        let imds_disabled = self.imds_disabled
+            || env_non_empty("AWS_EC2_METADATA_DISABLED")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if !imds_disabled {
+            match self.resolve_imdsv2_credentials().await {
+                Ok(creds) => return Ok(creds),
+                Err(err) => errors.push(format!("imdsv2: {err}")),
+            }
+        }
+
+        if errors.is_empty() {
+            Err(CoreError::External(
+                "no AWS credentials resolved from static env, ECS container metadata, IRSA web identity, or EC2 IMDSv2".into(),
+            ))
+        } else {
+            Err(CoreError::External(format!(
+                "failed to resolve AWS credentials ({})",
+                errors.join("; ")
+            )))
+        }
+    }
+
+    async fn resolve_ecs_container_credentials(&self) -> CoreResult<ResolvedAwsCredentials> {
+        let (target_url, use_ssrf_dns) = if let Some(rel) =
+            env_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+        {
+            if rel.starts_with("//")
+                || rel
+                    .bytes()
+                    .any(|b| matches!(b, b'@' | b'#' | b'\\') || b.is_ascii_control())
+                || rel.chars().any(char::is_whitespace)
+            {
+                return Err(CoreError::Validation(
+                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI contains invalid path characters".into(),
+                ));
+            }
+            let base = self.ecs_metadata_base_url.trim_end_matches('/');
+            let url = if rel.starts_with('/') {
+                format!("{base}{rel}")
+            } else {
+                format!("{base}/{rel}")
+            };
+            (url, false)
+        } else if let Some(full) = env_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
+            validate_container_full_uri(&full)?
+        } else {
+            return Err(CoreError::External(
+                "ECS container credential environment variables are unset".into(),
+            ));
+        };
+
+        let auth_token = resolve_container_auth_token().await?;
+        let client = if use_ssrf_dns {
+            &self.ssrf_http
+        } else {
+            &self.http
+        };
+
+        let mut req = client.get(&target_url);
+        if let Some(tok) = auth_token {
+            req = req.header("Authorization", tok);
+        }
+        let resp = req.send().await.map_err(|err| {
+            CoreError::External(format!("ECS container credential request failed: {err}"))
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::External(format!(
+                "ECS container credential endpoint returned {status}: {}",
+                truncate_for_error(&body)
+            )));
+        }
+
+        let val: Value = resp.json().await.map_err(|err| {
+            CoreError::External(format!("invalid ECS container credential JSON: {err}"))
+        })?;
+        parse_json_credentials(&val, "ECS container metadata")
+    }
+
+    async fn resolve_irsa_credentials(
+        &self,
+        token_file: &str,
+        role_arn: &str,
+        region: &str,
+    ) -> CoreResult<ResolvedAwsCredentials> {
+        let jwt = tokio::fs::read_to_string(token_file).await.map_err(|err| {
+            CoreError::External(format!(
+                "failed reading AWS_WEB_IDENTITY_TOKEN_FILE '{token_file}': {err}"
+            ))
+        })?;
+        let jwt = jwt.trim();
+        if jwt.is_empty() {
+            return Err(CoreError::External(format!(
+                "AWS_WEB_IDENTITY_TOKEN_FILE '{token_file}' is empty"
+            )));
+        }
+
+        let session_name =
+            env_non_empty("AWS_ROLE_SESSION_NAME").unwrap_or_else(|| "stream-worker".to_string());
+        let (sts_url, use_ssrf_dns) = self.resolve_sts_endpoint(region)?;
+
+        let form_body = format!(
+            "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
+            form_urlencode(role_arn),
+            form_urlencode(&session_name),
+            form_urlencode(jwt),
+        );
+
+        let client = if use_ssrf_dns {
+            &self.ssrf_http
+        } else {
+            &self.http
+        };
+        let resp = client
+            .post(&sts_url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|err| {
+                CoreError::External(format!("STS AssumeRoleWithWebIdentity request failed: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(CoreError::External(format!(
+                "STS AssumeRoleWithWebIdentity rejected ({status}): {}",
+                truncate_for_error(&body)
+            )));
+        }
+
+        parse_sts_response(&body)
+    }
+
+    fn resolve_sts_endpoint(&self, region: &str) -> CoreResult<(String, bool)> {
+        if let Some(ref custom) = self.sts_endpoint_override {
+            let (url, use_ssrf_dns) = validate_container_full_uri(custom)?;
+            return Ok((url, use_ssrf_dns));
+        }
+
+        let use_legacy = env_non_empty("AWS_STS_REGIONAL_ENDPOINTS")
+            .is_some_and(|v| v.eq_ignore_ascii_case("legacy"));
+        if use_legacy {
+            return Ok(("https://sts.amazonaws.com".to_string(), true));
+        }
+
+        let effective_region = non_empty(Some(region))
+            .or_else(|| env_non_empty("AWS_REGION"))
+            .or_else(|| env_non_empty("AWS_DEFAULT_REGION"));
+
+        if let Some(r) = effective_region {
+            if !r
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(CoreError::Validation(format!(
+                    "invalid AWS region '{r}' for STS regional endpoint"
+                )));
+            }
+            Ok((format!("https://sts.{r}.amazonaws.com"), true))
+        } else {
+            Ok(("https://sts.amazonaws.com".to_string(), true))
+        }
+    }
+
+    async fn resolve_imdsv2_credentials(&self) -> CoreResult<ResolvedAwsCredentials> {
+        let base = self.imds_base_url.trim_end_matches('/');
+        let token_url = format!("{base}/latest/api/token");
+        let token_resp = self
+            .imds_http
+            .put(&token_url)
+            .header(
+                "X-aws-ec2-metadata-token-ttl-seconds",
+                IMDSV2_TOKEN_TTL_SECONDS,
+            )
+            .send()
+            .await
+            .map_err(|err| CoreError::External(format!("IMDSv2 token PUT failed: {err}")))?;
+
+        if !token_resp.status().is_success() {
+            return Err(CoreError::External(format!(
+                "IMDSv2 token PUT returned {}",
+                token_resp.status()
+            )));
+        }
+        let imds_token = token_resp.text().await.unwrap_or_default();
+        let imds_token = imds_token.trim();
+        if imds_token.is_empty() {
+            return Err(CoreError::External("IMDSv2 returned an empty token".into()));
+        }
+
+        let list_url = format!("{base}/latest/meta-data/iam/security-credentials/");
+        let roles_resp = self
+            .imds_http
+            .get(&list_url)
+            .header("X-aws-ec2-metadata-token", imds_token)
+            .send()
+            .await
+            .map_err(|err| CoreError::External(format!("IMDSv2 role list GET failed: {err}")))?;
+        if !roles_resp.status().is_success() {
+            return Err(CoreError::External(format!(
+                "IMDSv2 role list GET returned {}",
+                roles_resp.status()
+            )));
+        }
+        let roles_body = roles_resp.text().await.unwrap_or_default();
+        let role_name = roles_body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .ok_or_else(|| CoreError::External("IMDSv2 returned no IAM role name".into()))?;
+        if role_name.contains('/')
+            || role_name.contains('\\')
+            || role_name.contains("..")
+            || role_name.contains('?')
+            || role_name.contains('#')
+        {
+            return Err(CoreError::External(
+                "IMDSv2 returned an invalid IAM role name".into(),
+            ));
+        }
+
+        let creds_url = format!("{base}/latest/meta-data/iam/security-credentials/{role_name}");
+        let creds_resp = self
+            .imds_http
+            .get(&creds_url)
+            .header("X-aws-ec2-metadata-token", imds_token)
+            .send()
+            .await
+            .map_err(|err| CoreError::External(format!("IMDSv2 credentials GET failed: {err}")))?;
+        if !creds_resp.status().is_success() {
+            return Err(CoreError::External(format!(
+                "IMDSv2 credentials GET returned {}",
+                creds_resp.status()
+            )));
+        }
+
+        let val: Value = creds_resp.json().await.map_err(|err| {
+            CoreError::External(format!("invalid IMDSv2 credentials JSON: {err}"))
+        })?;
+        if let Some(code) = val.get("Code").and_then(Value::as_str) {
+            if !code.eq_ignore_ascii_case("Success") {
+                return Err(CoreError::External(format!(
+                    "IMDSv2 credentials error code '{code}'"
+                )));
+            }
+        }
+        parse_json_credentials(&val, "IMDSv2")
+    }
+}
+
+fn resolve_static_env_credentials() -> Option<ResolvedAwsCredentials> {
+    let access_key_id = env_non_empty("AWS_ACCESS_KEY_ID")?;
+    let secret_access_key = env_non_empty("AWS_SECRET_ACCESS_KEY")?;
+    Some(ResolvedAwsCredentials {
+        access_key_id,
+        secret_access_key,
+        session_token: env_non_empty("AWS_SESSION_TOKEN"),
+        expires_at: None,
+    })
+}
+
+fn has_ecs_container_env() -> bool {
+    env_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
+        || env_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
+}
+
+async fn resolve_container_auth_token() -> CoreResult<Option<String>> {
+    if let Some(path) = env_non_empty("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
+        let raw = tokio::fs::read_to_string(&path).await.map_err(|err| {
+            CoreError::External(format!(
+                "failed reading AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE '{path}': {err}"
+            ))
+        })?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CoreError::External(format!(
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE '{path}' is empty"
+            )));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(env_non_empty("AWS_CONTAINER_AUTHORIZATION_TOKEN"))
+}
+
+/// Validates `AWS_CONTAINER_CREDENTIALS_FULL_URI` without weakening SSRF protection:
+/// permits loopback / `169.254.170.2` (HTTP or HTTPS) or explicit public `https://` URLs.
+pub(crate) fn validate_container_full_uri(raw: &str) -> CoreResult<(String, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| {
+        matches!(b, b'#' | b'@' | b'\\') || b.is_ascii_whitespace() || b.is_ascii_control()
+    }) || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(CoreError::Validation(format!(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI contains forbidden characters: '{trimmed}'"
+        )));
+    }
+
+    let (is_https, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(CoreError::Validation(format!(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI must start with 'http://' or 'https://': '{trimmed}'"
+        )));
+    };
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = extract_authority_host(authority)?;
+
+    let is_ecs_link_local = host == "169.254.170.2";
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+
+    if is_ecs_link_local || is_loopback {
+        return Ok((trimmed.to_string(), false));
+    }
+
+    if !is_https {
+        return Err(CoreError::Validation(format!(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI must use https:// for non-loopback hosts: '{trimmed}'"
+        )));
+    }
+
+    validate_webhook_target_url("AWS_CONTAINER_CREDENTIALS_FULL_URI", trimmed, false)?;
+    Ok((trimmed.to_string(), true))
+}
+
+fn extract_authority_host(authority: &str) -> CoreResult<&str> {
+    if authority.is_empty() {
+        return Err(CoreError::Validation("missing host in URI".into()));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, remainder)) = after_open.split_once(']') else {
+            return Err(CoreError::Validation("invalid IPv6 host in URI".into()));
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(CoreError::Validation("invalid IPv6 literal in URI".into()));
+        }
+        if !remainder.is_empty() {
+            let valid_port = remainder
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .is_some_and(|p| p > 0);
+            if !valid_port {
+                return Err(CoreError::Validation("invalid port in URI".into()));
+            }
+        }
+        return Ok(ipv6);
+    }
+
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return Err(CoreError::Validation("missing host in URI".into()));
+    }
+    if let Some(p) = port_opt {
+        let valid = p.parse::<u16>().ok().is_some_and(|v| v > 0);
+        if !valid {
+            return Err(CoreError::Validation("invalid port in URI".into()));
+        }
+    }
+    Ok(host)
+}
+
+fn needs_refresh(creds: &ResolvedAwsCredentials, now: DateTime<Utc>) -> bool {
+    match creds.expires_at {
+        Some(exp) => now >= exp - chrono::Duration::seconds(CREDENTIAL_REFRESH_WINDOW_SECS),
+        None => false,
+    }
+}
+
+fn parse_json_credentials(val: &Value, source: &str) -> CoreResult<ResolvedAwsCredentials> {
+    let access_key_id = val
+        .get("AccessKeyId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::External(format!("{source} JSON missing AccessKeyId")))?
+        .to_string();
+
+    let secret_access_key = val
+        .get("SecretAccessKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::External(format!("{source} JSON missing SecretAccessKey")))?
+        .to_string();
+
+    let session_token = val
+        .get("SessionToken")
+        .or_else(|| val.get("Token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let expires_at = val.get("Expiration").and_then(parse_expiration_value);
+
+    Ok(ResolvedAwsCredentials {
+        access_key_id,
+        secret_access_key,
+        session_token,
+        expires_at,
+    })
+}
+
+fn parse_sts_response(body: &str) -> CoreResult<ResolvedAwsCredentials> {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|err| CoreError::External(format!("invalid STS JSON response: {err}")))?;
+        let creds_val = val
+            .pointer("/AssumeRoleWithWebIdentityResponse/AssumeRoleWithWebIdentityResult/Credentials")
+            .or_else(|| val.pointer("/Credentials"))
+            .unwrap_or(&val);
+        return parse_json_credentials(creds_val, "STS AssumeRoleWithWebIdentity");
+    }
+
+    let access_key_id = extract_xml_tag(trimmed, "AccessKeyId").ok_or_else(|| {
+        CoreError::External("STS XML response missing <AccessKeyId>".into())
+    })?;
+    let secret_access_key = extract_xml_tag(trimmed, "SecretAccessKey").ok_or_else(|| {
+        CoreError::External("STS XML response missing <SecretAccessKey>".into())
+    })?;
+    let session_token = extract_xml_tag(trimmed, "SessionToken");
+    let expires_at = extract_xml_tag(trimmed, "Expiration")
+        .and_then(|s| parse_expiration_str(&s));
+
+    Ok(ResolvedAwsCredentials {
+        access_key_id,
+        secret_access_key,
+        session_token,
+        expires_at,
+    })
+}
+
+fn parse_expiration_value(val: &Value) -> Option<DateTime<Utc>> {
+    if let Some(s) = val.as_str() {
+        return parse_expiration_str(s);
+    }
+    if let Some(secs) = val.as_i64() {
+        return Utc.timestamp_opt(secs, 0).single();
+    }
+    if let Some(secs_f) = val.as_f64() {
+        return Utc.timestamp_opt(secs_f.trunc() as i64, 0).single();
+    }
+    None
+}
+
+fn parse_expiration_str(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        return Utc.timestamp_opt(secs, 0).single();
+    }
+    None
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    let raw = xml[start..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        raw.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'"),
+    )
+}
+
+fn form_urlencode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push('+'),
+            b => {
+                out.push('%');
+                out.push(hex_upper(b >> 4));
+                out.push(hex_upper(b & 0x0f));
+            }
+        }
+    }
+    out
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        10..=15 => (b'A' + (nibble - 10)) as char,
+        _ => '0',
+    }
+}
+
+fn non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn env_non_empty(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .and_then(|val| non_empty(Some(&val)))
+}
+
+fn truncate_for_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= 256 {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(256).collect();
+        format!("{prefix}...")
+    }
+}

@@ -2,6 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
@@ -10,9 +14,219 @@ use stream_core::{
     validate_webhook_target_url, ComputeDispatchReceipt, ComputeDispatchRequest, ComputeExecutor,
     CoreError, CoreResult,
 };
+use tokio::sync::RwLock;
 use tracing::info;
 
 use super::build_compute_http_client;
+
+/// Standard Kubernetes projected ServiceAccount bearer token path.
+pub const DEFAULT_K8S_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+/// Standard Kubernetes projected ServiceAccount CA certificate path.
+pub const DEFAULT_K8S_SA_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+/// Default maximum cache lifetime before re-checking projected ServiceAccount files.
+pub const DEFAULT_K8S_TOKEN_RELOAD_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct CachedFileToken {
+    token: String,
+    modified: Option<SystemTime>,
+    len: u64,
+    loaded_at: Instant,
+}
+
+/// Resolves Kubernetes API bearer tokens and CA certificates from either an explicit
+/// static token (`STREAM_K8S_BEARER_TOKEN`) or projected ServiceAccount files on disk,
+/// automatically reloading whenever file metadata changes or the reload TTL elapses.
+#[derive(Clone)]
+pub struct KubernetesTokenSource {
+    static_token: Option<String>,
+    token_path: PathBuf,
+    ca_cert_path: PathBuf,
+    custom_paths_configured: bool,
+    reload_ttl: Duration,
+    cached_token: Arc<RwLock<Option<CachedFileToken>>>,
+}
+
+impl fmt::Debug for KubernetesTokenSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KubernetesTokenSource")
+            .field(
+                "static_token",
+                &self.static_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("token_path", &self.token_path)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("custom_paths_configured", &self.custom_paths_configured)
+            .field("reload_ttl", &self.reload_ttl)
+            .finish()
+    }
+}
+
+impl Default for KubernetesTokenSource {
+    fn default() -> Self {
+        Self::in_cluster_default()
+    }
+}
+
+impl KubernetesTokenSource {
+    /// Creates a token source pinned to an explicit static bearer token.
+    pub fn static_token(token: impl Into<String>) -> Self {
+        let static_token = Some(token.into())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            static_token,
+            token_path: PathBuf::from(DEFAULT_K8S_SA_TOKEN_PATH),
+            ca_cert_path: PathBuf::from(DEFAULT_K8S_SA_CA_PATH),
+            custom_paths_configured: false,
+            reload_ttl: DEFAULT_K8S_TOKEN_RELOAD_TTL,
+            cached_token: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Creates a token source reading the default in-cluster Kubernetes projected files.
+    pub fn in_cluster_default() -> Self {
+        Self {
+            static_token: None,
+            token_path: PathBuf::from(DEFAULT_K8S_SA_TOKEN_PATH),
+            ca_cert_path: PathBuf::from(DEFAULT_K8S_SA_CA_PATH),
+            custom_paths_configured: false,
+            reload_ttl: DEFAULT_K8S_TOKEN_RELOAD_TTL,
+            cached_token: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Creates a token source reading projected ServiceAccount `token` and `ca.crt` files
+    /// from custom paths (useful for testing or non-default mount paths).
+    pub fn from_files(token_path: impl Into<PathBuf>, ca_cert_path: impl Into<PathBuf>) -> Self {
+        Self {
+            static_token: None,
+            token_path: token_path.into(),
+            ca_cert_path: ca_cert_path.into(),
+            custom_paths_configured: true,
+            reload_ttl: DEFAULT_K8S_TOKEN_RELOAD_TTL,
+            cached_token: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Uses `bearer_token` if non-empty, otherwise falls back to the in-cluster projected files.
+    pub fn from_optional_static(bearer_token: Option<String>) -> Self {
+        match bearer_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(tok) => Self::static_token(tok),
+            None => Self::in_cluster_default(),
+        }
+    }
+
+    /// Overrides the cache TTL before re-reading projected token/CA files from disk.
+    pub fn with_reload_ttl(mut self, ttl: Duration) -> Self {
+        self.reload_ttl = ttl;
+        self
+    }
+
+    /// Returns the configured ServiceAccount token file path.
+    pub fn token_path(&self) -> &Path {
+        &self.token_path
+    }
+
+    /// Returns the configured ServiceAccount CA certificate file path.
+    pub fn ca_cert_path(&self) -> &Path {
+        &self.ca_cert_path
+    }
+
+    /// Resolves the current bearer token, reloading from disk if mtime/length changed or TTL elapsed.
+    pub async fn resolve_token(&self) -> CoreResult<Option<String>> {
+        if let Some(ref tok) = self.static_token {
+            return Ok(Some(tok.clone()));
+        }
+
+        let meta = match tokio::fs::metadata(&self.token_path).await {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if self.custom_paths_configured {
+                    return Err(CoreError::External(format!(
+                        "Kubernetes ServiceAccount token file '{}' not found: {err}",
+                        self.token_path.display()
+                    )));
+                }
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(CoreError::External(format!(
+                    "failed inspecting Kubernetes ServiceAccount token file '{}': {err}",
+                    self.token_path.display()
+                )));
+            }
+        };
+
+        let modified = meta.modified().ok();
+        let len = meta.len();
+
+        {
+            let guard = self.cached_token.read().await;
+            if let Some(ref cached) = *guard {
+                if cached.modified == modified
+                    && cached.len == len
+                    && cached.loaded_at.elapsed() < self.reload_ttl
+                {
+                    return Ok(Some(cached.token.clone()));
+                }
+            }
+        }
+
+        let mut write_guard = self.cached_token.write().await;
+        if let Some(ref cached) = *write_guard {
+            if cached.modified == modified
+                && cached.len == len
+                && cached.loaded_at.elapsed() < self.reload_ttl
+            {
+                return Ok(Some(cached.token.clone()));
+            }
+        }
+
+        let raw = tokio::fs::read_to_string(&self.token_path)
+            .await
+            .map_err(|err| {
+                CoreError::External(format!(
+                    "failed reading Kubernetes ServiceAccount token file '{}': {err}",
+                    self.token_path.display()
+                ))
+            })?;
+        let token = raw.trim().to_string();
+        if token.is_empty() {
+            return Err(CoreError::External(format!(
+                "Kubernetes ServiceAccount token file '{}' is empty",
+                self.token_path.display()
+            )));
+        }
+
+        *write_guard = Some(CachedFileToken {
+            token: token.clone(),
+            modified,
+            len,
+            loaded_at: Instant::now(),
+        });
+        Ok(Some(token))
+    }
+
+    /// Reads `ca.crt` synchronously if present on disk (returns `Ok(None)` if absent).
+    pub fn read_ca_cert_pem_sync(&self) -> CoreResult<Option<String>> {
+        match std::fs::read_to_string(&self.ca_cert_path) {
+            Ok(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CoreError::External(format!(
+                "failed reading Kubernetes ServiceAccount CA file '{}': {err}",
+                self.ca_cert_path.display()
+            ))),
+        }
+    }
+}
 
 /// Pod/Job specification overrides supplied via `ComputeAttachmentSpec` / manifests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,6 +249,14 @@ pub struct KubernetesJobTemplate {
     pub ca_cert_pem: Option<String>,
 }
 
+struct CachedK8sHttp {
+    client: reqwest::Client,
+    ca_modified: Option<SystemTime>,
+    ca_len: u64,
+    ca_present: bool,
+    checked_at: Instant,
+}
+
 /// Dispatches each transcode job as an idempotent Kubernetes `batch/v1` `Job`
 /// running `stream-server --mode worker-once --job-id <job_id>`.
 #[derive(Clone)]
@@ -42,10 +264,11 @@ pub struct KubernetesJobExecutor {
     api_server_url: String,
     namespace: String,
     image: String,
-    bearer_token: Option<String>,
+    token_source: KubernetesTokenSource,
     service_account: Option<String>,
     template: KubernetesJobTemplate,
-    http: reqwest::Client,
+    allow_private_endpoints: bool,
+    http_state: Arc<RwLock<CachedK8sHttp>>,
 }
 
 impl fmt::Debug for KubernetesJobExecutor {
@@ -54,10 +277,7 @@ impl fmt::Debug for KubernetesJobExecutor {
             .field("api_server_url", &self.api_server_url)
             .field("namespace", &self.namespace)
             .field("image", &self.image)
-            .field(
-                "bearer_token",
-                &self.bearer_token.as_ref().map(|_| "[redacted]"),
-            )
+            .field("token_source", &self.token_source)
             .finish()
     }
 }
@@ -113,17 +333,105 @@ impl KubernetesJobExecutor {
             &api_server_url,
             allow_private_endpoints,
         )?;
-        let http =
-            build_compute_http_client(allow_private_endpoints, template.ca_cert_pem.as_deref())?;
+        let token_source = KubernetesTokenSource::from_optional_static(bearer_token);
+        let http_state =
+            build_initial_http_state(allow_private_endpoints, &template, &token_source)?;
         Ok(Self {
             api_server_url,
             namespace,
             image,
-            bearer_token,
+            token_source,
             service_account,
             template,
-            http,
+            allow_private_endpoints,
+            http_state: Arc::new(RwLock::new(http_state)),
         })
+    }
+
+    /// Overrides the [`KubernetesTokenSource`] (for example, pointing to custom projected
+    /// ServiceAccount `token` and `ca.crt` paths in tests) and reloads the HTTP client CA trust.
+    pub fn with_token_source(mut self, token_source: KubernetesTokenSource) -> CoreResult<Self> {
+        let http_state = build_initial_http_state(
+            self.allow_private_endpoints,
+            &self.template,
+            &token_source,
+        )?;
+        self.token_source = token_source;
+        self.http_state = Arc::new(RwLock::new(http_state));
+        Ok(self)
+    }
+
+    async fn resolve_http_client(&self) -> CoreResult<reqwest::Client> {
+        if self
+            .template
+            .ca_cert_pem
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Ok(self.http_state.read().await.client.clone());
+        }
+
+        let meta_res = tokio::fs::metadata(self.token_source.ca_cert_path()).await;
+        let (ca_present, ca_modified, ca_len) = match meta_res {
+            Ok(m) => (true, m.modified().ok(), m.len()),
+            Err(err) if err.kind() == ErrorKind::NotFound => (false, None, 0),
+            Err(err) => {
+                return Err(CoreError::External(format!(
+                    "failed inspecting Kubernetes ServiceAccount CA file '{}': {err}",
+                    self.token_source.ca_cert_path().display()
+                )));
+            }
+        };
+
+        {
+            let guard = self.http_state.read().await;
+            if guard.ca_present == ca_present
+                && guard.ca_modified == ca_modified
+                && guard.ca_len == ca_len
+                && guard.checked_at.elapsed() < self.token_source.reload_ttl
+            {
+                return Ok(guard.client.clone());
+            }
+        }
+
+        let mut write_guard = self.http_state.write().await;
+        if write_guard.ca_present == ca_present
+            && write_guard.ca_modified == ca_modified
+            && write_guard.ca_len == ca_len
+            && write_guard.checked_at.elapsed() < self.token_source.reload_ttl
+        {
+            return Ok(write_guard.client.clone());
+        }
+
+        let ca_pem = if ca_present {
+            let raw = tokio::fs::read_to_string(self.token_source.ca_cert_path())
+                .await
+                .map_err(|err| {
+                    CoreError::External(format!(
+                        "failed reading Kubernetes ServiceAccount CA file '{}': {err}",
+                        self.token_source.ca_cert_path().display()
+                    ))
+                })?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        } else {
+            None
+        };
+
+        let client = build_compute_http_client(self.allow_private_endpoints, ca_pem.as_deref())?;
+        *write_guard = CachedK8sHttp {
+            client: client.clone(),
+            ca_modified,
+            ca_len,
+            ca_present,
+            checked_at: Instant::now(),
+        };
+        Ok(client)
     }
 
     /// Builds the `batch/v1` `Job` JSON payload (isolated for deterministic testing).
@@ -279,6 +587,50 @@ impl KubernetesJobExecutor {
     }
 }
 
+fn build_initial_http_state(
+    allow_private_endpoints: bool,
+    template: &KubernetesJobTemplate,
+    token_source: &KubernetesTokenSource,
+) -> CoreResult<CachedK8sHttp> {
+    let explicit_ca = template
+        .ca_cert_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(pem) = explicit_ca {
+        let client = build_compute_http_client(allow_private_endpoints, Some(pem))?;
+        return Ok(CachedK8sHttp {
+            client,
+            ca_modified: None,
+            ca_len: 0,
+            ca_present: true,
+            checked_at: Instant::now(),
+        });
+    }
+
+    let (ca_present, ca_modified, ca_len) = match std::fs::metadata(token_source.ca_cert_path()) {
+        Ok(m) => (true, m.modified().ok(), m.len()),
+        Err(err) if err.kind() == ErrorKind::NotFound => (false, None, 0),
+        Err(err) => {
+            return Err(CoreError::External(format!(
+                "failed inspecting Kubernetes ServiceAccount CA file '{}': {err}",
+                token_source.ca_cert_path().display()
+            )));
+        }
+    };
+
+    let file_ca = token_source.read_ca_cert_pem_sync()?;
+    let client = build_compute_http_client(allow_private_endpoints, file_ca.as_deref())?;
+    Ok(CachedK8sHttp {
+        client,
+        ca_modified,
+        ca_len,
+        ca_present,
+        checked_at: Instant::now(),
+    })
+}
+
 fn k8s_job_name(job_id: &str) -> String {
     let safe_job: String = job_id
         .chars()
@@ -312,8 +664,11 @@ impl ComputeExecutor for KubernetesJobExecutor {
         );
         let body = self.build_job_manifest(&req);
 
-        let mut builder = self.http.post(&url).json(&body);
-        if let Some(ref tok) = self.bearer_token {
+        let client = self.resolve_http_client().await?;
+        let token = self.token_source.resolve_token().await?;
+
+        let mut builder = client.post(&url).json(&body);
+        if let Some(ref tok) = token {
             builder = builder.bearer_auth(tok);
         }
         let resp = builder

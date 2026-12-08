@@ -10,7 +10,7 @@ pub use stream_core::{
 
 pub use crate::adapters::{
     AwsSigV4Config, EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor,
-    KubernetesJobExecutor, KubernetesJobTemplate,
+    KubernetesJobExecutor, KubernetesJobTemplate, KubernetesTokenSource,
 };
 
 /// In-process embedded worker dispatch executor (default single-node / DaemonSet mode).

@@ -553,6 +553,27 @@ impl MediaPipelineRunner {
             .record_stage_timing(&manifest.job_id, "probe", probe_ms)
             .await;
 
+        if let Some(max_duration_secs) = manifest.max_video_duration_secs {
+            if probe.duration_secs.is_finite() && probe.duration_secs > max_duration_secs as f64 {
+                return Err(RunnerFailure::plain(CoreError::QuotaExceeded(format!(
+                    "video duration {:.2}s exceeds tenant quota max_video_duration_secs ({max_duration_secs}s)",
+                    probe.duration_secs
+                ))));
+            }
+        }
+        if let Some(max_source_pixels) = manifest.max_source_pixels {
+            let display_pixels =
+                u64::from(probe.display_width).saturating_mul(u64::from(probe.display_height));
+            let raw_pixels = u64::from(probe.width).saturating_mul(u64::from(probe.height));
+            let source_pixels = display_pixels.max(raw_pixels);
+            if source_pixels > max_source_pixels {
+                return Err(RunnerFailure::plain(CoreError::QuotaExceeded(format!(
+                    "source resolution {}x{} ({source_pixels} pixels) exceeds tenant quota max_source_pixels ({max_source_pixels})",
+                    probe.display_width, probe.display_height
+                ))));
+            }
+        }
+
         // Stage 3: ABR ladder plan + Transcode
         let effective_transcoder = self.build_effective_transcoder_config(manifest, probe.fps);
         let profiles: Vec<AbrProfile> = if manifest.transcode.profiles.is_empty() {
@@ -1156,7 +1177,10 @@ impl MediaPipelineRunner {
         }
 
         let err_msg = failure.err.to_string();
-        let retryable = !matches!(failure.err, CoreError::Validation(_));
+        let retryable = !matches!(
+            failure.err,
+            CoreError::Validation(_) | CoreError::QuotaExceeded(_)
+        );
         if let Err(CoreError::Cancelled) =
             self.control.fail(&manifest.job_id, &err_msg, retryable).await
         {

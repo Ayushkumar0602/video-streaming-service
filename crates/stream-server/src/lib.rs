@@ -468,6 +468,7 @@ pub async fn build_playback_runtime(cfg: AppConfig) -> CoreResult<PlaybackRuntim
         ready_cache,
         url_signer,
         playback_signer,
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
         metrics: Arc::clone(&core.metrics),
         shutting_down: Arc::clone(&core.shutting_down),
     };

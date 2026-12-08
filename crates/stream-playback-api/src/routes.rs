@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
 use bytes::Bytes;
 use chrono::Utc;
@@ -20,19 +21,17 @@ use stream_core::{
     RuntimePolicySnapshot, StorageBackend, StorageKeys, TenantScope, VideoStatus,
 };
 
-use axum::middleware;
-use axum::response::Redirect;
 use axum::routing::{any, get};
 use axum::Router;
 use stream_http_core::{
-    apply_http_layers, auth_context_from_headers, healthz_live, http_metrics_middleware,
-    json_error_response, parse_http_range, probe_readiness, public_metrics_exposed,
-    render_prometheus_response, resolve_storage_with_sync, ApiError, BoundedManifestCache,
-    ManifestInflightSlot, RangeError, ReadinessResponse,
-    collect_media_playlist_uris, collect_storyboard_vtt_targets, filter_and_rewrite_m3u8,
-    propagate_playback_token_to_hls, propagate_playback_token_to_vtt, rewrite_media_playlist_m3u8,
+    apply_http_layers, auth_context_from_headers, collect_media_playlist_uris,
+    collect_storyboard_vtt_targets, extract_client_ip, filter_and_rewrite_m3u8, healthz_live,
+    http_metrics_middleware, json_error_response, parse_http_range, probe_readiness,
+    propagate_playback_token_to_hls, propagate_playback_token_to_vtt, public_metrics_exposed,
+    render_prometheus_response, resolve_storage_with_sync, rewrite_media_playlist_m3u8,
     rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url, rewrite_storyboard_vtt,
-    rewrite_storyboard_vtt_with_map,
+    rewrite_storyboard_vtt_with_map, ApiError, BoundedManifestCache, ManifestInflightSlot,
+    RangeError, ReadinessResponse,
 };
 
 use crate::PlaybackState;
@@ -2026,7 +2025,34 @@ pub fn playback_api_routes(state: PlaybackState) -> Router {
         .with_state(state)
 }
 
-/// Builds the `/streams/{id}/*` delivery routes with HTTP request metrics instrumentation.
+async fn streams_rate_limit_middleware(
+    State(state): State<PlaybackState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if state.streams_rate_limiter.is_disabled() {
+        return next.run(req).await;
+    }
+
+    let client_ip = extract_client_ip(&req, state.streams_rate_limiter.trusted_proxies());
+    let key = format!("streams:ip:{client_ip}");
+    if state.streams_rate_limiter.check(&key) {
+        return next.run(req).await;
+    }
+
+    state.metrics.record_rate_limit_rejected("streams_ip");
+    let mut resp = json_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "stream delivery rate limit exceeded",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+/// Builds the `/streams/{id}/*` delivery routes with optional high-throughput burst rate limiting
+/// and HTTP request metrics instrumentation.
 pub fn playback_stream_routes(state: PlaybackState) -> Router {
     let metrics = Arc::clone(&state.metrics);
     Router::new()
@@ -2034,6 +2060,10 @@ pub fn playback_stream_routes(state: PlaybackState) -> Router {
         .route("/streams/{id}/manifest.mpd", get(get_manifest_mpd))
         .route("/streams/{id}/encryption.key", get(get_encryption_key))
         .route("/streams/{id}/{*path}", get(get_stream_artifact))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            streams_rate_limit_middleware,
+        ))
         .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
         .with_state(state)
 }

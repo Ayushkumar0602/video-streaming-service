@@ -26,6 +26,9 @@ pub enum CoreError {
     /// Request payload or upload exceeds configured size limits.
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
+    /// Per-tenant admission, storage, concurrency, or media quota exceeded.
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
     /// Object/file storage backend failure.
     #[error("storage error: {0}")]
     Storage(String),
@@ -57,6 +60,7 @@ impl CoreError {
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(_) => "forbidden",
             Self::PayloadTooLarge(_) => "payload_too_large",
+            Self::QuotaExceeded(_) => "quota_exceeded",
             Self::Storage(_) => "storage",
             Self::Database(_) => "database",
             Self::Media(_) => "media",
@@ -103,6 +107,10 @@ mod tests {
             (
                 CoreError::PayloadTooLarge("too big".into()),
                 "payload_too_large",
+            ),
+            (
+                CoreError::QuotaExceeded("storage limit".into()),
+                "quota_exceeded",
             ),
             (CoreError::Storage("io".into()), "storage"),
             (CoreError::Database("sql".into()), "database"),

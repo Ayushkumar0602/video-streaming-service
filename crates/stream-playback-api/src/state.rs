@@ -14,7 +14,7 @@ use stream_http_core::{
     effective_playback_signer as shared_effective_playback_signer,
     spawn_control_bus_listener, verify_playback_query_token as shared_verify_playback_query_token,
     ControlBusSyncDeps, HotReloadableAuthPolicy, HttpMiddlewareState, PlaybackTokenSigner,
-    RuntimePolicyCache,
+    RuntimePolicyCache, TokenBucketRateLimiter,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +32,7 @@ pub struct PlaybackState {
     pub ready_cache: Arc<dyn ReadyStatusCache>,
     pub url_signer: Arc<dyn EdgeUrlSigner>,
     pub playback_signer: Option<PlaybackTokenSigner>,
+    pub streams_rate_limiter: Arc<TokenBucketRateLimiter>,
     pub metrics: Arc<dyn MetricsRecorder>,
     pub shutting_down: Arc<AtomicBool>,
 }

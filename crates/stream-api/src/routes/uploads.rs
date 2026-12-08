@@ -587,9 +587,21 @@ async fn create_video_inner(
         tenant_id: effective_tenant_id,
         upload_fingerprint,
         upload_strategy: effective_strategy.as_str().to_string(),
-        multipart_upload_id,
+        multipart_upload_id: multipart_upload_id.clone(),
         last_activity_at: now,
         expires_at: now + ChronoDuration::seconds(retention_secs),
+    };
+
+    let abort_staged_upload = |h: Option<UploadHandle>, mp_id: Option<String>, target_key: String| {
+        let upload_storage = Arc::clone(&upload_storage);
+        async move {
+            if let Some(ref handle) = h {
+                let _ = upload_storage.abort_upload(handle).await;
+            }
+            if let Some(ref mp) = mp_id {
+                let _ = upload_storage.abort_multipart_upload_by_key(&target_key, mp).await;
+            }
+        }
     };
 
     if let (Some(idem_key), Some(tenant_scope_str), Some(req_hash)) =
@@ -611,13 +623,12 @@ async fn create_video_inner(
         };
         match state
             .metadata
-            .create_video_idempotent(&asset, &upload_session, &record)
+            .check_and_reserve_tenant_quota(&asset, &upload_session, Some(&record))
             .await
         {
             Ok(Some(existing)) => {
-                if let Some(h) = &handle {
-                    let _ = upload_storage.abort_upload(h).await;
-                }
+                abort_staged_upload(handle, multipart_upload_id, upload_session.target_key.clone())
+                    .await;
                 return Ok(build_replayed_create_response(&existing, is_tus));
             }
             Ok(None) => {
@@ -627,16 +638,17 @@ async fn create_video_inner(
                     .await;
             }
             Err(err) => {
-                if let Some(h) = &handle {
-                    let _ = upload_storage.abort_upload(h).await;
-                }
+                abort_staged_upload(handle, multipart_upload_id, upload_session.target_key.clone())
+                    .await;
                 return Err(ApiError(err));
             }
         }
-    } else if let Err(err) = state.metadata.create_video(&asset, &upload_session).await {
-        if let Some(h) = &handle {
-            let _ = upload_storage.abort_upload(h).await;
-        }
+    } else if let Err(err) = state
+        .metadata
+        .check_and_reserve_tenant_quota(&asset, &upload_session, None)
+        .await
+    {
+        abort_staged_upload(handle, multipart_upload_id, upload_session.target_key.clone()).await;
         return Err(ApiError(err));
     } else {
         let _ = state

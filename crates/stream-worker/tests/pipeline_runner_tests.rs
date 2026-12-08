@@ -419,6 +419,8 @@ fn synthetic_manifest(base_url: &str, with_aes128: bool) -> WorkerJobManifest {
         },
         job_kind: "full".into(),
         callbacks: None,
+        max_video_duration_secs: None,
+        max_source_pixels: None,
     }
 }
 
@@ -791,6 +793,79 @@ async fn execute_by_id_sends_real_worker_capabilities_over_http_control_client()
     assert_eq!(cap["max_concurrent_jobs"], 1);
     assert_eq!(cap["free_staging_bytes"], 42_000_000_000u64);
     assert_eq!(cap["total_staging_bytes"], 100_000_000_000u64);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn media_pipeline_runner_rejects_oversized_duration_and_pixels_post_probe_with_quota_exceeded()
+{
+    let (base_url, _http_store, server_handle) = spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+
+    // 1. Duration exceeds max_video_duration_secs -> fails non-retryably before transcode
+    let control_dur = Arc::new(InMemoryMockControlClient::new(base_url.clone(), false));
+    let tmp = TempDir::new().unwrap();
+    let cfg = MediaRunnerConfig {
+        raw_staging_dir: tmp.path().join("staging"),
+        ..Default::default()
+    };
+    let runner_dur = MediaPipelineRunner::new(
+        Arc::clone(&control_dur) as Arc<dyn WorkerControlClient>,
+        Arc::new(SyntheticInspector), // duration=6.0s, 1280x720 (921_600 px)
+        Arc::new(SyntheticTranscoder {
+            fail_with: Some("transcoder must not run when quota exceeded".into()),
+            wait_cancel_notify: None,
+        }),
+        Arc::new(CapturingPackager {
+            captured_encryption: Mutex::new(Vec::new()),
+        }),
+        cfg.clone(),
+    );
+
+    let mut manifest_dur = synthetic_manifest(&base_url, false);
+    manifest_dur.max_video_duration_secs = Some(5);
+    let err_dur = runner_dur
+        .execute_manifest(manifest_dur, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_dur, CoreError::QuotaExceeded(_)),
+        "expected QuotaExceeded, got {err_dur:?}"
+    );
+    {
+        let fails_dur = control_dur.failures.lock().unwrap();
+        assert_eq!(fails_dur.len(), 1);
+        assert!(!fails_dur[0].2, "quota_exceeded failure must not be retryable");
+    }
+
+    // 2. Resolution exceeds max_source_pixels -> fails non-retryably before transcode
+    let control_px = Arc::new(InMemoryMockControlClient::new(base_url.clone(), false));
+    let runner_px = MediaPipelineRunner::new(
+        Arc::clone(&control_px) as Arc<dyn WorkerControlClient>,
+        Arc::new(SyntheticInspector),
+        Arc::new(SyntheticTranscoder {
+            fail_with: Some("transcoder must not run when quota exceeded".into()),
+            wait_cancel_notify: None,
+        }),
+        Arc::new(CapturingPackager {
+            captured_encryption: Mutex::new(Vec::new()),
+        }),
+        cfg,
+    );
+
+    let mut manifest_px = synthetic_manifest(&base_url, false);
+    manifest_px.max_source_pixels = Some(640 * 360);
+    let err_px = runner_px
+        .execute_manifest(manifest_px, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_px, CoreError::QuotaExceeded(_)),
+        "expected QuotaExceeded, got {err_px:?}"
+    );
+    let fails_px = control_px.failures.lock().unwrap();
+    assert_eq!(fails_px.len(), 1);
+    assert!(!fails_px[0].2, "quota_exceeded failure must not be retryable");
 
     server_handle.abort();
 }

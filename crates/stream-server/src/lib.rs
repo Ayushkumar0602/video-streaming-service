@@ -250,6 +250,22 @@ fn has_admin_listener(cfg: &AppConfig) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+fn build_dispatch_bridge(
+    cfg: &AppConfig,
+    metrics: Arc<dyn MetricsRecorder>,
+) -> Arc<dyn JobDispatcherPort> {
+    let dispatch_webhook_secret = std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg.webhooks.secret.clone());
+    Arc::new(
+        ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
+            .with_webhook_secret(dispatch_webhook_secret)
+            .with_metrics(metrics),
+    )
+}
+
 fn build_maintenance_coordinator(
     cfg: &AppConfig,
     core: &CoreRuntimeDeps,
@@ -260,7 +276,9 @@ fn build_maintenance_coordinator(
         .as_ref()
         .ok_or_else(|| CoreError::External("job queue missing for maintenance coordinator".into()))?;
     let webhook: Arc<dyn WebhookNotifier> = Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
-    let mut m = MaintenanceCoordinator::new(
+    let bridge =
+        dispatch_bridge.unwrap_or_else(|| build_dispatch_bridge(cfg, Arc::clone(&core.metrics)));
+    let m = MaintenanceCoordinator::new(
         cfg.clone(),
         Arc::clone(&core.metadata),
         Arc::clone(queue),
@@ -268,10 +286,8 @@ fn build_maintenance_coordinator(
         webhook,
         Arc::clone(&core.metrics),
     )
-    .with_control_bus(Arc::clone(&core.control_bus));
-    if let Some(bridge) = dispatch_bridge {
-        m = m.with_dispatch_bridge(bridge);
-    }
+    .with_control_bus(Arc::clone(&core.control_bus))
+    .with_dispatcher(bridge);
     Ok(m)
 }
 
@@ -567,15 +583,25 @@ pub async fn build_remote_worker_runtime(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "local".to_string());
+    let executor_kind = std::env::var("STREAM_WORKER__EXECUTOR_KIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "remote_http".to_string());
+    let max_concurrent_jobs = if cfg.server.mode == ServerMode::WorkerOnce {
+        1
+    } else {
+        cfg.transcoder.max_concurrent_jobs.max(1) as u32
+    };
     let runner_cfg = MediaRunnerConfig {
         worker_id,
         hostname,
         worker_mode: cfg.server.mode.as_str().to_string(),
-        executor_kind: "remote_http".to_string(),
+        executor_kind,
         accel: cfg.transcoder.accel,
         raw_staging_dir: PathBuf::from(&cfg.transcoder.raw_staging_dir),
         min_free_staging_bytes: cfg.transcoder.min_free_staging_bytes,
-        max_concurrent_jobs: cfg.transcoder.max_concurrent_jobs.max(1) as u32,
+        max_concurrent_jobs,
         lease_secs: 60,
         heartbeat_interval: None,
         progress_step_pct: 5,
@@ -832,16 +858,7 @@ async fn build_api_state(
     let initial_policy =
         persisted_policy.unwrap_or_else(|| RuntimePolicySnapshot::from_config(cfg));
     let runtime_policy = RuntimePolicyCache::new(initial_policy);
-    let dispatch_webhook_secret = std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg.webhooks.secret.clone());
-    let dispatch_bridge: Arc<dyn JobDispatcherPort> = Arc::new(
-        ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
-            .with_webhook_secret(dispatch_webhook_secret)
-            .with_metrics(Arc::clone(&core.metrics)),
-    );
+    let dispatch_bridge = build_dispatch_bridge(cfg, Arc::clone(&core.metrics));
 
     Ok(AppState {
         config: cfg.clone(),
@@ -2733,5 +2750,39 @@ mod tests {
         assert!(rt.orchestrator.is_none());
         assert!(rt.remote_runner.is_some());
         assert!(rt.maintenance.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_runtime_wires_dispatcher_and_remote_worker_once_reports_single_slot() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(&dir, ServerMode::Worker, "stream_worker_disp.db");
+        migrate_test_db(&cfg).await;
+        let worker_rt = build_worker_runtime(cfg.clone()).await.unwrap();
+        assert!(
+            worker_rt
+                .maintenance
+                .as_ref()
+                .is_some_and(MaintenanceCoordinator::has_dispatcher),
+            "ServerMode::Worker MaintenanceCoordinator must wire dispatch bridge"
+        );
+
+        cfg.server.mode = ServerMode::WorkerOnce;
+        cfg.transcoder.max_concurrent_jobs = 4;
+        let remote_once = build_remote_worker_runtime(
+            cfg,
+            "https://control-plane.internal:8443".to_string(),
+            Some("worker-control-token-only".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            remote_once
+                .remote_runner
+                .as_ref()
+                .unwrap()
+                .capabilities()
+                .max_concurrent_jobs,
+            1
+        );
     }
 }

@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::control_client::{DirectSqlTransferAdapter, DirectSqlWorkerClient, PreparedSqlJob};
 use crate::disk::{cleanup_stale_staging_dirs, OsStagingDiskProbe};
-use crate::media_runner::{MediaPipelineRunner, MediaRunnerConfig};
+use crate::media_runner::{resolve_executor_kind, MediaPipelineRunner, MediaRunnerConfig};
 use crate::{CancellationRegistry, OutboxDispatcher, DEFAULT_OUTBOX_MAX_ATTEMPTS};
 
 const DEFAULT_LEASE_SECS: i64 = 60;
@@ -150,7 +150,7 @@ impl PipelineOrchestrator {
         shutdown: CancellationToken,
     ) -> CoreResult<String> {
         let started_at = Utc::now();
-        let max_concurrent = self.config.transcoder.max_concurrent_jobs.max(1) as u32;
+        let max_concurrent: u32 = 1;
         self.record_worker_heartbeat(worker_id, 1, max_concurrent, started_at)
             .await;
         let job_id = job.id.clone();
@@ -654,7 +654,13 @@ impl PipelineOrchestrator {
             }
         };
 
-        let runner_cfg = MediaRunnerConfig::from_app_and_worker(&self.config, &self.worker, worker_id);
+        let mut runner_cfg =
+            MediaRunnerConfig::from_app_and_worker(&self.config, &self.worker, worker_id);
+        if !self.worker_loop_active.load(Ordering::Acquire)
+            || self.config.server.mode == stream_core::ServerMode::WorkerOnce
+        {
+            runner_cfg.max_concurrent_jobs = 1;
+        }
         let runner = MediaPipelineRunner::new(
             control,
             Arc::clone(&self.deps.inspector),
@@ -686,6 +692,11 @@ impl PipelineOrchestrator {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_string());
+        let default_executor = if self.config.server.mode == stream_core::ServerMode::WorkerOnce {
+            "worker-once"
+        } else {
+            "embedded"
+        };
         if let Err(err) = self
             .deps
             .metadata
@@ -693,7 +704,7 @@ impl PipelineOrchestrator {
                 worker_id: worker_id.to_string(),
                 hostname,
                 server_mode: self.config.server.mode.as_str().to_string(),
-                executor_kind: "embedded".to_string(),
+                executor_kind: resolve_executor_kind(default_executor),
                 accel: self.config.transcoder.accel.as_str().to_string(),
                 active_jobs,
                 max_concurrent_jobs,
@@ -826,6 +837,25 @@ mod tests {
                 d >= min_bound && d <= max_bound,
                 "jittered duration {d:?} out of ±15% bounds for attempt {attempt}"
             );
+        }
+    }
+
+    #[test]
+    fn resolve_executor_kind_prefers_non_empty_env_and_falls_back() {
+        let prev = std::env::var("STREAM_WORKER__EXECUTOR_KIND").ok();
+        std::env::remove_var("STREAM_WORKER__EXECUTOR_KIND");
+        assert_eq!(resolve_executor_kind("worker-once"), "worker-once");
+
+        std::env::set_var("STREAM_WORKER__EXECUTOR_KIND", "   ");
+        assert_eq!(resolve_executor_kind("embedded"), "embedded");
+
+        std::env::set_var("STREAM_WORKER__EXECUTOR_KIND", "kubernetes_job");
+        assert_eq!(resolve_executor_kind("worker-once"), "kubernetes_job");
+
+        if let Some(val) = prev {
+            std::env::set_var("STREAM_WORKER__EXECUTOR_KIND", val);
+        } else {
+            std::env::remove_var("STREAM_WORKER__EXECUTOR_KIND");
         }
     }
 }

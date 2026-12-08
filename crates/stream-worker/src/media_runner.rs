@@ -95,11 +95,21 @@ impl MediaRunnerConfig {
             worker_id: worker_id.into(),
             hostname,
             worker_mode: app.server.mode.as_str().to_string(),
-            executor_kind: "embedded".to_string(),
+            executor_kind: resolve_executor_kind(
+                if app.server.mode == stream_core::ServerMode::WorkerOnce {
+                    "worker-once"
+                } else {
+                    "embedded"
+                },
+            ),
             accel: app.transcoder.accel,
             raw_staging_dir: PathBuf::from(&app.transcoder.raw_staging_dir),
             min_free_staging_bytes: app.transcoder.min_free_staging_bytes,
-            max_concurrent_jobs: app.transcoder.max_concurrent_jobs.max(1) as u32,
+            max_concurrent_jobs: if app.server.mode == stream_core::ServerMode::WorkerOnce {
+                1
+            } else {
+                app.transcoder.max_concurrent_jobs.max(1) as u32
+            },
             lease_secs: worker.lease_secs.max(1),
             heartbeat_interval: worker.heartbeat_interval,
             progress_step_pct: worker.progress_step_pct.max(1),
@@ -1454,6 +1464,14 @@ fn is_playlist_or_manifest(rel_path: &str) -> bool {
                 || ext.eq_ignore_ascii_case("mpd")
                 || ext.eq_ignore_ascii_case("vtt")
         })
+}
+
+pub(crate) fn resolve_executor_kind(default_kind: &str) -> String {
+    std::env::var("STREAM_WORKER__EXECUTOR_KIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_kind.to_string())
 }
 
 fn backoff_with_jitter(base: Duration, worker_id: &str, attempt: u64) -> Duration {

@@ -16,8 +16,9 @@ use stream_core::{
     WorkerJobManifest, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
 };
 use stream_worker::{
-    HttpObjectTransfer, HttpWorkerControlClient, MediaPipelineRunner, MediaRunnerConfig,
-    PresignedUploadTarget, WorkerControlClient, WorkerTransferAdapter,
+    ArtifactUploadItem, HttpObjectTransfer, HttpWorkerControlClient, MediaPipelineRunner,
+    MediaRunnerConfig, PresignedUploadTarget, StreamArtifactUploader, StreamUploaderConfig,
+    UploadPhase, WorkerControlClient, WorkerTransferAdapter,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -457,12 +458,13 @@ async fn media_pipeline_runner_executes_job_via_http_and_control_client_without_
         .await
         .unwrap();
 
-    // Presign + HTTP uploads verified
+    // Presign + HTTP uploads verified (batched incrementally across overlapped stages)
     let presign_calls = control.presigned_keys.lock().unwrap();
-    assert_eq!(presign_calls.len(), 1);
-    assert!(presign_calls[0].contains(&"videos/vid_runner_1/cmaf/master.m3u8".to_string()));
-    assert!(presign_calls[0].contains(&"videos/vid_runner_1/thumbnails/poster.jpg".to_string()));
-    assert!(presign_calls[0].contains(&"videos/vid_runner_1/thumbnails/storyboard.vtt".to_string()));
+    assert!(!presign_calls.is_empty());
+    let all_presigned: Vec<&String> = presign_calls.iter().flatten().collect();
+    assert!(all_presigned.contains(&&"videos/vid_runner_1/cmaf/master.m3u8".to_string()));
+    assert!(all_presigned.contains(&&"videos/vid_runner_1/thumbnails/poster.jpg".to_string()));
+    assert!(all_presigned.contains(&&"videos/vid_runner_1/thumbnails/storyboard.vtt".to_string()));
 
     let upload_order = http_store.upload_order.lock().unwrap();
     let master_pos = upload_order
@@ -866,6 +868,523 @@ async fn media_pipeline_runner_rejects_oversized_duration_and_pixels_post_probe_
     let fails_px = control_px.failures.lock().unwrap();
     assert_eq!(fails_px.len(), 1);
     assert!(!fails_px[0].2, "quota_exceeded failure must not be retryable");
+
+    server_handle.abort();
+}
+
+#[derive(Default)]
+struct RecordingTransferAdapter {
+    active: std::sync::atomic::AtomicUsize,
+    peak_active: std::sync::atomic::AtomicUsize,
+    events: Mutex<Vec<(String, &'static str, u64)>>,
+    seq: std::sync::atomic::AtomicU64,
+    fail_key: Option<String>,
+    delay_ms_by_key: Mutex<HashMap<String, u64>>,
+    wait_cancel_key: Option<String>,
+    wait_cancel_started: Option<Arc<Notify>>,
+    wait_cancel_observed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl WorkerTransferAdapter for RecordingTransferAdapter {
+    async fn download_source(
+        &self,
+        _manifest: &WorkerJobManifest,
+        _dest_path: &Path,
+        _progress: ProgressSink,
+        _cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn upload_file(
+        &self,
+        _manifest: &WorkerJobManifest,
+        target: &PresignedUploadTarget,
+        _src_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let cur = self
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.peak_active
+            .fetch_max(cur, std::sync::atomic::Ordering::AcqRel);
+        let start_seq = self
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.events
+            .lock()
+            .unwrap()
+            .push((target.key.clone(), "start", start_seq));
+
+        let res = if self.fail_key.as_deref() == Some(target.key.as_str()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(CoreError::Storage(format!(
+                "simulated upload error for {}",
+                target.key
+            )))
+        } else if self.wait_cancel_key.as_deref() == Some(target.key.as_str()) {
+            if let Some(ref notify) = self.wait_cancel_started {
+                notify.notify_one();
+            }
+            cancel.cancelled().await;
+            self.wait_cancel_observed
+                .store(true, std::sync::atomic::Ordering::Release);
+            Err(CoreError::Cancelled)
+        } else {
+            let delay_ms = self
+                .delay_ms_by_key
+                .lock()
+                .unwrap()
+                .get(&target.key)
+                .copied()
+                .unwrap_or(10);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => Ok(()),
+            }
+        };
+
+        let end_seq = self
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.events
+            .lock()
+            .unwrap()
+            .push((target.key.clone(), "end", end_seq));
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        res
+    }
+}
+
+#[tokio::test]
+async fn stream_artifact_uploader_bounds_concurrency_batches_presign_and_enforces_phase_barriers() {
+    let tmp = TempDir::new().unwrap();
+    let control = Arc::new(InMemoryMockControlClient::new(
+        "http://127.0.0.1:1".into(),
+        false,
+    ));
+    let transfer = Arc::new(RecordingTransferAdapter::default());
+    let manifest = Arc::new(synthetic_manifest("http://127.0.0.1:1", false));
+
+    let mut uploader = StreamArtifactUploader::spawn(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::clone(&transfer) as Arc<dyn WorkerTransferAdapter>,
+        manifest,
+        StreamUploaderConfig {
+            max_concurrency: 3,
+            channel_capacity: 4,
+            presign_batch_size: 5,
+        },
+        CancellationToken::new(),
+    );
+
+    // Enqueue 12 Phase 1 items, 3 Phase 2 items, and 2 Phase 3 items
+    for i in 0..12 {
+        let p = tmp.path().join(format!("seg_{i:02}.m4s"));
+        tokio::fs::write(&p, b"seg").await.unwrap();
+        uploader
+            .enqueue(ArtifactUploadItem {
+                key: format!("videos/vid_runner_1/cmaf/v_720p/seg_{i:02}.m4s"),
+                path: p,
+                phase: UploadPhase::Media,
+            })
+            .await
+            .unwrap();
+    }
+    for i in 0..3 {
+        let p = tmp.path().join(format!("pl_{i}.m3u8"));
+        tokio::fs::write(&p, b"#EXTM3U\n").await.unwrap();
+        uploader
+            .enqueue(ArtifactUploadItem {
+                key: format!("videos/vid_runner_1/cmaf/v_{i}/playlist.m3u8"),
+                path: p,
+                phase: UploadPhase::Playlist,
+            })
+            .await
+            .unwrap();
+    }
+    for name in ["master.m3u8", "manifest.mpd"] {
+        let p = tmp.path().join(name);
+        tokio::fs::write(&p, b"root").await.unwrap();
+        uploader
+            .enqueue(ArtifactUploadItem {
+                key: format!("videos/vid_runner_1/cmaf/{name}"),
+                path: p,
+                phase: UploadPhase::RootManifest,
+            })
+            .await
+            .unwrap();
+    }
+
+    uploader.finish().await.unwrap();
+
+    let peak = transfer
+        .peak_active
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        peak > 1 && peak <= 3,
+        "expected bounded upload concurrency in (1..=3), got {peak}"
+    );
+
+    let events = transfer.events.lock().unwrap();
+    let max_phase1_end = events
+        .iter()
+        .filter(|(k, kind, _)| *kind == "end" && k.ends_with(".m4s"))
+        .map(|(_, _, seq)| *seq)
+        .max()
+        .unwrap();
+    let min_phase2_start = events
+        .iter()
+        .filter(|(k, kind, _)| *kind == "start" && k.ends_with("playlist.m3u8"))
+        .map(|(_, _, seq)| *seq)
+        .min()
+        .unwrap();
+    let max_phase2_end = events
+        .iter()
+        .filter(|(k, kind, _)| *kind == "end" && k.ends_with("playlist.m3u8"))
+        .map(|(_, _, seq)| *seq)
+        .max()
+        .unwrap();
+    let min_phase3_start = events
+        .iter()
+        .filter(|(k, kind, _)| {
+            *kind == "start" && (k.ends_with("master.m3u8") || k.ends_with("manifest.mpd"))
+        })
+        .map(|(_, _, seq)| *seq)
+        .min()
+        .unwrap();
+
+    assert!(
+        max_phase1_end < min_phase2_start,
+        "Phase 1 media must finish before Phase 2 playlists start ({max_phase1_end} < {min_phase2_start})"
+    );
+    assert!(
+        max_phase2_end < min_phase3_start,
+        "Phase 2 playlists must finish before Phase 3 root manifests start ({max_phase2_end} < {min_phase3_start})"
+    );
+
+    let presign_calls = control.presigned_keys.lock().unwrap();
+    assert!(
+        presign_calls.iter().all(|batch| batch.len() <= 5),
+        "expected presign batching <= 5, got {presign_calls:?}"
+    );
+    let total_presigned: usize = presign_calls.iter().map(|b| b.len()).sum();
+    assert_eq!(total_presigned, 17);
+}
+
+#[tokio::test]
+async fn stream_artifact_uploader_propagates_first_error_and_cancels_siblings() {
+    let tmp = TempDir::new().unwrap();
+    let control = Arc::new(InMemoryMockControlClient::new(
+        "http://127.0.0.1:1".into(),
+        false,
+    ));
+    let cancel_started = Arc::new(Notify::new());
+    let transfer = Arc::new(RecordingTransferAdapter {
+        fail_key: Some("videos/vid_runner_1/cmaf/v_720p/seg_00.m4s".into()),
+        wait_cancel_key: Some("videos/vid_runner_1/cmaf/v_720p/seg_01.m4s".into()),
+        wait_cancel_started: Some(Arc::clone(&cancel_started)),
+        ..Default::default()
+    });
+    let manifest = Arc::new(synthetic_manifest("http://127.0.0.1:1", false));
+
+    let mut uploader = StreamArtifactUploader::spawn(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::clone(&transfer) as Arc<dyn WorkerTransferAdapter>,
+        manifest,
+        StreamUploaderConfig {
+            max_concurrency: 2,
+            channel_capacity: 8,
+            presign_batch_size: 4,
+        },
+        CancellationToken::new(),
+    );
+
+    let p0 = tmp.path().join("seg_00.m4s");
+    let p1 = tmp.path().join("seg_01.m4s");
+    let p2 = tmp.path().join("master.m3u8");
+    tokio::fs::write(&p0, b"a").await.unwrap();
+    tokio::fs::write(&p1, b"b").await.unwrap();
+    tokio::fs::write(&p2, b"c").await.unwrap();
+
+    uploader
+        .enqueue(ArtifactUploadItem {
+            key: "videos/vid_runner_1/cmaf/v_720p/seg_01.m4s".into(),
+            path: p1,
+            phase: UploadPhase::Media,
+        })
+        .await
+        .unwrap();
+    // Wait until seg_01 is actively running before enqueueing the failing item
+    cancel_started.notified().await;
+
+    let _ = uploader
+        .enqueue(ArtifactUploadItem {
+            key: "videos/vid_runner_1/cmaf/v_720p/seg_00.m4s".into(),
+            path: p0,
+            phase: UploadPhase::Media,
+        })
+        .await;
+    let _ = uploader
+        .enqueue(ArtifactUploadItem {
+            key: "videos/vid_runner_1/cmaf/master.m3u8".into(),
+            path: p2,
+            phase: UploadPhase::RootManifest,
+        })
+        .await;
+
+    let err = uploader.finish().await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(ref msg) if msg.contains("simulated upload error")),
+        "expected first upload error, got {err:?}"
+    );
+    assert!(
+        transfer
+            .wait_cancel_observed
+            .load(std::sync::atomic::Ordering::Acquire),
+        "sibling in-flight worker must be cancelled on first error"
+    );
+    let events = transfer.events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|(k, _, _)| k == "videos/vid_runner_1/cmaf/master.m3u8"),
+        "Phase 3 master.m3u8 must never start after Phase 1 failure"
+    );
+}
+
+#[tokio::test]
+async fn stream_artifact_uploader_cancels_cleanly_on_external_token() {
+    let tmp = TempDir::new().unwrap();
+    let control = Arc::new(InMemoryMockControlClient::new(
+        "http://127.0.0.1:1".into(),
+        false,
+    ));
+    let started = Arc::new(Notify::new());
+    let transfer = Arc::new(RecordingTransferAdapter {
+        wait_cancel_key: Some("videos/vid_runner_1/thumbnails/poster.jpg".into()),
+        wait_cancel_started: Some(Arc::clone(&started)),
+        ..Default::default()
+    });
+    let manifest = Arc::new(synthetic_manifest("http://127.0.0.1:1", false));
+    let cancel = CancellationToken::new();
+
+    let mut uploader = StreamArtifactUploader::spawn(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::clone(&transfer) as Arc<dyn WorkerTransferAdapter>,
+        manifest,
+        StreamUploaderConfig::default(),
+        cancel.clone(),
+    );
+
+    let poster = tmp.path().join("poster.jpg");
+    tokio::fs::write(&poster, b"poster").await.unwrap();
+    uploader
+        .enqueue(ArtifactUploadItem {
+            key: "videos/vid_runner_1/thumbnails/poster.jpg".into(),
+            path: poster,
+            phase: UploadPhase::Media,
+        })
+        .await
+        .unwrap();
+
+    started.notified().await;
+    cancel.cancel();
+
+    let err = uploader.finish().await.unwrap_err();
+    assert_eq!(err, CoreError::Cancelled);
+    assert!(transfer
+        .wait_cancel_observed
+        .load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn media_pipeline_runner_overlaps_thumbnail_upload_with_packaging() {
+    struct OverlapCheckingPackager {
+        http_store: Arc<MockHttpObjectStore>,
+    }
+
+    #[async_trait]
+    impl Packager for OverlapCheckingPackager {
+        async fn package(
+            &self,
+            req: PackageRequest,
+            _cancel: CancellationToken,
+        ) -> CoreResult<PackageArtifacts> {
+            // Poster from Stage 3 MUST already start and complete uploading while Stage 4 packaging runs!
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if self
+                    .http_store
+                    .uploads
+                    .lock()
+                    .unwrap()
+                    .contains_key("videos/vid_runner_1/thumbnails/poster.jpg")
+                {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CoreError::Media(
+                        "poster.jpg was not uploaded concurrently during packaging".into(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            CapturingPackager {
+                captured_encryption: Mutex::new(Vec::new()),
+            }
+            .package(req, CancellationToken::new())
+            .await
+        }
+    }
+
+    let (base_url, http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+    let control = Arc::new(InMemoryMockControlClient::new(base_url.clone(), false));
+    let tmp = TempDir::new().unwrap();
+    let cfg = MediaRunnerConfig {
+        raw_staging_dir: tmp.path().join("staging"),
+        ..Default::default()
+    };
+
+    let runner = MediaPipelineRunner::new(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::new(SyntheticInspector),
+        Arc::new(SyntheticTranscoder {
+            fail_with: None,
+            wait_cancel_notify: None,
+        }),
+        Arc::new(OverlapCheckingPackager {
+            http_store: Arc::clone(&http_store),
+        }),
+        cfg,
+    );
+
+    let report = runner
+        .execute_manifest(synthetic_manifest(&base_url, false), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        report.poster_key.as_deref(),
+        Some("videos/vid_runner_1/thumbnails/poster.jpg")
+    );
+    assert!(http_store
+        .uploads
+        .lock()
+        .unwrap()
+        .contains_key("videos/vid_runner_1/cmaf/master.m3u8"));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn media_pipeline_runner_cleans_up_cmaf_before_overlapped_retry_uploads() {
+    struct CleanupCheckingControl {
+        inner: InMemoryMockControlClient,
+        events: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl WorkerControlClient for CleanupCheckingControl {
+        async fn claim_next(
+            &self,
+            cap: &WorkerCapabilities,
+        ) -> CoreResult<Option<WorkerJobManifest>> {
+            self.inner.claim_next(cap).await
+        }
+        async fn claim_by_id(
+            &self,
+            job_id: &str,
+            cap: &WorkerCapabilities,
+        ) -> CoreResult<Option<WorkerJobManifest>> {
+            self.inner.claim_by_id(job_id, cap).await
+        }
+        async fn heartbeat(
+            &self,
+            job_id: &str,
+            req: &WorkerHeartbeatRequest,
+        ) -> CoreResult<WorkerHeartbeatResponse> {
+            self.inner.heartbeat(job_id, req).await
+        }
+        async fn presign_uploads(
+            &self,
+            job_id: &str,
+            keys: &[String],
+        ) -> CoreResult<Vec<PresignedUploadTarget>> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("presign:{}", keys.join(",")));
+            self.inner.presign_uploads(job_id, keys).await
+        }
+        async fn report_progress(&self, job_id: &str, pct: u8, stage: &str) -> CoreResult<()> {
+            self.inner.report_progress(job_id, pct, stage).await
+        }
+        async fn complete(&self, job_id: &str, report: &WorkerCompletionReport) -> CoreResult<()> {
+            self.inner.complete(job_id, report).await
+        }
+        async fn fail(&self, job_id: &str, err: &str, retryable: bool) -> CoreResult<()> {
+            self.inner.fail(job_id, err, retryable).await
+        }
+        async fn cleanup_partial_uploads(
+            &self,
+            _job_id: &str,
+            _manifest: &WorkerJobManifest,
+            cmaf_only: bool,
+        ) -> CoreResult<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("cleanup:cmaf_only={cmaf_only}"));
+            Ok(())
+        }
+    }
+
+    let (base_url, _http_store, server_handle) =
+        spawn_mock_http_store(b"raw-mp4-data".to_vec()).await;
+    let control = Arc::new(CleanupCheckingControl {
+        inner: InMemoryMockControlClient::new(base_url.clone(), false),
+        events: Mutex::new(Vec::new()),
+    });
+    let tmp = TempDir::new().unwrap();
+    let cfg = MediaRunnerConfig {
+        raw_staging_dir: tmp.path().join("staging"),
+        ..Default::default()
+    };
+    let runner = MediaPipelineRunner::new(
+        Arc::clone(&control) as Arc<dyn WorkerControlClient>,
+        Arc::new(SyntheticInspector),
+        Arc::new(SyntheticTranscoder {
+            fail_with: None,
+            wait_cancel_notify: None,
+        }),
+        Arc::new(CapturingPackager {
+            captured_encryption: Mutex::new(Vec::new()),
+        }),
+        cfg,
+    );
+
+    let mut manifest = synthetic_manifest(&base_url, false);
+    manifest.attempt = 2;
+    runner
+        .execute_manifest(manifest, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let events = control.events.lock().unwrap();
+    assert!(!events.is_empty());
+    assert_eq!(
+        events[0], "cleanup:cmaf_only=true",
+        "attempt > 1 must clean up stale CMAF prefix before any presign/upload: {events:?}"
+    );
 
     server_handle.abort();
 }

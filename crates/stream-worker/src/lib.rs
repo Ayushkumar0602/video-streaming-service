@@ -33,7 +33,10 @@ pub use dispatch::{
 pub use maintenance::{
     cleanup_expired_uploads_with, MaintenanceCoordinator, MAINTENANCE_LEADER_LOCK_ID,
 };
-pub use media_runner::{MediaPipelineRunner, MediaRunnerConfig};
+pub use media_runner::{
+    ArtifactUploadItem, MediaPipelineRunner, MediaRunnerConfig, StreamArtifactUploader,
+    StreamUploaderConfig, UploadPhase,
+};
 pub use orchestrator::{OrchestratorDeps, PipelineOrchestrator, WorkerConfig};
 pub use outbox::{OutboxDispatcher, DEFAULT_OUTBOX_MAX_ATTEMPTS};
 pub use webhook::HttpWebhookNotifier;

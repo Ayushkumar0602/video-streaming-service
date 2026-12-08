@@ -32,6 +32,7 @@ pub use splitter::{
 pub use transcoder::{
     build_ffmpeg_args, build_ffmpeg_args_with_options, build_remux_copy_args,
     build_storyboard_args, build_storyboard_vtt, build_thumbnail_args, build_video_ladder_args,
+    collect_sorted_chunks_with, collect_valid_chunks_parallel, collect_valid_chunks_parallel_with,
     compute_storyboard_plan, parse_progress_line, resolve_per_chunk_threads, FfmpegTranscoder,
     StoryboardPlan,
 };

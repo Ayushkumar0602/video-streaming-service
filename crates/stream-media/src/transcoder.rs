@@ -202,8 +202,14 @@ impl FfmpegTranscoder {
             }
         }
 
-        let chunk_files =
-            collect_sorted_chunks(&src_chunks_dir, self.probe_timeout, cancel).await?;
+        let probe_concurrency = resolve_chunk_probe_concurrency(req.chunk_max_parallel);
+        let chunk_files = collect_sorted_chunks(
+            &src_chunks_dir,
+            probe_concurrency,
+            self.probe_timeout,
+            cancel,
+        )
+        .await?;
         if chunk_files.len() <= 1 {
             tracing::debug!(
                 video_id = %req.video_id,
@@ -378,11 +384,46 @@ impl Drop for ChunksDirGuard {
     }
 }
 
+fn resolve_chunk_probe_concurrency(chunk_max_parallel: usize) -> usize {
+    let cpu_cap = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8);
+    if chunk_max_parallel > 0 {
+        cpu_cap.max(chunk_max_parallel).min(16)
+    } else {
+        cpu_cap
+    }
+}
+
 async fn collect_sorted_chunks(
     src_chunks_dir: &Path,
+    concurrency: usize,
     probe_timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<Vec<PathBuf>> {
+    collect_sorted_chunks_with(src_chunks_dir, concurrency, cancel, move |path, task_cancel| {
+        async move { chunk_has_video_packets(&path, probe_timeout, &task_cancel).await }
+    })
+    .await
+}
+
+/// Scans `src_chunks_dir` for non-empty `chunk_*.mkv` files in numeric chunk index order and
+/// validates them concurrently via `probe_fn` with bounded parallelism.
+pub async fn collect_sorted_chunks_with<F, Fut>(
+    src_chunks_dir: &Path,
+    concurrency: usize,
+    cancel: &CancellationToken,
+    probe_fn: F,
+) -> CoreResult<Vec<PathBuf>>
+where
+    F: FnMut(PathBuf, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = CoreResult<bool>> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+
     let mut entries = tokio::fs::read_dir(src_chunks_dir).await.map_err(|err| {
         CoreError::Media(format!(
             "failed to read chunk split directory '{}': {err}",
@@ -414,22 +455,120 @@ async fn collect_sorted_chunks(
 
     candidate_chunks.sort_by_key(|p| (parse_chunk_index(p).unwrap_or(u64::MAX), p.clone()));
 
-    let mut valid_chunks = Vec::with_capacity(candidate_chunks.len());
-    for path in candidate_chunks {
-        if cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-        if chunk_has_video_packets(&path, probe_timeout, cancel).await? {
-            valid_chunks.push(path);
-        } else {
-            tracing::debug!(
-                chunk = %path.display(),
-                "skipping empty or zero-packet GOP chunk"
-            );
+    collect_valid_chunks_parallel_with(candidate_chunks, concurrency, cancel, probe_fn).await
+}
+
+/// Probes candidate GOP chunks concurrently with bounded `ffprobe` parallelism (`concurrency`),
+/// dropping zero-packet chunks while preserving the deterministic input sequence order.
+pub async fn collect_valid_chunks_parallel(
+    chunks: Vec<PathBuf>,
+    concurrency: usize,
+    probe_timeout: Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<Vec<PathBuf>> {
+    collect_valid_chunks_parallel_with(chunks, concurrency, cancel, move |path, task_cancel| {
+        async move { chunk_has_video_packets(&path, probe_timeout, &task_cancel).await }
+    })
+    .await
+}
+
+/// Concurrent bounded chunk validator parameterized by `probe_fn`, preserving input sequence order
+/// and cancelling all in-flight probes on external cancellation or the first probe error.
+pub async fn collect_valid_chunks_parallel_with<F, Fut>(
+    chunks: Vec<PathBuf>,
+    concurrency: usize,
+    cancel: &CancellationToken,
+    mut probe_fn: F,
+) -> CoreResult<Vec<PathBuf>>
+where
+    F: FnMut(PathBuf, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = CoreResult<bool>> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let max_in_flight = concurrency.max(1);
+    let mut valid_slots: Vec<Option<PathBuf>> = vec![None; chunks.len()];
+    let child_cancel = cancel.child_token();
+    let mut pending = chunks.into_iter().enumerate();
+    let mut tasks = JoinSet::new();
+    let mut first_err: Option<CoreError> = None;
+
+    for _ in 0..max_in_flight {
+        let Some((idx, path)) = pending.next() else {
+            break;
+        };
+        let fut = probe_fn(path.clone(), child_cancel.clone());
+        tasks.spawn(async move {
+            let is_valid = fut.await?;
+            Ok::<(usize, PathBuf, bool), CoreError>((idx, path, is_valid))
+        });
+    }
+
+    while !tasks.is_empty() {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled(), if first_err.is_none() => {
+                first_err = Some(CoreError::Cancelled);
+                child_cancel.cancel();
+                continue;
+            }
+            res = tasks.join_next() => res,
+        };
+
+        let Some(join_res) = next else {
+            break;
+        };
+
+        match join_res {
+            Ok(Ok((idx, path, is_valid))) => {
+                if is_valid {
+                    valid_slots[idx] = Some(path);
+                } else {
+                    tracing::debug!(
+                        chunk = %path.display(),
+                        "skipping empty or zero-packet GOP chunk"
+                    );
+                }
+                if first_err.is_none() && !cancel.is_cancelled() {
+                    if let Some((next_idx, next_path)) = pending.next() {
+                        let fut = probe_fn(next_path.clone(), child_cancel.clone());
+                        tasks.spawn(async move {
+                            let is_valid = fut.await?;
+                            Ok::<(usize, PathBuf, bool), CoreError>((next_idx, next_path, is_valid))
+                        });
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                child_cancel.cancel();
+            }
+            Err(join_err) => {
+                if !join_err.is_cancelled() && first_err.is_none() {
+                    first_err = Some(CoreError::Media(format!(
+                        "chunk probe task panicked: {join_err}"
+                    )));
+                }
+                child_cancel.cancel();
+            }
         }
     }
 
-    Ok(valid_chunks)
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    Ok(valid_slots.into_iter().flatten().collect())
 }
 
 async fn chunk_has_video_packets(

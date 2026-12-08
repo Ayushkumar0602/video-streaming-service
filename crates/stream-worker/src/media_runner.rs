@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use stream_core::{
     built_in_profiles, new_id, resolve_effective_packaging_layout, AbrProfile, AccelMode, AppConfig,
     CoreError, CoreResult, DetectedEncoder, MediaInspector, MetricsRecorder, NoopMetricsRecorder,
@@ -29,6 +28,493 @@ use crate::orchestrator::WorkerConfig;
 use crate::CancellationRegistry;
 
 const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
+const STREAM_UPLOADER_CHANNEL_CAPACITY: usize = 32;
+const STREAM_UPLOADER_PRESIGN_BATCH_SIZE: usize = 32;
+const MAX_PRESIGN_BATCH_SIZE: usize = 1000;
+
+/// Upload ordering phase enforcing `Media -> Playlist -> RootManifest` barriers so
+/// HLS/DASH playlists and root manifests are never published before their referenced segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UploadPhase {
+    Media = 1,
+    Playlist = 2,
+    RootManifest = 3,
+}
+
+/// Single staged artifact queued into [`StreamArtifactUploader`].
+#[derive(Debug, Clone)]
+pub struct ArtifactUploadItem {
+    pub key: String,
+    pub path: PathBuf,
+    pub phase: UploadPhase,
+}
+
+/// Tuning parameters for [`StreamArtifactUploader`].
+#[derive(Debug, Clone, Copy)]
+pub struct StreamUploaderConfig {
+    pub max_concurrency: usize,
+    pub channel_capacity: usize,
+    pub presign_batch_size: usize,
+}
+
+impl Default for StreamUploaderConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: MAX_CONCURRENT_ARTIFACT_UPLOADS,
+            channel_capacity: STREAM_UPLOADER_CHANNEL_CAPACITY,
+            presign_batch_size: STREAM_UPLOADER_PRESIGN_BATCH_SIZE,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct UploadProgressTracker {
+    control: Arc<dyn WorkerControlClient>,
+    job_id: String,
+    total_files: Arc<AtomicUsize>,
+    completed_files: Arc<AtomicUsize>,
+    last_upload_pct: Arc<AtomicU8>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl UploadProgressTracker {
+    fn new(control: Arc<dyn WorkerControlClient>, job_id: String) -> Self {
+        Self {
+            control,
+            job_id,
+            total_files: Arc::new(AtomicUsize::new(0)),
+            completed_files: Arc::new(AtomicUsize::new(0)),
+            last_upload_pct: Arc::new(AtomicU8::new(90)),
+            enabled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn enable_with_total(&self, total_files: usize) {
+        self.total_files
+            .store(total_files.max(1), Ordering::Release);
+        self.enabled.store(true, Ordering::Release);
+        let _ = self
+            .control
+            .report_progress(&self.job_id, 90, "uploading_artifacts")
+            .await;
+    }
+
+    async fn record_completed(&self) {
+        let done = self.completed_files.fetch_add(1, Ordering::AcqRel) + 1;
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let total = self.total_files.load(Ordering::Acquire).max(1);
+        let pct = (90 + ((done.min(total) * 9) / total)) as u8;
+        let prev = self.last_upload_pct.load(Ordering::Acquire);
+        if pct > prev
+            && self
+                .last_upload_pct
+                .compare_exchange(prev, pct, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _ = self
+                .control
+                .report_progress(&self.job_id, pct.min(99), "uploading_artifacts")
+                .await;
+        }
+    }
+}
+
+enum UploaderMsg {
+    Upload(ArtifactUploadItem),
+}
+
+/// Bounded streaming artifact uploader backed by a bounded `mpsc` queue, incremental
+/// `presign_uploads` batching, a bounded worker pool, and strict phase barriers.
+pub struct StreamArtifactUploader {
+    tx: Option<mpsc::Sender<UploaderMsg>>,
+    upload_cancel: CancellationToken,
+    external_cancel: CancellationToken,
+    handle: Option<JoinHandle<CoreResult<()>>>,
+}
+
+impl StreamArtifactUploader {
+    /// Spawns a [`StreamArtifactUploader`] coordinator + bounded upload worker pool.
+    pub fn spawn(
+        control: Arc<dyn WorkerControlClient>,
+        transfer: Arc<dyn WorkerTransferAdapter>,
+        manifest: Arc<WorkerJobManifest>,
+        config: StreamUploaderConfig,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self::spawn_inner(control, transfer, manifest, config, cancel, None)
+    }
+
+    fn spawn_with_progress(
+        control: Arc<dyn WorkerControlClient>,
+        transfer: Arc<dyn WorkerTransferAdapter>,
+        manifest: Arc<WorkerJobManifest>,
+        config: StreamUploaderConfig,
+        cancel: CancellationToken,
+        progress: UploadProgressTracker,
+    ) -> Self {
+        Self::spawn_inner(control, transfer, manifest, config, cancel, Some(progress))
+    }
+
+    fn spawn_inner(
+        control: Arc<dyn WorkerControlClient>,
+        transfer: Arc<dyn WorkerTransferAdapter>,
+        manifest: Arc<WorkerJobManifest>,
+        config: StreamUploaderConfig,
+        cancel: CancellationToken,
+        progress: Option<UploadProgressTracker>,
+    ) -> Self {
+        let max_concurrency = config.max_concurrency.max(1);
+        let channel_capacity = config.channel_capacity.max(1);
+        let presign_batch_size = config.presign_batch_size.clamp(1, MAX_PRESIGN_BATCH_SIZE);
+        let (tx, rx) = mpsc::channel(channel_capacity);
+        let upload_cancel = cancel.child_token();
+        let task_upload_cancel = upload_cancel.clone();
+        let task_external_cancel = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            run_stream_uploader_coordinator(
+                control,
+                transfer,
+                manifest,
+                rx,
+                max_concurrency,
+                presign_batch_size,
+                task_external_cancel,
+                task_upload_cancel,
+                progress,
+            )
+            .await
+        });
+
+        Self {
+            tx: Some(tx),
+            upload_cancel,
+            external_cancel: cancel,
+            handle: Some(handle),
+        }
+    }
+
+    /// Enqueues an artifact for presigning and upload, applying backpressure if the bounded
+    /// channel is full and surfacing any prior worker/presign failure immediately.
+    pub async fn enqueue(&mut self, item: ArtifactUploadItem) -> CoreResult<()> {
+        if self.external_cancel.is_cancelled() {
+            return Err(self.shutdown_on_cancel_or_error().await);
+        }
+        let Some(ref tx) = self.tx else {
+            return Err(CoreError::Storage(
+                "artifact uploader already finished or aborted".to_string(),
+            ));
+        };
+
+        let send_res = tokio::select! {
+            biased;
+            _ = self.external_cancel.cancelled() => Err(()),
+            res = tx.send(UploaderMsg::Upload(item)) => res.map_err(|_| ()),
+        };
+
+        if send_res.is_err() {
+            return Err(self.shutdown_on_cancel_or_error().await);
+        }
+        Ok(())
+    }
+
+    /// Signals completion of artifact submission, drains all queued phases in order, and
+    /// awaits clean shutdown of every worker task.
+    pub async fn finish(mut self) -> CoreResult<()> {
+        drop(self.tx.take());
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        match handle.await {
+            Ok(res) => res,
+            Err(join_err) => Err(CoreError::Storage(format!(
+                "artifact uploader coordinator task panicked: {join_err}"
+            ))),
+        }
+    }
+
+    /// Cancels all in-flight uploads and awaits clean worker shutdown (e.g., if packaging fails).
+    pub async fn abort(mut self) {
+        self.upload_cancel.cancel();
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    async fn shutdown_on_cancel_or_error(&mut self) -> CoreError {
+        self.upload_cancel.cancel();
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            match handle.await {
+                Ok(Err(err)) => return err,
+                Ok(Ok(())) => {}
+                Err(join_err) => {
+                    return CoreError::Storage(format!(
+                        "artifact uploader coordinator task panicked: {join_err}"
+                    ));
+                }
+            }
+        }
+        if self.external_cancel.is_cancelled() {
+            CoreError::Cancelled
+        } else {
+            CoreError::Storage("artifact uploader stopped unexpectedly".to_string())
+        }
+    }
+}
+
+impl Drop for StreamArtifactUploader {
+    fn drop(&mut self) {
+        self.upload_cancel.cancel();
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_uploader_coordinator(
+    control: Arc<dyn WorkerControlClient>,
+    transfer: Arc<dyn WorkerTransferAdapter>,
+    manifest: Arc<WorkerJobManifest>,
+    mut rx: mpsc::Receiver<UploaderMsg>,
+    max_concurrency: usize,
+    presign_batch_size: usize,
+    external_cancel: CancellationToken,
+    upload_cancel: CancellationToken,
+    progress: Option<UploadProgressTracker>,
+) -> CoreResult<()> {
+    let mut current_phase: Option<UploadPhase> = None;
+    let mut pending_presign: Vec<ArtifactUploadItem> = Vec::new();
+    let mut presigned_queue: VecDeque<(ArtifactUploadItem, PresignedUploadTarget)> = VecDeque::new();
+    let mut held_next_phase: Option<ArtifactUploadItem> = None;
+    let mut workers: JoinSet<CoreResult<()>> = JoinSet::new();
+    let mut first_err: Option<CoreError> = None;
+    let mut rx_closed = false;
+
+    loop {
+        if external_cancel.is_cancelled() {
+            if first_err.is_none() {
+                first_err = Some(CoreError::Cancelled);
+            }
+            break;
+        }
+        if first_err.is_some() {
+            break;
+        }
+
+        if held_next_phase.is_none() && !rx_closed && presigned_queue.len() < presign_batch_size {
+            while pending_presign.len() < presign_batch_size {
+                match rx.try_recv() {
+                    Ok(UploaderMsg::Upload(item)) => {
+                        match current_phase {
+                            None => {
+                                current_phase = Some(item.phase);
+                                pending_presign.push(item);
+                            }
+                            Some(cur) if item.phase == cur => {
+                                pending_presign.push(item);
+                            }
+                            Some(cur) if item.phase > cur => {
+                                held_next_phase = Some(item);
+                                break;
+                            }
+                            Some(cur) => {
+                                first_err = Some(CoreError::Validation(format!(
+                                    "upload phase regression from {cur:?} to {:?}",
+                                    item.phase
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        rx_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if first_err.is_some() {
+            break;
+        }
+
+        if !pending_presign.is_empty() {
+            let batch = std::mem::take(&mut pending_presign);
+            match presign_batch_cancellable(
+                control.as_ref(),
+                &manifest.job_id,
+                batch,
+                &external_cancel,
+                &upload_cancel,
+                &mut workers,
+            )
+            .await
+            {
+                Ok(paired) => presigned_queue.extend(paired),
+                Err(err) => {
+                    first_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        while workers.len() < max_concurrency {
+            let Some((item, target)) = presigned_queue.pop_front() else {
+                break;
+            };
+            let task_transfer = Arc::clone(&transfer);
+            let task_manifest = Arc::clone(&manifest);
+            let task_cancel = upload_cancel.clone();
+            let task_progress = progress.clone();
+            workers.spawn(async move {
+                task_transfer
+                    .upload_file(&task_manifest, &target, &item.path, &task_cancel)
+                    .await?;
+                if let Some(ref tracker) = task_progress {
+                    tracker.record_completed().await;
+                }
+                Ok(())
+            });
+        }
+
+        if held_next_phase.is_some() {
+            if pending_presign.is_empty() && presigned_queue.is_empty() && workers.is_empty() {
+                let next = held_next_phase.take().expect("held_next_phase checked above");
+                current_phase = Some(next.phase);
+                pending_presign.push(next);
+                continue;
+            }
+        } else if rx_closed
+            && pending_presign.is_empty()
+            && presigned_queue.is_empty()
+            && workers.is_empty()
+        {
+            break;
+        }
+
+        let accept_rx = !rx_closed
+            && held_next_phase.is_none()
+            && presigned_queue.len() < presign_batch_size;
+
+        tokio::select! {
+            biased;
+            _ = external_cancel.cancelled() => {
+                first_err = Some(CoreError::Cancelled);
+                break;
+            }
+            _ = upload_cancel.cancelled() => {
+                if first_err.is_none() {
+                    first_err = Some(CoreError::Cancelled);
+                }
+                break;
+            }
+            Some(join_res) = workers.join_next(), if !workers.is_empty() => {
+                if let Err(err) = extract_worker_result(join_res) {
+                    first_err = Some(err);
+                    break;
+                }
+            }
+            maybe_msg = rx.recv(), if accept_rx => match maybe_msg {
+                Some(UploaderMsg::Upload(item)) => {
+                    match current_phase {
+                        None => {
+                            current_phase = Some(item.phase);
+                            pending_presign.push(item);
+                        }
+                        Some(cur) if item.phase == cur => {
+                            pending_presign.push(item);
+                        }
+                        Some(cur) if item.phase > cur => {
+                            held_next_phase = Some(item);
+                        }
+                        Some(cur) => {
+                            first_err = Some(CoreError::Validation(format!(
+                                "upload phase regression from {cur:?} to {:?}",
+                                item.phase
+                            )));
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    rx_closed = true;
+                }
+            }
+        }
+    }
+
+    rx.close();
+    if let Some(err) = first_err {
+        upload_cancel.cancel();
+        while workers.join_next().await.is_some() {}
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn extract_worker_result(join_res: Result<CoreResult<()>, tokio::task::JoinError>) -> CoreResult<()> {
+    match join_res {
+        Ok(res) => res,
+        Err(join_err) => {
+            if join_err.is_cancelled() {
+                Err(CoreError::Cancelled)
+            } else {
+                Err(CoreError::Storage(format!(
+                    "artifact upload task panicked: {join_err}"
+                )))
+            }
+        }
+    }
+}
+
+async fn presign_batch_cancellable(
+    control: &dyn WorkerControlClient,
+    job_id: &str,
+    batch: Vec<ArtifactUploadItem>,
+    external_cancel: &CancellationToken,
+    upload_cancel: &CancellationToken,
+    workers: &mut JoinSet<CoreResult<()>>,
+) -> CoreResult<Vec<(ArtifactUploadItem, PresignedUploadTarget)>> {
+    let keys: Vec<String> = batch.iter().map(|item| item.key.clone()).collect();
+    let presign_fut = control.presign_uploads(job_id, &keys);
+    tokio::pin!(presign_fut);
+
+    let targets = loop {
+        tokio::select! {
+            biased;
+            _ = external_cancel.cancelled() => return Err(CoreError::Cancelled),
+            _ = upload_cancel.cancelled() => return Err(CoreError::Cancelled),
+            Some(join_res) = workers.join_next(), if !workers.is_empty() => {
+                extract_worker_result(join_res)?;
+            }
+            res = &mut presign_fut => {
+                break res?;
+            }
+        }
+    };
+
+    let target_map: HashMap<String, PresignedUploadTarget> =
+        targets.into_iter().map(|t| (t.key.clone(), t)).collect();
+    let mut paired = Vec::with_capacity(batch.len());
+    for item in batch {
+        let target = target_map.get(&item.key).cloned().ok_or_else(|| {
+            CoreError::Storage(format!(
+                "control plane presign_uploads omitted target for key '{}'",
+                item.key
+            ))
+        })?;
+        paired.push((item, target));
+    }
+    Ok(paired)
+}
 
 /// Runtime configuration for [`MediaPipelineRunner`] without database or secret fields.
 #[derive(Debug, Clone)]
@@ -637,22 +1123,106 @@ impl MediaPipelineRunner {
             return Ok(None);
         }
 
+        // Prepare streaming upload pipeline so Stage 3 thumbnail/storyboard media overlap Stage 4
+        // packaging. Retry attempts (`attempt > 1`) MUST clear stale CMAF artifacts before pushing
+        // any new artifacts for this attempt.
+        *upload_started = true;
+        if manifest.attempt > 1 {
+            let _ = self
+                .control
+                .cleanup_partial_uploads(&manifest.job_id, manifest, true)
+                .await;
+        }
+
+        let manifest_arc = Arc::new(manifest.clone());
+        let upload_progress = UploadProgressTracker::new(
+            Arc::clone(&self.control),
+            manifest.job_id.clone(),
+        );
+        let mut uploader = StreamArtifactUploader::spawn_with_progress(
+            Arc::clone(&self.control),
+            Arc::clone(&self.transfer),
+            Arc::clone(&manifest_arc),
+            StreamUploaderConfig::default(),
+            cancel.clone(),
+            upload_progress.clone(),
+        );
+
+        let mut pre_submitted_media_count = 0usize;
+        let mut uploaded_poster_key = None;
+        if let Some(poster) = transcode_artifacts.poster_path.as_deref() {
+            if tokio::fs::try_exists(poster).await.unwrap_or(false) {
+                let poster_key = StorageKeys::poster_thumbnail(&manifest.video_id)
+                    .map_err(RunnerFailure::plain)?;
+                uploaded_poster_key = Some(poster_key.clone());
+                if let Err(err) = uploader
+                    .enqueue(ArtifactUploadItem {
+                        key: poster_key,
+                        path: poster.to_path_buf(),
+                        phase: UploadPhase::Media,
+                    })
+                    .await
+                {
+                    return Err(RunnerFailure::plain(err));
+                }
+                pre_submitted_media_count += 1;
+            }
+        }
+
+        if let Some(sprite) = transcode_artifacts.storyboard_sprite_path.as_deref() {
+            if tokio::fs::try_exists(sprite).await.unwrap_or(false) {
+                let sprite_key = StorageKeys::storyboard_sprite(&manifest.video_id)
+                    .map_err(RunnerFailure::plain)?;
+                if let Err(err) = uploader
+                    .enqueue(ArtifactUploadItem {
+                        key: sprite_key,
+                        path: sprite.to_path_buf(),
+                        phase: UploadPhase::Media,
+                    })
+                    .await
+                {
+                    return Err(RunnerFailure::plain(err));
+                }
+                pre_submitted_media_count += 1;
+            }
+        }
+
+        let mut uploaded_storyboard_key = None;
+        let mut vtt_playlist_item = None;
+        if let Some(vtt) = transcode_artifacts.storyboard_vtt_path.as_deref() {
+            if tokio::fs::try_exists(vtt).await.unwrap_or(false) {
+                let vtt_key = StorageKeys::storyboard_vtt(&manifest.video_id)
+                    .map_err(RunnerFailure::plain)?;
+                uploaded_storyboard_key = Some(vtt_key.clone());
+                vtt_playlist_item = Some(ArtifactUploadItem {
+                    key: vtt_key,
+                    path: vtt.to_path_buf(),
+                    phase: UploadPhase::Playlist,
+                });
+            }
+        }
+
         // Stage 4: Package using pre-derived per-job encryption spec (zero STREAM_MASTER_KEY)
         let _ = self
             .control
             .report_progress(&manifest.job_id, 88, "packaging")
             .await;
-        let encryption = manifest
+        let encryption = match manifest
             .encryption
             .as_ref()
             .map(|spec| spec.to_encryption_spec())
             .transpose()
-            .map_err(RunnerFailure::plain)?
-            .flatten();
+        {
+            Ok(enc) => enc.flatten(),
+            Err(err) => {
+                uploader.abort().await;
+                return Err(RunnerFailure::plain(err));
+            }
+        };
         let is_encrypted = encryption.is_some();
         let cmaf_dir = staging_dir.join("cmaf");
         let package_started = std::time::Instant::now();
-        let pkg_artifacts = self
+        let pkg_artifacts = match self
             .packager
             .package(
                 PackageRequest {
@@ -671,7 +1241,13 @@ impl MediaPipelineRunner {
                 cancel.clone(),
             )
             .await
-            .map_err(RunnerFailure::plain)?;
+        {
+            Ok(artifacts) => artifacts,
+            Err(err) => {
+                uploader.abort().await;
+                return Err(RunnerFailure::plain(err));
+            }
+        };
         let pkg_ms = u64::try_from(package_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("package".to_string(), pkg_ms);
         let _ = self
@@ -679,34 +1255,37 @@ impl MediaPipelineRunner {
             .record_stage_timing(&manifest.job_id, "package", pkg_ms)
             .await;
 
-        if matches!(
-            self.check_active_state(manifest, cancel, heartbeat).await?,
-            WorkerActiveState::AlreadyReady
-        ) {
-            return Ok(None);
+        match self.check_active_state(manifest, cancel, heartbeat).await {
+            Ok(WorkerActiveState::AlreadyReady) => {
+                uploader.abort().await;
+                return Ok(None);
+            }
+            Ok(WorkerActiveState::Cancelled) => {
+                uploader.abort().await;
+                return Err(RunnerFailure::plain(CoreError::Cancelled));
+            }
+            Ok(WorkerActiveState::Active) => {}
+            Err(err) => {
+                uploader.abort().await;
+                return Err(err);
+            }
         }
 
-        // Stage 5: Presign & Upload artifacts in 3 deterministic phases
-        *upload_started = true;
-        if manifest.attempt > 1 {
-            let _ = self
-                .control
-                .cleanup_partial_uploads(&manifest.job_id, manifest, true)
-                .await;
-        }
-
+        // Stage 5: Stream remaining CMAF segments, playlists, and root manifests in strict phases
         let upload_started_inst = std::time::Instant::now();
-        let (uploaded_poster_key, uploaded_storyboard_key) = self
-            .upload_artifacts(
+        if let Err(err) = self
+            .stream_packaged_artifacts(
                 manifest,
-                transcode_artifacts.poster_path.as_deref(),
-                transcode_artifacts.storyboard_sprite_path.as_deref(),
-                transcode_artifacts.storyboard_vtt_path.as_deref(),
                 &pkg_artifacts,
-                cancel,
+                vtt_playlist_item,
+                pre_submitted_media_count,
+                &upload_progress,
+                uploader,
             )
             .await
-            .map_err(RunnerFailure::plain)?;
+        {
+            return Err(RunnerFailure::plain(err));
+        }
         let up_ms = u64::try_from(upload_started_inst.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("upload".to_string(), up_ms);
         let _ = self
@@ -933,181 +1512,73 @@ impl MediaPipelineRunner {
         result
     }
 
-    async fn upload_artifacts(
+    async fn stream_packaged_artifacts(
         &self,
         manifest: &WorkerJobManifest,
-        poster_path: Option<&Path>,
-        storyboard_sprite_path: Option<&Path>,
-        storyboard_vtt_path: Option<&Path>,
         pkg_artifacts: &PackageArtifacts,
-        cancel: &CancellationToken,
-    ) -> CoreResult<(Option<String>, Option<String>)> {
-        let video_id = &manifest.video_id;
-        let mut phase1_media = Vec::new();
-        let mut phase2_playlists = Vec::new();
-        let mut phase3_root_manifests = Vec::new();
-
-        let mut uploaded_poster_key = None;
-        if let Some(poster) = poster_path {
-            if tokio::fs::try_exists(poster).await.unwrap_or(false) {
-                let poster_key = StorageKeys::poster_thumbnail(video_id)?;
-                uploaded_poster_key = Some(poster_key.clone());
-                phase1_media.push((poster_key, poster.to_path_buf()));
-            }
-        }
-
-        if let Some(sprite) = storyboard_sprite_path {
-            if tokio::fs::try_exists(sprite).await.unwrap_or(false) {
-                let sprite_key = StorageKeys::storyboard_sprite(video_id)?;
-                phase1_media.push((sprite_key, sprite.to_path_buf()));
-            }
-        }
-
-        let mut uploaded_storyboard_key = None;
-        if let Some(vtt) = storyboard_vtt_path {
-            if tokio::fs::try_exists(vtt).await.unwrap_or(false) {
-                let vtt_key = StorageKeys::storyboard_vtt(video_id)?;
-                phase2_playlists.push((vtt_key.clone(), vtt.to_path_buf()));
-                uploaded_storyboard_key = Some(vtt_key);
-            }
-        }
-
-        let files = collect_relative_files(&pkg_artifacts.output_dir).await?;
-        for rel_path in files {
-            let key = StorageKeys::cmaf_file(video_id, &rel_path)?;
-            let full_path = pkg_artifacts.output_dir.join(&rel_path);
-            if is_root_manifest(&rel_path) {
-                phase3_root_manifests.push((key, full_path));
-            } else if is_playlist_or_manifest(&rel_path) {
-                phase2_playlists.push((key, full_path));
-            } else {
-                phase1_media.push((key, full_path));
-            }
-        }
-
-        let all_keys: Vec<String> = phase1_media
-            .iter()
-            .chain(phase2_playlists.iter())
-            .chain(phase3_root_manifests.iter())
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        let target_map: HashMap<String, PresignedUploadTarget> = if all_keys.is_empty() {
-            HashMap::new()
-        } else {
-            let targets = self
-                .control
-                .presign_uploads(&manifest.job_id, &all_keys)
-                .await?;
-            targets.into_iter().map(|t| (t.key.clone(), t)).collect()
-        };
-
-        for key in &all_keys {
-            if !target_map.contains_key(key) {
-                return Err(CoreError::Storage(format!(
-                    "control plane presign_uploads omitted target for key '{key}'"
-                )));
-            }
-        }
-
-        let total_files = all_keys.len().max(1);
-        let completed_files = Arc::new(AtomicUsize::new(0));
-        let last_upload_pct = Arc::new(AtomicU8::new(90));
-        let _ = self
-            .control
-            .report_progress(&manifest.job_id, 90, "uploading_artifacts")
-            .await;
-
-        self.upload_artifact_batch(
-            manifest,
-            phase1_media,
-            &target_map,
-            &completed_files,
-            total_files,
-            &last_upload_pct,
-            cancel,
-        )
-        .await?;
-        self.upload_artifact_batch(
-            manifest,
-            phase2_playlists,
-            &target_map,
-            &completed_files,
-            total_files,
-            &last_upload_pct,
-            cancel,
-        )
-        .await?;
-        self.upload_artifact_batch(
-            manifest,
-            phase3_root_manifests,
-            &target_map,
-            &completed_files,
-            total_files,
-            &last_upload_pct,
-            cancel,
-        )
-        .await?;
-
-        Ok((uploaded_poster_key, uploaded_storyboard_key))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn upload_artifact_batch(
-        &self,
-        manifest: &WorkerJobManifest,
-        items: Vec<(String, PathBuf)>,
-        target_map: &HashMap<String, PresignedUploadTarget>,
-        completed_files: &Arc<AtomicUsize>,
-        total_files: usize,
-        last_upload_pct: &Arc<AtomicU8>,
-        cancel: &CancellationToken,
+        vtt_playlist_item: Option<ArtifactUploadItem>,
+        pre_submitted_media_count: usize,
+        upload_progress: &UploadProgressTracker,
+        mut uploader: StreamArtifactUploader,
     ) -> CoreResult<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        if cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-
-        let batch_cancel = cancel.child_token();
-        let mut uploads = futures_util::stream::iter(items.into_iter().map(|(key, path)| {
-            let transfer = Arc::clone(&self.transfer);
-            let target = target_map
-                .get(&key)
-                .expect("target verified before batch upload")
-                .clone();
-            let task_manifest = manifest.clone();
-            let task_cancel = batch_cancel.clone();
-            async move {
-                transfer
-                    .upload_file(&task_manifest, &target, &path, &task_cancel)
-                    .await
-            }
-        }))
-        .buffer_unordered(MAX_CONCURRENT_ARTIFACT_UPLOADS);
-
-        while let Some(res) = uploads.next().await {
-            if let Err(err) = res {
-                batch_cancel.cancel();
+        let files = match collect_relative_files(&pkg_artifacts.output_dir).await {
+            Ok(files) => files,
+            Err(err) => {
+                uploader.abort().await;
                 return Err(err);
             }
-            let done = completed_files.fetch_add(1, Ordering::AcqRel) + 1;
-            let pct = (90 + ((done.min(total_files) * 9) / total_files)) as u8;
-            let prev = last_upload_pct.load(Ordering::Acquire);
-            if pct > prev
-                && last_upload_pct
-                    .compare_exchange(prev, pct, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                let _ = self
-                    .control
-                    .report_progress(&manifest.job_id, pct.min(99), "uploading_artifacts")
-                    .await;
+        };
+
+        let total_files =
+            pre_submitted_media_count + usize::from(vtt_playlist_item.is_some()) + files.len();
+        upload_progress.enable_with_total(total_files.max(1)).await;
+
+        let mut phase2_playlists = Vec::new();
+        if let Some(vtt) = vtt_playlist_item {
+            phase2_playlists.push(vtt);
+        }
+        let mut phase3_root_manifests = Vec::new();
+
+        for rel_path in files {
+            let key = match StorageKeys::cmaf_file(&manifest.video_id, &rel_path) {
+                Ok(key) => key,
+                Err(err) => {
+                    uploader.abort().await;
+                    return Err(err);
+                }
+            };
+            let full_path = pkg_artifacts.output_dir.join(&rel_path);
+            if is_root_manifest(&rel_path) {
+                phase3_root_manifests.push(ArtifactUploadItem {
+                    key,
+                    path: full_path,
+                    phase: UploadPhase::RootManifest,
+                });
+            } else if is_playlist_or_manifest(&rel_path) {
+                phase2_playlists.push(ArtifactUploadItem {
+                    key,
+                    path: full_path,
+                    phase: UploadPhase::Playlist,
+                });
+            } else {
+                uploader
+                    .enqueue(ArtifactUploadItem {
+                        key,
+                        path: full_path,
+                        phase: UploadPhase::Media,
+                    })
+                    .await?;
             }
         }
 
-        Ok(())
+        for item in phase2_playlists {
+            uploader.enqueue(item).await?;
+        }
+        for item in phase3_root_manifests {
+            uploader.enqueue(item).await?;
+        }
+
+        uploader.finish().await
     }
 
     async fn check_active_state(

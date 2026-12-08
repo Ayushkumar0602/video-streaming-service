@@ -274,6 +274,7 @@ fn ffmpeg_input_args_enforce_file_pipe_whitelist() {
             gop_frames: 60,
         }],
         target_fps: 30,
+        max_fps: None,
         include_audio: true,
         segment_duration_secs: 2,
     };
@@ -511,6 +512,7 @@ async fn uri_scheme_and_disguised_playlist_inputs_are_rejected_without_opening_t
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
     let progress: ProgressSink = std::sync::Arc::new(|_| {});
@@ -594,6 +596,7 @@ async fn uri_scheme_and_disguised_playlist_inputs_are_rejected_without_opening_t
             remux_if_compatible: false,
             encode_preset: None,
             ffmpeg_threads: 0,
+            max_fps: None,
             encryption: None,
         };
         let tx_res = FfmpegTranscoder::new()

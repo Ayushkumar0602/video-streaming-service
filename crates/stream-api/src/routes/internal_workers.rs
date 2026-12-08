@@ -647,6 +647,7 @@ async fn resolve_transcode_and_encryption(
             transcoder.encode_preset = policy.media.encode_preset;
         }
         transcoder.ffmpeg_threads = policy.media.ffmpeg_threads;
+        transcoder.max_fps = policy.media.max_fps;
         if policy.media.segment_duration_secs > 0 {
             transcoder.segment_duration_secs = policy.media.segment_duration_secs;
         }
@@ -663,6 +664,7 @@ async fn resolve_transcode_and_encryption(
         remux_if_compatible: transcoder.remux_if_compatible,
         encode_preset: transcoder.encode_preset.clone(),
         ffmpeg_threads: transcoder.ffmpeg_threads,
+        max_fps: transcoder.max_fps,
         segment_duration_secs: transcoder.segment_duration_secs,
         gop_size,
         keyframe_interval_secs: transcoder.keyframe_interval_secs,

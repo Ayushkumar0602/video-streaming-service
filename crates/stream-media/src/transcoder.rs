@@ -16,7 +16,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::hw::{
-    has_encoder, probe_encoder_usable_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY,
+    has_encoder, probe_encoder_usable_with_cancel, probe_hw_scale_support_with_cancel,
+    vaapi_device, AUTO_ENCODER_PRIORITY,
 };
 use crate::process::{
     harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
@@ -24,7 +25,7 @@ use crate::process::{
     FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
 };
 use crate::splitter::{
-    build_audio_extract_args, build_chunk_video_args_with_options, build_concat_args,
+    build_audio_extract_args, build_chunk_video_args_with_hw_options, build_concat_args,
     build_concat_list_content, build_gop_split_args, parse_chunk_index, should_split_transcode,
 };
 use crate::{
@@ -54,6 +55,7 @@ pub struct StoryboardPlan {
 #[derive(Debug, Clone, Copy)]
 pub struct FfmpegTranscoder {
     encoder_override: Option<DetectedEncoder>,
+    hw_scale_override: Option<bool>,
     probe_timeout: Duration,
     transcode_timeout: Duration,
 }
@@ -62,6 +64,7 @@ impl Default for FfmpegTranscoder {
     fn default() -> Self {
         Self {
             encoder_override: None,
+            hw_scale_override: None,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             transcode_timeout: DEFAULT_TRANSCODE_TIMEOUT,
         }
@@ -80,6 +83,12 @@ impl FfmpegTranscoder {
             encoder_override: Some(encoder),
             ..Self::default()
         }
+    }
+
+    /// Overrides whether zero-copy GPU scaling (`scale_cuda` / `scale_qsv` / `scale_vaapi`) is enabled.
+    pub fn with_hw_scale(mut self, supports_hw_scale: bool) -> Self {
+        self.hw_scale_override = Some(supports_hw_scale);
+        self
     }
 
     /// Overrides the per-subprocess wall-clock timeout for transcode, split, concat, and extraction steps.
@@ -153,28 +162,54 @@ impl FfmpegTranscoder {
         Ok(select_encoder(&stdout, accel, None))
     }
 
+    async fn resolve_hw_scale(
+        &self,
+        encoder: DetectedEncoder,
+        cancel: &CancellationToken,
+    ) -> CoreResult<bool> {
+        if let Some(supports_hw) = self.hw_scale_override {
+            return Ok(supports_hw
+                && matches!(
+                    encoder,
+                    DetectedEncoder::Nvenc | DetectedEncoder::Qsv | DetectedEncoder::Vaapi
+                ));
+        }
+        probe_hw_scale_support_with_cancel(encoder, self.probe_timeout, cancel).await
+    }
+
     async fn transcode_chunked(
         &self,
         req: &TranscodeRequest,
         plan: &AbrPlan,
         encoder: DetectedEncoder,
+        supports_hw_scale: bool,
         progress: &ProgressSink,
         cancel: &CancellationToken,
     ) -> CoreResult<bool> {
         let chunks_guard =
             ChunksDirGuard::new(req.output_dir.join(format!("_chunks_{}", new_id())));
         let res = self
-            .run_chunked_pipeline(req, plan, encoder, chunks_guard.path(), progress, cancel)
+            .run_chunked_pipeline(
+                req,
+                plan,
+                encoder,
+                supports_hw_scale,
+                chunks_guard.path(),
+                progress,
+                cancel,
+            )
             .await;
         let _ = tokio::fs::remove_dir_all(chunks_guard.path()).await;
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_chunked_pipeline(
         &self,
         req: &TranscodeRequest,
         plan: &AbrPlan,
         encoder: DetectedEncoder,
+        supports_hw_scale: bool,
         chunks_work_dir: &Path,
         progress: &ProgressSink,
         cancel: &CancellationToken,
@@ -255,13 +290,16 @@ impl FfmpegTranscoder {
 
         let transcode_timeout = self.transcode_timeout;
         for (chunk_path, chunk_out_dir) in chunk_files.iter().zip(chunk_out_dirs.iter()) {
-            let args = build_chunk_video_args_with_options(
+            let args = build_chunk_video_args_with_hw_options(
                 chunk_path,
                 chunk_out_dir,
                 plan,
                 encoder,
-                preset,
-                chunk_threads,
+                VideoTranscodeOptions {
+                    preset,
+                    threads: chunk_threads,
+                    supports_hw_scale,
+                },
             );
             let task_sem = Arc::clone(&semaphore);
             let task_cancel = child_cancel.clone();
@@ -667,14 +705,16 @@ impl TranscodeEngine for FfmpegTranscoder {
         }
         validate_local_media_input_path(&req.input_path)?;
 
-        let plan = AbrLadderPlanner::plan_from_params(
+        let plan = AbrLadderPlanner::plan_from_params_with_max_fps(
             &req.probe,
             &req.profiles,
             req.segment_duration_secs,
             req.keyframe_interval_secs,
+            req.max_fps,
         )?;
 
         let encoder = self.resolve_encoder(req.accel, &cancel).await?;
+        let supports_hw_scale = self.resolve_hw_scale(encoder, &cancel).await?;
 
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -689,7 +729,11 @@ impl TranscodeEngine for FfmpegTranscoder {
                 ))
             })?;
 
-        let remux_only = req.remux_if_compatible
+        let max_fps_blocks_remux = req
+            .max_fps
+            .is_some_and(|cap| req.probe.fps.is_finite() && req.probe.fps.round() > f64::from(cap));
+        let remux_only = !max_fps_blocks_remux
+            && req.remux_if_compatible
             && plan.rungs.len() == 1
             && can_remux_compatible_rung(&req.probe, &plan.rungs[0]);
 
@@ -718,7 +762,7 @@ impl TranscodeEngine for FfmpegTranscoder {
                 req.chunk_split_min_duration_secs,
                 req.chunk_segment_secs,
             ) {
-                self.transcode_chunked(&req, &plan, encoder, &progress, &cancel)
+                self.transcode_chunked(&req, &plan, encoder, supports_hw_scale, &progress, &cancel)
                     .await?
             } else {
                 false
@@ -726,13 +770,16 @@ impl TranscodeEngine for FfmpegTranscoder {
 
             if !used_chunked {
                 let preset = resolve_effective_preset(req.encode_preset.as_deref());
-                let transcode_args = build_ffmpeg_args_with_options(
+                let transcode_args = build_ffmpeg_args_with_hw_options(
                     &req.input_path,
                     &req.output_dir,
                     &plan,
                     encoder,
-                    preset,
-                    req.ffmpeg_threads,
+                    VideoTranscodeOptions {
+                        preset,
+                        threads: req.ffmpeg_threads,
+                        supports_hw_scale,
+                    },
                 );
                 run_ffmpeg_subprocess(
                     &transcode_args,
@@ -871,6 +918,45 @@ pub fn resolve_per_chunk_threads(explicit_threads: usize, max_parallel: usize) -
     (cores / max_parallel.max(1)).max(1)
 }
 
+/// Options controlling encoder preset, thread cap, and zero-copy GPU scaling for FFmpeg args.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoTranscodeOptions<'a> {
+    pub preset: &'a str,
+    pub threads: usize,
+    pub supports_hw_scale: bool,
+}
+
+impl Default for VideoTranscodeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            preset: "veryfast",
+            threads: 0,
+            supports_hw_scale: false,
+        }
+    }
+}
+
+/// Maps standard speed preset names (or explicit `p1..=p7` presets) to NVENC `-preset` values.
+pub fn map_nvenc_preset(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "p1" => "p1",
+        "p2" => "p2",
+        "p3" => "p3",
+        "p4" => "p4",
+        "p5" => "p5",
+        "p6" => "p6",
+        "p7" => "p7",
+        "ultrafast" | "superfast" => "p1",
+        "veryfast" => "p2",
+        "faster" | "fast" => "p3",
+        "medium" => "p4",
+        "slow" => "p5",
+        "slower" => "p6",
+        "veryslow" => "p7",
+        _ => "p2",
+    }
+}
+
 /// Builds the single-decode `ffmpeg` argument list for all ABR rungs and optional AAC audio.
 pub fn build_ffmpeg_args(
     input_path: &Path,
@@ -890,7 +976,28 @@ pub fn build_ffmpeg_args_with_options(
     preset: &str,
     threads: usize,
 ) -> Vec<String> {
-    build_video_ladder_args(
+    build_ffmpeg_args_with_hw_options(
+        input_path,
+        output_dir,
+        plan,
+        encoder,
+        VideoTranscodeOptions {
+            preset,
+            threads,
+            supports_hw_scale: false,
+        },
+    )
+}
+
+/// Builds single-decode `ffmpeg` arguments with explicit preset, `-threads`, and hardware scale options.
+pub fn build_ffmpeg_args_with_hw_options(
+    input_path: &Path,
+    output_dir: &Path,
+    plan: &AbrPlan,
+    encoder: DetectedEncoder,
+    options: VideoTranscodeOptions<'_>,
+) -> Vec<String> {
+    build_video_ladder_args_with_hw_options(
         input_path,
         output_dir,
         plan,
@@ -898,8 +1005,7 @@ pub fn build_ffmpeg_args_with_options(
         plan.include_audio,
         false,
         true,
-        preset,
-        threads,
+        options,
     )
 }
 
@@ -915,6 +1021,38 @@ pub fn build_video_ladder_args(
     preset: &str,
     threads: usize,
 ) -> Vec<String> {
+    build_video_ladder_args_with_hw_options(
+        input_path,
+        output_dir,
+        plan,
+        encoder,
+        include_audio,
+        explicit_no_audio,
+        emit_progress,
+        VideoTranscodeOptions {
+            preset,
+            threads,
+            supports_hw_scale: false,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_video_ladder_args_with_hw_options(
+    input_path: &Path,
+    output_dir: &Path,
+    plan: &AbrPlan,
+    encoder: DetectedEncoder,
+    include_audio: bool,
+    explicit_no_audio: bool,
+    emit_progress: bool,
+    options: VideoTranscodeOptions<'_>,
+) -> Vec<String> {
+    let use_hw_scale = options.supports_hw_scale
+        && matches!(
+            encoder,
+            DetectedEncoder::Nvenc | DetectedEncoder::Qsv | DetectedEncoder::Vaapi
+        );
     let mut args = vec![
         "-hide_banner".to_string(),
         "-fflags".to_string(),
@@ -931,12 +1069,41 @@ pub fn build_video_ladder_args(
         "-format_whitelist".to_string(),
         USER_MEDIA_FORMAT_WHITELIST.to_string(),
     ]);
-    if threads > 0 {
-        args.extend(["-threads".to_string(), threads.to_string()]);
+    if options.threads > 0 {
+        args.extend(["-threads".to_string(), options.threads.to_string()]);
     }
 
-    if encoder == DetectedEncoder::Vaapi {
-        args.extend(["-vaapi_device".to_string(), vaapi_device()]);
+    match (encoder, use_hw_scale) {
+        (DetectedEncoder::Nvenc, true) => {
+            args.extend([
+                "-hwaccel".to_string(),
+                "cuda".to_string(),
+                "-hwaccel_output_format".to_string(),
+                "cuda".to_string(),
+            ]);
+        }
+        (DetectedEncoder::Qsv, true) => {
+            args.extend([
+                "-hwaccel".to_string(),
+                "qsv".to_string(),
+                "-hwaccel_output_format".to_string(),
+                "qsv".to_string(),
+            ]);
+        }
+        (DetectedEncoder::Vaapi, true) => {
+            args.extend([
+                "-vaapi_device".to_string(),
+                vaapi_device(),
+                "-hwaccel".to_string(),
+                "vaapi".to_string(),
+                "-hwaccel_output_format".to_string(),
+                "vaapi".to_string(),
+            ]);
+        }
+        (DetectedEncoder::Vaapi, false) => {
+            args.extend(["-vaapi_device".to_string(), vaapi_device()]);
+        }
+        _ => {}
     }
 
     args.extend(["-i".to_string(), input_path.to_string_lossy().into_owned()]);
@@ -947,7 +1114,7 @@ pub fn build_video_ladder_args(
 
     if !plan.rungs.is_empty() {
         args.push("-filter_complex".to_string());
-        args.push(build_filter_complex(plan, encoder));
+        args.push(build_filter_complex(plan, encoder, use_hw_scale));
     }
 
     let fps_str = plan.target_fps.to_string();
@@ -959,7 +1126,7 @@ pub fn build_video_ladder_args(
             "-c:v".to_string(),
             encoder.as_str().to_string(),
         ]);
-        append_encoder_rate_control(&mut args, encoder, &rung.profile, preset);
+        append_encoder_rate_control(&mut args, encoder, &rung.profile, options.preset);
         args.extend([
             "-fps_mode".to_string(),
             "cfr".to_string(),
@@ -974,7 +1141,7 @@ pub fn build_video_ladder_args(
             "-flags".to_string(),
             "+cgop".to_string(),
         ]);
-        if encoder != DetectedEncoder::Vaapi {
+        if encoder != DetectedEncoder::Vaapi && !use_hw_scale {
             args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
         }
         args.extend([
@@ -1249,7 +1416,41 @@ pub fn parse_progress_line(line: &str, total_duration_secs: f64) -> Option<u8> {
     Some(pct)
 }
 
-fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder) -> String {
+fn format_hw_scale_filter(encoder: DetectedEncoder, width: u32, height: u32) -> String {
+    match encoder {
+        DetectedEncoder::Nvenc => format!("scale_cuda=w={width}:h={height}:format=yuv420p"),
+        DetectedEncoder::Qsv => format!("scale_qsv=w={width}:h={height}:format=nv12"),
+        DetectedEncoder::Vaapi => format!("scale_vaapi=w={width}:h={height}:format=nv12"),
+        DetectedEncoder::VideoToolbox | DetectedEncoder::Libx264 => {
+            format!("scale={width}:{height}:flags=lanczos")
+        }
+    }
+}
+
+fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder, use_hw_scale: bool) -> String {
+    if use_hw_scale {
+        if plan.rungs.len() == 1 {
+            let rung = &plan.rungs[0];
+            let scale = format_hw_scale_filter(encoder, rung.target_width, rung.target_height);
+            return format!("[0:v]setpts=PTS-STARTPTS,{scale}[v0]");
+        }
+
+        let split_labels: String = (0..plan.rungs.len())
+            .map(|idx| format!("[v{idx}_in]"))
+            .collect();
+        let mut graph = format!("[0:v]setpts=PTS-STARTPTS,split={}{split_labels}", plan.rungs.len());
+        for (idx, rung) in plan.rungs.iter().enumerate() {
+            let scale = format_hw_scale_filter(encoder, rung.target_width, rung.target_height);
+            graph.push_str(&format!(";[v{idx}_in]{scale}[v{idx}]"));
+        }
+        return graph;
+    }
+
+    let fps_filter = if plan.max_fps.is_some() {
+        format!(",fps={}", plan.target_fps)
+    } else {
+        String::new()
+    };
     let vaapi_upload = if encoder == DetectedEncoder::Vaapi {
         ",format=nv12,hwupload"
     } else {
@@ -1259,7 +1460,7 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder) -> String {
     if plan.rungs.len() == 1 {
         let rung = &plan.rungs[0];
         return format!(
-            "[0:v]setpts=PTS-STARTPTS,format=yuv420p,scale={}:{}:flags=lanczos{vaapi_upload}[v0]",
+            "[0:v]setpts=PTS-STARTPTS{fps_filter},format=yuv420p,scale={}:{}:flags=lanczos{vaapi_upload}[v0]",
             rung.target_width, rung.target_height
         );
     }
@@ -1268,7 +1469,7 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder) -> String {
         .map(|idx| format!("[v{idx}_in]"))
         .collect();
     let mut graph = format!(
-        "[0:v]setpts=PTS-STARTPTS,format=yuv420p,split={}{split_labels}",
+        "[0:v]setpts=PTS-STARTPTS{fps_filter},format=yuv420p,split={}{split_labels}",
         plan.rungs.len()
     );
     for (idx, rung) in plan.rungs.iter().enumerate() {
@@ -1304,9 +1505,10 @@ fn append_encoder_rate_control(
             ]);
         }
         DetectedEncoder::Nvenc => {
+            let nvenc_preset = map_nvenc_preset(preset);
             args.extend([
                 "-preset".to_string(),
-                "p4".to_string(),
+                nvenc_preset.to_string(),
                 "-cq".to_string(),
                 profile.crf.to_string(),
                 "-maxrate".to_string(),
@@ -1317,6 +1519,8 @@ fn append_encoder_rate_control(
                 "vbr".to_string(),
                 "-b:v".to_string(),
                 "0".to_string(),
+                "-spatial-aq".to_string(),
+                "1".to_string(),
             ]);
         }
         DetectedEncoder::Qsv => {

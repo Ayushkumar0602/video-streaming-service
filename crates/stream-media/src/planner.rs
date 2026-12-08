@@ -19,6 +19,8 @@ pub struct PlannedRung {
 pub struct AbrPlan {
     pub rungs: Vec<PlannedRung>,
     pub target_fps: u32,
+    #[serde(default)]
+    pub max_fps: Option<u32>,
     pub include_audio: bool,
     pub segment_duration_secs: u32,
 }
@@ -54,17 +56,18 @@ pub fn can_remux_compatible_rung(probe: &MediaProbe, rung: &PlannedRung) -> bool
 }
 
 impl AbrLadderPlanner {
-    /// Plans an ABR ladder using `segment_duration_secs` and `keyframe_interval_secs` from `cfg`.
+    /// Plans an ABR ladder using `segment_duration_secs`, `keyframe_interval_secs`, and `max_fps` from `cfg`.
     pub fn plan(
         probe: &MediaProbe,
         profiles: &[AbrProfile],
         cfg: &TranscoderConfig,
     ) -> CoreResult<AbrPlan> {
-        Self::plan_from_params(
+        Self::plan_from_params_with_max_fps(
             probe,
             profiles,
             cfg.segment_duration_secs,
             cfg.keyframe_interval_secs,
+            cfg.max_fps,
         )
     }
 
@@ -75,17 +78,39 @@ impl AbrLadderPlanner {
         segment_duration_secs: u32,
         keyframe_interval_secs: u32,
     ) -> CoreResult<AbrPlan> {
+        Self::plan_from_params_with_max_fps(
+            probe,
+            profiles,
+            segment_duration_secs,
+            keyframe_interval_secs,
+            None,
+        )
+    }
+
+    /// Plans an ABR ladder from explicit segment duration, keyframe interval, and optional `max_fps` cap.
+    pub fn plan_from_params_with_max_fps(
+        probe: &MediaProbe,
+        profiles: &[AbrProfile],
+        segment_duration_secs: u32,
+        keyframe_interval_secs: u32,
+        max_fps: Option<u32>,
+    ) -> CoreResult<AbrPlan> {
         validate_inputs(
             probe,
             profiles,
             segment_duration_secs,
             keyframe_interval_secs,
+            max_fps,
         )?;
 
-        let target_fps = if probe.fps.is_finite() {
+        let base_fps = if probe.fps.is_finite() {
             probe.fps.round().clamp(15.0, 60.0) as u32
         } else {
             30
+        };
+        let target_fps = match max_fps {
+            Some(cap) => base_fps.min(cap),
+            None => base_fps,
         };
         let gop_frames = target_fps
             .checked_mul(keyframe_interval_secs)
@@ -148,6 +173,7 @@ impl AbrLadderPlanner {
         Ok(AbrPlan {
             rungs,
             target_fps,
+            max_fps,
             include_audio: probe.has_audio,
             segment_duration_secs,
         })
@@ -159,7 +185,9 @@ fn validate_inputs(
     profiles: &[AbrProfile],
     segment_duration_secs: u32,
     keyframe_interval_secs: u32,
+    max_fps: Option<u32>,
 ) -> CoreResult<()> {
+    stream_core::validate_max_fps(max_fps)?;
     if profiles.is_empty() {
         return Err(CoreError::Validation(
             "at least one ABR profile is required".to_string(),

@@ -399,6 +399,7 @@ fn synthetic_manifest(base_url: &str, with_aes128: bool) -> WorkerJobManifest {
             remux_if_compatible: false,
             encode_preset: "veryfast".into(),
             ffmpeg_threads: 2,
+            max_fps: None,
             segment_duration_secs: 4,
             gop_size: 96,
             keyframe_interval_secs: 2,

@@ -30,6 +30,7 @@ fn test_plan_two_rungs_no_audio() -> AbrPlan {
             },
         ],
         target_fps: 30,
+        max_fps: None,
         include_audio: false,
         segment_duration_secs: 6,
     }
@@ -45,6 +46,7 @@ fn test_plan_single_rung_with_audio() -> AbrPlan {
             gop_frames: 48,
         }],
         target_fps: 24,
+        max_fps: None,
         include_audio: true,
         segment_duration_secs: 6,
     }
@@ -125,7 +127,7 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
     )
     .join(" ");
     assert!(nvenc
-        .contains("-c:v h264_nvenc -preset p4 -cq 24 -maxrate 800k -bufsize 1600k -rc vbr -b:v 0"));
+        .contains("-c:v h264_nvenc -preset p2 -cq 24 -maxrate 800k -bufsize 1600k -rc vbr -b:v 0 -spatial-aq 1"));
 
     let x264 = build_ffmpeg_args(
         Path::new("/tmp/in.mp4"),
@@ -296,6 +298,7 @@ async fn transcoder_returns_cancelled_when_token_pre_cancelled() {
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
 
@@ -339,6 +342,7 @@ async fn transcoder_reports_media_error_with_stderr_for_missing_input() {
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
 
@@ -410,6 +414,7 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
 
@@ -511,6 +516,7 @@ async fn live_ffmpeg_transcodes_testsrc_and_supports_cancellation() {
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
 
@@ -591,6 +597,7 @@ async fn live_ffmpeg_chunked_transcode_splits_encodes_and_concats_within_toleran
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
 
@@ -722,6 +729,7 @@ async fn live_ffmpeg_chunked_transcode_handles_relative_output_dir_with_spaces()
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
 
@@ -803,6 +811,7 @@ async fn live_ffmpeg_chunked_falls_back_to_single_pass_when_single_gop_chunk() {
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
 
@@ -886,6 +895,7 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
     let cancel_res = FfmpegTranscoder::new()
@@ -920,6 +930,7 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
     let drop_transcoder = FfmpegTranscoder::new();
@@ -950,6 +961,7 @@ async fn live_ffmpeg_chunked_transcode_handles_mid_run_cancel_drop_and_failure_w
         remux_if_compatible: false,
         encode_preset: None,
         ffmpeg_threads: 0,
+        max_fps: None,
         encryption: None,
     };
     let fail_res = FfmpegTranscoder::new()

@@ -62,6 +62,7 @@ async fn test_harness(
         ffprobe_available: true,
         shaka_available: false,
         encoder: DetectedEncoder::VideoToolbox,
+        supports_hw_scale: false,
     };
 
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));
@@ -1495,6 +1496,7 @@ async fn vod_manifest_cache_hits_canonicalizes_profiles_invalidates_on_delete_an
             ffprobe_available: true,
             shaka_available: false,
             encoder: DetectedEncoder::VideoToolbox,
+            supports_hw_scale: false,
         },
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),
@@ -2106,6 +2108,7 @@ async fn custom_harness(
             ffprobe_available: true,
             shaka_available: false,
             encoder: DetectedEncoder::VideoToolbox,
+            supports_hw_scale: false,
         },
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

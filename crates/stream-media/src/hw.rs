@@ -172,20 +172,132 @@ pub(crate) async fn probe_encoder_usable_with_cancel(
     }
 }
 
-/// Probes local binaries (`ffmpeg`, `ffprobe`, `packager`) and selects the H.264 encoder.
+/// Returns the hardware scale filter name corresponding to `enc`, if zero-copy GPU scaling is supported.
+pub fn hw_scale_filter_name(enc: DetectedEncoder) -> Option<&'static str> {
+    match enc {
+        DetectedEncoder::Nvenc => Some("scale_cuda"),
+        DetectedEncoder::Qsv => Some("scale_qsv"),
+        DetectedEncoder::Vaapi => Some("scale_vaapi"),
+        DetectedEncoder::VideoToolbox | DetectedEncoder::Libx264 => None,
+    }
+}
+
+/// Returns the FFmpeg `-hwaccel` backend name corresponding to `enc`, if zero-copy GPU decode/scaling applies.
+pub fn hwaccel_name(enc: DetectedEncoder) -> Option<&'static str> {
+    match enc {
+        DetectedEncoder::Nvenc => Some("cuda"),
+        DetectedEncoder::Qsv => Some("qsv"),
+        DetectedEncoder::Vaapi => Some("vaapi"),
+        DetectedEncoder::VideoToolbox | DetectedEncoder::Libx264 => None,
+    }
+}
+
+/// Parses `ffmpeg -hide_banner -filters` output to check whether `name` is compiled in.
+pub fn has_filter(filters_output: &str, name: &str) -> bool {
+    filters_output.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some(flags), Some(filter_name)) => {
+                !flags.ends_with(':') && filter_name != "=" && filter_name == name
+            }
+            (Some(filter_name), None) => !filter_name.ends_with(':') && filter_name == name,
+            _ => false,
+        }
+    })
+}
+
+/// Parses `ffmpeg -hide_banner -hwaccels` output to check whether `name` is available.
+pub fn has_hwaccel(hwaccels_output: &str, name: &str) -> bool {
+    hwaccels_output.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.ends_with(':') && trimmed == name
+    })
+}
+
+/// Returns `true` when `filters_output` includes the hardware scale filter for `encoder`.
+pub fn supports_hw_scale_from_filters(filters_output: &str, encoder: DetectedEncoder) -> bool {
+    hw_scale_filter_name(encoder).is_some_and(|filter| has_filter(filters_output, filter))
+}
+
+/// Returns `true` when both the hardware scale filter (`-filters`) and hwaccel backend (`-hwaccels`)
+/// matching `encoder` are supported by the FFmpeg binary.
+pub fn supports_hw_scale_from_probes(
+    filters_output: &str,
+    hwaccels_output: &str,
+    encoder: DetectedEncoder,
+) -> bool {
+    let Some(filter) = hw_scale_filter_name(encoder) else {
+        return false;
+    };
+    let Some(hwaccel) = hwaccel_name(encoder) else {
+        return false;
+    };
+    has_filter(filters_output, filter) && has_hwaccel(hwaccels_output, hwaccel)
+}
+
+pub(crate) async fn probe_hw_scale_support_with_cancel(
+    enc: DetectedEncoder,
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<bool> {
+    if hw_scale_filter_name(enc).is_none() {
+        return Ok(false);
+    }
+
+    let limits = SubprocessLimits::for_probe(timeout);
+    let mut filters_cmd = Command::new("ffmpeg");
+    filters_cmd.args(["-hide_banner", "-filters"]);
+    let mut hwaccels_cmd = Command::new("ffmpeg");
+    hwaccels_cmd.args(["-hide_banner", "-hwaccels"]);
+
+    let (filters_res, hwaccels_res) = tokio::join!(
+        run_sandboxed_command(filters_cmd, limits, cancel, None),
+        run_sandboxed_command(hwaccels_cmd, limits, cancel, None),
+    );
+
+    let filters_output = match filters_res {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        _ => return Ok(false),
+    };
+    let hwaccels_output = match hwaccels_res {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        _ => return Ok(false),
+    };
+
+    Ok(supports_hw_scale_from_probes(
+        &filters_output,
+        &hwaccels_output,
+        enc,
+    ))
+}
+
+/// Probes local binaries (`ffmpeg`, `ffprobe`, `packager`), selects the H.264 encoder,
+/// and checks hardware scale filter availability (`scale_cuda` / `scale_qsv` / `scale_vaapi`).
 pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> MediaCapabilities {
     let cancel = CancellationToken::new();
     let limits = SubprocessLimits::for_probe(DEFAULT_PROBE_TIMEOUT);
 
     let mut ffmpeg_cmd = Command::new("ffmpeg");
     ffmpeg_cmd.args(["-hide_banner", "-encoders"]);
+    let mut filters_cmd = Command::new("ffmpeg");
+    filters_cmd.args(["-hide_banner", "-filters"]);
+    let mut hwaccels_cmd = Command::new("ffmpeg");
+    hwaccels_cmd.args(["-hide_banner", "-hwaccels"]);
     let mut ffprobe_cmd = Command::new("ffprobe");
     ffprobe_cmd.arg("-version");
     let mut shaka_cmd = Command::new("packager");
     shaka_cmd.arg("--version");
 
-    let (ffmpeg_res, ffprobe_res, shaka_res) = tokio::join!(
+    let (ffmpeg_res, filters_res, hwaccels_res, ffprobe_res, shaka_res) = tokio::join!(
         run_sandboxed_command(ffmpeg_cmd, limits, &cancel, None),
+        run_sandboxed_command(filters_cmd, limits, &cancel, None),
+        run_sandboxed_command(hwaccels_cmd, limits, &cancel, None),
         run_sandboxed_command(ffprobe_cmd, limits, &cancel, None),
         run_sandboxed_command(shaka_cmd, limits, &cancel, None),
     );
@@ -195,6 +307,14 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
             (true, String::from_utf8_lossy(&out.stdout).into_owned())
         }
         _ => (false, String::new()),
+    };
+    let filters_output = match filters_res {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    };
+    let hwaccels_output = match hwaccels_res {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
     };
 
     let ffprobe_available = matches!(ffprobe_res, Ok(out) if out.status.success());
@@ -215,11 +335,14 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
     } else {
         select_encoder(&encoders_output, accel, None)
     };
+    let supports_hw_scale =
+        ffmpeg_available && supports_hw_scale_from_probes(&filters_output, &hwaccels_output, encoder);
 
     MediaCapabilities {
         ffmpeg_available,
         ffprobe_available,
         shaka_available,
         encoder,
+        supports_hw_scale,
     }
 }

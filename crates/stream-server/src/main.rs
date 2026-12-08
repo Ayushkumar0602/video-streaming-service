@@ -7,8 +7,8 @@ use std::sync::Arc;
 use clap::Parser;
 use stream_core::{AppConfig, CoreResult, DiagnosticsLogStore, ServerMode};
 use stream_server::{
-    build_runtime_with_logs, init_tracing, load_config_with_otlp, wait_for_shutdown_signal,
-    RingDiagnosticsLogStore,
+    build_runtime_with_logs, init_tracing, load_config_with_otlp, resolve_healthcheck_port,
+    run_local_healthcheck, wait_for_shutdown_signal, RingDiagnosticsLogStore,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::error;
@@ -43,6 +43,10 @@ struct Cli {
     /// Optional OpenTelemetry OTLP/HTTP trace endpoint (overrides `[observability].otlp_endpoint`).
     #[arg(long)]
     otlp_endpoint: Option<String>,
+
+    /// Probe local `GET /healthz` and exit 0 (healthy) or 1 (unhealthy) for container HEALTHCHECK.
+    #[arg(long)]
+    healthcheck: bool,
 }
 
 fn parse_server_mode(raw: &str) -> Result<ServerMode, String> {
@@ -52,6 +56,16 @@ fn parse_server_mode(raw: &str) -> Result<ServerMode, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.healthcheck {
+        let port = resolve_healthcheck_port(cli.config.as_deref());
+        return match run_local_healthcheck(port).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut cfg = match load_config_with_otlp(cli.config.as_deref(), cli.otlp_endpoint) {
         Ok(cfg) => cfg,
         Err(err) => {

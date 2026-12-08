@@ -151,6 +151,17 @@ playback_token_ttl_secs = 3600
 # embed_frame_ancestors = ["'self'"]
 # csp_extra_media_origins = []
 
+# Optional external KMS envelope encryption for stored credentials & auth secrets ([kms]).
+# [kms]
+# provider = "local"                 # "local" | "vault_transit" | "aws_kms_http"
+# endpoint = "https://vault.example.com"
+# key_id = "stream-master"
+# vault_mount = "transit"
+# vault_namespace = "prod"
+# aws_region = "us-east-1"
+# timeout_secs = 10
+# allow_private_endpoints = false
+
 [observability]
 # Enable Prometheus exposition on GET /metrics.
 metrics_enabled = true

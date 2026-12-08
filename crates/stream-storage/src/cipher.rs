@@ -195,11 +195,30 @@ pub trait KmsKeyWrapper: Send + Sync {
     async fn decrypt_data_key(&self, context: &str, wrapped_dek: &[u8]) -> CoreResult<[u8; 32]>;
 }
 
+#[async_trait]
+impl<T: KmsKeyWrapper + ?Sized> KmsKeyWrapper for Arc<T> {
+    async fn generate_data_key(&self, context: &str) -> CoreResult<GeneratedDataKey> {
+        (**self).generate_data_key(context).await
+    }
+
+    async fn decrypt_data_key(&self, context: &str, wrapped_dek: &[u8]) -> CoreResult<[u8; 32]> {
+        (**self).decrypt_data_key(context, wrapped_dek).await
+    }
+}
+
 /// Envelope-encryption [`SecretCipher`] generating per-secret DEKs via [`KmsKeyWrapper`] and
 /// sealing secrets locally with AES-256-GCM + AAD context binding.
 pub struct EnvelopeSecretCipher<W: KmsKeyWrapper> {
     wrapper: W,
     rng: SystemRandom,
+}
+
+impl<W: KmsKeyWrapper + fmt::Debug> fmt::Debug for EnvelopeSecretCipher<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvelopeSecretCipher")
+            .field("wrapper", &self.wrapper)
+            .finish()
+    }
 }
 
 impl<W: KmsKeyWrapper> EnvelopeSecretCipher<W> {
@@ -219,6 +238,16 @@ impl<W: KmsKeyWrapper> SecretCipher for EnvelopeSecretCipher<W> {
 
     async fn encrypt(&self, context: &str, plaintext: &[u8]) -> CoreResult<EncryptedSecret> {
         let dek = self.wrapper.generate_data_key(context).await?;
+        if dek.wrapped_dek.is_empty() {
+            return Err(CoreError::External(
+                "KMS wrapper returned empty wrapped_dek".into(),
+            ));
+        }
+        if dek.wrapped_dek.as_slice() == dek.plaintext_dek.as_slice() {
+            return Err(CoreError::External(
+                "KMS wrapper returned unwrapped plaintext DEK".into(),
+            ));
+        }
         let wrapped_b64 = BASE64_STANDARD.encode(&dek.wrapped_dek);
         seal_aes_gcm(
             self.provider_name(),
@@ -245,6 +274,11 @@ impl<W: KmsKeyWrapper> SecretCipher for EnvelopeSecretCipher<W> {
         let wrapped = BASE64_STANDARD
             .decode(wrapped_b64)
             .map_err(|err| CoreError::Validation(format!("invalid wrapped_dek_b64: {err}")))?;
+        if wrapped.is_empty() {
+            return Err(CoreError::Validation(
+                "envelope secret wrapped_dek_b64 must not be empty".into(),
+            ));
+        }
         let mut dek = self.wrapper.decrypt_data_key(context, &wrapped).await?;
         let res = open_aes_gcm(&dek, context, blob);
         dek.zeroize();

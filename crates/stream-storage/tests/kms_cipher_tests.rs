@@ -1,0 +1,407 @@
+//! Integration tests for `VaultTransitKmsWrapper`, `AwsKmsHttpWrapper`, and `EnvelopeSecretCipher`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use stream_core::{AppConfig, KmsConfig, KmsProviderKind, SecretCipher};
+use stream_storage::kms::{
+    build_kms_secret_cipher, AwsKmsCredentials, AwsKmsHttpWrapper, VaultTransitKmsWrapper,
+};
+use stream_storage::EnvelopeSecretCipher;
+use tokio::net::TcpListener;
+
+type RecordedRequest = (String, String, HashMap<String, String>, Value);
+
+async fn spawn_mock_kms_server<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
+where
+    F: Fn(String, String, HashMap<String, String>, Value) -> (StatusCode, Value)
+        + Send
+        + Sync
+        + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let requests_clone = Arc::clone(&requests);
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let io = TokioIo::new(stream);
+            let requests_ref = Arc::clone(&requests_clone);
+            let handler_ref = Arc::clone(&handler);
+
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let requests_inner = Arc::clone(&requests_ref);
+                    let handler_inner = Arc::clone(&handler_ref);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let mut headers = HashMap::new();
+                        for (name, val) in req.headers() {
+                            if let Ok(v) = val.to_str() {
+                                headers.insert(name.as_str().to_ascii_lowercase(), v.to_string());
+                            }
+                        }
+                        let body_bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|b| b.to_bytes())
+                            .unwrap_or_default();
+                        let json_body: Value =
+                            serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                        requests_inner.lock().unwrap().push((
+                            method.clone(),
+                            path.clone(),
+                            headers.clone(),
+                            json_body.clone(),
+                        ));
+
+                        let (status, resp_json) = handler_inner(method, path, headers, json_body);
+                        let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
+                        let mut builder = Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json");
+                        if status.is_redirection() {
+                            builder = builder.header("location", "http://169.254.169.254/latest");
+                        }
+                        Ok::<_, hyper::Error>(
+                            builder.body(Full::new(Bytes::from(resp_bytes))).unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}"), requests)
+}
+
+#[tokio::test]
+async fn vault_transit_envelope_cipher_roundtrips_and_never_stores_plaintext_dek() {
+    let vault_token = "hvs.test-vault-secret-token";
+    let vault_namespace = "prod-media";
+
+    let stored_deks: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let stored_deks_srv = Arc::clone(&stored_deks);
+
+    let (base_url, requests) = spawn_mock_kms_server(move |method, path, headers, body| {
+        assert_eq!(method, "POST");
+        assert_eq!(
+            headers.get("x-vault-token").map(String::as_str),
+            Some("hvs.test-vault-secret-token")
+        );
+        assert_eq!(
+            headers.get("x-vault-namespace").map(String::as_str),
+            Some("prod-media")
+        );
+
+        if path == "/v1/transit/encrypt/stream-master" {
+            let plaintext_b64 = body["plaintext"].as_str().expect("plaintext base64");
+            let raw = BASE64_STANDARD.decode(plaintext_b64).unwrap();
+            assert_eq!(raw.len(), 32, "DEK must be 32 bytes");
+            let wrapped = format!(
+                "vault:v1:wrapped-{}",
+                stored_deks_srv.lock().unwrap().len() + 1
+            );
+            stored_deks_srv
+                .lock()
+                .unwrap()
+                .insert(wrapped.clone(), plaintext_b64.to_string());
+            (StatusCode::OK, json!({ "data": { "ciphertext": wrapped } }))
+        } else if path == "/v1/transit/decrypt/stream-master" {
+            let ct = body["ciphertext"].as_str().expect("ciphertext");
+            match stored_deks_srv.lock().unwrap().get(ct) {
+                Some(pt) => (StatusCode::OK, json!({ "data": { "plaintext": pt } })),
+                None => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": ["invalid ciphertext"] }),
+                ),
+            }
+        } else {
+            (StatusCode::NOT_FOUND, json!({ "errors": ["not found"] }))
+        }
+    })
+    .await;
+
+    let wrapper = VaultTransitKmsWrapper::new(
+        &base_url,
+        "transit",
+        "stream-master",
+        vault_token,
+        Some(vault_namespace.to_string()),
+        10,
+        true,
+    )
+    .expect("construct VaultTransitKmsWrapper");
+
+    let dbg = format!("{wrapper:?}");
+    assert!(
+        !dbg.contains(vault_token),
+        "Vault token must never appear in Debug output: {dbg}"
+    );
+    assert!(dbg.contains("[redacted]"));
+
+    let cipher = EnvelopeSecretCipher::new(wrapper);
+    let plaintext = b"super-secret-r2-access-key-material";
+    let context = "storage_profile:prod-r2";
+
+    let sealed = cipher
+        .encrypt(context, plaintext)
+        .await
+        .expect("encrypt via Vault Transit succeeds");
+
+    assert_eq!(sealed.provider, "kms_envelope_aes_256_gcm");
+    assert_eq!(sealed.algorithm, "AES-256-GCM");
+    let wrapped_b64 = sealed
+        .wrapped_dek_b64
+        .as_deref()
+        .expect("wrapped_dek_b64 must be present");
+    let wrapped_bytes = BASE64_STANDARD.decode(wrapped_b64).unwrap();
+    let wrapped_str = std::str::from_utf8(&wrapped_bytes).unwrap();
+    assert!(
+        wrapped_str.starts_with("vault:v1:"),
+        "wrapped DEK should hold Vault ciphertext token, got {wrapped_str}"
+    );
+
+    // Ensure the raw plaintext DEK stored on the mock Vault side never appears in EncryptedSecret.
+    let sealed_json = serde_json::to_string(&sealed).unwrap();
+    let dek_b64 = stored_deks
+        .lock()
+        .unwrap()
+        .get(wrapped_str)
+        .unwrap()
+        .clone();
+    assert!(!sealed_json.contains(&dek_b64));
+    assert!(!sealed_json.contains("super-secret-r2-access-key-material"));
+
+    // Decrypt succeeds with matching context.
+    let opened = cipher
+        .decrypt(context, &sealed)
+        .await
+        .expect("decrypt succeeds");
+    assert_eq!(opened, plaintext);
+
+    // Wrong AAD context fails closed.
+    assert!(cipher
+        .decrypt("storage_profile:other", &sealed)
+        .await
+        .is_err());
+
+    // Tampered wrapped DEK fails closed.
+    let mut tampered = sealed.clone();
+    tampered.wrapped_dek_b64 = Some(BASE64_STANDARD.encode(b"vault:v1:tampered"));
+    assert!(cipher.decrypt(context, &tampered).await.is_err());
+
+    assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn aws_kms_http_wrapper_signs_sigv4_and_roundtrips_envelope_secret() {
+    let wrapped_to_dek: Arc<Mutex<HashMap<String, (String, String)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let wrapped_srv = Arc::clone(&wrapped_to_dek);
+
+    let (base_url, requests) = spawn_mock_kms_server(move |method, path, headers, body| {
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/x-amz-json-1.1")
+        );
+        let auth = headers
+            .get("authorization")
+            .expect("SigV4 authorization header");
+        assert!(
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIATESTEXAMPLE123/"),
+            "unexpected auth header: {auth}"
+        );
+        assert!(auth.contains("/us-west-2/kms/aws4_request"));
+        assert!(headers.contains_key("x-amz-date"));
+        assert_eq!(
+            headers.get("x-amz-security-token").map(String::as_str),
+            Some("sess-tok-kms-test")
+        );
+
+        let target = headers
+            .get("x-amz-target")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let enc_ctx = body["EncryptionContext"]["stream_context"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+
+        match target {
+            "TrentService.GenerateDataKey" => {
+                assert_eq!(body["KeySpec"].as_str(), Some("AES_256"));
+                let dek = [0x42u8; 32];
+                let dek_b64 = BASE64_STANDARD.encode(dek);
+                let cipher_blob = b"aws-kms-opaque-ciphertext-blob-v1";
+                let cipher_b64 = BASE64_STANDARD.encode(cipher_blob);
+                wrapped_srv
+                    .lock()
+                    .unwrap()
+                    .insert(cipher_b64.clone(), (dek_b64.clone(), enc_ctx));
+                (
+                    StatusCode::OK,
+                    json!({
+                        "KeyId": "arn:aws:kms:us-west-2:123456789012:key/mock-key",
+                        "Plaintext": dek_b64,
+                        "CiphertextBlob": cipher_b64,
+                    }),
+                )
+            }
+            "TrentService.Decrypt" => {
+                let blob_b64 = body["CiphertextBlob"].as_str().unwrap_or_default();
+                match wrapped_srv.lock().unwrap().get(blob_b64) {
+                    Some((dek_b64, expected_ctx)) if expected_ctx == &enc_ctx => (
+                        StatusCode::OK,
+                        json!({
+                            "KeyId": "arn:aws:kms:us-west-2:123456789012:key/mock-key",
+                            "Plaintext": dek_b64,
+                        }),
+                    ),
+                    _ => (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "__type": "InvalidCiphertextException", "message": "context mismatch" }),
+                    ),
+                }
+            }
+            other => (
+                StatusCode::BAD_REQUEST,
+                json!({ "message": format!("unexpected target {other}") }),
+            ),
+        }
+    })
+    .await;
+
+    let creds = AwsKmsCredentials {
+        access_key_id: "AKIATESTEXAMPLE123".into(),
+        secret_access_key: "synthetic-secret-access-key-never-logged".into(),
+        session_token: Some("sess-tok-kms-test".into()),
+    };
+    let wrapper = AwsKmsHttpWrapper::new(
+        Some(base_url),
+        "us-west-2",
+        "arn:aws:kms:us-west-2:123456789012:key/mock-key",
+        creds,
+        10,
+        true,
+    )
+    .expect("construct AwsKmsHttpWrapper");
+
+    let dbg = format!("{wrapper:?}");
+    assert!(!dbg.contains("synthetic-secret-access-key-never-logged"));
+    assert!(!dbg.contains("sess-tok-kms-test"));
+    assert!(dbg.contains("[redacted]"));
+
+    let cipher = EnvelopeSecretCipher::new(wrapper);
+    let sealed = cipher
+        .encrypt("auth_policy:jwt", b"hs256-signing-secret")
+        .await
+        .expect("encrypt via aws_kms_http");
+    assert_eq!(
+        sealed.key_id,
+        "arn:aws:kms:us-west-2:123456789012:key/mock-key"
+    );
+    let opened = cipher
+        .decrypt("auth_policy:jwt", &sealed)
+        .await
+        .expect("decrypt via aws_kms_http");
+    assert_eq!(opened, b"hs256-signing-secret");
+
+    assert!(cipher.decrypt("auth_policy:wrong", &sealed).await.is_err());
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn kms_enforces_ssrf_guards_rejects_redirects_and_builds_from_config() {
+    // Loopback blocked when allow_private_endpoints = false.
+    let err = VaultTransitKmsWrapper::new(
+        "http://127.0.0.1:8200",
+        "transit",
+        "key1",
+        "tok",
+        None,
+        5,
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("IP") || err.to_string().contains("private"));
+
+    // Cloud IMDS blocked even when allow_private_endpoints = true.
+    assert!(VaultTransitKmsWrapper::new(
+        "http://169.254.169.254",
+        "transit",
+        "key1",
+        "tok",
+        None,
+        5,
+        true,
+    )
+    .is_err());
+
+    // Redirect responses are never followed.
+    let (redirect_url, _) =
+        spawn_mock_kms_server(|_, _, _, _| (StatusCode::FOUND, json!({ "redirect": true }))).await;
+    let wrapper =
+        VaultTransitKmsWrapper::new(&redirect_url, "transit", "key1", "tok", None, 5, true)
+            .unwrap();
+    let cipher = EnvelopeSecretCipher::new(wrapper);
+    assert!(cipher.encrypt("ctx", b"secret").await.is_err());
+
+    // Config builder: local returns None; vault_transit builds a working SecretCipher.
+    let mut cfg = AppConfig::default();
+    assert!(build_kms_secret_cipher(&cfg.kms).unwrap().is_none());
+
+    let (vault_url, _) = spawn_mock_kms_server(|_, path, _, body| {
+        if path.ends_with("/encrypt/app-key") {
+            let pt = body["plaintext"].as_str().unwrap();
+            (
+                StatusCode::OK,
+                json!({ "data": { "ciphertext": format!("vault:v1:{pt}") } }),
+            )
+        } else {
+            let ct = body["ciphertext"].as_str().unwrap();
+            let pt = ct.strip_prefix("vault:v1:").unwrap_or("");
+            (StatusCode::OK, json!({ "data": { "plaintext": pt } }))
+        }
+    })
+    .await;
+
+    cfg.kms = KmsConfig {
+        provider: KmsProviderKind::VaultTransit,
+        endpoint: Some(vault_url),
+        key_id: Some("app-key".into()),
+        vault_mount: "transit".into(),
+        vault_token: Some("hvs.cfg-token".into()),
+        vault_namespace: None,
+        aws_region: None,
+        timeout_secs: 5,
+        allow_private_endpoints: true,
+    };
+    cfg.validate().expect("valid vault_transit config");
+
+    let built = build_kms_secret_cipher(&cfg.kms)
+        .unwrap()
+        .expect("vault_transit builds cipher");
+    assert_eq!(built.provider_name(), "kms_envelope_aes_256_gcm");
+    let blob = built.encrypt("ctx:1", b"hello-kms").await.unwrap();
+    assert_eq!(built.decrypt("ctx:1", &blob).await.unwrap(), b"hello-kms");
+}

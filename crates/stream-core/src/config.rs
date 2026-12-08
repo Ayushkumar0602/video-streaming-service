@@ -857,6 +857,117 @@ impl fmt::Debug for QueueConfig {
     }
 }
 
+/// Optional external KMS key-wrapping provider (`[kms].provider`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KmsProviderKind {
+    #[default]
+    Local,
+    VaultTransit,
+    AwsKmsHttp,
+}
+
+impl KmsProviderKind {
+    /// Returns the canonical snake_case KMS provider identifier.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::VaultTransit => "vault_transit",
+            Self::AwsKmsHttp => "aws_kms_http",
+        }
+    }
+}
+
+impl fmt::Display for KmsProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for KmsProviderKind {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(Self::Local),
+            "vault_transit" | "vault" => Ok(Self::VaultTransit),
+            "aws_kms_http" | "aws_kms" => Ok(Self::AwsKmsHttp),
+            other => Err(CoreError::Validation(format!(
+                "unknown kms provider '{other}'"
+            ))),
+        }
+    }
+}
+
+fn default_vault_transit_mount() -> String {
+    "transit".to_string()
+}
+
+fn default_kms_timeout_secs() -> u64 {
+    10
+}
+
+/// External KMS / HSM envelope-encryption configuration (`[kms]`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KmsConfig {
+    pub provider: KmsProviderKind,
+    /// Base URL for Vault Transit (`https://vault.example.com`) or custom AWS KMS HTTP endpoint.
+    pub endpoint: Option<String>,
+    /// Vault Transit key name or AWS KMS Key ID / ARN / alias.
+    pub key_id: Option<String>,
+    /// Vault Transit secrets-engine mount path (defaults to `"transit"`).
+    #[serde(default = "default_vault_transit_mount")]
+    pub vault_mount: String,
+    /// Vault token (falls back to `VAULT_TOKEN` env var when unset).
+    pub vault_token: Option<String>,
+    /// Optional Vault Enterprise / HCP Vault namespace (`X-Vault-Namespace`).
+    pub vault_namespace: Option<String>,
+    /// AWS region used for `aws_kms_http` SigV4 signing (falls back to `AWS_REGION` / `us-east-1`).
+    pub aws_region: Option<String>,
+    /// Request timeout in seconds for KMS HTTP calls (must be > 0).
+    #[serde(default = "default_kms_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Allow private/loopback KMS URLs (for local Vault dev or mock KMS; cloud IMDS remains blocked).
+    #[serde(default)]
+    pub allow_private_endpoints: bool,
+}
+
+impl Default for KmsConfig {
+    fn default() -> Self {
+        Self {
+            provider: KmsProviderKind::Local,
+            endpoint: None,
+            key_id: None,
+            vault_mount: default_vault_transit_mount(),
+            vault_token: None,
+            vault_namespace: None,
+            aws_region: None,
+            timeout_secs: default_kms_timeout_secs(),
+            allow_private_endpoints: false,
+        }
+    }
+}
+
+impl fmt::Debug for KmsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KmsConfig")
+            .field("provider", &self.provider)
+            .field("endpoint", &self.endpoint)
+            .field("key_id", &self.key_id)
+            .field("vault_mount", &self.vault_mount)
+            .field(
+                "vault_token",
+                &self.vault_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("vault_namespace", &self.vault_namespace)
+            .field("aws_region", &self.aws_region)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("allow_private_endpoints", &self.allow_private_endpoints)
+            .finish()
+    }
+}
+
 /// Authentication mode for API and playback endpoints (`[auth].mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1085,10 +1196,7 @@ impl fmt::Debug for SecurityConfig {
                 "allow_unauthenticated_ingest",
                 &self.allow_unauthenticated_ingest,
             )
-            .field(
-                "allow_unmetered_hardened",
-                &self.allow_unmetered_hardened,
-            )
+            .field("allow_unmetered_hardened", &self.allow_unmetered_hardened)
             .field(
                 "allow_plaintext_dev_secrets",
                 &self.allow_plaintext_dev_secrets,
@@ -1135,6 +1243,8 @@ pub struct AppConfig {
     pub webhooks: WebhookConfig,
     #[serde(default)]
     pub queue: QueueConfig,
+    #[serde(default)]
+    pub kms: KmsConfig,
     pub auth: AuthConfig,
     pub observability: ObservabilityConfig,
     pub security: SecurityConfig,
@@ -1404,6 +1514,7 @@ impl AppConfig {
         }
 
         self.validate_queue_config()?;
+        self.validate_kms_config()?;
 
         match self.auth.mode {
             AuthMode::Disabled => {}
@@ -1845,6 +1956,112 @@ impl AppConfig {
 
         Ok(())
     }
+
+    fn validate_kms_config(&self) -> CoreResult<()> {
+        if self.kms.timeout_secs == 0 {
+            return Err(CoreError::Validation(
+                "kms.timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+
+        let trimmed_mount = self.kms.vault_mount.trim().trim_matches('/');
+        if trimmed_mount.is_empty()
+            || trimmed_mount.contains("..")
+            || trimmed_mount
+                .bytes()
+                .any(|b| matches!(b, b'?' | b'#' | b'\\' | b'@') || b.is_ascii_control())
+            || trimmed_mount.chars().any(char::is_whitespace)
+        {
+            return Err(CoreError::Validation(
+                "kms.vault_mount must be a non-empty relative path without '..', whitespace, or query characters"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(tok) = &self.kms.vault_token {
+            if tok.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "kms.vault_token must not be empty when set".to_string(),
+                ));
+            }
+        }
+        if let Some(ns) = &self.kms.vault_namespace {
+            if ns.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "kms.vault_namespace must not be empty when set".to_string(),
+                ));
+            }
+        }
+        if let Some(region) = &self.kms.aws_region {
+            if region.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "kms.aws_region must not be empty when set".to_string(),
+                ));
+            }
+        }
+
+        if let Some(url) = &self.kms.endpoint {
+            validate_webhook_target_url("kms.endpoint", url, self.kms.allow_private_endpoints)?;
+        }
+
+        match self.kms.provider {
+            KmsProviderKind::Local => {}
+            KmsProviderKind::VaultTransit => {
+                if self
+                    .kms
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    return Err(CoreError::Validation(
+                        "kms.endpoint is required when kms.provider = 'vault_transit'".to_string(),
+                    ));
+                }
+                let key_id = self
+                    .kms
+                    .key_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "kms.key_id is required when kms.provider = 'vault_transit'"
+                                .to_string(),
+                        )
+                    })?;
+                if key_id.contains('/')
+                    || key_id.contains("..")
+                    || key_id
+                        .bytes()
+                        .any(|b| matches!(b, b'?' | b'#' | b'\\' | b'@') || b.is_ascii_control())
+                    || key_id.chars().any(char::is_whitespace)
+                {
+                    return Err(CoreError::Validation(
+                        "kms.key_id for vault_transit must be a single key name without '/', '..', whitespace, or query characters"
+                            .to_string(),
+                    ));
+                }
+            }
+            KmsProviderKind::AwsKmsHttp => {
+                if self
+                    .kms
+                    .key_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    return Err(CoreError::Validation(
+                        "kms.key_id is required when kms.provider = 'aws_kms_http'".to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 fn validate_redis_url(field: &str, value: &str) -> CoreResult<()> {
@@ -1853,9 +2070,7 @@ fn validate_redis_url(field: &str, value: &str) -> CoreResult<()> {
         .strip_prefix("redis://")
         .or_else(|| trimmed.strip_prefix("rediss://"))
         .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "{field} must start with 'redis://' or 'rediss://'"
-            ))
+            CoreError::Validation(format!("{field} must start with 'redis://' or 'rediss://'"))
         })?;
     if trimmed.bytes().any(|b| b.is_ascii_control() || b == b'\\')
         || trimmed.chars().any(char::is_whitespace)
@@ -3202,7 +3417,10 @@ audio_kbps = 128
         assert!(cfg.validate().is_err());
 
         cfg.queue.bridge_receive_url = Some("http://127.0.0.1:8080/receive".into());
-        assert!(cfg.validate().is_err(), "private loopback URL blocked when allow_private_endpoints = false");
+        assert!(
+            cfg.validate().is_err(),
+            "private loopback URL blocked when allow_private_endpoints = false"
+        );
 
         cfg.queue.allow_private_endpoints = true;
         cfg.validate().unwrap();
@@ -3219,5 +3437,56 @@ audio_kbps = 128
         assert!(!dbg.contains("secret_pass"));
         assert!(!dbg.contains("super-secret-token"));
         assert!(dbg.contains("[redacted]"));
+    }
+
+    #[test]
+    fn kms_config_validates_providers_ssrf_and_redacts_debug() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.kms.provider, KmsProviderKind::Local);
+        assert_eq!(cfg.kms.vault_mount, "transit");
+        assert_eq!(cfg.kms.timeout_secs, 10);
+        cfg.validate().unwrap();
+
+        cfg.kms.provider = KmsProviderKind::VaultTransit;
+        assert!(cfg.validate().is_err());
+
+        cfg.kms.endpoint = Some("http://127.0.0.1:8200".into());
+        cfg.kms.key_id = Some("stream-master".into());
+        assert!(
+            cfg.validate().is_err(),
+            "loopback KMS endpoint blocked when allow_private_endpoints = false"
+        );
+
+        cfg.kms.allow_private_endpoints = true;
+        cfg.validate().unwrap();
+
+        // Path traversal in vault key_id is always rejected.
+        cfg.kms.key_id = Some("../other".into());
+        assert!(cfg.validate().is_err());
+        cfg.kms.key_id = Some("stream-master".into());
+
+        // Cloud IMDS is always rejected even when allow_private_endpoints = true.
+        cfg.kms.endpoint = Some("http://169.254.169.254/latest".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.kms.endpoint = Some("https://vault.example.com".into());
+        cfg.kms.vault_token = Some("hvs.super-secret-vault-token".into());
+        cfg.validate().unwrap();
+
+        let dbg = format!("{:?}", cfg.kms);
+        assert!(!dbg.contains("hvs.super-secret-vault-token"));
+        assert!(dbg.contains("[redacted]"));
+
+        // Env override test
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::set(&[
+            ("STREAM_KMS__PROVIDER", "aws_kms_http"),
+            ("STREAM_KMS__KEY_ID", "alias/stream-prod"),
+            ("STREAM_KMS__AWS_REGION", "ap-south-1"),
+        ]);
+        let loaded = AppConfig::load(None).expect("STREAM_KMS__ env vars load cleanly");
+        assert_eq!(loaded.kms.provider, KmsProviderKind::AwsKmsHttp);
+        assert_eq!(loaded.kms.key_id.as_deref(), Some("alias/stream-prod"));
+        assert_eq!(loaded.kms.aws_region.as_deref(), Some("ap-south-1"));
     }
 }

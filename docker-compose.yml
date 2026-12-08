@@ -3,8 +3,20 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: all-in-one
     ports:
       - "8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+      - /data/tmp:rw,noexec,nosuid,nodev,size=2g
     volumes:
       - stream_data:/data
       # Uncomment to mount a custom configuration file:
@@ -15,7 +27,7 @@ services:
       STREAM_TRANSCODER__RAW_STAGING_DIR: /data/tmp
       RUST_LOG: info
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "stream-server", "--healthcheck"]
       interval: 15s
       timeout: 5s
       retries: 5

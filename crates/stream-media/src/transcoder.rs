@@ -15,7 +15,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::hw::{has_encoder, probe_encoder_usable_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY};
+use crate::hw::{
+    has_encoder, probe_encoder_usable_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY,
+};
 use crate::process::{
     harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
     StdoutLineCallback, SubprocessLimits, DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT,
@@ -25,7 +27,9 @@ use crate::splitter::{
     build_audio_extract_args, build_chunk_video_args_with_options, build_concat_args,
     build_concat_list_content, build_gop_split_args, parse_chunk_index, should_split_transcode,
 };
-use crate::{can_remux_compatible_rung, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder};
+use crate::{
+    can_remux_compatible_rung, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder,
+};
 
 const DEFAULT_AUDIO_KBPS: u32 = 128;
 const STORYBOARD_THUMB_WIDTH: u32 = 160;
@@ -402,9 +406,14 @@ async fn collect_sorted_chunks(
     probe_timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<Vec<PathBuf>> {
-    collect_sorted_chunks_with(src_chunks_dir, concurrency, cancel, move |path, task_cancel| {
-        async move { chunk_has_video_packets(&path, probe_timeout, &task_cancel).await }
-    })
+    collect_sorted_chunks_with(
+        src_chunks_dir,
+        concurrency,
+        cancel,
+        move |path, task_cancel| async move {
+            chunk_has_video_packets(&path, probe_timeout, &task_cancel).await
+        },
+    )
     .await
 }
 
@@ -466,9 +475,14 @@ pub async fn collect_valid_chunks_parallel(
     probe_timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<Vec<PathBuf>> {
-    collect_valid_chunks_parallel_with(chunks, concurrency, cancel, move |path, task_cancel| {
-        async move { chunk_has_video_packets(&path, probe_timeout, &task_cancel).await }
-    })
+    collect_valid_chunks_parallel_with(
+        chunks,
+        concurrency,
+        cancel,
+        move |path, task_cancel| async move {
+            chunk_has_video_packets(&path, probe_timeout, &task_cancel).await
+        },
+    )
     .await
 }
 
@@ -551,10 +565,14 @@ where
                 child_cancel.cancel();
             }
             Err(join_err) => {
-                if !join_err.is_cancelled() && first_err.is_none() {
-                    first_err = Some(CoreError::Media(format!(
-                        "chunk probe task panicked: {join_err}"
-                    )));
+                if first_err.is_none() {
+                    if join_err.is_cancelled() {
+                        first_err = Some(CoreError::Cancelled);
+                    } else {
+                        first_err = Some(CoreError::Media(format!(
+                            "chunk probe task panicked: {join_err}"
+                        )));
+                    }
                 }
                 child_cancel.cancel();
             }
@@ -1355,21 +1373,20 @@ async fn run_ffmpeg_subprocess(
     let mut cmd = Command::new("ffmpeg");
     cmd.args(args);
 
-    let on_stdout_line: Option<StdoutLineCallback> =
-        progress_ctx.map(|(duration_secs, sink)| {
-            let sink = sink.clone();
-            let mut last_pct = 0u8;
-            Box::new(move |line: &str| {
-                if let Some(pct) = parse_progress_line(line, duration_secs) {
-                    // Reserve 100% until both transcode and poster extraction complete.
-                    let capped = pct.min(99);
-                    if capped > last_pct {
-                        last_pct = capped;
-                        sink(capped);
-                    }
+    let on_stdout_line: Option<StdoutLineCallback> = progress_ctx.map(|(duration_secs, sink)| {
+        let sink = sink.clone();
+        let mut last_pct = 0u8;
+        Box::new(move |line: &str| {
+            if let Some(pct) = parse_progress_line(line, duration_secs) {
+                // Reserve 100% until both transcode and poster extraction complete.
+                let capped = pct.min(99);
+                if capped > last_pct {
+                    last_pct = capped;
+                    sink(capped);
                 }
-            }) as StdoutLineCallback
-        });
+            }
+        }) as StdoutLineCallback
+    });
 
     let output = run_sandboxed_command(
         cmd,

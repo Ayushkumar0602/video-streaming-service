@@ -22,11 +22,8 @@ async fn collect_valid_chunks_parallel_drops_empty_chunks_and_preserves_determin
     let peak = Arc::new(AtomicUsize::new(0));
     let cancel = CancellationToken::new();
 
-    let valid = collect_valid_chunks_parallel_with(
-        chunks.clone(),
-        4,
-        &cancel,
-        |path, _task_cancel| {
+    let valid =
+        collect_valid_chunks_parallel_with(chunks.clone(), 4, &cancel, |path, _task_cancel| {
             let active = Arc::clone(&active);
             let peak = Arc::clone(&peak);
             let empty_indices = empty_indices.clone();
@@ -48,10 +45,9 @@ async fn collect_valid_chunks_parallel_drops_empty_chunks_and_preserves_determin
                 active.fetch_sub(1, Ordering::AcqRel);
                 Ok(!empty_indices.contains(&idx))
             }
-        },
-    )
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
 
     let observed_peak = peak.load(Ordering::Acquire);
     assert!(

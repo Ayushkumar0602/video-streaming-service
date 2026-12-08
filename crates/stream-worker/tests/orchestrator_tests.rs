@@ -3103,6 +3103,7 @@ async fn orchestrator_reads_runtime_policy_overrides_at_job_claim_time() {
                 profiles: vec!["360p".into(), "720p".into()],
                 remux_if_compatible: true,
                 encryption_mode: "aes128".into(),
+                max_fps: Some(30),
                 ..Default::default()
             },
             ..Default::default()
@@ -3160,6 +3161,11 @@ async fn orchestrator_reads_runtime_policy_overrides_at_job_claim_time() {
     assert!(
         reqs[0].remux_if_compatible,
         "expected runtime policy remux_if_compatible=true"
+    );
+    assert_eq!(
+        reqs[0].max_fps,
+        Some(30),
+        "expected runtime policy max_fps=Some(30)"
     );
     let profile_names: Vec<&str> = reqs[0].profiles.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(profile_names, vec!["720p", "360p"]);

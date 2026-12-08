@@ -105,6 +105,7 @@ async fn build_harness(
             ffprobe_available: true,
             shaka_available: false,
             encoder: DetectedEncoder::VideoToolbox,
+            supports_hw_scale: false,
         },
         diagnostics_logs: logs,
         manifest_cache: Arc::new(BoundedManifestCache::default()),

@@ -1,0 +1,497 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use stream_core::{
+    built_in_profiles, validate_max_fps, AccelMode, CoreError, DetectedEncoder, MediaCapabilities,
+    MediaDefaultsSpec, MediaInspector, MediaProbe, PackagerMode, ProgressSink, TranscodeEngine,
+    TranscodeRequest, TranscoderConfig, WorkerTranscodeOptions,
+};
+use stream_media::hw::{
+    detect_capabilities, has_filter, has_hwaccel, supports_hw_scale_from_filters,
+    supports_hw_scale_from_probes, DEFAULT_VAAPI_DEVICE,
+};
+use stream_media::process::{run_sandboxed_command, SubprocessLimits};
+use stream_media::{
+    build_chunk_video_args_with_hw_options, build_ffmpeg_args_with_hw_options, map_nvenc_preset,
+    AbrLadderPlanner, AbrPlan, FfmpegTranscoder, FfprobeInspector, PlannedRung,
+    VideoTranscodeOptions,
+};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+fn two_rung_plan(target_fps: u32, max_fps: Option<u32>) -> AbrPlan {
+    let profiles = built_in_profiles();
+    AbrPlan {
+        rungs: vec![
+            PlannedRung {
+                profile: profiles[2].clone(), // 720p
+                target_width: 1280,
+                target_height: 720,
+                gop_frames: target_fps * 2,
+            },
+            PlannedRung {
+                profile: profiles[0].clone(), // 360p
+                target_width: 640,
+                target_height: 360,
+                gop_frames: target_fps * 2,
+            },
+        ],
+        target_fps,
+        max_fps,
+        include_audio: false,
+        segment_duration_secs: 4,
+    }
+}
+
+fn single_rung_plan(target_fps: u32, max_fps: Option<u32>) -> AbrPlan {
+    let profiles = built_in_profiles();
+    AbrPlan {
+        rungs: vec![PlannedRung {
+            profile: profiles[2].clone(), // 720p
+            target_width: 1280,
+            target_height: 720,
+            gop_frames: target_fps * 2,
+        }],
+        target_fps,
+        max_fps,
+        include_audio: true,
+        segment_duration_secs: 4,
+    }
+}
+
+#[test]
+fn nvenc_with_cuda_scale_builds_zero_copy_gpu_filtergraph() {
+    let plan = two_rung_plan(30, None);
+    let args = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Nvenc,
+        VideoTranscodeOptions {
+            preset: "veryfast",
+            threads: 0,
+            supports_hw_scale: true,
+        },
+    );
+    let joined = args.join(" ");
+
+    let hwaccel_pos = joined
+        .find("-hwaccel cuda -hwaccel_output_format cuda")
+        .expect("CUDA hwaccel flags must be present");
+    let input_pos = joined.find("-i /tmp/in.mp4").expect("-i input must be present");
+    assert!(
+        hwaccel_pos < input_pos,
+        "CUDA hwaccel flags must precede -i input: {joined}"
+    );
+    assert!(joined.contains("[0:v]setpts=PTS-STARTPTS,split=2[v0_in][v1_in]"));
+    assert!(joined.contains("[v0_in]scale_cuda=w=1280:h=720:format=yuv420p[v0]"));
+    assert!(joined.contains("[v1_in]scale_cuda=w=640:h=360:format=yuv420p[v1]"));
+    assert!(!joined.contains("flags=lanczos"));
+    assert!(!joined.contains("-pix_fmt yuv420p"));
+    assert!(joined.contains("-c:v h264_nvenc"));
+    assert!(joined.contains("-preset p2"));
+    assert!(joined.contains("-spatial-aq 1"));
+    assert!(joined.contains("-rc vbr"));
+
+    let medium_args = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &single_rung_plan(30, None),
+        DetectedEncoder::Nvenc,
+        VideoTranscodeOptions {
+            preset: "medium",
+            threads: 2,
+            supports_hw_scale: true,
+        },
+    )
+    .join(" ");
+    assert!(medium_args.contains("[0:v]setpts=PTS-STARTPTS,scale_cuda=w=1280:h=720:format=yuv420p[v0]"));
+    assert!(medium_args.contains("-preset p4"));
+    assert!(medium_args.contains("-spatial-aq 1"));
+
+    assert_eq!(map_nvenc_preset("ultrafast"), "p1");
+    assert_eq!(map_nvenc_preset("superfast"), "p1");
+    assert_eq!(map_nvenc_preset("veryfast"), "p2");
+    assert_eq!(map_nvenc_preset("faster"), "p3");
+    assert_eq!(map_nvenc_preset("fast"), "p3");
+    assert_eq!(map_nvenc_preset("medium"), "p4");
+    assert_eq!(map_nvenc_preset("slow"), "p5");
+    assert_eq!(map_nvenc_preset("slower"), "p6");
+    assert_eq!(map_nvenc_preset("veryslow"), "p7");
+    assert_eq!(map_nvenc_preset("p6"), "p6");
+}
+
+#[test]
+fn nvenc_without_cuda_scale_falls_back_gracefully() {
+    let plan = two_rung_plan(30, None);
+    let args = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Nvenc,
+        VideoTranscodeOptions {
+            preset: "veryfast",
+            threads: 0,
+            supports_hw_scale: false,
+        },
+    );
+    let joined = args.join(" ");
+
+    assert!(!joined.contains("-hwaccel cuda"));
+    assert!(!joined.contains("-hwaccel_output_format cuda"));
+    assert!(!joined.contains("scale_cuda"));
+    assert!(joined.contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,split=2[v0_in][v1_in]"));
+    assert!(joined.contains("[v0_in]scale=1280:720:flags=lanczos[v0]"));
+    assert!(joined.contains("[v1_in]scale=640:360:flags=lanczos[v1]"));
+    assert!(joined.contains("-c:v h264_nvenc"));
+    assert!(joined.contains("-preset p2"));
+    assert!(joined.contains("-spatial-aq 1"));
+    assert!(joined.contains("-pix_fmt yuv420p"));
+}
+
+#[test]
+fn qsv_and_vaapi_zero_copy_vs_fallback_filtergraphs() {
+    let plan = two_rung_plan(30, None);
+
+    let qsv_hw = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Qsv,
+        VideoTranscodeOptions {
+            preset: "faster",
+            threads: 0,
+            supports_hw_scale: true,
+        },
+    )
+    .join(" ");
+    let qsv_pos = qsv_hw
+        .find("-hwaccel qsv -hwaccel_output_format qsv")
+        .expect("QSV hwaccel flags must be present");
+    assert!(qsv_pos < qsv_hw.find("-i /tmp/in.mp4").unwrap());
+    assert!(qsv_hw.contains("[v0_in]scale_qsv=w=1280:h=720:format=nv12[v0]"));
+    assert!(qsv_hw.contains("[v1_in]scale_qsv=w=640:h=360:format=nv12[v1]"));
+    assert!(qsv_hw.contains("-c:v h264_qsv -preset faster"));
+    assert!(!qsv_hw.contains("-pix_fmt yuv420p"));
+
+    let qsv_cpu = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Qsv,
+        VideoTranscodeOptions {
+            preset: "faster",
+            threads: 0,
+            supports_hw_scale: false,
+        },
+    )
+    .join(" ");
+    assert!(!qsv_cpu.contains("-hwaccel qsv"));
+    assert!(!qsv_cpu.contains("scale_qsv"));
+    assert!(qsv_cpu.contains("[v0_in]scale=1280:720:flags=lanczos[v0]"));
+    assert!(qsv_cpu.contains("-pix_fmt yuv420p"));
+
+    let vaapi_hw = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Vaapi,
+        VideoTranscodeOptions {
+            preset: "veryfast",
+            threads: 0,
+            supports_hw_scale: true,
+        },
+    )
+    .join(" ");
+    let vaapi_pos = vaapi_hw
+        .find(&format!(
+            "-vaapi_device {DEFAULT_VAAPI_DEVICE} -hwaccel vaapi -hwaccel_output_format vaapi"
+        ))
+        .expect("VAAPI zero-copy flags must be present");
+    assert!(vaapi_pos < vaapi_hw.find("-i /tmp/in.mp4").unwrap());
+    assert!(vaapi_hw.contains("[v0_in]scale_vaapi=w=1280:h=720:format=nv12[v0]"));
+    assert!(vaapi_hw.contains("[v1_in]scale_vaapi=w=640:h=360:format=nv12[v1]"));
+    assert!(!vaapi_hw.contains("hwupload"));
+    assert!(!vaapi_hw.contains("-pix_fmt yuv420p"));
+
+    let vaapi_cpu = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Vaapi,
+        VideoTranscodeOptions {
+            preset: "veryfast",
+            threads: 0,
+            supports_hw_scale: false,
+        },
+    )
+    .join(" ");
+    assert!(!vaapi_cpu.contains("-hwaccel_output_format vaapi"));
+    assert!(!vaapi_cpu.contains("scale_vaapi"));
+    assert!(vaapi_cpu.contains("[v0_in]scale=1280:720:flags=lanczos,format=nv12,hwupload[v0]"));
+}
+
+#[test]
+fn max_fps_caps_60fps_output_rungs() {
+    let probe_60 = MediaProbe {
+        width: 1920,
+        height: 1080,
+        rotation_deg: 0,
+        display_width: 1920,
+        display_height: 1080,
+        fps: 60.0,
+        duration_secs: 10.0,
+        has_audio: true,
+        video_codec: "h264".to_string(),
+        audio_codec: Some("aac".to_string()),
+    };
+    let cfg = TranscoderConfig {
+        max_fps: Some(30),
+        segment_duration_secs: 4,
+        keyframe_interval_secs: 2,
+        ..TranscoderConfig::default()
+    };
+
+    let plan = AbrLadderPlanner::plan(&probe_60, &built_in_profiles(), &cfg).unwrap();
+    assert_eq!(plan.target_fps, 30);
+    assert_eq!(plan.max_fps, Some(30));
+    assert_eq!(plan.rungs[0].gop_frames, 60);
+
+    let cpu_joined = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in60.mp4"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Libx264,
+        VideoTranscodeOptions::default(),
+    )
+    .join(" ");
+    assert!(cpu_joined.contains("setpts=PTS-STARTPTS,fps=30,format=yuv420p"));
+    assert!(cpu_joined.contains("-fps_mode cfr -r 30 -g 60 -keyint_min 60"));
+
+    let chunk_joined = build_chunk_video_args_with_hw_options(
+        Path::new("/tmp/chunk_0000.mkv"),
+        Path::new("/tmp/work"),
+        &plan,
+        DetectedEncoder::Nvenc,
+        VideoTranscodeOptions {
+            preset: "medium",
+            threads: 2,
+            supports_hw_scale: true,
+        },
+    )
+    .join(" ");
+    assert!(chunk_joined.contains("-hwaccel cuda -hwaccel_output_format cuda"));
+    assert!(chunk_joined.contains("scale_cuda=w=1920:h=1080:format=yuv420p"));
+    // GPU zero-copy frames must not pass through CPU fps filter, relying on -fps_mode cfr -r 30 instead
+    assert!(!chunk_joined.contains(",fps=30"));
+    assert!(chunk_joined.contains("-fps_mode cfr -r 30 -g 60 -keyint_min 60"));
+
+    // Never upsamples a 24fps source when max_fps is higher (e.g. 30)
+    let probe_24 = MediaProbe {
+        fps: 24.0,
+        ..probe_60
+    };
+    let plan_24 = AbrLadderPlanner::plan(&probe_24, &built_in_profiles(), &cfg).unwrap();
+    assert_eq!(plan_24.target_fps, 24);
+    assert_eq!(plan_24.rungs[0].gop_frames, 48);
+}
+
+#[test]
+fn hw_filter_probe_parsing_detects_scale_filters_and_hwaccels() {
+    let filters_with_cuda_vaapi = "\
+Filters:\n\
+  T.. = Timeline support\n\
+  .S. = Slice threading\n\
+  ------\n\
+ .. scale             V->V       Scale the input video size.\n\
+ .. scale_cuda        V->V       GPU accelerated video resizer\n\
+ .. scale_vaapi       V->V       Scale to/from VAAPI surfaces.\n";
+
+    let hwaccels_cuda = "Hardware acceleration methods:\ncuda\nvideotoolbox\n";
+
+    assert!(has_filter(filters_with_cuda_vaapi, "scale_cuda"));
+    assert!(has_filter(filters_with_cuda_vaapi, "scale_vaapi"));
+    assert!(!has_filter(filters_with_cuda_vaapi, "scale_qsv"));
+    assert!(!has_filter(filters_with_cuda_vaapi, "Timeline"));
+
+    assert!(has_hwaccel(hwaccels_cuda, "cuda"));
+    assert!(!has_hwaccel(hwaccels_cuda, "vaapi"));
+    assert!(!has_hwaccel(hwaccels_cuda, "methods:"));
+
+    assert!(supports_hw_scale_from_filters(
+        filters_with_cuda_vaapi,
+        DetectedEncoder::Nvenc
+    ));
+    assert!(!supports_hw_scale_from_filters(
+        filters_with_cuda_vaapi,
+        DetectedEncoder::Qsv
+    ));
+    assert!(!supports_hw_scale_from_filters(
+        filters_with_cuda_vaapi,
+        DetectedEncoder::VideoToolbox
+    ));
+    assert!(!supports_hw_scale_from_filters(
+        filters_with_cuda_vaapi,
+        DetectedEncoder::Libx264
+    ));
+
+    assert!(supports_hw_scale_from_probes(
+        filters_with_cuda_vaapi,
+        hwaccels_cuda,
+        DetectedEncoder::Nvenc
+    ));
+    assert!(!supports_hw_scale_from_probes(
+        filters_with_cuda_vaapi,
+        hwaccels_cuda,
+        DetectedEncoder::Vaapi
+    ));
+}
+
+#[test]
+fn max_fps_validation_and_serde_backwards_compat() {
+    assert!(validate_max_fps(None).is_ok());
+    assert!(validate_max_fps(Some(1)).is_ok());
+    assert!(validate_max_fps(Some(30)).is_ok());
+    assert!(validate_max_fps(Some(240)).is_ok());
+    assert!(matches!(validate_max_fps(Some(0)), Err(CoreError::Validation(_))));
+    assert!(matches!(validate_max_fps(Some(241)), Err(CoreError::Validation(_))));
+
+    let caps: MediaCapabilities =
+        serde_json::from_str(r#"{"ffmpeg_available":true,"ffprobe_available":true,"shaka_available":false,"encoder":"libx264"}"#)
+            .unwrap();
+    assert!(!caps.supports_hw_scale);
+
+    let cfg: TranscoderConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(cfg.max_fps, None);
+
+    let media_defaults: MediaDefaultsSpec = serde_json::from_str("{}").unwrap();
+    assert_eq!(media_defaults.max_fps, None);
+
+    let worker_opts: WorkerTranscodeOptions = serde_json::from_str("{}").unwrap();
+    assert_eq!(worker_opts.max_fps, None);
+
+    // Ensure TranscodeRequest compiles with max_fps
+    let req_json = serde_json::to_string(&TranscodeRequest {
+        video_id: "v1".into(),
+        input_path: "/tmp/in.mp4".into(),
+        output_dir: "/tmp/out".into(),
+        probe: MediaProbe {
+            width: 1280,
+            height: 720,
+            rotation_deg: 0,
+            display_width: 1280,
+            display_height: 720,
+            fps: 60.0,
+            duration_secs: 5.0,
+            has_audio: false,
+            video_codec: "h264".into(),
+            audio_codec: None,
+        },
+        profiles: built_in_profiles(),
+        accel: stream_core::AccelMode::Auto,
+        segment_duration_secs: 4,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 0,
+        chunk_segment_secs: 20,
+        chunk_max_parallel: 2,
+        remux_if_compatible: false,
+        encode_preset: None,
+        ffmpeg_threads: 0,
+        max_fps: Some(30),
+        encryption: None,
+    })
+    .unwrap();
+    let decoded_req: TranscodeRequest = serde_json::from_str(&req_json).unwrap();
+    assert_eq!(decoded_req.max_fps, Some(30));
+}
+
+#[tokio::test]
+async fn detect_capabilities_populates_supports_hw_scale_cleanly() {
+    let cpu_caps = detect_capabilities(AccelMode::Cpu, PackagerMode::Ffmpeg).await;
+    assert_eq!(cpu_caps.encoder, DetectedEncoder::Libx264);
+    assert!(!cpu_caps.supports_hw_scale);
+
+    let auto_caps = detect_capabilities(AccelMode::Auto, PackagerMode::Auto).await;
+    #[cfg(target_os = "macos")]
+    assert!(!auto_caps.supports_hw_scale);
+    let _ = auto_caps;
+}
+
+#[tokio::test]
+async fn live_ffmpeg_transcode_caps_60fps_source_to_30fps_and_disables_remux() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_mp4 = dir.path().join("src_60fps.mp4");
+    let output_dir = dir.path().join("out");
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=1:size=640x360:rate=60",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo",
+        "-t",
+        "1",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+    ]);
+    cmd.arg(&input_mp4);
+    let gen = run_sandboxed_command(
+        cmd,
+        SubprocessLimits::for_probe(Duration::from_secs(20)),
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(gen.status.success(), "{}", gen.stderr_tail_joined());
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&input_mp4).await.unwrap();
+    assert!((probe.fps - 60.0).abs() < 1.0, "expected ~60fps, got {}", probe.fps);
+
+    let profiles = vec![built_in_profiles().into_iter().find(|p| p.name == "360p").unwrap()];
+    let req = TranscodeRequest {
+        video_id: "vid_cap_30".into(),
+        input_path: input_mp4,
+        output_dir,
+        probe,
+        profiles,
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 0,
+        chunk_segment_secs: 20,
+        chunk_max_parallel: 1,
+        remux_if_compatible: true,
+        encode_preset: Some("ultrafast".into()),
+        ffmpeg_threads: 1,
+        max_fps: Some(30),
+        encryption: None,
+    };
+
+    let progress: ProgressSink = Arc::new(|_| {});
+    let artifacts = FfmpegTranscoder::with_encoder(DetectedEncoder::Libx264)
+        .transcode(req, progress, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(artifacts.tracks.len(), 1);
+    assert_eq!(artifacts.tracks[0].fps, Some(30.0));
+
+    let out_probe = inspector.probe(&artifacts.tracks[0].file_path).await.unwrap();
+    assert!(
+        (out_probe.fps - 30.0).abs() < 0.5,
+        "expected transcoded output capped at ~30fps, got {}",
+        out_probe.fps
+    );
+}

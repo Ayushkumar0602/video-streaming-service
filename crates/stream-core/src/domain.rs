@@ -1081,6 +1081,7 @@ impl RuntimePolicySnapshot {
                 encryption_mode: cfg.transcoder.encryption_mode.clone(),
                 encode_preset: cfg.transcoder.encode_preset.clone(),
                 ffmpeg_threads: cfg.transcoder.ffmpeg_threads,
+                max_fps: cfg.transcoder.max_fps,
                 segment_duration_secs: cfg.transcoder.segment_duration_secs,
                 gop_size: cfg
                     .transcoder
@@ -1484,11 +1485,14 @@ impl fmt::Display for DetectedEncoder {
 
 /// Runtime availability of external media tooling and the selected H.264 encoder.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MediaCapabilities {
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
     pub shaka_available: bool,
     pub encoder: DetectedEncoder,
+    #[serde(default)]
+    pub supports_hw_scale: bool,
 }
 
 /// Worker node capabilities and staging capacity sent when claiming jobs via the Worker Control API.
@@ -1659,6 +1663,8 @@ pub struct WorkerTranscodeOptions {
     pub remux_if_compatible: bool,
     pub encode_preset: String,
     pub ffmpeg_threads: usize,
+    #[serde(default)]
+    pub max_fps: Option<u32>,
     pub segment_duration_secs: u32,
     pub gop_size: u32,
     pub keyframe_interval_secs: u32,
@@ -1682,6 +1688,7 @@ impl Default for WorkerTranscodeOptions {
             remux_if_compatible: false,
             encode_preset: "veryfast".to_string(),
             ffmpeg_threads: 0,
+            max_fps: None,
             segment_duration_secs: 4,
             gop_size: 96,
             keyframe_interval_secs: 2,

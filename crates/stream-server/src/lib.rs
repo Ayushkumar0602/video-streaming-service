@@ -570,6 +570,7 @@ pub async fn build_remote_worker_runtime(
         Arc::new(FfprobeInspector::new().with_timeout(probe_timeout));
     let transcoder: Arc<dyn TranscodeEngine> = Arc::new(
         FfmpegTranscoder::with_encoder(capabilities.encoder)
+            .with_hw_scale(capabilities.supports_hw_scale)
             .with_probe_timeout(probe_timeout)
             .with_timeout(transcode_timeout),
     );
@@ -857,6 +858,7 @@ fn build_worker_orchestrator(
         Arc::new(FfprobeInspector::new().with_timeout(probe_timeout));
     let transcoder: Arc<dyn TranscodeEngine> = Arc::new(
         FfmpegTranscoder::with_encoder(capabilities.encoder)
+            .with_hw_scale(capabilities.supports_hw_scale)
             .with_probe_timeout(probe_timeout)
             .with_timeout(transcode_timeout),
     );

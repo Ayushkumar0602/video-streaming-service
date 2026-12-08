@@ -103,6 +103,7 @@ async fn build_phase3_state(
             ffprobe_available: true,
             shaka_available: false,
             encoder: DetectedEncoder::VideoToolbox,
+            supports_hw_scale: false,
         },
         diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
         manifest_cache: Arc::new(BoundedManifestCache::default()),

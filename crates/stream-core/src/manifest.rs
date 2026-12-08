@@ -318,6 +318,8 @@ pub struct MediaDefaultsSpec {
     pub encryption_mode: String,
     pub encode_preset: String,
     pub ffmpeg_threads: usize,
+    #[serde(default)]
+    pub max_fps: Option<u32>,
     #[serde(default = "default_segment_duration_secs")]
     pub segment_duration_secs: u32,
     #[serde(default = "default_gop_size")]
@@ -337,6 +339,7 @@ impl Default for MediaDefaultsSpec {
             encryption_mode: "none".to_string(),
             encode_preset: "veryfast".to_string(),
             ffmpeg_threads: 0,
+            max_fps: None,
             segment_duration_secs: default_segment_duration_secs(),
             gop_size: default_gop_size(),
         }
@@ -841,6 +844,7 @@ pub fn validate_media_defaults_with_custom(
     custom_profile_names: &[String],
 ) -> CoreResult<()> {
     crate::validate_encode_preset(&media.encode_preset)?;
+    crate::validate_max_fps(media.max_fps)?;
     if media.segment_duration_secs == 0 || media.segment_duration_secs > 60 {
         return Err(CoreError::Validation(format!(
             "spec.media_defaults.segment_duration_secs ({}) must be between 1 and 60 seconds",

@@ -1153,6 +1153,7 @@ impl MediaPipelineRunner {
                     remux_if_compatible: effective_transcoder.remux_if_compatible,
                     encode_preset: Some(effective_transcoder.encode_preset.clone()),
                     ffmpeg_threads: effective_transcoder.ffmpeg_threads,
+                    max_fps: effective_transcoder.max_fps,
                     encryption: None,
                 },
                 cancel,
@@ -1387,7 +1388,11 @@ impl MediaPipelineRunner {
         source_fps: f64,
     ) -> TranscoderConfig {
         let seg_dur = manifest.transcode.segment_duration_secs.max(1);
-        let fps = Some(source_fps)
+        let capped_source_fps = match manifest.transcode.max_fps {
+            Some(cap) if cap > 0 => source_fps.min(f64::from(cap)),
+            _ => source_fps,
+        };
+        let fps = Some(capped_source_fps)
             .filter(|f| f.is_finite() && *f > 0.0)
             .map(|f| f.round().clamp(1.0, 120.0) as u32)
             .unwrap_or(24);
@@ -1427,6 +1432,7 @@ impl MediaPipelineRunner {
                 .unwrap_or_else(|| "none".to_string()),
             encode_preset: manifest.transcode.encode_preset.clone(),
             ffmpeg_threads: manifest.transcode.ffmpeg_threads,
+            max_fps: manifest.transcode.max_fps,
             probe_timeout_secs: manifest.transcode.probe_timeout_secs.max(1),
             transcode_timeout_secs: manifest.transcode.transcode_timeout_secs.max(1),
             custom_profiles: Default::default(),

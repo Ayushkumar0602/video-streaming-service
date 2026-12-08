@@ -9,8 +9,9 @@ pub mod splitter;
 pub mod transcoder;
 
 pub use hw::{
-    build_encoder_probe_args, detect_capabilities, probe_encoder_usable, select_encoder,
-    DetectedEncoder, MediaCapabilities, DEFAULT_VAAPI_DEVICE,
+    build_encoder_probe_args, detect_capabilities, has_filter, has_hwaccel, hw_scale_filter_name,
+    hwaccel_name, probe_encoder_usable, select_encoder, supports_hw_scale_from_filters,
+    supports_hw_scale_from_probes, DetectedEncoder, MediaCapabilities, DEFAULT_VAAPI_DEVICE,
 };
 pub use packager::{
     build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout,
@@ -26,13 +27,15 @@ pub use process::{
     CONCAT_FORMAT_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
 };
 pub use splitter::{
-    build_audio_extract_args, build_chunk_video_args, build_chunk_video_args_with_options,
-    build_concat_args, build_concat_list_content, build_gop_split_args, should_split_transcode,
+    build_audio_extract_args, build_chunk_video_args, build_chunk_video_args_with_hw_options,
+    build_chunk_video_args_with_options, build_concat_args, build_concat_list_content,
+    build_gop_split_args, should_split_transcode,
 };
 pub use transcoder::{
-    build_ffmpeg_args, build_ffmpeg_args_with_options, build_remux_copy_args,
-    build_storyboard_args, build_storyboard_vtt, build_thumbnail_args, build_video_ladder_args,
-    collect_sorted_chunks_with, collect_valid_chunks_parallel, collect_valid_chunks_parallel_with,
-    compute_storyboard_plan, parse_progress_line, resolve_per_chunk_threads, FfmpegTranscoder,
-    StoryboardPlan,
+    build_ffmpeg_args, build_ffmpeg_args_with_hw_options, build_ffmpeg_args_with_options,
+    build_remux_copy_args, build_storyboard_args, build_storyboard_vtt, build_thumbnail_args,
+    build_video_ladder_args, build_video_ladder_args_with_hw_options, collect_sorted_chunks_with,
+    collect_valid_chunks_parallel, collect_valid_chunks_parallel_with, compute_storyboard_plan,
+    map_nvenc_preset, parse_progress_line, resolve_per_chunk_threads, FfmpegTranscoder,
+    StoryboardPlan, VideoTranscodeOptions,
 };

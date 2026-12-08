@@ -8,7 +8,7 @@ use crate::process::{
     harden_ffmpeg_input_args, harden_user_media_input_args, has_uri_or_ffmpeg_protocol_scheme,
     CONCAT_FORMAT_WHITELIST, FILE_PIPE_PROTOCOL_WHITELIST,
 };
-use crate::transcoder::build_video_ladder_args;
+use crate::transcoder::{build_video_ladder_args_with_hw_options, VideoTranscodeOptions};
 use crate::{AbrPlan, DetectedEncoder};
 
 /// Returns `true` when source `duration_secs` exceeds both `min_duration_secs` and
@@ -113,7 +113,28 @@ pub fn build_chunk_video_args_with_options(
     preset: &str,
     threads: usize,
 ) -> Vec<String> {
-    build_video_ladder_args(
+    build_chunk_video_args_with_hw_options(
+        chunk_path,
+        chunk_out_dir,
+        plan,
+        encoder,
+        VideoTranscodeOptions {
+            preset,
+            threads,
+            supports_hw_scale: false,
+        },
+    )
+}
+
+/// Builds video-only (`-an`) ABR filtergraph arguments for a GOP chunk with preset, threads, and hw scale options.
+pub fn build_chunk_video_args_with_hw_options(
+    chunk_path: &Path,
+    chunk_out_dir: &Path,
+    plan: &AbrPlan,
+    encoder: DetectedEncoder,
+    options: VideoTranscodeOptions<'_>,
+) -> Vec<String> {
+    build_video_ladder_args_with_hw_options(
         chunk_path,
         chunk_out_dir,
         plan,
@@ -121,8 +142,7 @@ pub fn build_chunk_video_args_with_options(
         false,
         true,
         false,
-        preset,
-        threads,
+        options,
     )
 }
 
@@ -223,6 +243,7 @@ mod tests {
                 },
             ],
             target_fps: 30,
+            max_fps: None,
             include_audio: true,
             segment_duration_secs: 2,
         }

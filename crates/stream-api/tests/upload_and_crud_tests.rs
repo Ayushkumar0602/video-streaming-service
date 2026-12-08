@@ -77,6 +77,7 @@ async fn test_harness_with_logs(
         ffprobe_available: true,
         shaka_available: false,
         encoder: DetectedEncoder::VideoToolbox,
+        supports_hw_scale: false,
     };
 
     let rate_limiter = Arc::new(TokenBucketRateLimiter::from_config(&config.server));

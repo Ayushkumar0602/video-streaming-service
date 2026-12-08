@@ -629,6 +629,18 @@ pub fn validate_encode_preset(raw: &str) -> CoreResult<String> {
     }
 }
 
+/// Validates an optional maximum output framerate cap (`1..=240` fps when set).
+pub fn validate_max_fps(max_fps: Option<u32>) -> CoreResult<()> {
+    if let Some(fps) = max_fps {
+        if fps == 0 || fps > 240 {
+            return Err(CoreError::Validation(format!(
+                "max_fps ({fps}) must be between 1 and 240"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Transcoder and packager pipeline configuration (`[transcoder]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -664,6 +676,9 @@ pub struct TranscoderConfig {
     /// Thread cap per ffmpeg transcode process (`0` = auto-balanced across parallel chunks).
     #[serde(default)]
     pub ffmpeg_threads: usize,
+    /// Optional maximum output framerate cap (`None` = preserve source fps clamped to `15..=60`).
+    #[serde(default)]
+    pub max_fps: Option<u32>,
     /// Maximum wall-clock seconds allowed for a single media probe (`ffprobe`) invocation.
     #[serde(default = "default_probe_timeout_secs")]
     pub probe_timeout_secs: u64,
@@ -697,6 +712,7 @@ impl Default for TranscoderConfig {
             encryption_mode: default_encryption_mode(),
             encode_preset: default_encode_preset(),
             ffmpeg_threads: 0,
+            max_fps: None,
             probe_timeout_secs: default_probe_timeout_secs(),
             transcode_timeout_secs: default_transcode_timeout_secs(),
             custom_profiles: BTreeMap::new(),
@@ -1443,6 +1459,7 @@ impl AppConfig {
             ));
         }
         validate_encode_preset(&self.transcoder.encode_preset)?;
+        validate_max_fps(self.transcoder.max_fps)?;
         match self
             .transcoder
             .encryption_mode

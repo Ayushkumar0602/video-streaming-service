@@ -146,6 +146,9 @@ pub struct TranscodeRequest {
     /// Optional ffmpeg `-threads` cap (`0` = auto-balanced).
     #[serde(default)]
     pub ffmpeg_threads: usize,
+    /// Optional maximum output framerate cap (`None` = preserve source fps clamped to `15..=60`).
+    #[serde(default)]
+    pub max_fps: Option<u32>,
     /// Reserved seam for future DRM encryption during transcoding.
     pub encryption: Option<EncryptionSpec>,
 }

@@ -898,6 +898,10 @@ pub struct SignedJobClaims {
     pub video_id: String,
     pub tenant_id: Option<String>,
     pub exp_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i32>,
 }
 
 /// Stateless signed execution envelope sent to HTTP/serverless compute workers.
@@ -934,6 +938,29 @@ pub fn mint_job_token(secret: &str, claims: &SignedJobClaims) -> CoreResult<Stri
     mac.update(payload_b64.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     Ok(format!("{payload_b64}.{sig_b64}"))
+}
+
+/// Mints a lease-bound HMAC-SHA256 `job_token` carrying `worker_id` and `attempt` fencing claims.
+pub fn mint_job_token_with_lease(
+    secret: &str,
+    job_id: impl Into<String>,
+    video_id: impl Into<String>,
+    tenant_id: Option<String>,
+    exp_unix: i64,
+    worker_id: impl Into<String>,
+    attempt: i32,
+) -> CoreResult<String> {
+    mint_job_token(
+        secret,
+        &SignedJobClaims {
+            job_id: job_id.into(),
+            video_id: video_id.into(),
+            tenant_id,
+            exp_unix,
+            worker_id: Some(worker_id.into()),
+            attempt: Some(attempt),
+        },
+    )
 }
 
 /// Verifies an HMAC-SHA256 `job_token`, enforcing constant-time signature comparison,
@@ -2064,10 +2091,26 @@ mod tests {
             video_id: "vid_456".into(),
             tenant_id: Some("tenant-a".into()),
             exp_unix: 2_000_000_000,
+            worker_id: Some("worker-a".into()),
+            attempt: Some(2),
         };
         let token = mint_job_token(secret, &claims).unwrap();
         let verified = verify_job_token(secret, &token, "job_123", 1_999_999_000).unwrap();
         assert_eq!(verified, claims);
+
+        let lease_token = mint_job_token_with_lease(
+            secret,
+            "job_123",
+            "vid_456",
+            Some("tenant-a".into()),
+            2_000_000_000,
+            "worker-a",
+            2,
+        )
+        .unwrap();
+        let verified_lease =
+            verify_job_token(secret, &lease_token, "job_123", 1_999_999_000).unwrap();
+        assert_eq!(verified_lease, claims);
 
         assert!(verify_job_token(secret, &token, "job_other", 1_999_999_000).is_err());
         assert!(verify_job_token(secret, &token, "job_123", 2_000_000_001).is_err());

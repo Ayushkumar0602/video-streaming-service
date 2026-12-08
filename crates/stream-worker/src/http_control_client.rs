@@ -161,9 +161,8 @@ impl HttpWorkerControlClient {
 
     /// Resolves an [`HttpWorkerControlClient`] from `STREAM_CONTROL_PLANE_URL` if configured.
     ///
-    /// Resolves the worker control bearer token from `STREAM_WORKER_CONTROL_TOKEN`,
-    /// `STREAM_DISPATCH_WEBHOOK_SECRET`, `STREAM_MASTER_KEY`, `auth.jwt_hs256_secret`, or
-    /// `webhooks.secret` (never requiring `STREAM_MASTER_KEY`).
+    /// Resolves the worker control bearer token (>=32 bytes) from `STREAM_WORKER_CONTROL_TOKEN`,
+    /// `STREAM_DISPATCH_WEBHOOK_SECRET`, or `STREAM_MASTER_KEY`.
     pub fn from_env(cfg: &AppConfig) -> CoreResult<Option<Self>> {
         let Some(raw_url) = std::env::var("STREAM_CONTROL_PLANE_URL")
             .ok()
@@ -336,8 +335,9 @@ impl HttpWorkerControlClient {
     }
 }
 
-/// Resolves the optional worker control bearer token from environment/config without requiring `STREAM_MASTER_KEY`.
-pub fn resolve_worker_control_token_from_env(cfg: &AppConfig) -> Option<String> {
+/// Resolves the optional >=32-byte worker control bearer token from worker-control environment
+/// variables (`STREAM_WORKER_CONTROL_TOKEN`, `STREAM_DISPATCH_WEBHOOK_SECRET`, `STREAM_MASTER_KEY`).
+pub fn resolve_worker_control_token_from_env(_cfg: &AppConfig) -> Option<String> {
     for env_key in [
         "STREAM_WORKER_CONTROL_TOKEN",
         "STREAM_DISPATCH_WEBHOOK_SECRET",
@@ -345,25 +345,19 @@ pub fn resolve_worker_control_token_from_env(cfg: &AppConfig) -> Option<String> 
     ] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();
-            if !trimmed.is_empty() {
+            if trimmed.len() >= stream_core::MIN_HMAC_SECRET_BYTES {
                 return Some(trimmed.to_string());
+            }
+            if !trimmed.is_empty() {
+                warn!(
+                    env_var = env_key,
+                    min_bytes = stream_core::MIN_HMAC_SECRET_BYTES,
+                    "ignoring worker control token shorter than minimum required bytes"
+                );
             }
         }
     }
-    cfg.auth
-        .jwt_hs256_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            cfg.webhooks
-                .secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
+    None
 }
 
 fn normalize_control_plane_url(raw: &str) -> CoreResult<String> {

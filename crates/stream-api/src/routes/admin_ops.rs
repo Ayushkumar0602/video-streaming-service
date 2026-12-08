@@ -688,9 +688,12 @@ async fn is_staging_under_pressure(state: &AppState, now: DateTime<Utc>) -> bool
         return false;
     }
     if let Ok(workers) = state.metadata.list_active_workers(now, 90, 200).await {
-        let active: Vec<&AdminWorkerRecord> = workers.iter().filter(|w| !w.is_stale).collect();
-        if !active.is_empty() {
-            return active.iter().any(|w| w.free_staging_bytes < min_free);
+        let with_telemetry: Vec<&AdminWorkerRecord> = workers
+            .iter()
+            .filter(|w| !w.is_stale && w.total_staging_bytes > 0)
+            .collect();
+        if !with_telemetry.is_empty() {
+            return with_telemetry.iter().any(|w| w.free_staging_bytes < min_free);
         }
     }
     if state.config.server.mode == ServerMode::Api {

@@ -37,26 +37,63 @@ use tower::ServiceExt;
 
 const WORKER_SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-async fn setup_control_plane(
-    dir: &TempDir,
-    delete_raw_after_ready: bool,
-    encryption_mode: &str,
-) -> (
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct WorkerEnvGuard {
+    prev: Vec<(&'static str, Option<String>)>,
+}
+
+impl WorkerEnvGuard {
+    fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+        let mut prev = Vec::with_capacity(vars.len());
+        for &(key, val) in vars {
+            prev.push((key, std::env::var(key).ok()));
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { prev }
+    }
+
+    fn with_control_token(token: Option<&str>) -> Self {
+        Self::set(&[
+            ("STREAM_WORKER_CONTROL_TOKEN", token),
+            ("STREAM_DISPATCH_WEBHOOK_SECRET", None),
+            ("STREAM_MASTER_KEY", None),
+        ])
+    }
+}
+
+impl Drop for WorkerEnvGuard {
+    fn drop(&mut self) {
+        for (key, prev_val) in self.prev.drain(..).rev() {
+            match prev_val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+async fn setup_control_plane_with_cfg<F>(dir: &TempDir, customize: F) -> (
     AppState,
     Arc<SqliteMetadataStore>,
     Arc<dyn StorageBackend>,
     axum::Router,
-) {
+)
+where
+    F: FnOnce(&mut AppConfig),
+{
     let mut cfg = AppConfig::default();
     cfg.storage.backend = StorageBackendKind::Local;
     cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
-    cfg.storage.delete_raw_after_ready = delete_raw_after_ready;
     cfg.transcoder.raw_staging_dir = dir.path().join("staging").to_string_lossy().into_owned();
-    cfg.transcoder.encryption_mode = encryption_mode.to_string();
     std::fs::create_dir_all(&cfg.transcoder.raw_staging_dir).unwrap();
     cfg.auth.jwt_hs256_secret = Some(WORKER_SECRET.to_string());
     cfg.webhooks.allow_private_urls = true;
     cfg.security.allow_unauthenticated_admin = true;
+    customize(&mut cfg);
 
     let db_path = dir.path().join("cp.db");
     let metadata = Arc::new(
@@ -112,6 +149,23 @@ async fn setup_control_plane(
     };
     let router = build_control_plane_router(state.clone(), None);
     (state, metadata, storage, router)
+}
+
+async fn setup_control_plane(
+    dir: &TempDir,
+    delete_raw_after_ready: bool,
+    encryption_mode: &str,
+) -> (
+    AppState,
+    Arc<SqliteMetadataStore>,
+    Arc<dyn StorageBackend>,
+    axum::Router,
+) {
+    setup_control_plane_with_cfg(dir, |cfg| {
+        cfg.storage.delete_raw_after_ready = delete_raw_after_ready;
+        cfg.transcoder.encryption_mode = encryption_mode.to_string();
+    })
+    .await
 }
 
 async fn seed_queued_job(
@@ -170,6 +224,8 @@ fn path_and_query(url: &str) -> String {
 
 #[tokio::test]
 async fn http_worker_protocol_full_lifecycle() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (state, metadata, storage, app) = setup_control_plane(&dir, true, "aes128").await;
     let raw_payload = b"simulated-raw-mp4-bytes-0123456789";
@@ -474,6 +530,8 @@ async fn http_worker_protocol_full_lifecycle() {
 
 #[tokio::test]
 async fn http_worker_heartbeat_signals_cancel_after_admin_delete() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (state, _metadata, storage, app) = setup_control_plane(&dir, false, "none").await;
     let job_id =
@@ -549,6 +607,8 @@ async fn http_worker_heartbeat_signals_cancel_after_admin_delete() {
 
 #[tokio::test]
 async fn http_worker_fail_records_retry_and_dead_letter_outbox() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (state, metadata, storage, app) = setup_control_plane(&dir, false, "none").await;
     let job_id = seed_queued_job(
@@ -774,6 +834,8 @@ impl Packager for StubPackager {
 
 #[tokio::test]
 async fn http_worker_control_client_and_runner_e2e_over_tcp() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (state, metadata, storage, app) = setup_control_plane(&dir, true, "aes128").await;
     let raw_payload = b"e2e-http-worker-raw-source-bytes";
@@ -855,6 +917,8 @@ async fn http_worker_control_client_and_runner_e2e_over_tcp() {
 
 #[tokio::test]
 async fn http_worker_rejects_tampered_tokens_and_object_traversal() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (state, _metadata, storage, _app) = setup_control_plane(&dir, false, "none").await;
     let admin_app = build_admin_router(state.clone(), None);
@@ -904,6 +968,8 @@ async fn http_worker_rejects_tampered_tokens_and_object_traversal() {
             video_id: "vid_sec_1".into(),
             tenant_id: None,
             exp_unix: Utc::now().timestamp() + 300,
+            worker_id: None,
+            attempt: None,
         },
     )
     .unwrap();
@@ -969,6 +1035,8 @@ async fn http_worker_rejects_tampered_tokens_and_object_traversal() {
 
 #[tokio::test]
 async fn control_secret_resolves_job_beyond_200_job_cap() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (state, metadata, storage, app) = setup_control_plane(&dir, false, "none").await;
 
@@ -1095,6 +1163,8 @@ impl JobQueue for FailingOnceQueue {
 
 #[tokio::test]
 async fn complete_propagates_transient_queue_error_and_allows_clean_idempotent_retry() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (mut state, metadata, storage, _) = setup_control_plane(&dir, false, "none").await;
     let failing_queue = Arc::new(FailingOnceQueue {
@@ -1268,6 +1338,8 @@ impl StorageBackend for PresignFailStorage {
 
 #[tokio::test]
 async fn complete_rejects_cross_video_playlist_key_and_presign_error_releases_lease() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (mut state, metadata, base_storage, _) = setup_control_plane(&dir, false, "none").await;
 
@@ -1387,4 +1459,627 @@ async fn complete_rejects_cross_video_playlist_key_and_presign_error_releases_le
         metadata.get_video("vid_presign_err").await.unwrap().status,
         VideoStatus::Queued
     );
+}
+
+#[tokio::test]
+async fn stale_worker_token_fenced_after_lease_expiry_and_reclaim() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let dir = TempDir::new().unwrap();
+    let (state, metadata, storage, app) = setup_control_plane(&dir, true, "none").await;
+
+    let job_id = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_fence_1",
+        Some("https://hooks.example.test/fence"),
+        3,
+        b"raw-fence-bytes",
+    )
+    .await;
+
+    // 1. Worker A claims Attempt 1
+    let claim_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "worker-A".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_a.status(), StatusCode::OK);
+    let manifest_a: WorkerJobManifest = serde_json::from_slice(
+        &claim_a.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(manifest_a.attempt, 1);
+
+    // 2. Simulate lease expiry in SQLite and Worker B claiming Attempt 2
+    sqlx::query("UPDATE jobs SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1")
+        .bind(&job_id)
+        .execute(metadata.pool())
+        .await
+        .unwrap();
+
+    let claim_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "worker-B".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_b.status(), StatusCode::OK);
+    let manifest_b: WorkerJobManifest = serde_json::from_slice(
+        &claim_b.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(manifest_b.attempt, 2);
+
+    // 3. Stale Worker A tries /presign-uploads, /complete, /fail, /release with its unexpired Attempt 1 token -> all 409 Conflict!
+    let stale_presign = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/presign-uploads"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "keys": [StorageKeys::cmaf_master_hls("vid_fence_1").unwrap()]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_presign.status(), StatusCode::CONFLICT);
+
+    let stale_complete_report = WorkerCompletionReport {
+        duration_secs: 15.0,
+        source_width: 640,
+        source_height: 360,
+        has_dash: false,
+        encryption_mode: "none".into(),
+        storyboard_key: None,
+        poster_key: None,
+        renditions: vec![Rendition {
+            id: "ren_stale_a".into(),
+            video_id: "vid_fence_1".into(),
+            profile_name: "360p".into(),
+            codec: Codec::H264,
+            audio_codec: Some(AudioCodec::Aac),
+            width: 640,
+            height: 360,
+            bitrate_kbps: 800,
+            audio_kbps: Some(96),
+            playlist_key: StorageKeys::cmaf_file("vid_fence_1", "360p/media.m3u8").unwrap(),
+            size_bytes: Some(100),
+            created_at: Utc::now(),
+        }],
+        stage_timings_ms: HashMap::new(),
+    };
+    let stale_complete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/complete"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&stale_complete_report).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_complete.status(), StatusCode::CONFLICT);
+
+    let stale_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/fail"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "error": "stale worker A failure",
+                        "retryable": false
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_fail.status(), StatusCode::CONFLICT);
+
+    let stale_release = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/release"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "reason": "stale worker A shutdown"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_release.status(), StatusCode::CONFLICT);
+
+    // Worker B's lease and video Processing state remain intact
+    let mid_job = metadata.get_admin_job(&job_id).await.unwrap().unwrap();
+    assert_eq!(mid_job.status, "running");
+    assert_eq!(mid_job.claimed_by.as_deref(), Some("worker-B"));
+    assert_eq!(mid_job.attempt, 2);
+    let mid_video = metadata.get_video("vid_fence_1").await.unwrap();
+    assert_eq!(mid_video.status, VideoStatus::Processing);
+    assert!(metadata.get_renditions("vid_fence_1").await.unwrap().is_empty());
+    assert!(storage
+        .stat(&StorageKeys::raw_source("vid_fence_1", "mp4").unwrap())
+        .await
+        .is_ok());
+
+    // 4. Worker B completes Attempt 2 cleanly -> 200 OK
+    let valid_b_report = WorkerCompletionReport {
+        duration_secs: 45.0,
+        source_width: 1280,
+        source_height: 720,
+        has_dash: false,
+        encryption_mode: "none".into(),
+        storyboard_key: None,
+        poster_key: None,
+        renditions: vec![Rendition {
+            id: "ren_valid_b".into(),
+            video_id: "vid_fence_1".into(),
+            profile_name: "720p".into(),
+            codec: Codec::H264,
+            audio_codec: Some(AudioCodec::Aac),
+            width: 1280,
+            height: 720,
+            bitrate_kbps: 2800,
+            audio_kbps: Some(128),
+            playlist_key: StorageKeys::cmaf_file("vid_fence_1", "720p/media.m3u8").unwrap(),
+            size_bytes: Some(2048),
+            created_at: Utc::now(),
+        }],
+        stage_timings_ms: HashMap::new(),
+    };
+    let comp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/complete"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_b.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&valid_b_report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_b.status(), StatusCode::OK);
+
+    // 5. Stale Worker A still cannot call /complete even after video is Ready -> 409 Conflict
+    let stale_post_ready = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/complete"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&stale_complete_report).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_post_ready.status(), StatusCode::CONFLICT);
+
+    let done_video = metadata.get_video("vid_fence_1").await.unwrap();
+    assert_eq!(done_video.status, VideoStatus::Ready);
+    let done_renditions = metadata.get_renditions("vid_fence_1").await.unwrap();
+    assert_eq!(done_renditions.len(), 1);
+    assert_eq!(done_renditions[0].profile_name, "720p");
+}
+
+#[tokio::test]
+async fn worker_control_rejects_webhook_jwt_and_short_secrets() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let webhook_secret = "webhook-secret-0123456789abcdef012345";
+    let jwt_secret = "jwt-hs256-secret-0123456789abcdef0123";
+    let dir = TempDir::new().unwrap();
+    let (state, _metadata, storage, app) = setup_control_plane_with_cfg(&dir, |cfg| {
+        cfg.webhooks.secret = Some(webhook_secret.into());
+        cfg.auth.jwt_hs256_secret = Some(jwt_secret.into());
+    })
+    .await;
+    let _job_id =
+        seed_queued_job(&state, storage.as_ref(), "vid_sec_iso", None, 3, b"raw").await;
+
+    // 1. With worker env vars unset, neither webhooks.secret nor jwt_hs256_secret may claim jobs
+    {
+        let _env = WorkerEnvGuard::with_control_token(None);
+        for leaked in [webhook_secret, jwt_secret] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/internal/workers/jobs/claim")
+                        .header(header::AUTHORIZATION, format!("Bearer {leaked}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    // 2. <32-byte STREAM_WORKER_CONTROL_TOKEN and STREAM_DISPATCH_WEBHOOK_SECRET are rejected (401)
+    {
+        let short_ctrl = "short-control-token-under-32b";
+        let _env = WorkerEnvGuard::set(&[
+            ("STREAM_WORKER_CONTROL_TOKEN", Some(short_ctrl)),
+            ("STREAM_DISPATCH_WEBHOOK_SECRET", None),
+            ("STREAM_MASTER_KEY", None),
+        ]);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/internal/workers/jobs/claim")
+                    .header(header::AUTHORIZATION, format!("Bearer {short_ctrl}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    {
+        let short_dispatch = "short-dispatch-secret-under32";
+        let _env = WorkerEnvGuard::set(&[
+            ("STREAM_WORKER_CONTROL_TOKEN", None),
+            ("STREAM_DISPATCH_WEBHOOK_SECRET", Some(short_dispatch)),
+            ("STREAM_MASTER_KEY", None),
+        ]);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/internal/workers/jobs/claim")
+                    .header(header::AUTHORIZATION, format!("Bearer {short_dispatch}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 3. Valid >=32-byte STREAM_WORKER_CONTROL_TOKEN succeeds while webhook/jwt secrets still fail 401
+    {
+        let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+        for leaked in [webhook_secret, jwt_secret] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/internal/workers/jobs/claim")
+                        .header(header::AUTHORIZATION, format!("Bearer {leaked}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let ok_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/internal/workers/jobs/claim")
+                    .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn pre_dispatch_prep_error_does_not_leave_video_stuck_processing() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let dir = TempDir::new().unwrap();
+    // aes128 without STREAM_MASTER_KEY or jwt_hs256_secret triggers prep error in resolve_transcode_and_encryption
+    let (state, metadata, storage, app) = setup_control_plane_with_cfg(&dir, |cfg| {
+        cfg.transcoder.encryption_mode = "aes128".into();
+        cfg.auth.jwt_hs256_secret = None;
+    })
+    .await;
+
+    // Case A: retryable attempts remaining -> video stays Queued (never Processing)
+    let job_retryable = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_prep_retry",
+        None,
+        3,
+        b"raw-bytes",
+    )
+    .await;
+    let claim1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "job_id": job_retryable })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim1.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        metadata.get_video("vid_prep_retry").await.unwrap().status,
+        VideoStatus::Queued
+    );
+
+    // Case B: exhausted attempts (max_attempts = 1) -> video transitions cleanly to Failed (never stuck Processing)
+    let job_exhausted = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_prep_exhaust",
+        Some("https://hooks.example.test/prep-fail"),
+        1,
+        b"raw-bytes",
+    )
+    .await;
+    let claim2 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "job_id": job_exhausted })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim2.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        metadata.get_video("vid_prep_exhaust").await.unwrap().status,
+        VideoStatus::Failed
+    );
+    assert_eq!(
+        metadata
+            .get_admin_job(&job_exhausted)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+}
+
+#[tokio::test]
+async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_disk_telemetry() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let dir = TempDir::new().unwrap();
+    let (state, metadata, storage, app) = setup_control_plane_with_cfg(&dir, |cfg| {
+        cfg.server.mode = stream_core::ServerMode::Api;
+        cfg.transcoder.min_free_staging_bytes = 1_000_000_000;
+    })
+    .await;
+
+    let job_ok =
+        seed_queued_job(&state, storage.as_ref(), "vid_hb_ok", None, 2, b"raw-ok").await;
+    let job_fail =
+        seed_queued_job(&state, storage.as_ref(), "vid_hb_fail", None, 1, b"raw-fail").await;
+
+    // Claim job_ok with total_staging_bytes = 0 (BYO worker without disk telemetry)
+    let claim_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "byo-no-disk".into(),
+                        total_staging_bytes: 0,
+                        free_staging_bytes: 0,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_ok.status(), StatusCode::OK);
+    let m_ok: WorkerJobManifest = serde_json::from_slice(
+        &claim_ok.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+
+    // Overview must NOT report staging pressure for BYO worker omitting disk stats (total_staging_bytes == 0)
+    let overview_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/admin/overview")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overview_res.status(), StatusCode::OK);
+    let overview_json: Value = serde_json::from_slice(
+        &overview_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(overview_json["staging_pressure_active"], false);
+
+    // While running, active_jobs == 1
+    let workers_mid = metadata.list_active_workers(Utc::now(), 90, 10).await.unwrap();
+    let byo_mid = workers_mid
+        .iter()
+        .find(|w| w.worker_id == "byo-no-disk")
+        .unwrap();
+    assert_eq!(byo_mid.active_jobs, 1);
+
+    // Completing the job immediately resets active_jobs to 0
+    let comp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_ok}/complete"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", m_ok.lease_token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCompletionReport::default()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_res.status(), StatusCode::OK);
+    let workers_after = metadata.list_active_workers(Utc::now(), 90, 10).await.unwrap();
+    let byo_after = workers_after
+        .iter()
+        .find(|w| w.worker_id == "byo-no-disk")
+        .unwrap();
+    assert_eq!(byo_after.active_jobs, 0);
+
+    // Claim job_fail as a second worker and fail it -> active_jobs resets to 0 immediately
+    let claim_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "byo-fail-w".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_fail.status(), StatusCode::OK);
+    let m_fail: WorkerJobManifest = serde_json::from_slice(
+        &claim_fail.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+
+    let fail_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_fail}/fail"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", m_fail.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "error": "boom", "retryable": false })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_res.status(), StatusCode::OK);
+    let workers_fail = metadata.list_active_workers(Utc::now(), 90, 10).await.unwrap();
+    let fail_w = workers_fail
+        .iter()
+        .find(|w| w.worker_id == "byo-fail-w")
+        .unwrap();
+    assert_eq!(fail_w.active_jobs, 0);
 }

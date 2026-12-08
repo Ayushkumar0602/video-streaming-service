@@ -1288,7 +1288,7 @@ async fn serve_remote_worker_http_listener(
     .await
 }
 
-fn resolve_worker_http_signing_secret(cfg: &AppConfig) -> CoreResult<String> {
+fn resolve_worker_http_signing_secret(_cfg: &AppConfig) -> CoreResult<String> {
     for env_key in [
         "STREAM_MASTER_KEY",
         "STREAM_DISPATCH_WEBHOOK_SECRET",
@@ -1301,18 +1301,10 @@ fn resolve_worker_http_signing_secret(cfg: &AppConfig) -> CoreResult<String> {
             }
         }
     }
-    cfg.auth
-        .jwt_hs256_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| s.len() >= stream_core::MIN_HMAC_SECRET_BYTES)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            CoreError::Validation(
-                "--mode worker-http requires a >=32-byte signing secret via STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, STREAM_WORKER_CONTROL_TOKEN, or auth.jwt_hs256_secret"
-                    .into(),
-            )
-        })
+    Err(CoreError::Validation(
+        "--mode worker-http requires a >=32-byte signing secret via STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, or STREAM_WORKER_CONTROL_TOKEN"
+            .into(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -262,6 +262,7 @@ mod remux_tests {
             has_audio: true,
             video_codec: "h264".into(),
             audio_codec: Some("aac".into()),
+            pix_fmt: Some("yuv420p".into()),
         };
         let plan = AbrLadderPlanner::plan_from_params(&probe, &profiles, 4, 2).unwrap();
         let top = plan.rungs.first().unwrap();

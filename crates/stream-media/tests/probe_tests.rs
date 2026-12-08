@@ -14,6 +14,7 @@ fn parse_ffprobe_detects_portrait_display_matrix_and_missing_audio() {
         {
           "codec_type": "video",
           "codec_name": "h264",
+          "pix_fmt": "yuv420p",
           "width": 1920,
           "height": 1080,
           "avg_frame_rate": "30000/1001",
@@ -29,6 +30,7 @@ fn parse_ffprobe_detects_portrait_display_matrix_and_missing_audio() {
     assert_eq!(probe.display_height, 1920);
     assert!(!probe.has_audio);
     assert_eq!(probe.video_codec, "h264");
+    assert_eq!(probe.pix_fmt.as_deref(), Some("yuv420p"));
     assert_eq!(probe.audio_codec, None);
     assert!((probe.duration_secs - 12.5).abs() < 1e-6);
     assert!((probe.fps - 29.97).abs() < 0.05);

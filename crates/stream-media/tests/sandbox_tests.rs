@@ -495,6 +495,7 @@ async fn uri_scheme_and_disguised_playlist_inputs_are_rejected_without_opening_t
         has_audio: false,
         video_codec: "h264".to_string(),
         audio_codec: None,
+        pix_fmt: Some("yuv420p".to_string()),
     };
 
     let uri_req = TranscodeRequest {

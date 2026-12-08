@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use stream_core::{
-    new_id, AbrProfile, AccelMode, AudioCodec, CoreError, CoreResult, EncodedTrack, ProgressSink,
-    TranscodeArtifacts, TranscodeEngine, TranscodeRequest,
+    new_id, AbrProfile, AccelMode, AudioCodec, CoreError, CoreResult, EncodedTrack, MediaProbe,
+    ProgressSink, TranscodeArtifacts, TranscodeEngine, TranscodeRequest,
 };
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -175,6 +175,51 @@ impl FfmpegTranscoder {
                 ));
         }
         probe_hw_scale_support_with_cancel(encoder, self.probe_timeout, cancel).await
+    }
+
+    async fn run_video_transcode_pass(
+        &self,
+        req: &TranscodeRequest,
+        plan: &AbrPlan,
+        encoder: DetectedEncoder,
+        supports_hw_scale: bool,
+        progress: &ProgressSink,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        let used_chunked = if should_split_transcode(
+            req.probe.duration_secs,
+            req.chunk_split_min_duration_secs,
+            req.chunk_segment_secs,
+        ) {
+            self.transcode_chunked(req, plan, encoder, supports_hw_scale, progress, cancel)
+                .await?
+        } else {
+            false
+        };
+
+        if !used_chunked {
+            let preset = resolve_effective_preset(req.encode_preset.as_deref());
+            let transcode_args = build_ffmpeg_args_with_hw_options(
+                &req.input_path,
+                &req.output_dir,
+                plan,
+                encoder,
+                VideoTranscodeOptions {
+                    preset,
+                    threads: req.ffmpeg_threads,
+                    supports_hw_scale,
+                },
+            );
+            run_ffmpeg_subprocess(
+                &transcode_args,
+                Some((req.probe.duration_secs, progress)),
+                self.transcode_timeout,
+                cancel,
+            )
+            .await?;
+        }
+
+        Ok(())
     }
 
     async fn transcode_chunked(
@@ -729,9 +774,7 @@ impl TranscodeEngine for FfmpegTranscoder {
                 ))
             })?;
 
-        let max_fps_blocks_remux = req
-            .max_fps
-            .is_some_and(|cap| req.probe.fps.is_finite() && req.probe.fps.round() > f64::from(cap));
+        let max_fps_blocks_remux = max_fps_exceeds_cap(req.probe.fps, req.max_fps);
         let remux_only = !max_fps_blocks_remux
             && req.remux_if_compatible
             && plan.rungs.len() == 1
@@ -757,37 +800,23 @@ impl TranscodeEngine for FfmpegTranscoder {
             )
             .await?;
         } else {
-            let used_chunked = if should_split_transcode(
-                req.probe.duration_secs,
-                req.chunk_split_min_duration_secs,
-                req.chunk_segment_secs,
-            ) {
-                self.transcode_chunked(&req, &plan, encoder, supports_hw_scale, &progress, &cancel)
-                    .await?
-            } else {
-                false
-            };
-
-            if !used_chunked {
-                let preset = resolve_effective_preset(req.encode_preset.as_deref());
-                let transcode_args = build_ffmpeg_args_with_hw_options(
-                    &req.input_path,
-                    &req.output_dir,
-                    &plan,
-                    encoder,
-                    VideoTranscodeOptions {
-                        preset,
-                        threads: req.ffmpeg_threads,
-                        supports_hw_scale,
-                    },
-                );
-                run_ffmpeg_subprocess(
-                    &transcode_args,
-                    Some((req.probe.duration_secs, &progress)),
-                    self.transcode_timeout,
-                    &cancel,
-                )
-                .await?;
+            let use_hw_scale = supports_hw_scale && is_zero_copy_hw_compatible(&req.probe);
+            if let Err(err) = self
+                .run_video_transcode_pass(&req, &plan, encoder, use_hw_scale, &progress, &cancel)
+                .await
+            {
+                if use_hw_scale && matches!(err, CoreError::Media(_)) && !cancel.is_cancelled() {
+                    tracing::warn!(
+                        video_id = %req.video_id,
+                        encoder = encoder.as_str(),
+                        error = %err,
+                        "zero-copy GPU filtergraph failed; retrying with CPU scale fallback"
+                    );
+                    self.run_video_transcode_pass(&req, &plan, encoder, false, &progress, &cancel)
+                        .await?;
+                } else {
+                    return Err(err);
+                }
             }
         }
 
@@ -894,12 +923,54 @@ pub fn build_remux_copy_args(
     args
 }
 
-fn resolve_effective_preset(raw: Option<&str>) -> &str {
+/// Returns `true` when `probe` describes an unrotated, hardware-decodable 8-bit 4:2:0 stream
+/// safe for zero-copy GPU decode + `scale_cuda`/`scale_qsv`/`scale_vaapi` filtergraphs.
+pub fn is_zero_copy_hw_compatible(probe: &MediaProbe) -> bool {
+    if probe.rotation_deg.rem_euclid(360) != 0 {
+        return false;
+    }
+    let codec_ok = matches!(
+        probe.video_codec.trim().to_ascii_lowercase().as_str(),
+        "h264" | "hevc" | "h265" | "vp9" | "av1"
+    );
+    if !codec_ok {
+        return false;
+    }
+    probe.pix_fmt.as_deref().is_none_or(|fmt| {
+        matches!(
+            fmt.trim().to_ascii_lowercase().as_str(),
+            "yuv420p" | "nv12" | "yuvj420p"
+        )
+    })
+}
+
+/// Returns `true` when `source_fps` (with non-finite/non-positive values normalized to `30.0`
+/// to match [`AbrLadderPlanner`]) strictly exceeds `max_fps`.
+pub fn max_fps_exceeds_cap(source_fps: f64, max_fps: Option<u32>) -> bool {
+    max_fps.is_some_and(|cap| {
+        let normalized_fps = if source_fps.is_finite() && source_fps > 0.0 {
+            source_fps
+        } else {
+            30.0
+        };
+        normalized_fps > f64::from(cap)
+    })
+}
+
+pub fn resolve_effective_preset(raw: Option<&str>) -> &str {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p)
             if matches!(
                 p.to_ascii_lowercase().as_str(),
-                "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium"
+                "ultrafast"
+                    | "superfast"
+                    | "veryfast"
+                    | "faster"
+                    | "fast"
+                    | "medium"
+                    | "slow"
+                    | "slower"
+                    | "veryslow"
             ) =>
         {
             p

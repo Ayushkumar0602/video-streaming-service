@@ -13,6 +13,7 @@ fn test_probe(display_width: u32, display_height: u32, fps: f64, has_audio: bool
         has_audio,
         video_codec: "h264".to_string(),
         audio_codec: has_audio.then(|| "aac".to_string()),
+        pix_fmt: Some("yuv420p".to_string()),
     }
 }
 

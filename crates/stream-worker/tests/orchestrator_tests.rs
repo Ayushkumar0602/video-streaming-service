@@ -974,6 +974,7 @@ impl MockInspector {
                 has_audio: true,
                 video_codec: "h264".to_string(),
                 audio_codec: Some("aac".to_string()),
+                pix_fmt: Some("yuv420p".to_string()),
             }))),
         }
     }
@@ -2343,6 +2344,7 @@ impl MediaInspector for HardlinkCheckInspector {
             has_audio: true,
             video_codec: "h264".to_string(),
             audio_codec: Some("aac".to_string()),
+            pix_fmt: Some("yuv420p".to_string()),
         })
     }
 }

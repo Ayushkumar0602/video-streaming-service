@@ -105,6 +105,13 @@ impl FfprobeInspector {
             .unwrap_or("unknown")
             .to_string();
 
+        let pix_fmt = video_stream
+            .pix_fmt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
         let audio_stream = parsed
             .streams
             .iter()
@@ -127,6 +134,7 @@ impl FfprobeInspector {
             has_audio,
             video_codec,
             audio_codec,
+            pix_fmt,
         })
     }
 }
@@ -190,6 +198,7 @@ struct FfprobeFormat {
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
+    pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,

@@ -233,6 +233,7 @@ impl MediaInspector for SyntheticInspector {
             has_audio: true,
             video_codec: "h264".into(),
             audio_codec: Some("aac".into()),
+            pix_fmt: Some("yuv420p".into()),
         })
     }
 }

@@ -13,7 +13,7 @@ use crate::webhook::SsrfSafeDnsResolver;
 
 pub use ecs::{AwsSigV4Config, EcsTaskExecutor, EcsTaskRuntimeConfig};
 pub use http_webhook::ExternalWebhookExecutor;
-pub use kubernetes::{KubernetesJobExecutor, KubernetesJobTemplate};
+pub use kubernetes::{KubernetesJobExecutor, KubernetesJobTemplate, KubernetesTokenSource};
 
 pub(crate) fn build_compute_http_client(
     allow_private_endpoints: bool,
@@ -26,10 +26,17 @@ pub(crate) fn build_compute_http_client(
         builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
     }
     if let Some(pem) = ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
-        let cert = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|err| {
+        let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|err| {
             CoreError::Validation(format!("invalid compute TLS CA PEM certificate: {err}"))
         })?;
-        builder = builder.add_root_certificate(cert);
+        if certs.is_empty() {
+            return Err(CoreError::Validation(
+                "invalid compute TLS CA PEM certificate: no PEM certificates found".into(),
+            ));
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder
         .build()

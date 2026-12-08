@@ -2,6 +2,7 @@
 //! Core worker orchestration never depends on vendor APIs; ECS SigV4 signing stays contained here.
 
 use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -14,6 +15,7 @@ use stream_core::{
 };
 
 use super::build_compute_http_client;
+use crate::dispatch::aws_creds::AwsCredentialChain;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -48,15 +50,17 @@ pub struct EcsTaskRuntimeConfig {
     pub ephemeral_storage_gib: Option<u32>,
 }
 
-/// Dispatches each job to AWS ECS `RunTask` (native SigV4 or private HTTP bridge).
+/// Dispatches each job to AWS ECS `RunTask` with native SigV4 signing.
 #[derive(Clone, Debug)]
 pub struct EcsTaskExecutor {
     endpoint_url: String,
     cluster: String,
     task_definition: String,
     container_name: String,
+    region: String,
     runtime: EcsTaskRuntimeConfig,
     sigv4: Option<AwsSigV4Config>,
+    credential_chain: Arc<AwsCredentialChain>,
     http: reqwest::Client,
 }
 
@@ -78,19 +82,40 @@ impl EcsTaskExecutor {
             ));
         }
         validate_webhook_target_url("ecs.endpoint_url", &endpoint_url, allow_private_endpoints)?;
+        let region = std::env::var("AWS_REGION")
+            .ok()
+            .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "us-east-1".to_string());
         Ok(Self {
             endpoint_url,
             cluster,
             task_definition,
             container_name,
+            region,
             runtime: EcsTaskRuntimeConfig::default(),
             sigv4: None,
+            credential_chain: Arc::new(AwsCredentialChain::new()),
             http: build_compute_http_client(allow_private_endpoints, None)?,
         })
     }
 
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        let trimmed = region.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.region = trimmed;
+        }
+        self
+    }
+
     pub fn with_runtime_config(mut self, runtime: EcsTaskRuntimeConfig) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    pub fn with_credential_chain(mut self, chain: Arc<AwsCredentialChain>) -> Self {
+        self.credential_chain = chain;
         self
     }
 
@@ -100,6 +125,9 @@ impl EcsTaskExecutor {
                 && !c.access_key_id.trim().is_empty()
                 && !c.secret_access_key.trim().is_empty()
         });
+        if let Some(ref cfg) = self.sigv4 {
+            self.region = cfg.region.trim().to_string();
+        }
         self
     }
 
@@ -235,8 +263,13 @@ fn build_ecs_sigv4_headers(
         ("host", host.as_str()),
         ("x-amz-date", amz_date.as_str()),
     ];
-    if let Some(ref tok) = sigv4.session_token {
-        headers.push(("x-amz-security-token", tok.as_str()));
+    let session_token = sigv4
+        .session_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(tok) = session_token {
+        headers.push(("x-amz-security-token", tok));
     }
     headers.push(("x-amz-target", amz_target));
     headers.sort_by(|a, b| a.0.cmp(b.0));
@@ -281,27 +314,50 @@ impl ComputeExecutor for EcsTaskExecutor {
         &self,
         req: ComputeDispatchRequest,
     ) -> CoreResult<ComputeDispatchReceipt> {
+        let sigv4 = if let Some(ref static_cfg) = self.sigv4 {
+            static_cfg.clone()
+        } else {
+            let resolved = self
+                .credential_chain
+                .resolve_for_region(&self.region)
+                .await
+                .map_err(|err| {
+                    CoreError::External(format!(
+                        "ECS RunTask aborted (fail-closed, no AWS credentials resolved): {err}"
+                    ))
+                })?;
+            AwsSigV4Config {
+                region: self.region.clone(),
+                access_key_id: resolved.access_key_id,
+                secret_access_key: resolved.secret_access_key,
+                session_token: resolved.session_token,
+            }
+        };
+
         let payload_val = self.build_runtask_payload(&req);
         let payload = serde_json::to_vec(&payload_val).map_err(|err| {
             CoreError::External(format!("failed serializing ECS RunTask payload: {err}"))
         })?;
         let amz_target = "AmazonECSV20141113.RunTask";
 
+        let (amz_date, _, auth_hdr) =
+            build_ecs_sigv4_headers(&sigv4, &self.endpoint_url, amz_target, &payload)?;
+
         let mut builder = self
             .http
             .post(&self.endpoint_url)
             .header("content-type", "application/x-amz-json-1.1")
-            .header("x-amz-target", amz_target);
+            .header("x-amz-target", amz_target)
+            .header("x-amz-date", amz_date)
+            .header("authorization", auth_hdr);
 
-        if let Some(ref sigv4) = self.sigv4 {
-            let (amz_date, _, auth_hdr) =
-                build_ecs_sigv4_headers(sigv4, &self.endpoint_url, amz_target, &payload)?;
-            builder = builder
-                .header("x-amz-date", amz_date)
-                .header("authorization", auth_hdr);
-            if let Some(ref tok) = sigv4.session_token {
-                builder = builder.header("x-amz-security-token", tok);
-            }
+        if let Some(tok) = sigv4
+            .session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            builder = builder.header("x-amz-security-token", tok);
         }
 
         let resp =

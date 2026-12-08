@@ -1,5 +1,7 @@
 //! Non-blocking, SSRF-safe push dispatch bridge for external [`ComputeExecutor`] backends.
 
+pub mod aws_creds;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -12,9 +14,11 @@ use stream_core::{
 };
 use tokio::sync::Semaphore;
 
+pub use aws_creds::{AwsCredentialChain, ResolvedAwsCredentials};
+
 use crate::adapters::{
-    AwsSigV4Config, EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor,
-    KubernetesJobExecutor, KubernetesJobTemplate,
+    EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor, KubernetesJobExecutor,
+    KubernetesJobTemplate, KubernetesTokenSource,
 };
 use crate::compute::EmbeddedWorkerExecutor;
 
@@ -31,6 +35,8 @@ pub struct ComputeDispatchBridge {
     semaphore: Arc<Semaphore>,
     metrics: Arc<dyn MetricsRecorder>,
     diagnostics_logs: Option<Arc<dyn DiagnosticsLogStore>>,
+    aws_creds: Arc<AwsCredentialChain>,
+    k8s_token_source: KubernetesTokenSource,
 }
 
 impl fmt::Debug for ComputeDispatchBridge {
@@ -62,7 +68,22 @@ impl ComputeDispatchBridge {
             semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DISPATCHES)),
             metrics: Arc::new(NoopMetricsRecorder),
             diagnostics_logs: None,
+            aws_creds: Arc::new(AwsCredentialChain::new()),
+            k8s_token_source: KubernetesTokenSource::in_cluster_default(),
         }
+    }
+
+    /// Overrides the AWS credential chain used by ECS dispatch executors.
+    pub fn with_aws_credential_chain(mut self, chain: Arc<AwsCredentialChain>) -> Self {
+        self.aws_creds = chain;
+        self
+    }
+
+    /// Overrides the fallback Kubernetes ServiceAccount token/CA source used when
+    /// `STREAM_K8S_BEARER_TOKEN` is unset.
+    pub fn with_k8s_token_source(mut self, token_source: KubernetesTokenSource) -> Self {
+        self.k8s_token_source = token_source;
+        self
     }
 
     /// Configures the optional HMAC-SHA256 signing secret used for `external_webhook`
@@ -150,15 +171,21 @@ impl ComputeDispatchBridge {
                         .or_else(|| env_non_empty("STREAM_K8S_CA_CERT_PEM")),
                 };
 
-                Ok(Arc::new(KubernetesJobExecutor::with_template(
+                let exec = KubernetesJobExecutor::with_template(
                     api_server_url,
                     namespace,
                     image,
-                    bearer_token,
+                    bearer_token.clone(),
                     service_account,
                     template,
                     self.allow_private_endpoints,
-                )?))
+                )?;
+                let exec = if bearer_token.is_none() {
+                    exec.with_token_source(self.k8s_token_source.clone())?
+                } else {
+                    exec
+                };
+                Ok(Arc::new(exec))
             }
             "ecs_task" | "ecs" => {
                 let cluster = non_empty_opt(spec.ecs_cluster.as_deref()).ok_or_else(|| {
@@ -202,19 +229,6 @@ impl ComputeDispatchBridge {
                     ephemeral_storage_gib: spec.ecs_ephemeral_storage_gib,
                 };
 
-                let sigv4 = match (
-                    env_non_empty("AWS_ACCESS_KEY_ID"),
-                    env_non_empty("AWS_SECRET_ACCESS_KEY"),
-                ) {
-                    (Some(ak), Some(sk)) => Some(AwsSigV4Config {
-                        region,
-                        access_key_id: ak,
-                        secret_access_key: sk,
-                        session_token: env_non_empty("AWS_SESSION_TOKEN"),
-                    }),
-                    _ => None,
-                };
-
                 Ok(Arc::new(
                     EcsTaskExecutor::new(
                         endpoint_url,
@@ -223,8 +237,9 @@ impl ComputeDispatchBridge {
                         "worker",
                         self.allow_private_endpoints,
                     )?
+                    .with_region(region)
                     .with_runtime_config(runtime)
-                    .with_sigv4(sigv4),
+                    .with_credential_chain(Arc::clone(&self.aws_creds)),
                 ))
             }
             "external_webhook" | "webhook" => {
@@ -543,7 +558,16 @@ mod tests {
         .await;
 
         let metrics = Arc::new(TestMetrics::default());
-        let bridge = ComputeDispatchBridge::new(true).with_metrics(metrics.clone());
+        let bridge = ComputeDispatchBridge::new(true)
+            .with_metrics(metrics.clone())
+            .with_aws_credential_chain(Arc::new(AwsCredentialChain::from_static(
+                ResolvedAwsCredentials {
+                    access_key_id: "AKIA_BRIDGE_TEST".into(),
+                    secret_access_key: "secret-bridge-test".into(),
+                    session_token: Some("sess-bridge-test".into()),
+                    expires_at: None,
+                },
+            )));
 
         bridge.notify_job_enqueued(
             ComputeAttachmentSpec {
@@ -591,6 +615,12 @@ mod tests {
         assert!(ecs_raw
             .to_ascii_lowercase()
             .contains("x-amz-target: amazonecsv20141113.runtask"));
+        assert!(ecs_raw
+            .to_ascii_lowercase()
+            .contains("x-amz-security-token: sess-bridge-test"));
+        assert!(ecs_raw
+            .to_ascii_lowercase()
+            .contains("authorization: aws4-hmac-sha256 credential=akia_bridge_test/"));
         assert!(ecs_raw.contains("vod-cluster"));
         assert!(ecs_raw.contains("job_ecs_1"));
     }

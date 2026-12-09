@@ -1937,6 +1937,7 @@ spec:
         .store(true, Ordering::SeqCst);
 
     let fail_rev_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1983,6 +1984,55 @@ spec:
             .version,
         1
     );
+
+    // 4. apply_manifest failing at save_deployment_manifest also compensates newly added TenantQuota & StorageProfile!
+    let apply_fail_yaml = format!(
+        r#"api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: apply-should-compensate
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+  storage_profiles:
+    - id: r2_apply_new
+      provider: s3
+      endpoint: {s3_ep}
+      bucket: apply-bucket
+      region: us-east-1
+      access_key_id: ak_apply
+      secret_access_key: sk_apply
+      enabled: true
+  auth_idp:
+    mode: api_key
+  quotas:
+    - tenant_id: apply-comp-tenant
+      max_active_jobs: 7
+"#
+    );
+    let fail_apply_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(apply_fail_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_apply_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(raw_meta
+        .get_storage_profile("r2_apply_new")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(raw_meta
+        .get_tenant_quota("apply-comp-tenant")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -2531,7 +2581,9 @@ spec:
         Some(25)
     );
 
-    // Now apply another revision changing "*" quota to 99 and adding tenant-b, then rollback to revision 2
+    // Now apply another revision changing "*" quota to 99 and adding tenant-b,
+    // AND create an unrelated standalone quota via PUT /v1/admin/quotas/standalone-tenant,
+    // then rollback to revision 2: standalone-tenant MUST NOT be deleted while tenant-b IS deleted!
     let v3_with_quotas = r#"
 api_version: streamstudio.io/v1alpha2
 kind: DeploymentManifest
@@ -2564,7 +2616,23 @@ spec:
         .unwrap();
     assert_eq!(apply_v3.status(), StatusCode::OK);
 
+    let put_standalone = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/admin/quotas/standalone-tenant")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"max_active_jobs": 12}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_standalone.status(), StatusCode::OK);
+
     let rb_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -2590,4 +2658,237 @@ spec:
         .await
         .unwrap()
         .is_none());
+    assert_eq!(
+        metadata
+            .get_tenant_quota("standalone-tenant")
+            .await
+            .unwrap()
+            .expect("standalone quota must survive deployment manifest rollback")
+            .max_active_jobs,
+        Some(12)
+    );
+
+    // 6. playback_plane.auth_mode: oidc without jwks_uri fails dry-run validation.
+    let bad_oidc_dry = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: bad-oidc
+spec:
+  auth_idp:
+    mode: disabled
+  playback_plane:
+    auth_mode: oidc
+"#;
+    let dry_bad_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/dry-run")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(bad_oidc_dry))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_bad_resp.status(), StatusCode::OK);
+    let dry_bad_json: Value = serde_json::from_slice(
+        &dry_bad_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(dry_bad_json["valid"], false);
+}
+
+#[tokio::test]
+async fn playback_plane_cookie_enabled_false_stops_set_cookie_and_rejects_cookie_stream_auth() {
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            allow_public_streams: false,
+            playback_signing_secret: Some("0123456789abcdef0123456789abcdef".into()),
+            api_keys: vec![
+                ApiKeyEntry {
+                    key: "admin-key-123".into(),
+                    tenant_id: None,
+                    roles: vec!["admin".into()],
+                },
+                ApiKeyEntry {
+                    key: "tenant-a-key".into(),
+                    tenant_id: Some("tenant-a".into()),
+                    roles: vec!["reader".into()],
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let now = Utc::now();
+    let mut video = VideoAsset::new_vod("vid-cookie-toggle", None, None, None);
+    video.tenant_id = Some("tenant-a".into());
+    video.status = VideoStatus::Ready;
+    video.hls_master_key = Some("videos/vid-cookie-toggle/cmaf/master.m3u8".into());
+    video.storage_location = "local".into();
+    let up = UploadSession {
+        id: "up-cookie-toggle".into(),
+        video_id: "vid-cookie-toggle".into(),
+        target_key: "videos/vid-cookie-toggle/raw/src.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 100,
+        received_bytes: 100,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    metadata.create_video(&video, &up).await.unwrap();
+    state
+        .storage
+        .put_bytes(
+            &stream_core::StorageKeys::cmaf_master_hls("vid-cookie-toggle").unwrap(),
+            bytes::Bytes::from_static(b"#EXTM3U\n#EXT-X-VERSION:6\n"),
+        )
+        .await
+        .unwrap();
+
+    let app = build_router(state.clone(), None);
+
+    // 1. Disable cookie auth via v1alpha2 RuntimePolicy
+    let disable_cookie_yaml = r#"
+api_version: streamstudio.io/v1alpha2
+kind: RuntimePolicy
+metadata:
+  name: no-cookie-playback
+spec:
+  auth_idp:
+    mode: api_key
+  playback_plane:
+    auth_mode: api_key
+    cookie_enabled: false
+    suppress_unsigned_direct_urls: true
+"#;
+    let apply_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(disable_cookie_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_resp.status(), StatusCode::OK);
+
+    // 2. POST /v1/videos/{id}/playback-session must NOT set Set-Cookie: stream_pb,
+    //    and returns playback_token cleanly in JSON.
+    let session_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos/vid-cookie-toggle/playback-session")
+                .header("x-api-key", "tenant-a-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session_status = session_resp.status();
+    let session_headers = session_resp.headers().clone();
+    let session_bytes = session_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(
+        session_status,
+        StatusCode::OK,
+        "playback-session failed: {}",
+        String::from_utf8_lossy(&session_bytes)
+    );
+    assert!(
+        session_headers.get(header::SET_COOKIE).is_none(),
+        "Set-Cookie must be omitted when cookie_enabled=false"
+    );
+    let session_json: Value = serde_json::from_slice(&session_bytes).unwrap();
+    assert_eq!(session_json["cookie_enabled"], false);
+    let tok = session_json["playback_token"]
+        .as_str()
+        .expect("playback_token in JSON")
+        .to_string();
+
+    // 3. Cookie auth on /streams/* is rejected with 401 while X-Playback-Token & ?token= succeed!
+    let cookie_stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cookie-toggle/master.m3u8")
+                .header(header::COOKIE, format!("stream_pb={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_stream_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let header_stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-cookie-toggle/master.m3u8")
+                .header("x-playback-token", &tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(header_stream_resp.status(), StatusCode::OK);
+
+    let query_stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/streams/vid-cookie-toggle/master.m3u8?token={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(query_stream_resp.status(), StatusCode::OK);
+
+    // 4. Applying a legacy v1alpha1 DeploymentManifest omitting playback_plane preserves cookie_enabled=false!
+    let legacy_v1 = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: legacy-keep-nocookie
+spec:
+  auth_idp:
+    mode: api_key
+"#;
+    let legacy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(legacy_v1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), StatusCode::OK);
+    assert!(!state.runtime_policy.get().await.abr_player.cookie_enabled);
 }

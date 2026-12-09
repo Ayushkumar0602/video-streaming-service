@@ -280,38 +280,66 @@ pub async fn apply_manifest(
         parsed.spec.storage_profiles.iter().collect();
     preflight_storage_profiles(&state, &profile_refs, true).await?;
 
-    reconcile_manifest_profiles(&state, &parsed).await?;
+    let prior_profiles: HashMap<String, StorageProfileRecord> = state
+        .metadata
+        .list_storage_profiles()
+        .await?
+        .into_iter()
+        .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec))
+        .collect();
+    let prior_default_target = state.storage_resolver.default_upload_location();
+    let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
     let prior_quotas = state.metadata.list_tenant_quotas().await?;
-    if let Some(ref quotas) = parsed.spec.quotas {
-        if let Err(err) = reconcile_tenant_quotas(&state, quotas).await {
-            let reconciled_tids: Vec<String> = quotas
-                .iter()
-                .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
-                .collect();
-            compensate_tenant_quotas(&state, &prior_quotas, &reconciled_tids).await;
-            return Err(err);
-        }
-    }
+    let reconciled_ids: Vec<String> = parsed
+        .spec
+        .storage_profiles
+        .iter()
+        .map(|p| p.id.trim().to_ascii_lowercase())
+        .collect();
+    let reconciled_quota_ids: Vec<String> = parsed
+        .spec
+        .quotas
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+        .collect();
 
     let current_policy = load_effective_runtime_policy(&state).await?;
     let next_policy = policy_from_deployment_manifest(&current_policy, &parsed);
-    if let Err(err) = persist_and_broadcast_runtime_policy(&state, &next_policy).await {
-        if let Some(ref quotas) = parsed.spec.quotas {
-            let reconciled_tids: Vec<String> = quotas
-                .iter()
-                .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
-                .collect();
-            compensate_tenant_quotas(&state, &prior_quotas, &reconciled_tids).await;
-        }
-        return Err(err);
-    }
-
     let actor = scope
         .subject
         .clone()
         .or_else(|| scope.tenant_id.clone())
         .or_else(|| Some("admin".to_string()));
-    let saved = persist_redacted_revision(&state, &parsed, actor, "active").await?;
+
+    let apply_res: Result<DeploymentManifestRecord, ApiError> = async {
+        reconcile_manifest_profiles(&state, &parsed).await?;
+        if let Some(ref quotas) = parsed.spec.quotas {
+            reconcile_tenant_quotas(&state, quotas).await?;
+        }
+        persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
+        persist_redacted_revision(&state, &parsed, actor, "active").await
+    }
+    .await;
+
+    let saved = match apply_res {
+        Ok(saved) => saved,
+        Err(err) => {
+            compensate_batch_step4(
+                &state,
+                &prior_profiles,
+                &reconciled_ids,
+                &[],
+                &prior_default_target,
+                prior_runtime_policy.as_ref(),
+                &prior_quotas,
+                &reconciled_quota_ids,
+            )
+            .await;
+            return Err(err);
+        }
+    };
     let redacted = parsed.redacted();
     let redacted_yaml = saved.manifest_yaml.clone();
     let diff_summary = compute_manifest_diff(&current, &redacted);
@@ -494,6 +522,13 @@ pub async fn batch_manifests(
                 next_policy.media = next_media;
                 next_policy.auth = rp.spec.auth_idp.clone();
                 next_policy.abr_player = rp.spec.abr_player.clone();
+                if rp.api_version.trim() == MANIFEST_API_VERSION
+                    && rp.spec.playback_plane.is_none()
+                    && next_policy.abr_player.cookie_enabled
+                {
+                    next_policy.abr_player.cookie_enabled =
+                        current_policy.abr_player.cookie_enabled;
+                }
                 next_policy.retention = rp.spec.retention.clone();
                 next_policy.security = rp.spec.security.clone();
                 next_policy.observability = rp.spec.observability.clone();
@@ -501,6 +536,9 @@ pub async fn batch_manifests(
                 if let Some(ref pp) = rp.spec.playback_plane {
                     if let Some(auth_mode) = pp.auth_mode {
                         next_policy.auth.mode = auth_mode.as_str().to_string();
+                    }
+                    if let Some(cookie_enabled) = pp.cookie_enabled {
+                        next_policy.abr_player.cookie_enabled = cookie_enabled;
                     }
                     if let Some(suppress) = pp.suppress_unsigned_direct_urls {
                         next_policy.abr_player.direct_segment_uris = !suppress;
@@ -696,46 +734,111 @@ pub async fn rollback_manifest(
     let profile_refs: Vec<&StorageProfileManifestSpec> =
         target_manifest.spec.storage_profiles.iter().collect();
     preflight_storage_profiles(&state, &profile_refs, false).await?;
-    reconcile_manifest_profiles(&state, &target_manifest).await?;
-    let has_global_default = target_manifest
+
+    let prior_profiles: HashMap<String, StorageProfileRecord> = state
+        .metadata
+        .list_storage_profiles()
+        .await?
+        .into_iter()
+        .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec))
+        .collect();
+    let prior_default_target = state.storage_resolver.default_upload_location();
+    let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
+    let prior_quotas = state.metadata.list_tenant_quotas().await?;
+    let current_active_deployment = state.metadata.get_active_deployment_manifest().await?;
+    let current_managed_tids: HashSet<String> = current_active_deployment
+        .as_ref()
+        .and_then(|rec| PlatformManifestV1::parse_yaml_or_json(&rec.manifest_yaml).ok())
+        .and_then(|m| m.spec.quotas)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+        .collect();
+
+    let reconciled_ids: Vec<String> = target_manifest
         .spec
         .storage_profiles
         .iter()
-        .any(|p| p.tenant_id.is_none() && p.enabled && p.is_default_upload);
-    if !has_global_default {
-        let default_backend = state.storage_resolver.status().default_backend;
-        if state.storage_resolver.default_upload_location() != default_backend {
-            state
-                .storage_resolver
-                .set_active_upload_target(&default_backend)
-                .await?;
-        }
-    }
-    state.storage_resolver.sync_from_store().await?;
-
-    if let Some(ref target_quotas) = target_manifest.spec.quotas {
-        let existing_quotas = state.metadata.list_tenant_quotas().await?;
-        let keep_tids: HashSet<String> = target_quotas
-            .iter()
-            .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
-            .collect();
-        reconcile_tenant_quotas_slice(&state, target_quotas).await?;
-        for prev in existing_quotas {
-            if !keep_tids.contains(&prev.tenant_id) {
-                let _ = state.metadata.delete_tenant_quota(&prev.tenant_id).await;
-            }
+        .map(|p| p.id.trim().to_ascii_lowercase())
+        .collect();
+    let target_quota_tids: Vec<String> = target_manifest
+        .spec
+        .quotas
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+        .collect();
+    let keep_tids: HashSet<String> = target_quota_tids.iter().cloned().collect();
+    let delete_tids: Vec<String> = if target_manifest.spec.quotas.is_some() {
+        current_managed_tids
+            .into_iter()
+            .filter(|tid| !keep_tids.contains(tid))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut touched_quota_ids = target_quota_tids.clone();
+    for tid in &delete_tids {
+        if !touched_quota_ids.contains(tid) {
+            touched_quota_ids.push(tid.clone());
         }
     }
 
     let current_policy = load_effective_runtime_policy(&state).await?;
     let next_policy = policy_from_deployment_manifest(&current_policy, &target_manifest);
-    persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
-
     let actor = scope.subject.clone().or_else(|| Some("admin".to_string()));
-    let saved = state
-        .metadata
-        .rollback_deployment_manifest(version, actor.as_deref())
-        .await?;
+
+    let rollback_res: Result<DeploymentManifestRecord, ApiError> = async {
+        reconcile_manifest_profiles(&state, &target_manifest).await?;
+        let has_global_default = target_manifest
+            .spec
+            .storage_profiles
+            .iter()
+            .any(|p| p.tenant_id.is_none() && p.enabled && p.is_default_upload);
+        if !has_global_default {
+            let default_backend = state.storage_resolver.status().default_backend;
+            if state.storage_resolver.default_upload_location() != default_backend {
+                state
+                    .storage_resolver
+                    .set_active_upload_target(&default_backend)
+                    .await?;
+            }
+        }
+        state.storage_resolver.sync_from_store().await?;
+
+        if let Some(ref target_quotas) = target_manifest.spec.quotas {
+            reconcile_tenant_quotas_slice(&state, target_quotas).await?;
+            for tid in &delete_tids {
+                state.metadata.delete_tenant_quota(tid).await?;
+            }
+        }
+
+        persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
+        Ok(state
+            .metadata
+            .rollback_deployment_manifest(version, actor.as_deref())
+            .await?)
+    }
+    .await;
+
+    let saved = match rollback_res {
+        Ok(saved) => saved,
+        Err(err) => {
+            compensate_batch_step4(
+                &state,
+                &prior_profiles,
+                &reconciled_ids,
+                &[],
+                &prior_default_target,
+                prior_runtime_policy.as_ref(),
+                &prior_quotas,
+                &touched_quota_ids,
+            )
+            .await;
+            return Err(err);
+        }
+    };
     let parsed = PlatformManifestV1::parse_yaml_or_json(&saved.manifest_yaml)?;
     let diff_summary = compute_manifest_diff(&current, &parsed);
     let version_str = saved.version.to_string();
@@ -850,6 +953,9 @@ async fn build_effective_redacted_manifest(
                 if let Ok(mode) = policy.auth.mode.trim().parse::<AuthMode>() {
                     pp.auth_mode = Some(mode);
                 }
+                if pp.cookie_enabled.is_some() {
+                    pp.cookie_enabled = Some(policy.abr_player.cookie_enabled);
+                }
                 if pp.suppress_unsigned_direct_urls.is_some() {
                     pp.suppress_unsigned_direct_urls =
                         Some(!policy.abr_player.direct_segment_uris);
@@ -950,6 +1056,12 @@ fn policy_from_deployment_manifest(
     next.auth = manifest.spec.auth_idp.clone();
     next.dispatch = manifest.spec.compute.redacted();
     next.abr_player = manifest.spec.abr_player.clone();
+    if manifest.api_version.trim() == MANIFEST_API_VERSION
+        && manifest.spec.playback_plane.is_none()
+        && next.abr_player.cookie_enabled
+    {
+        next.abr_player.cookie_enabled = current.abr_player.cookie_enabled;
+    }
     next.retention = manifest.spec.retention.clone();
     next.security = manifest.spec.security.clone();
     next.observability = manifest.spec.observability.clone();
@@ -957,6 +1069,9 @@ fn policy_from_deployment_manifest(
     if let Some(ref pp) = manifest.spec.playback_plane {
         if let Some(auth_mode) = pp.auth_mode {
             next.auth.mode = auth_mode.as_str().to_string();
+        }
+        if let Some(cookie_enabled) = pp.cookie_enabled {
+            next.abr_player.cookie_enabled = cookie_enabled;
         }
         if let Some(suppress) = pp.suppress_unsigned_direct_urls {
             next.abr_player.direct_segment_uris = !suppress;

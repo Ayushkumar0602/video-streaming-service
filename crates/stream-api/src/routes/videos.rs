@@ -80,9 +80,10 @@ impl VideoResponse {
         video: VideoAsset,
         renditions: Option<Vec<Rendition>>,
         playback_signer: Option<&PlaybackTokenSigner>,
+        direct_segment_uris: bool,
     ) -> Result<Self, ApiError> {
         let allow_public = state.effective_allow_public_streams();
-        let resolved_storage = if allow_public {
+        let resolved_storage = if allow_public && direct_segment_uris {
             state
                 .storage_resolver
                 .resolve_for_tenant(&video.storage_location, video.tenant_id.as_deref())
@@ -225,6 +226,7 @@ pub async fn list_videos(
         None
     };
 
+    let direct_segment_uris = state.runtime_policy.get().await.abr_player.direct_segment_uris;
     let mut videos = Vec::with_capacity(assets.len());
     for asset in assets {
         if matches!(asset.status, VideoStatus::Deleted | VideoStatus::Deleting) {
@@ -235,6 +237,7 @@ pub async fn list_videos(
             asset,
             None,
             playback_signer.as_ref(),
+            direct_segment_uris,
         )?);
     }
 
@@ -276,11 +279,13 @@ pub async fn get_video(
     } else {
         None
     };
+    let direct_segment_uris = state.runtime_policy.get().await.abr_player.direct_segment_uris;
     Ok(Json(VideoResponse::from_asset(
         &state,
         asset,
         Some(renditions),
         playback_signer.as_ref(),
+        direct_segment_uris,
     )?))
 }
 
@@ -319,8 +324,27 @@ pub async fn issue_playback_cookie(
         &format!("video '{id}'"),
     )?;
 
+    let runtime_policy = if let Ok(Some(persisted)) = state.metadata.get_runtime_policy().await {
+        state.runtime_policy.set(persisted.clone()).await;
+        persisted
+    } else {
+        state.runtime_policy.get().await
+    };
+    let cookie_enabled = runtime_policy.abr_player.cookie_enabled;
+
     let Some(signer) = state.effective_playback_signer().await else {
         if state.effective_allow_public_streams() {
+            if !cookie_enabled {
+                return Ok((
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                    Json(serde_json::json!({
+                        "cookie_enabled": false,
+                        "playback_token": serde_json::Value::Null,
+                    })),
+                )
+                    .into_response());
+            }
             return Ok((
                 StatusCode::NO_CONTENT,
                 [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -334,6 +358,18 @@ pub async fn issue_playback_cookie(
 
     let token = signer.sign(&id, None)?;
     let ttl = signer.ttl_secs();
+    if !cookie_enabled {
+        return Ok((
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(serde_json::json!({
+                "cookie_enabled": false,
+                "playback_token": token,
+                "expires_in_secs": ttl,
+            })),
+        )
+            .into_response());
+    }
     let peer_addr = connect_info.map(|Extension(ConnectInfo(addr))| addr);
     let secure_suffix = if should_set_secure_playback_cookie(&state, &headers, &uri, peer_addr) {
         "; Secure"

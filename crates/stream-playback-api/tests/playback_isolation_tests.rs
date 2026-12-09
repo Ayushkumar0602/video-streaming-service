@@ -334,3 +334,62 @@ async fn streams_burst_rate_limiter_enforces_independent_stream_ceiling() {
         .unwrap();
     assert_eq!(watch.status(), StatusCode::TEMPORARY_REDIRECT);
 }
+
+#[tokio::test]
+async fn playback_plane_cookie_enabled_false_rejects_stream_pb_cookie_while_allowing_header_and_query()
+{
+    let secret = "0123456789abcdef0123456789abcdef";
+    let (_dir, state, storage) =
+        setup_playback_state(false, AuthMode::Disabled, Some(secret)).await;
+    seed_ready_video(state.metadata.as_ref(), storage.as_ref(), "vid_pb_nocookie").await;
+
+    let mut policy = state.runtime_policy.get().await;
+    policy.abr_player.cookie_enabled = false;
+    state.runtime_policy.set(policy).await;
+
+    let app = build_playback_router(state);
+    let exp = chrono::Utc::now().timestamp() + 300;
+    let tok = sign_playback_token_at(secret, "vid_pb_nocookie", exp);
+
+    // Cookie authentication MUST be rejected with 401 when cookie_enabled = false.
+    let cookie_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_nocookie/master.m3u8")
+                .header("cookie", format!("stream_pb={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_res.status(), StatusCode::UNAUTHORIZED);
+
+    // X-Playback-Token and ?token= MUST continue working cleanly.
+    let hdr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_nocookie/master.m3u8")
+                .header("x-playback-token", &tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hdr_res.status(), StatusCode::OK);
+
+    let qry_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/streams/vid_pb_nocookie/master.m3u8?token={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qry_res.status(), StatusCode::OK);
+}

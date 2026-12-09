@@ -123,6 +123,44 @@ spec:
         streams_rate_limit_burst: Some(0),
     });
     assert!(bad_pp.validate(false).is_err());
+
+    // streams_rate_limit_burst: Some(0) is rejected even when streams_rate_limit_rps is None.
+    let mut bad_burst_only = bad_pp.clone();
+    bad_burst_only.spec.playback_plane = Some(PlaybackPlaneSpec {
+        streams_rate_limit_rps: None,
+        streams_rate_limit_burst: Some(0),
+        ..Default::default()
+    });
+    assert!(bad_burst_only.validate(false).is_err());
+
+    // playback_plane.auth_mode: oidc without auth_idp.jwks_uri fails effective auth validation.
+    let oidc_missing_jwks = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: oidc-no-jwks
+spec:
+  auth_idp:
+    mode: disabled
+  playback_plane:
+    auth_mode: oidc
+"#;
+    let parsed_missing = PlatformManifestV1::parse_yaml_or_json(oidc_missing_jwks).unwrap();
+    assert!(parsed_missing.validate(false).is_err());
+
+    let rt_oidc_missing_jwks = r#"
+api_version: streamstudio.io/v1alpha2
+kind: RuntimePolicy
+metadata:
+  name: rt-oidc-no-jwks
+spec:
+  auth_idp:
+    mode: disabled
+  playback_plane:
+    auth_mode: oidc
+"#;
+    let rt_parsed = parse_manifest_stream(rt_oidc_missing_jwks).unwrap();
+    assert!(validate_manifest_stream(&rt_parsed, false).is_err());
 }
 
 #[test]

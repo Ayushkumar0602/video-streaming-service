@@ -714,10 +714,15 @@ async fn authorize_stream_access(
         });
     }
 
+    let cookie_enabled = state.runtime_policy.get().await.abr_player.cookie_enabled;
     let token_candidate = extract_playback_header_token(headers)
         .map(|tok| (tok, PlaybackTokenSource::Header))
         .or_else(|| {
-            extract_playback_cookie_token(headers).map(|tok| (tok, PlaybackTokenSource::Cookie))
+            if cookie_enabled {
+                extract_playback_cookie_token(headers).map(|tok| (tok, PlaybackTokenSource::Cookie))
+            } else {
+                None
+            }
         })
         .or_else(|| {
             query_token

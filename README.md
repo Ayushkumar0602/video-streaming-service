@@ -102,4 +102,26 @@ Use [**`usage-docs/README.md`**](./usage-docs/README.md) as the authoritative re
 - [07 — Operations, Remote Workers, Admin UI & Production Runbook](./usage-docs/07-operations-workers-ui-and-production-test-runbook.md)
 - [08 — 3-Plane Architecture & DB-less Custom Worker Protocol](./usage-docs/08-custom-worker-plane-and-three-plane-architecture.md)
 
-*(Older architecture specs and audits under [`docs/`](./docs/README.md) are retained for design history.)*
+---
+
+## Developer Verification & Review Quickstart
+
+```bash
+# 1. Workspace Rust unit & integration tests (PostgreSQL/live-Shaka tests are gated behind #[ignore])
+cargo test --workspace -- --test-threads=2
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 2. Documentation & Axum route parity check
+python3 -B scripts/verify_docs_parity.py --self-test
+python3 -B scripts/verify_docs_parity.py
+
+# 3. Admin Portal & Studio JS syntax and unit tests
+find web -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n1 node --check
+node --test scripts/check_admin_ui.mjs web/*.test.mjs web/admin/js/*.test.mjs
+
+# 4. Multi-replica chaos & custom BYO Python worker E2E (2 Control Plane + 2 Playback + worker SIGKILL recovery)
+python3 -B scripts/e2e_three_plane_chaos.py
+
+# 5. Reproducible local transcode benchmark harness
+python3 -B scripts/benchmark_transcode.py --self-test
+```

@@ -56,6 +56,8 @@ pub fn build_audio_extract_args(
         "48000".to_string(),
         "-avoid_negative_ts".to_string(),
         "make_zero".to_string(),
+        "-movflags".to_string(),
+        "frag_keyframe+empty_moov+default_base_moof".to_string(),
         audio_out.to_string_lossy().into_owned(),
     ];
     harden_user_media_input_args(&mut args);
@@ -185,19 +187,30 @@ pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> 
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConcatMovflags {
+    Faststart,
+    DirectCmafFmp4,
+}
+
 /// Builds the stream-copy `ffmpeg -f concat` command stitching encoded rung chunks into `output_mp4`
 /// with `-movflags +faststart` enabled for standalone MP4 delivery.
 pub fn build_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
-    build_concat_args_inner(list_file, output_mp4, true)
+    build_concat_args_inner(list_file, output_mp4, ConcatMovflags::Faststart)
 }
 
-/// Builds the stream-copy `ffmpeg -f concat` command stitching encoded rung chunks into `output_mp4`
-/// without `-movflags +faststart`, avoiding a redundant second-pass rewrite before CMAF packaging.
+/// Builds the stream-copy `ffmpeg -f concat` command stitching encoded rung chunks into a single-pass
+/// fragmented MP4 (`frag_keyframe+empty_moov+default_base_moof`), placing `moov` before `mdat` without
+/// a second-pass `+faststart` rewrite so both Shaka Packager and FFmpeg HLS packagers ingest it directly.
 pub fn build_direct_cmaf_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
-    build_concat_args_inner(list_file, output_mp4, false)
+    build_concat_args_inner(list_file, output_mp4, ConcatMovflags::DirectCmafFmp4)
 }
 
-fn build_concat_args_inner(list_file: &Path, output_mp4: &Path, faststart: bool) -> Vec<String> {
+fn build_concat_args_inner(
+    list_file: &Path,
+    output_mp4: &Path,
+    movflags: ConcatMovflags,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
@@ -214,11 +227,15 @@ fn build_concat_args_inner(list_file: &Path, output_mp4: &Path, faststart: bool)
         list_file.to_string_lossy().into_owned(),
         "-c".to_string(),
         "copy".to_string(),
+        "-movflags".to_string(),
+        match movflags {
+            ConcatMovflags::Faststart => "+faststart".to_string(),
+            ConcatMovflags::DirectCmafFmp4 => {
+                "frag_keyframe+empty_moov+default_base_moof".to_string()
+            }
+        },
+        output_mp4.to_string_lossy().into_owned(),
     ];
-    if faststart {
-        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
-    }
-    args.push(output_mp4.to_string_lossy().into_owned());
     harden_ffmpeg_input_args(&mut args);
     args
 }

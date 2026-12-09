@@ -18,6 +18,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import http.client
 import json
 import math
 import os
@@ -31,7 +32,11 @@ import tempfile
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
+
+DIRECT_CMAF_MOVFLAGS = "frag_keyframe+empty_moov+default_base_moof"
+UPLOAD_CHUNK_BYTES = 65_536
 
 RUNG_PRESETS: dict[str, tuple[int, int, int]] = {
     "2160p": (3840, 2160, 14000),
@@ -442,26 +447,29 @@ def _build_ladder_cmd(
         )
         if faststart:
             cmd.extend(["-movflags", "+faststart"])
+        elif include_audio:
+            cmd.extend(["-movflags", DIRECT_CMAF_MOVFLAGS])
         cmd.append(str(out_dir / f"video_{rung.name}.mp4"))
 
     if include_audio:
-        cmd.extend(
-            [
-                "-map",
-                "0:a:0",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-                "-avoid_negative_ts",
-                "make_zero",
-                str(out_dir / "audio.m4a"),
-            ]
-        )
+        audio_cmd = [
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
+        if not faststart:
+            audio_cmd.extend(["-movflags", DIRECT_CMAF_MOVFLAGS])
+        audio_cmd.append(str(out_dir / "audio.m4a"))
+        cmd.extend(audio_cmd)
     return cmd
 
 
@@ -662,6 +670,8 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
                 "48000",
                 "-avoid_negative_ts",
                 "make_zero",
+                "-movflags",
+                DIRECT_CMAF_MOVFLAGS,
                 str(encoded_dir / "audio.m4a"),
             ]
         )
@@ -708,7 +718,7 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
                 for idx in range(len(chunk_files))
             ]
             list_file.write_text("".join(lines), encoding="utf-8")
-            # Direct zero-faststart single-pass concat before CMAF packaging.
+            # Direct single-pass fMP4 concat (moov before mdat) before CMAF packaging.
             _run_cmd(
                 [
                     "ffmpeg",
@@ -723,6 +733,8 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
                     str(list_file),
                     "-c",
                     "copy",
+                    "-movflags",
+                    DIRECT_CMAF_MOVFLAGS,
                     str(encoded_dir / f"video_{rung.name}.mp4"),
                 ]
             )
@@ -757,7 +769,7 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
     package_ms = round((time.perf_counter() - t_pkg_start) * 1000.0, 2)
     stage_timings["package_ms"] = package_ms
 
-    # Verify packaged master.m3u8 with ffprobe
+    # Verify packaged master.m3u8 with ffprobe (and manifest.mpd when Shaka is used).
     _run_cmd(
         [
             "ffprobe",
@@ -770,6 +782,10 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
             str(cmaf_dir / "master.m3u8"),
         ]
     )
+    if used_packager == "shaka":
+        mpd_path = cmaf_dir / "manifest.mpd"
+        if not mpd_path.is_file() or mpd_path.stat().st_size == 0:
+            raise RuntimeError(f"Shaka packager did not produce non-empty {mpd_path}")
 
     peak_disk_bytes = max(peak_disk_bytes, directory_size_bytes(staging))
     total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
@@ -795,6 +811,7 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
         peak_rss_mb=measure_children_peak_rss_mb(),
         staging_disk_gib=bytes_to_gib(peak_disk_bytes),
         stage_timings_ms=stage_timings,
+        notes="peak_rss_mb reports RUSAGE_CHILDREN.ru_maxrss (peak single-child lifetime RSS)",
     )
 
 
@@ -818,15 +835,115 @@ def _http_json(
         return json.loads(raw) if raw else {}
 
 
-def _http_put_file(url: str, file_path: Path, token: str | None = None, timeout: float = 120.0) -> None:
-    headers = {"Content-Type": "video/mp4"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    body = file_path.read_bytes()
-    req = urllib.request.Request(url, data=body, headers=headers, method="PUT")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+def build_upload_put_headers(
+    upload_method: str,
+    upload_url: str,
+    base_url: str,
+    token: str | None,
+    content_length: int,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    parsed_upload = urllib.parse.urlsplit(upload_url)
+    parsed_base = urllib.parse.urlsplit(base_url)
+    if parsed_upload.scheme not in {"http", "https"} or not parsed_upload.netloc:
+        raise ValueError(f"upload_url must be an http(s) URL, got '{upload_url}'")
+
+    headers: dict[str, str] = {"Content-Length": str(content_length)}
+    if extra_headers:
+        for k, v in extra_headers.items():
+            headers[str(k)] = str(v)
+
+    is_same_origin = (
+        parsed_upload.scheme == parsed_base.scheme
+        and parsed_upload.netloc == parsed_base.netloc
+    )
+    if upload_method != "presigned":
+        if "Content-Type" not in headers and "content-type" not in {k.lower() for k in headers}:
+            headers["Content-Type"] = "video/mp4"
+        if token and is_same_origin:
+            headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _http_put_file(
+    url: str,
+    file_path: Path,
+    headers: dict[str, str],
+    timeout: float = 120.0,
+) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"upload URL must be http(s): '{url}'")
+    path_and_query = parsed.path or "/"
+    if parsed.query:
+        path_and_query = f"{path_and_query}?{parsed.query}"
+
+    conn: http.client.HTTPConnection
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(parsed.netloc, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(parsed.netloc, timeout=timeout)
+
+    try:
+        conn.putrequest("PUT", path_and_query)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        with file_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                conn.send(chunk)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
         if resp.status >= 400:
-            raise RuntimeError(f"upload PUT failed with HTTP {resp.status}")
+            raise RuntimeError(f"upload PUT failed with HTTP {resp.status}: {body[:300]}")
+    finally:
+        conn.close()
+
+
+def extract_timeline_stage_timings(
+    timeline_payload: dict[str, Any],
+    client_upload_ms: float,
+) -> tuple[float, float, float, float, dict[str, float]]:
+    raw_timings = timeline_payload.get("stage_timings")
+    if not isinstance(raw_timings, dict) or not raw_timings:
+        video_obj = timeline_payload.get("video")
+        if isinstance(video_obj, dict) and isinstance(video_obj.get("stage_timings_json"), str):
+            try:
+                parsed = json.loads(video_obj["stage_timings_json"])
+                if isinstance(parsed, dict):
+                    raw_timings = parsed
+            except json.JSONDecodeError:
+                raw_timings = {}
+    if not isinstance(raw_timings, dict):
+        raw_timings = {}
+
+    stage_timings: dict[str, float] = {"client_upload_ms": client_upload_ms}
+    for k, v in raw_timings.items():
+        if isinstance(v, (int, float)):
+            stage_timings[str(k)] = float(v)
+
+    download_ms = round(
+        stage_timings.get("download", 0.0) + stage_timings.get("stitch_download", 0.0),
+        2,
+    )
+    has_server_upload = "upload" in stage_timings or "split_upload" in stage_timings
+    upload_ms = round(
+        (stage_timings.get("upload", 0.0) + stage_timings.get("split_upload", 0.0))
+        if has_server_upload
+        else client_upload_ms,
+        2,
+    )
+    encode_ms = round(
+        stage_timings.get("transcode", 0.0)
+        + stage_timings.get("split", 0.0)
+        + stage_timings.get("stitch_concat", 0.0),
+        2,
+    )
+    package_ms = round(stage_timings.get("package", 0.0), 2)
+    return download_ms, upload_ms, encode_ms, package_ms, stage_timings
 
 
 def run_api_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path) -> BenchmarkResult:
@@ -870,10 +987,31 @@ def run_api_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path) 
         token=token,
     )
     video_id = str(created["video_id"])
+    upload_method = str(created.get("upload_method", "tus"))
+    if upload_method == "multipart_presigned":
+        raise RuntimeError(
+            "control-plane returned upload_method='multipart_presigned'; benchmark_transcode.py --mode api "
+            "supports single-PUT 'tus' and 'presigned' uploads (use a smaller test input or configure direct upload)"
+        )
+
     upload_url = str(created["upload_url"])
     if upload_url.startswith("/"):
         upload_url = f"{base_url}{upload_url}"
-    _http_put_file(upload_url, input_path, token=token)
+    presigned_put = created.get("presigned_put")
+    extra_headers = (
+        presigned_put.get("headers")
+        if isinstance(presigned_put, dict) and isinstance(presigned_put.get("headers"), dict)
+        else None
+    )
+    put_headers = build_upload_put_headers(
+        upload_method=upload_method,
+        upload_url=upload_url,
+        base_url=base_url,
+        token=token,
+        content_length=file_size,
+        extra_headers=extra_headers,
+    )
+    _http_put_file(upload_url, input_path, headers=put_headers, timeout=args.timeout_secs)
 
     complete_url = created.get("complete_url")
     if complete_url:
@@ -896,29 +1034,20 @@ def run_api_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path) 
         raise TimeoutError(f"timed out waiting for video {video_id} (last status={status})")
 
     total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
-    stage_timings: dict[str, float] = {"client_upload_ms": client_upload_ms}
 
-    # Best-effort fetch of server-side stage timings from admin jobs endpoint if authorized.
+    # Best-effort fetch of server-side stage timings from /v1/admin/videos/{id}/timeline if authorized.
+    timeline_payload: dict[str, Any] = {}
     try:
-        jobs = _http_json(f"{base_url}/v1/admin/jobs?limit=50", token=token)
-        if isinstance(jobs, list):
-            for job in jobs:
-                if isinstance(job, dict) and job.get("video_id") == video_id:
-                    raw_timings = job.get("stage_timings_ms") or {}
-                    for k, v in raw_timings.items():
-                        stage_timings[str(k)] = float(v)
-                    break
+        timeline_payload = _http_json(
+            f"{base_url}/v1/admin/videos/{video_id}/timeline",
+            token=token,
+        )
     except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
         pass
 
-    download_ms = float(stage_timings.get("download", 0.0))
-    upload_ms = float(stage_timings.get("upload", client_upload_ms))
-    encode_ms = float(
-        stage_timings.get("transcode", 0.0)
-        + stage_timings.get("split", 0.0)
-        + stage_timings.get("stitch_concat", 0.0)
+    download_ms, upload_ms, encode_ms, package_ms, stage_timings = extract_timeline_stage_timings(
+        timeline_payload, client_upload_ms
     )
-    package_ms = float(stage_timings.get("package", 0.0))
 
     return BenchmarkResult(
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -941,6 +1070,7 @@ def run_api_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path) 
         peak_rss_mb=measure_children_peak_rss_mb(),
         staging_disk_gib=bytes_to_gib(file_size),
         stage_timings_ms=stage_timings,
+        notes="peak_rss_mb reports RUSAGE_CHILDREN.ru_maxrss (peak single-child lifetime RSS)",
     )
 
 
@@ -1066,10 +1196,87 @@ def run_self_test() -> None:
     assert "| Staging Disk (GiB) | `0.012500` |" in md
     assert "| `stitch_concat_ms` | `42.00` |" in md
 
+    # Verify presigned PUT headers omit Authorization and avoid cross-origin token leaks.
+    presigned_hdrs = build_upload_put_headers(
+        upload_method="presigned",
+        upload_url="https://bucket.s3.amazonaws.com/key?X-Amz-Signature=abc",
+        base_url="https://api.example.com",
+        token="secret-bearer",
+        content_length=1024,
+        extra_headers={"Content-Type": "video/mp4"},
+    )
+    assert "Authorization" not in presigned_hdrs
+    assert presigned_hdrs["Content-Length"] == "1024"
+    assert presigned_hdrs["Content-Type"] == "video/mp4"
+
+    tus_hdrs = build_upload_put_headers(
+        upload_method="tus",
+        upload_url="https://api.example.com/v1/uploads/up_1",
+        base_url="https://api.example.com",
+        token="secret-bearer",
+        content_length=2048,
+    )
+    assert tus_hdrs["Authorization"] == "Bearer secret-bearer"
+    assert tus_hdrs["Content-Length"] == "2048"
+
+    cross_origin_tus = build_upload_put_headers(
+        upload_method="tus",
+        upload_url="https://other.example.com/v1/uploads/up_1",
+        base_url="https://api.example.com",
+        token="secret-bearer",
+        content_length=2048,
+    )
+    assert "Authorization" not in cross_origin_tus
+
+    # Verify /v1/admin/videos/{id}/timeline stage_timings extraction.
+    dl, ul, enc, pkg, st = extract_timeline_stage_timings(
+        {
+            "stage_timings": {
+                "download": 100.0,
+                "stitch_download": 50.0,
+                "split": 30.0,
+                "transcode": 400.0,
+                "stitch_concat": 70.0,
+                "package": 80.0,
+                "split_upload": 40.0,
+                "upload": 60.0,
+            }
+        },
+        client_upload_ms=250.0,
+    )
+    assert dl == 150.0
+    assert ul == 100.0
+    assert enc == 500.0
+    assert pkg == 80.0
+    assert st["client_upload_ms"] == 250.0
+
+    # Fallback to client_upload_ms when server upload timings are absent.
+    _, ul_fallback, _, _, _ = extract_timeline_stage_timings({"stage_timings": {"package": 12.0}}, 321.5)
+    assert ul_fallback == 321.5
+
+    # Verify single-pass ladder emits fMP4 movflags when faststart=False and include_audio=True.
+    ladder_cmd = _build_ladder_cmd(
+        Path("/tmp/in.mp4"),
+        Path("/tmp/out"),
+        parse_rungs("360p"),
+        "libx264",
+        "veryfast",
+        30,
+        2,
+        include_audio=True,
+        faststart=False,
+    )
+    assert "+faststart" not in ladder_cmd
+    assert ladder_cmd.count(DIRECT_CMAF_MOVFLAGS) == 2
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Reproducible transcode & CMAF packaging benchmark harness."
+        description="Reproducible transcode & CMAF packaging benchmark harness.",
+        epilog=(
+            "Note: peak_rss_mb reports resource.getrusage(RUSAGE_CHILDREN).ru_maxrss, "
+            "which is the peak resident set size of any single terminated child process."
+        ),
     )
     parser.add_argument(
         "--mode",

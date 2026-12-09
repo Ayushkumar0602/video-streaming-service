@@ -9,10 +9,10 @@ use stream_core::{
     PackagingLayout, SplitChunksRequest, TranscodeEngine, TranscodeRequest,
 };
 use stream_media::{
-    build_chunk_video_args, build_chunk_video_args_with_hw_options, build_direct_cmaf_concat_args,
-    build_ffmpeg_args, concat_rungs_parallel_with, AbrPlan, AutoPackager, DetectedEncoder,
-    FfmpegHlsFallbackPackager, FfmpegTranscoder, FfprobeInspector, PlannedRung, ShakaPackager,
-    VideoTranscodeOptions, CONCAT_FORMAT_WHITELIST,
+    build_audio_extract_args, build_chunk_video_args, build_chunk_video_args_with_hw_options,
+    build_direct_cmaf_concat_args, build_ffmpeg_args, concat_rungs_parallel_with, AbrPlan,
+    AutoPackager, DetectedEncoder, FfmpegHlsFallbackPackager, FfmpegTranscoder, FfprobeInspector,
+    PlannedRung, ShakaPackager, VideoTranscodeOptions, CONCAT_FORMAT_WHITELIST,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +41,64 @@ fn sample_plan() -> AbrPlan {
     }
 }
 
+fn parse_top_level_mp4_boxes(bytes: &[u8]) -> Vec<([u8; 4], usize, u64)> {
+    let mut boxes = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let size32 =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        let kind = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
+        let (header_len, box_size) = if size32 == 1 {
+            if pos + 16 > bytes.len() {
+                break;
+            }
+            let size64 = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+            (16usize, size64)
+        } else if size32 == 0 {
+            (8usize, (bytes.len() - pos) as u64)
+        } else {
+            (8usize, u64::from(size32))
+        };
+        if box_size < header_len as u64 {
+            break;
+        }
+        boxes.push((kind, pos, box_size));
+        let Ok(step) = usize::try_from(box_size) else {
+            break;
+        };
+        let Some(next) = pos.checked_add(step) else {
+            break;
+        };
+        pos = next;
+    }
+    boxes
+}
+
+fn assert_moov_precedes_mdat(path: &Path) {
+    let bytes = std::fs::read(path).expect("failed to read mp4/m4a for box inspection");
+    let boxes = parse_top_level_mp4_boxes(&bytes);
+    let moov_pos = boxes
+        .iter()
+        .find(|(kind, _, _)| kind == b"moov")
+        .map(|(_, offset, _)| *offset)
+        .unwrap_or_else(|| panic!("missing moov box in {}", path.display()));
+    let mdat_pos = boxes
+        .iter()
+        .find(|(kind, _, _)| kind == b"mdat")
+        .map(|(_, offset, _)| *offset)
+        .unwrap_or_else(|| panic!("missing mdat box in {}", path.display()));
+    assert!(
+        moov_pos < mdat_pos,
+        "expected moov ({moov_pos}) before first mdat ({mdat_pos}) in {}",
+        path.display()
+    );
+}
+
 #[test]
 fn direct_cmaf_concat_args_omit_faststart_and_enforce_whitelists() {
     let args = build_direct_cmaf_concat_args(
@@ -48,13 +106,26 @@ fn direct_cmaf_concat_args_omit_faststart_and_enforce_whitelists() {
         Path::new("/tmp/out/video_720p.mp4"),
     );
     assert!(!args.contains(&"+faststart".to_string()));
-    assert!(!args.contains(&"-movflags".to_string()));
+    assert!(args
+        .windows(2)
+        .any(|w| w[0] == "-movflags" && w[1] == "frag_keyframe+empty_moov+default_base_moof"));
 
     let joined = args.join(" ");
     assert!(joined.contains("-protocol_whitelist file,pipe"));
     assert!(joined.contains(&format!("-format_whitelist {CONCAT_FORMAT_WHITELIST}")));
     assert!(joined.contains("-f concat -safe 0 -i /tmp/chunks/concat_720p.txt"));
-    assert!(joined.contains("-c copy /tmp/out/video_720p.mp4"));
+    assert!(joined.contains("-c copy"));
+    assert!(joined.contains("/tmp/out/video_720p.mp4"));
+
+    let audio_args = build_audio_extract_args(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/out/audio.m4a"),
+        128,
+    );
+    assert!(!audio_args.contains(&"+faststart".to_string()));
+    assert!(audio_args
+        .windows(2)
+        .any(|w| w[0] == "-movflags" && w[1] == "frag_keyframe+empty_moov+default_base_moof"));
 }
 
 #[test]
@@ -407,9 +478,11 @@ async fn live_split_parallel_chunk_direct_concat_and_cmaf_packaging_verified_by_
         .await
         .unwrap();
     assert_eq!(stitched_tracks.len(), split.planned_profiles.len());
+    assert_moov_precedes_mdat(&transcoded_dir.join("audio.m4a"));
     for (idx, profile) in split.planned_profiles.iter().enumerate() {
         assert_eq!(stitched_tracks[idx].profile_name, profile.name);
         assert!(stitched_tracks[idx].file_path.is_file());
+        assert_moov_precedes_mdat(&stitched_tracks[idx].file_path);
     }
 
     // 4. Package stitched rungs directly into CMAF HLS via AutoPackager (FFmpeg fMP4 path).
@@ -521,8 +594,25 @@ async fn live_split_parallel_chunk_direct_concat_and_cmaf_packaging_verified_by_
         .await
         .unwrap();
     for track in &stitched_tracks {
-        let media_mp4 = single_file_dir.join(format!("v_{}/media.mp4", track.profile_name));
+        let track_dir = single_file_dir.join(format!("v_{}", track.profile_name));
+        let media_mp4 = track_dir.join("media.mp4");
+        let playlist_m3u8 = track_dir.join("playlist.m3u8");
         assert!(media_mp4.is_file(), "missing {}", media_mp4.display());
+        assert!(
+            playlist_m3u8.is_file(),
+            "missing {}",
+            playlist_m3u8.display()
+        );
+        let playlist_text = tokio::fs::read_to_string(&playlist_m3u8).await.unwrap();
+        assert!(
+            playlist_text.contains("#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE="),
+            "expected #EXT-X-MAP in:\n{playlist_text}"
+        );
+        assert!(
+            playlist_text.contains("#EXT-X-BYTERANGE:"),
+            "expected #EXT-X-BYTERANGE in:\n{playlist_text}"
+        );
+
         let probe_sf = tokio::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -540,5 +630,179 @@ async fn live_split_parallel_chunk_direct_concat_and_cmaf_packaging_verified_by_
         let sf_json = String::from_utf8_lossy(&probe_sf.stdout);
         assert!(sf_json.contains("h264"));
         assert!(sf_json.contains("aac"));
+
+        let probe_pl = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,width,height",
+                "-of",
+                "json",
+            ])
+            .arg(&playlist_m3u8)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            probe_pl.status.success(),
+            "ffprobe SingleFileByteRange playlist failed for {}: {}",
+            track.profile_name,
+            String::from_utf8_lossy(&probe_pl.stderr)
+        );
+        let pl_json = String::from_utf8_lossy(&probe_pl.stdout);
+        assert!(pl_json.contains("h264"), "playlist missing h264: {pl_json}");
+        assert!(pl_json.contains("aac"), "playlist missing aac: {pl_json}");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Shaka packager + ffmpeg/ffprobe installed locally"]
+async fn live_shaka_packager_ingests_direct_cmaf_fmp4_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("source_4s.mp4");
+    let gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=4:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "60",
+            "-keyint_min",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&src_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(gen.status.success());
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&src_path).await.unwrap();
+    let transcoder = FfmpegTranscoder::new();
+    let split = transcoder
+        .split_source_chunks(
+            SplitChunksRequest {
+                video_id: "vid_shaka_cmaf".to_string(),
+                input_path: src_path,
+                output_dir: dir.path().join("split"),
+                probe,
+                profiles: built_in_profiles(),
+                segment_duration_secs: 2,
+                keyframe_interval_secs: 2,
+                chunk_segment_secs: 2,
+                chunk_max_parallel: 2,
+                max_fps: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let chunks_root = dir.path().join("chunks_work");
+    let mut rel_paths = Vec::new();
+    let mut dims = (640, 360);
+    for (idx, chunk) in split.chunk_paths.iter().enumerate() {
+        let c_probe = inspector.probe(chunk).await.unwrap();
+        let art = transcoder
+            .transcode_chunk_video(
+                TranscodeRequest {
+                    video_id: "vid_shaka_cmaf".to_string(),
+                    input_path: chunk.clone(),
+                    output_dir: chunks_root.join(format!("out_{idx:04}")),
+                    probe: c_probe,
+                    profiles: split.planned_profiles.clone(),
+                    accel: AccelMode::Cpu,
+                    segment_duration_secs: 2,
+                    keyframe_interval_secs: 2,
+                    chunk_split_min_duration_secs: 0,
+                    chunk_segment_secs: 0,
+                    chunk_max_parallel: 1,
+                    remux_if_compatible: false,
+                    encode_preset: Some("ultrafast".to_string()),
+                    ffmpeg_threads: 1,
+                    max_fps: Some(split.target_fps),
+                    encryption: None,
+                },
+                Arc::new(|_| {}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        dims = (art.tracks[0].width, art.tracks[0].height);
+        rel_paths.push(PathBuf::from(format!(
+            "out_{idx:04}/video_{}.mp4",
+            art.tracks[0].profile_name
+        )));
+    }
+
+    let transcoded_dir = dir.path().join("transcoded");
+    tokio::fs::create_dir_all(&transcoded_dir).await.unwrap();
+    tokio::fs::copy(
+        split.audio_path.as_ref().unwrap(),
+        transcoded_dir.join("audio.m4a"),
+    )
+    .await
+    .unwrap();
+    let p0 = &split.planned_profiles[0];
+    let tracks = transcoder
+        .concat_chunk_rungs(
+            ConcatChunksRequest {
+                video_id: "vid_shaka_cmaf".to_string(),
+                chunks_root_dir: chunks_root,
+                output_dir: transcoded_dir,
+                include_audio: true,
+                rungs: vec![ConcatRungSpec {
+                    profile_name: p0.name.clone(),
+                    codec: p0.codec,
+                    width: dims.0,
+                    height: dims.1,
+                    bitrate_kbps: p0.maxrate_kbps,
+                    audio_kbps: Some(p0.audio_kbps),
+                    fps: Some(split.target_fps),
+                    chunk_rel_paths: rel_paths,
+                }],
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let cmaf_dir = dir.path().join("shaka_cmaf");
+    let pkg = ShakaPackager::new()
+        .package(
+            PackageRequest {
+                video_id: "vid_shaka_cmaf".to_string(),
+                tracks,
+                output_dir: cmaf_dir.clone(),
+                manifest_mode: ManifestMode::Vod,
+                packager: PackagerMode::Shaka,
+                packaging_layout: PackagingLayout::MultiSegment,
+                segment_duration_secs: 2,
+                encryption: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(pkg.has_dash);
+    assert!(cmaf_dir.join("master.m3u8").is_file());
+    assert!(cmaf_dir.join("manifest.mpd").is_file());
 }

@@ -220,10 +220,14 @@ impl Packager for FfmpegHlsFallbackPackager {
                     child_cancel.cancel();
                 }
                 Err(join_err) => {
-                    if !join_err.is_cancelled() && first_err.is_none() {
-                        first_err = Some(CoreError::Media(format!(
-                            "packager worker task panicked: {join_err}"
-                        )));
+                    if first_err.is_none() {
+                        if join_err.is_cancelled() {
+                            first_err = Some(CoreError::Cancelled);
+                        } else {
+                            first_err = Some(CoreError::Media(format!(
+                                "packager worker task panicked: {join_err}"
+                            )));
+                        }
                     }
                     child_cancel.cancel();
                 }

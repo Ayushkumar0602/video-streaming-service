@@ -41,7 +41,7 @@ docker compose up --build
 
 #### Split Container Targets (`Dockerfile`) & Hardened 3-Plane Compose
 
-The multi-stage [`Dockerfile`](./Dockerfile) pins base images by `@sha256:` digest and builds **4 non-root (`10001:10001`) targets** with built-in `--healthcheck` probes:
+The multi-stage [`Dockerfile`](./Dockerfile) pins base images by `@sha256:` digest and builds **4 non-root (`10001:10001`) targets** (with built-in `--healthcheck` probes on the 3 HTTP targets — `control-plane`, `playback`, and `all-in-one` — and `HEALTHCHECK NONE` on `worker`):
 
 ```bash
 # 1. Control plane only (HTTP API + web/ UI; no ffmpeg, ffprobe, or shaka-packager)

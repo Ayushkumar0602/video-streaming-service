@@ -11,8 +11,8 @@ Configuration is loaded in strict precedence order:
 ## 1. Binaries & `stream-server` CLI Flags
 
 Four deployment binaries exist alongside the monolithic `stream-server` entrypoint:
-- **`stream-control-plane`**: Control Plane API, `/admin/` UI, `/v1/internal/workers/*`, DB migrations, and leader maintenance (`--config`, `--web-dir`, `--otlp-endpoint`).
-- **`stream-playback`**: Lean edge streaming plane (`/streams/*`, `/watch/*`, `/v1/videos/{id}/abr-config`) with zero FFmpeg or DB migrations (`--config`, `--otlp-endpoint`).
+- **`stream-control-plane`**: Control Plane API, `/admin/` UI, `/v1/internal/workers/*`, DB migrations, and leader maintenance (`--config`, `--web-dir`, `--otlp-endpoint`, `--healthcheck`).
+- **`stream-playback`**: Lean edge streaming plane (`/streams/*`, `/watch/*`, `/v1/videos/{id}/abr-config`) with zero FFmpeg or DB migrations (`--config`, `--otlp-endpoint`, `--healthcheck`).
 - **`stream-worker`**: Worker Plane (`--mode worker|worker-once|worker-http`, `--control-plane-url`, `--control-token`) supporting DB-less HTTPS operation or direct DB polling without running migrations or `HotReloadableAuthPolicy`.
 - **`stream-server`**: Unified binary supporting every `--mode` (`all` default composes Control Plane + Playback + Worker for single-node dev).
 
@@ -26,6 +26,7 @@ Four deployment binaries exist alongside the monolithic `stream-server` entrypoi
 | `--claim-next` | `STREAM_CLAIM_NEXT` (`1`/`true`/`yes`) | Conditional | `false` | Required (or `--job-id`) in `worker-once` mode; claims one queued job and exits cleanly when empty. |
 | `--web-dir <DIR>` | — | Optional | `./web` | Directory containing static player and `/admin` dashboard assets. |
 | `--otlp-endpoint <URL>` | `STREAM_OBSERVABILITY__OTLP_ENDPOINT` | Optional | `None` | OpenTelemetry OTLP/HTTP trace exporter URL. |
+| `--healthcheck` | — | Optional | `false` | Probes local `http://127.0.0.1:<port>/healthz` (`STREAM_SERVER__PORT`, `--config`, or `8080`) and exits `0` (`200 OK`) or `1` for container `HEALTHCHECK` without `curl`. Supported on `stream-server`, `stream-control-plane`, and `stream-playback`. |
 
 ### Server Execution Modes (`--mode`) & Container Targets
 
@@ -103,7 +104,7 @@ All sections are **optional** unless marked conditional below (built-in defaults
 | `redirect_segments_to_public_url` | `bool` | `false` | Controls `307 Temporary Redirect` fallback on `/streams/{id}/*` binary chunks (runtime overridable in `RuntimePolicy.edge_delivery`). |
 | `signed_url_ttl_secs` | `u64` | `300` | Signed edge/presigned URL lifetime in seconds (must be `> 0` in TOML; `15..=3600` when configured via RuntimePolicy/StorageProfile). |
 | `edge_signing_mode` | `String` | `"auto"` | `"auto"`, `"none"`, `"presigned_get"`, `"cloudflare_hmac"`, `"cloudfront_signed_url"`, `"cloudfront_prefix"`. Runtime overridable in `RuntimePolicy.edge_delivery`. |
-| `edge_hmac_secret` | `Option<String>` | `None` | Required (`>= 16` bytes) when `edge_signing_mode = "cloudflare_hmac"`. |
+| `edge_hmac_secret` | `Option<String>` | `None` | Required (`>= 32` bytes, `MIN_HMAC_SECRET_BYTES`) when `edge_signing_mode = "cloudflare_hmac"` (also validated `>= 32` bytes whenever set). |
 | `cloudfront_key_pair_id` | `Option<String>` | `None` | Required when `edge_signing_mode` is `"cloudfront_signed_url"` or `"cloudfront_prefix"`. |
 | `cloudfront_private_key_pem` | `Option<String>` | `None` | PKCS#1 or PKCS#8 RSA private key PEM for CloudFront canned/prefix signing. |
 | `allow_private_endpoints` | `bool` | `false` | Allows private/loopback S3/CDN endpoints (for MinIO/localstack). Keep `false` in multi-tenant production. |
@@ -141,7 +142,7 @@ Note: Most pipeline fields can be overridden live without restart via `RuntimePo
 | `min_free_staging_bytes` | `u64` | `536870912` (512 MiB) | Disk pressure safety guard; workers skip claiming new jobs below threshold (`0` disables). |
 | `remux_if_compatible` | `bool` | `false` | Fast lossless remux when source already matches H.264/AAC target rung. |
 | `encryption_mode` | `String` | `"none"` | `"none"` or `"aes128"` (`"cenc_clear_key"` is unsupported and rejected with validation error). |
-| `encode_preset` | `String` | `"veryfast"` | `"ultrafast"`, `"superfast"`, `"veryfast"`, `"faster"`, `"fast"`, `"medium"`, `"slow"`, `"slower"`, `"veryslow"` (mapped to NVENC `p1`..`p7`, or explicit `p1`..`p7` on NVENC). |
+| `encode_preset` | `String` | `"veryfast"` | Accepts `"ultrafast"`, `"superfast"`, `"veryfast"`, `"faster"`, `"fast"`, `"medium"`, `"slow"`, `"slower"`, or `"veryslow"`. `stream-media` maps these internally to NVENC `p1`..`p7` on CUDA/NVENC (`validate_encode_preset` rejects raw `p1`..`p7` strings in TOML/YAML). |
 | `ffmpeg_threads` | `usize` | `0` (`auto`) | FFmpeg `-threads` cap per encode. |
 | `max_fps` | `Option<u32>` | `None` | Optional output framerate ceiling (`1..=240` fps; `None` preserves source fps clamped to `15..=60`). |
 | `probe_timeout_secs` | `u64` | `60` | Wall-clock timeout in seconds for sandboxed `ffprobe` / capability checks (`> 0`). |
@@ -154,7 +155,7 @@ Note: Most pipeline fields can be overridden live without restart via `RuntimePo
 | :--- | :--- | :--- | :--- |
 | `backend` | `String` | `"sql"` | `"sql"` (Postgres/SQLite polling + `LISTEN job_enqueued`), `"redis_streams"` (`XADD`/`XGROUP`/`XREADGROUP`/`XACK`), or `"http_bridge"`. |
 | `redis_url` | `Option<String>` | `None` | Required for `"redis_streams"` (`redis://` or `rediss://`). Credentials redacted in debug logs. |
-| `redis_stream_key` | `String` | `"stream:jobs"` | Redis Stream key name. |
+| `redis_stream_key` | `String` | `"stream:transcode:jobs"` | Redis Stream key name. |
 | `redis_consumer_group` | `String` | `"stream-workers"` | Redis Streams consumer group name. |
 | `redis_consumer_name` | `Option<String>` | `None` | Optional consumer identifier (defaults to instance/worker hostname). |
 | `redis_tls` | `bool` | `false` | Forces TLS even on `redis://` URLs (`rediss://` enables TLS automatically). |

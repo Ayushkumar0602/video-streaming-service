@@ -26,7 +26,7 @@ When `auth.allow_public_streams = false`, `/streams/{id}/*` and `/v1/videos/{id}
 ### Optional Query Parameters & Delivery Rate Limiting on Stream Endpoints
 - `?token=<signed_token>`: Required on private streams when callers omit Cookie / `X-Playback-Token` / `Authorization` headers.
 - `?profiles=360p,720p` (on `master.m3u8` only): Filters multivariant variants and `#EXT-X-I-FRAME-STREAM-INF` entries to requested rungs (max 256 bytes / 16 profiles; returns `400 Validation` if 0 profiles match).
-- **Stream Delivery Burst Rate Limiter:** Configured via `[server].streams_rate_limit_rps` (default `0` disabled) and `streams_rate_limit_burst` (default `300`) — or `RuntimePolicy.playback_plane` — enforcing per-client-IP token-bucket protection across `/streams/{id}/*` (`429 Too Many Requests` with `Retry-After: 1`).
+- **Stream Delivery Burst Rate Limiter:** Configured at startup via `[server].streams_rate_limit_rps` (default `0` disabled) and `[server].streams_rate_limit_burst` (default `300`) on `stream-playback` / `stream-server`, enforcing per-client-IP token-bucket protection across `/streams/{id}/*` (`429 Too Many Requests` with `Retry-After: 1`). (Manifest edits on `RuntimePolicy.playback_plane` validate bounds and emit a warning that restarting `stream-playback` processes is required to reconfigure rate limiters.)
 
 ### Readiness & Status Codes
 - Ready: `200 OK` (or `206 Partial Content` on HTTP `Range` requests, `304 Not Modified` on matching `If-None-Match` `ETag`, `307 Temporary Redirect` when configured for edge redirect)

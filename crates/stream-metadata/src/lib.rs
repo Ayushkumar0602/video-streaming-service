@@ -256,9 +256,7 @@ impl SqliteMetadataStore {
 
         info!(
             is_memory,
-            max_connections,
-            run_migrations,
-            "sqlite metadata store ready"
+            max_connections, run_migrations, "sqlite metadata store ready"
         );
         Ok(Self { pool })
     }
@@ -2697,7 +2695,8 @@ impl MetadataStore for SqliteMetadataStore {
             let progress_raw: i64 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
             let existing_error: Option<String> = row.try_get("last_error").map_err(map_sqlx_err)?;
             let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
-            let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
+            let parent_job_id: Option<String> =
+                row.try_get("parent_job_id").map_err(map_sqlx_err)?;
             let chunk_index_raw: Option<i64> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
             let chunk_index = chunk_index_raw
                 .map(|v| i64_to_u32(v, "chunk_index"))

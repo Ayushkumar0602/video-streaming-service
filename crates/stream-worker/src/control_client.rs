@@ -10,14 +10,14 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
 use stream_core::{
-    new_id, AdminWorkerRecord, AppConfig, BoxAsyncRead,
-    ComputeDispatchRequest, CoreError, CoreResult, DistributedChunkMeta, DistributedJobKind,
-    EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, JobDispatcherPort, JobQueue,
-    MetadataStore, ProgressSink, StorageBackend, StorageKeys, StorageResolver, TranscodeJob,
-    VideoAsset, VideoStatus, WebhookEvent, WorkerCapabilities, WorkerChunkCompleteRequest,
-    WorkerChunkFanoutRequest, WorkerCompletionReport, WorkerEncryptionSpec, WorkerHeartbeatRequest,
-    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
-    WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
+    new_id, AdminWorkerRecord, AppConfig, BoxAsyncRead, ComputeDispatchRequest, CoreError,
+    CoreResult, DistributedChunkMeta, DistributedJobKind, EncryptionKeyProvider, ExecutionLogEntry,
+    HeartbeatOutcome, JobDispatcherPort, JobQueue, MetadataStore, ProgressSink, StorageBackend,
+    StorageKeys, StorageResolver, TranscodeJob, VideoAsset, VideoStatus, WebhookEvent,
+    WorkerCapabilities, WorkerChunkCompleteRequest, WorkerChunkFanoutRequest,
+    WorkerCompletionReport, WorkerEncryptionSpec, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
+    WorkerHeartbeatStatus, WorkerJobManifest, WorkerPresignedDownloadTarget,
+    WorkerPresignedUploadTarget, WorkerTranscodeOptions,
 };
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -510,7 +510,11 @@ impl DirectSqlTransferAdapter {
 impl WorkerTransferAdapter for DirectSqlTransferAdapter {
     async fn source_size(&self, manifest: &WorkerJobManifest) -> Option<u64> {
         let storage = self.resolve_storage(manifest).await.ok()?;
-        storage.stat(&manifest.source_key).await.ok().map(|m| m.size)
+        storage
+            .stat(&manifest.source_key)
+            .await
+            .ok()
+            .map(|m| m.size)
     }
 
     async fn download_source(
@@ -951,8 +955,7 @@ impl DirectSqlWorkerClient {
                 }
                 transcoder.distributed_chunking = policy.media.distributed_chunking;
                 if policy.media.distributed_split_min_secs > 0 {
-                    transcoder.distributed_split_min_secs =
-                        policy.media.distributed_split_min_secs;
+                    transcoder.distributed_split_min_secs = policy.media.distributed_split_min_secs;
                 }
                 gop_size = policy.media.gop_size;
             }
@@ -1237,16 +1240,14 @@ impl DirectSqlWorkerClient {
             }
         };
         let source_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
-        let (transcode, encryption) = match self
-            .resolve_transcode_and_encryption(&job.id, &video)
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = self.fail(&job.id, &err.to_string(), false).await;
-                return Err(err);
-            }
-        };
+        let (transcode, encryption) =
+            match self.resolve_transcode_and_encryption(&job.id, &video).await {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = self.fail(&job.id, &err.to_string(), false).await;
+                    return Err(err);
+                }
+            };
 
         let parsed_chunk_meta: Option<DistributedChunkMeta> = job
             .chunk_meta_json
@@ -1395,9 +1396,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         match outcome {
             HeartbeatOutcome::Continue => Ok(WorkerHeartbeatResponse {
                 status: WorkerHeartbeatStatus::Continue,
-                lease_expires_at: Some(
-                    Utc::now() + chrono::Duration::seconds(lease_secs.max(1)),
-                ),
+                lease_expires_at: Some(Utc::now() + chrono::Duration::seconds(lease_secs.max(1))),
             }),
             HeartbeatOutcome::CancelRequested => Ok(WorkerHeartbeatResponse {
                 status: WorkerHeartbeatStatus::Cancel,
@@ -1546,7 +1545,10 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             &ctx.worker_id,
             "INFO",
             "split_fanout",
-            format!("fanned out {} distributed GOP chunk sub-jobs", created.len()),
+            format!(
+                "fanned out {} distributed GOP chunk sub-jobs",
+                created.len()
+            ),
         )
         .await;
         self.remove_context(job_id);
@@ -1660,10 +1662,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             .await
         {
             Ok(()) => Ok(()),
-            Err(CoreError::InvalidState { .. } | CoreError::NotFound(_)) => Err(CoreError::InvalidState {
-                from: "terminal".into(),
-                to: "processing".into(),
-            }),
+            Err(CoreError::InvalidState { .. } | CoreError::NotFound(_)) => {
+                Err(CoreError::InvalidState {
+                    from: "terminal".into(),
+                    to: "processing".into(),
+                })
+            }
             Err(err) => {
                 warn!(
                     video_id = %ctx.job.video_id,
@@ -2025,7 +2029,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         let (ctx_loc, ctx_tenant) = self
             .get_context(job_id)
             .map(|c| (c.storage_location, c.tenant_id))
-            .unwrap_or_else(|_| (manifest.storage_location.clone(), manifest.tenant_id.clone()));
+            .unwrap_or_else(|_| {
+                (
+                    manifest.storage_location.clone(),
+                    manifest.tenant_id.clone(),
+                )
+            });
         if let Ok(video) = self.metadata.get_video(&manifest.video_id).await {
             if video.status == VideoStatus::Ready {
                 return Ok(());
@@ -2276,8 +2285,7 @@ mod tests {
         }
     }
 
-    async fn setup_direct_sql_client(
-    ) -> (
+    async fn setup_direct_sql_client() -> (
         DirectSqlWorkerClient,
         Arc<SqliteMetadataStore>,
         Arc<SqliteJobQueue>,

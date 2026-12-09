@@ -135,11 +135,7 @@ pub struct HttpWorkerControlClient {
 
 impl fmt::Debug for HttpWorkerControlClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let token_count = self
-            .job_tokens
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or_default();
+        let token_count = self.job_tokens.lock().map(|m| m.len()).unwrap_or_default();
         f.debug_struct("HttpWorkerControlClient")
             .field("base_url", &self.base_url)
             .field(
@@ -156,10 +152,7 @@ impl fmt::Debug for HttpWorkerControlClient {
 
 impl HttpWorkerControlClient {
     /// Creates an [`HttpWorkerControlClient`] targeting `base_url` with optional worker control bearer token.
-    pub fn new(
-        base_url: impl Into<String>,
-        control_token: Option<String>,
-    ) -> CoreResult<Self> {
+    pub fn new(base_url: impl Into<String>, control_token: Option<String>) -> CoreResult<Self> {
         let normalized = normalize_control_plane_url(&base_url.into())?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
@@ -338,7 +331,10 @@ impl HttpWorkerControlClient {
         }
     }
 
-    async fn parse_claim_response(&self, resp: reqwest::Response) -> CoreResult<Option<WorkerJobManifest>> {
+    async fn parse_claim_response(
+        &self,
+        resp: reqwest::Response,
+    ) -> CoreResult<Option<WorkerJobManifest>> {
         let status = resp.status();
         if status == StatusCode::NO_CONTENT {
             return Ok(None);
@@ -354,12 +350,11 @@ impl HttpWorkerControlClient {
             return Ok(None);
         }
         let mut manifest: WorkerJobManifest = serde_json::from_slice(&bytes).map_err(|err| {
-            CoreError::External(format!("failed decoding WorkerJobManifest from claim: {err}"))
+            CoreError::External(format!(
+                "failed decoding WorkerJobManifest from claim: {err}"
+            ))
         })?;
-        manifest.source_get_url = manifest
-            .source_get_url
-            .take()
-            .map(|u| self.resolve_url(&u));
+        manifest.source_get_url = manifest.source_get_url.take().map(|u| self.resolve_url(&u));
         self.store_job_token(&manifest.job_id, &manifest.lease_token);
         Ok(Some(manifest))
     }
@@ -581,7 +576,9 @@ impl WorkerControlClient for HttpWorkerControlClient {
     ) -> CoreResult<Vec<PresignedUploadTarget>> {
         validate_job_id(job_id)?;
         validate_upload_keys(keys)?;
-        let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/presign-uploads"));
+        let url = self.endpoint(&format!(
+            "/v1/internal/workers/jobs/{job_id}/presign-uploads"
+        ));
         let bearer = self.bearer_for_job(job_id, None);
         let body = PresignUploadsBody { keys };
         let resp = self
@@ -618,7 +615,9 @@ impl WorkerControlClient for HttpWorkerControlClient {
     ) -> CoreResult<Vec<PresignedDownloadTarget>> {
         validate_job_id(job_id)?;
         validate_upload_keys(keys)?;
-        let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/presign-downloads"));
+        let url = self.endpoint(&format!(
+            "/v1/internal/workers/jobs/{job_id}/presign-downloads"
+        ));
         let bearer = self.bearer_for_job(job_id, None);
         let body = PresignUploadsBody { keys };
         let resp = self
@@ -683,7 +682,9 @@ impl WorkerControlClient for HttpWorkerControlClient {
         req: &WorkerChunkCompleteRequest,
     ) -> CoreResult<Option<String>> {
         validate_job_id(job_id)?;
-        let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/chunk-complete"));
+        let url = self.endpoint(&format!(
+            "/v1/internal/workers/jobs/{job_id}/chunk-complete"
+        ));
         let bearer = self.bearer_for_job(job_id, None);
         let resp = self
             .send_with_retry("chunk_complete", || {

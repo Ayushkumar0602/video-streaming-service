@@ -246,10 +246,7 @@ pub(crate) fn emit_tls_insecure_warning(stderr: &mut dyn Write) {
     let _ = writeln!(stderr, "WARN: TLS certificate verification disabled");
 }
 
-pub(crate) fn check_local_tls_insecure_guard(
-    cli: &Cli,
-    stderr: &mut dyn Write,
-) -> CliResult<()> {
+pub(crate) fn check_local_tls_insecure_guard(cli: &Cli, stderr: &mut dyn Write) -> CliResult<()> {
     if !cli.tls_insecure {
         return Ok(());
     }

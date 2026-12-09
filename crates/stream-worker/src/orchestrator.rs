@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use stream_core::{
     new_id, AdminWorkerRecord, AppConfig, ClusterControlBus, ClusterEvent, CoreError, CoreResult,
     EncryptionKeyProvider, JobQueue, MediaInspector, MetadataStore, MetricsRecorder, Packager,
-    StagingDiskProbe, StorageBackend, StorageKeys, StorageResolver, TranscodeEngine,
-    TranscodeJob, WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
+    StagingDiskProbe, StorageBackend, StorageKeys, StorageResolver, TranscodeEngine, TranscodeJob,
+    WebhookEvent, WebhookNotifier, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
@@ -675,7 +675,10 @@ impl PipelineOrchestrator {
         .with_metrics(Arc::clone(&self.deps.metrics))
         .with_disk_probe(Arc::clone(&self.disk_probe));
 
-        runner.execute_manifest(manifest, shutdown).await.map(|_| ())
+        runner
+            .execute_manifest(manifest, shutdown)
+            .await
+            .map(|_| ())
     }
 
     async fn record_worker_heartbeat(

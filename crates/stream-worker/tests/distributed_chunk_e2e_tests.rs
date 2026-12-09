@@ -13,11 +13,10 @@ use futures_util::stream;
 use sqlx::Row;
 use stream_core::{
     AppConfig, BoxAsyncRead, ByteStream, CancellationRegistry, ConcatChunksRequest, CoreError,
-    CoreResult, DefaultStorageResolver, EncodedTrack, JobQueue, MetadataStore,
-    NoopMetricsRecorder, NoopWebhookNotifier, ObjectMeta, PackagerMode, ProgressSink,
-    SplitChunksArtifacts, SplitChunksRequest, StorageBackend, StorageKeys, StorageResolver,
-    TranscodeArtifacts, TranscodeEngine, TranscodeRequest, UploadHandle, UploadSession, VideoAsset,
-    VideoStatus,
+    CoreResult, DefaultStorageResolver, EncodedTrack, JobQueue, MetadataStore, NoopMetricsRecorder,
+    NoopWebhookNotifier, ObjectMeta, PackagerMode, ProgressSink, SplitChunksArtifacts,
+    SplitChunksRequest, StorageBackend, StorageKeys, StorageResolver, TranscodeArtifacts,
+    TranscodeEngine, TranscodeRequest, UploadHandle, UploadSession, VideoAsset, VideoStatus,
 };
 use stream_media::{AutoPackager, FfmpegTranscoder, FfprobeInspector};
 use stream_metadata::SqliteMetadataStore;
@@ -97,7 +96,9 @@ impl StorageBackend for InMemoryStorage {
             }
             None => data,
         };
-        Ok(Box::pin(stream::once(async move { Ok(Bytes::from(slice)) })))
+        Ok(Box::pin(stream::once(
+            async move { Ok(Bytes::from(slice)) },
+        )))
     }
 
     async fn stat(&self, key: &str) -> CoreResult<ObjectMeta> {
@@ -229,7 +230,9 @@ impl TranscodeEngine for CrashOnceChunkTranscoder {
                 "simulated worker crash during chunk_0001 transcode".into(),
             ));
         }
-        self.inner.transcode_chunk_video(req, progress, cancel).await
+        self.inner
+            .transcode_chunk_video(req, progress, cancel)
+            .await
     }
 
     async fn concat_chunk_rungs(
@@ -291,7 +294,12 @@ async fn seed_video_and_job(
     let source_key = StorageKeys::raw_source(video_id, "mp4").unwrap();
     storage.seed(&source_key, mp4_bytes.clone());
 
-    let mut asset = VideoAsset::new_vod(video_id, Some("DistTest".into()), Some("src.mp4".into()), None);
+    let mut asset = VideoAsset::new_vod(
+        video_id,
+        Some("DistTest".into()),
+        Some("src.mp4".into()),
+        None,
+    );
     asset.source_key = Some(source_key.clone());
     let upload = UploadSession {
         id: format!("up_{video_id}"),
@@ -341,8 +349,10 @@ fn build_orchestrator(
     cfg.transcoder.encryption_mode = "none".into();
 
     let storage_dyn: Arc<dyn StorageBackend> = storage;
-    let resolver: Arc<dyn StorageResolver> =
-        Arc::new(DefaultStorageResolver::new(Arc::clone(&storage_dyn), "local"));
+    let resolver: Arc<dyn StorageResolver> = Arc::new(DefaultStorageResolver::new(
+        Arc::clone(&storage_dyn),
+        "local",
+    ));
 
     let deps = OrchestratorDeps {
         storage: storage_dyn,
@@ -443,7 +453,10 @@ async fn distributed_chunk_direct_sql_e2e_two_workers_with_retry_and_cleanup() {
     .fetch_one(meta.pool())
     .await
     .unwrap();
-    assert!(chunk_job_count >= 2, "expected >= 2 chunk sub-jobs, got {chunk_job_count}");
+    assert!(
+        chunk_job_count >= 2,
+        "expected >= 2 chunk sub-jobs, got {chunk_job_count}"
+    );
 
     // Phase 2 & 3: Run Worker A and Worker B concurrently until video becomes Ready
     let shutdown = CancellationToken::new();
@@ -514,7 +527,10 @@ async fn distributed_chunk_direct_sql_e2e_two_workers_with_retry_and_cleanup() {
     let c1 = calls.iter().filter(|n| n.contains("chunk_0001")).count();
     let c2 = calls.iter().filter(|n| n.contains("chunk_0002")).count();
     assert_eq!(c0, 1, "chunk_0000 should run once: {calls:?}");
-    assert_eq!(c1, 2, "chunk_0001 should run twice (crash + retry): {calls:?}");
+    assert_eq!(
+        c1, 2,
+        "chunk_0001 should run twice (crash + retry): {calls:?}"
+    );
     assert_eq!(c2, 1, "chunk_0002 should run once: {calls:?}");
     assert_eq!(transcoder.split_calls.load(Ordering::SeqCst), 1);
     assert_eq!(transcoder.concat_calls.load(Ordering::SeqCst), 1);
@@ -539,7 +555,10 @@ async fn distributed_chunk_falls_back_to_single_node_when_below_threshold_or_dis
     generate_synthetic_multi_gop_mp4(&src_mp4, 3);
     let mp4_bytes = std::fs::read(&src_mp4).unwrap();
 
-    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("fallback.db").display());
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("fallback.db").display()
+    );
     let meta = Arc::new(
         SqliteMetadataStore::connect_and_migrate(&db_url)
             .await
@@ -564,7 +583,10 @@ async fn distributed_chunk_falls_back_to_single_node_when_below_threshold_or_dis
 
     let claimed = orch.execute_next_job("worker-single").await.unwrap();
     assert_eq!(claimed.as_deref(), Some(job_id.as_str()));
-    assert_eq!(meta.get_video("vid_short").await.unwrap().status, VideoStatus::Ready);
+    assert_eq!(
+        meta.get_video("vid_short").await.unwrap().status,
+        VideoStatus::Ready
+    );
     assert_eq!(transcoder.split_calls.load(Ordering::SeqCst), 0);
     assert_eq!(transcoder.concat_calls.load(Ordering::SeqCst), 0);
     assert!(transcoder.chunk_calls.lock().unwrap().is_empty());
@@ -573,7 +595,10 @@ async fn distributed_chunk_falls_back_to_single_node_when_below_threshold_or_dis
 #[tokio::test]
 async fn distributed_chunk_concurrent_cas_fan_in_race_creates_exactly_one_stitch_job() {
     let dir = tempfile::tempdir().unwrap();
-    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("cas_race.db").display());
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("cas_race.db").display()
+    );
     let meta = Arc::new(
         SqliteMetadataStore::connect_and_migrate(&db_url)
             .await
@@ -582,8 +607,14 @@ async fn distributed_chunk_concurrent_cas_fan_in_race_creates_exactly_one_stitch
     let queue = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
     let storage = Arc::new(InMemoryStorage::default());
 
-    let root_job_id =
-        seed_video_and_job(&meta, &queue, &storage, "vid_cas_race", b"raw-video".to_vec()).await;
+    let root_job_id = seed_video_and_job(
+        &meta,
+        &queue,
+        &storage,
+        "vid_cas_race",
+        b"raw-video".to_vec(),
+    )
+    .await;
     let claimed_root = queue
         .claim_job_by_id(&root_job_id, "split-w", 30)
         .await
@@ -712,7 +743,10 @@ async fn distributed_chunk_concurrent_cas_fan_in_race_creates_exactly_one_stitch
 #[tokio::test]
 async fn distributed_chunk_tenant_quota_and_permanent_failure_cancels_siblings() {
     let dir = tempfile::tempdir().unwrap();
-    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("quota.db").display());
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("quota.db").display()
+    );
     let meta = Arc::new(
         SqliteMetadataStore::connect_and_migrate(&db_url)
             .await
@@ -751,8 +785,16 @@ async fn distributed_chunk_tenant_quota_and_permanent_failure_cancels_siblings()
         meta.create_video(&asset, &upload).await.unwrap();
     }
 
-    let root_job_id = queue.enqueue_admitted_job("vid_q_1", 3).await.unwrap().unwrap();
-    let claimed_root = queue.claim_job_by_id(&root_job_id, "w1", 30).await.unwrap().unwrap();
+    let root_job_id = queue
+        .enqueue_admitted_job("vid_q_1", 3)
+        .await
+        .unwrap()
+        .unwrap();
+    let claimed_root = queue
+        .claim_job_by_id(&root_job_id, "w1", 30)
+        .await
+        .unwrap()
+        .unwrap();
     meta.transition_video_status("vid_q_1", VideoStatus::Processing, Some(10), None)
         .await
         .unwrap();
@@ -760,8 +802,11 @@ async fn distributed_chunk_tenant_quota_and_permanent_failure_cancels_siblings()
     let chunks: Vec<stream_core::ChunkFanoutItem> = (0..3u32)
         .map(|idx| stream_core::ChunkFanoutItem {
             chunk_index: idx,
-            chunk_source_key: StorageKeys::chunk_intermediate("vid_q_1", &format!("chunk_{idx:04}.mkv"))
-                .unwrap(),
+            chunk_source_key: StorageKeys::chunk_intermediate(
+                "vid_q_1",
+                &format!("chunk_{idx:04}.mkv"),
+            )
+            .unwrap(),
             chunk_meta_json: "{}".into(),
         })
         .collect();
@@ -780,7 +825,11 @@ async fn distributed_chunk_tenant_quota_and_permanent_failure_cancels_siblings()
     assert!(matches!(second_err, CoreError::QuotaExceeded(_)));
 
     // Permanent failure of chunk #0 cancels pending sibling chunks #1 and #2.
-    let c0 = queue.claim_job_by_id(&created[0].id, "w-c0", 30).await.unwrap().unwrap();
+    let c0 = queue
+        .claim_job_by_id(&created[0].id, "w-c0", 30)
+        .await
+        .unwrap()
+        .unwrap();
     queue
         .fail_with_options(&c0.id, "w-c0", "corrupt GOP", 0, false)
         .await
@@ -797,9 +846,13 @@ async fn distributed_chunk_tenant_quota_and_permanent_failure_cancels_siblings()
 }
 
 #[tokio::test]
-async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_db_index_on_fanin() {
+async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_db_index_on_fanin()
+{
     let dir = tempfile::tempdir().unwrap();
-    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("dup_idx.db").display());
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("dup_idx.db").display()
+    );
     let meta = Arc::new(
         SqliteMetadataStore::connect_and_migrate(&db_url)
             .await
@@ -835,7 +888,13 @@ async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_
         },
     ];
     let dup_err = queue
-        .enqueue_chunk_fanout(&claimed_root.id, "split-w", claimed_root.attempts, None, &dup_chunks)
+        .enqueue_chunk_fanout(
+            &claimed_root.id,
+            "split-w",
+            claimed_root.attempts,
+            None,
+            &dup_chunks,
+        )
         .await
         .unwrap_err();
     assert!(matches!(dup_err, CoreError::Validation(_)));
@@ -877,11 +936,22 @@ async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_
     .bind(&root_job_id)
     .execute(meta.pool())
     .await;
-    assert!(idx_violation.is_err(), "partial unique index must reject duplicate (parent_job_id, chunk_index)");
+    assert!(
+        idx_violation.is_err(),
+        "partial unique index must reject duplicate (parent_job_id, chunk_index)"
+    );
 
     // Even if chunk_meta_json contains a mismatched chunk_index, stitch assembly uses authoritative DB jobs.chunk_index
-    let c0 = queue.claim_job_by_id(&created[0].id, "w0", 30).await.unwrap().unwrap();
-    let c1 = queue.claim_job_by_id(&created[1].id, "w1", 30).await.unwrap().unwrap();
+    let c0 = queue
+        .claim_job_by_id(&created[0].id, "w0", 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let c1 = queue
+        .claim_job_by_id(&created[1].id, "w1", 30)
+        .await
+        .unwrap()
+        .unwrap();
 
     let forged_meta_0 = serde_json::to_string(&stream_core::DistributedChunkMeta {
         chunk_index: Some(99),
@@ -929,7 +999,11 @@ async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_
         .iter()
         .map(|c| c.chunk_index)
         .collect();
-    assert_eq!(indices, vec![0, 1], "stitch must use authoritative DB chunk_index");
+    assert_eq!(
+        indices,
+        vec![0, 1],
+        "stitch must use authoritative DB chunk_index"
+    );
 }
 
 #[tokio::test]
@@ -1063,8 +1137,10 @@ async fn distributed_chunk_honors_split_target_fps_geometry_and_rejects_traversa
     cfg.transcoder.encryption_mode = "none".into();
 
     let storage_dyn: Arc<dyn StorageBackend> = storage;
-    let resolver: Arc<dyn StorageResolver> =
-        Arc::new(DefaultStorageResolver::new(Arc::clone(&storage_dyn), "local"));
+    let resolver: Arc<dyn StorageResolver> = Arc::new(DefaultStorageResolver::new(
+        Arc::clone(&storage_dyn),
+        "local",
+    ));
     let deps = OrchestratorDeps {
         storage: storage_dyn,
         storage_resolver: resolver,
@@ -1096,10 +1172,23 @@ async fn distributed_chunk_honors_split_target_fps_geometry_and_rejects_traversa
 
     let reqs = capturer.captured_reqs.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].probe.fps, 30.0, "chunk must use split-planned target_fps");
-    assert_eq!(reqs[0].max_fps, Some(30), "chunk max_fps must lock to split target_fps");
-    assert_eq!(reqs[0].probe.display_width, 1280, "chunk must preserve split display_width");
-    assert_eq!(reqs[0].probe.display_height, 720, "chunk must preserve split display_height");
+    assert_eq!(
+        reqs[0].probe.fps, 30.0,
+        "chunk must use split-planned target_fps"
+    );
+    assert_eq!(
+        reqs[0].max_fps,
+        Some(30),
+        "chunk max_fps must lock to split target_fps"
+    );
+    assert_eq!(
+        reqs[0].probe.display_width, 1280,
+        "chunk must preserve split display_width"
+    );
+    assert_eq!(
+        reqs[0].probe.display_height, 720,
+        "chunk must preserve split display_height"
+    );
 
     // Verify FfmpegTranscoder::concat_chunk_rungs rejects path-traversal profile_name before touching disk
     let ffmpeg = FfmpegTranscoder::new();

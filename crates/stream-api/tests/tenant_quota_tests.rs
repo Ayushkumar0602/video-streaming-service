@@ -173,7 +173,11 @@ async fn read_json(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn put_quota(admin_app: &axum::Router, tenant_id: &str, body: Value) -> axum::response::Response {
+async fn put_quota(
+    admin_app: &axum::Router,
+    tenant_id: &str,
+    body: Value,
+) -> axum::response::Response {
     admin_app
         .clone()
         .oneshot(
@@ -856,7 +860,10 @@ async fn create_video_rejects_wildcard_tenant_id_and_admin_rejects_u32_above_i32
         .await
         .unwrap();
     assert_eq!(key_resp.status(), StatusCode::OK);
-    let admin_plain_key = read_json(key_resp).await["key"].as_str().unwrap().to_string();
+    let admin_plain_key = read_json(key_resp).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     for bad_hint in ["*", " * "] {
         let resp = post_video_custom(
@@ -951,7 +958,10 @@ async fn worker_non_retryable_quota_failure_marks_job_dead_without_reclaim() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/internal/workers/jobs/{}/fail", manifest.job_id))
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{}/fail",
+                    manifest.job_id
+                ))
                 .header("Authorization", format!("Bearer {worker_secret}"))
                 .header("Content-Type", "application/json")
                 .body(Body::from(

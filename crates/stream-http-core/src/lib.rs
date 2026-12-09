@@ -11,9 +11,9 @@ pub mod range;
 pub mod rate_limit;
 
 pub use auth::{
-    build_auth_policy, sign_playback_token_at, verify_playback_token, verify_playback_token_with_exp,
-    ApiKeyAuthPolicy, HotReloadableAuthPolicy, JwtAuthPolicy, OidcJwksAuthPolicy,
-    PlaybackTokenSigner,
+    build_auth_policy, sign_playback_token_at, verify_playback_token,
+    verify_playback_token_with_exp, ApiKeyAuthPolicy, HotReloadableAuthPolicy, JwtAuthPolicy,
+    OidcJwksAuthPolicy, PlaybackTokenSigner,
 };
 pub use cache::{BoundedManifestCache, BoundedReadyStatusCache, ManifestInflightSlot};
 pub use common::{

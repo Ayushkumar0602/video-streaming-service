@@ -819,7 +819,9 @@ impl JobQueue for PostgresJobQueue {
                     .map_err(map_sqlx_err)?;
 
                     if vid_updated.rows_affected() == 1 {
-                        report.dead_lettered.push((job_id.clone(), video_id, dead_msg));
+                        report
+                            .dead_lettered
+                            .push((job_id.clone(), video_id, dead_msg));
                     }
                     if let Some(ref pid) = parent_job_id {
                         sqlx::query(
@@ -1114,13 +1116,12 @@ impl JobQueue for PostgresJobQueue {
             return Ok(None);
         }
 
-        let parent_row = sqlx::query(
-            "SELECT source_key, chunk_meta_json FROM jobs WHERE id = $1 LIMIT 1",
-        )
-        .bind(&parent_job_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        let parent_row =
+            sqlx::query("SELECT source_key, chunk_meta_json FROM jobs WHERE id = $1 LIMIT 1")
+                .bind(&parent_job_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
         let (parent_source_key, parent_meta_raw) = match parent_row {
             Some(r) => (
                 r.try_get::<String, _>("source_key").map_err(map_sqlx_err)?,

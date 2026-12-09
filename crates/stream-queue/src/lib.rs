@@ -227,11 +227,9 @@ impl JobQueue for SqliteJobQueue {
     async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
         self.enqueue_inner(video_id, max_attempts, false)
             .await?
-            .ok_or_else(|| {
-                CoreError::InvalidState {
-                    from: "ready".into(),
-                    to: "queued".into(),
-                }
+            .ok_or_else(|| CoreError::InvalidState {
+                from: "ready".into(),
+                to: "queued".into(),
             })
     }
 

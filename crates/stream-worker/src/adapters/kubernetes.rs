@@ -111,7 +111,10 @@ impl KubernetesTokenSource {
 
     /// Uses `bearer_token` if non-empty, otherwise falls back to the in-cluster projected files.
     pub fn from_optional_static(bearer_token: Option<String>) -> Self {
-        match bearer_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        match bearer_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
             Some(tok) => Self::static_token(tok),
             None => Self::in_cluster_default(),
         }
@@ -351,11 +354,8 @@ impl KubernetesJobExecutor {
     /// Overrides the [`KubernetesTokenSource`] (for example, pointing to custom projected
     /// ServiceAccount `token` and `ca.crt` paths in tests) and reloads the HTTP client CA trust.
     pub fn with_token_source(mut self, token_source: KubernetesTokenSource) -> CoreResult<Self> {
-        let http_state = build_initial_http_state(
-            self.allow_private_endpoints,
-            &self.template,
-            &token_source,
-        )?;
+        let http_state =
+            build_initial_http_state(self.allow_private_endpoints, &self.template, &token_source)?;
         self.token_source = token_source;
         self.http_state = Arc::new(RwLock::new(http_state));
         Ok(self)

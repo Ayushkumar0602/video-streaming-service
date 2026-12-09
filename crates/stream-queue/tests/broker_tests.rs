@@ -15,10 +15,10 @@ use stream_core::{
 use stream_metadata::{MetadataBackend, SqliteMetadataStore};
 #[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
 use stream_queue::broker::BrokerBackedJobQueue;
-#[cfg(feature = "redis-queue")]
-use stream_queue::broker::{BrokerJobMessage, QueueBrokerTransport, RedisStreamsBroker};
 #[cfg(feature = "http-bridge")]
 use stream_queue::broker::HttpQueueBridgeBroker;
+#[cfg(feature = "redis-queue")]
+use stream_queue::broker::{BrokerJobMessage, QueueBrokerTransport, RedisStreamsBroker};
 use stream_queue::connect_job_queue_with_config;
 #[cfg(any(feature = "redis-queue", feature = "http-bridge"))]
 use stream_queue::SqliteJobQueue;
@@ -51,13 +51,13 @@ const TEST_CERT_DER: &[u8] = &[
 
 #[cfg(feature = "redis-queue")]
 const TEST_KEY_DER: &[u8] = &[
-    48, 129, 135, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61,
-    3, 1, 7, 4, 109, 48, 107, 2, 1, 1, 4, 32, 123, 22, 152, 209, 68, 223, 235, 147, 109, 129, 64,
-    113, 233, 137, 15, 188, 251, 225, 133, 169, 221, 156, 123, 65, 222, 178, 17, 81, 31, 146, 78,
-    148, 161, 68, 3, 66, 0, 4, 229, 162, 130, 174, 52, 172, 78, 225, 194, 176, 234, 186, 34, 160,
-    114, 129, 99, 228, 127, 21, 1, 21, 67, 141, 216, 105, 144, 83, 57, 138, 100, 17, 128, 199, 44,
-    188, 79, 244, 19, 181, 156, 180, 248, 245, 148, 150, 128, 33, 154, 73, 192, 167, 180, 140, 18,
-    144, 216, 136, 37, 97, 28, 1, 140, 94,
+    48, 129, 135, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3,
+    1, 7, 4, 109, 48, 107, 2, 1, 1, 4, 32, 123, 22, 152, 209, 68, 223, 235, 147, 109, 129, 64, 113,
+    233, 137, 15, 188, 251, 225, 133, 169, 221, 156, 123, 65, 222, 178, 17, 81, 31, 146, 78, 148,
+    161, 68, 3, 66, 0, 4, 229, 162, 130, 174, 52, 172, 78, 225, 194, 176, 234, 186, 34, 160, 114,
+    129, 99, 228, 127, 21, 1, 21, 67, 141, 216, 105, 144, 83, 57, 138, 100, 17, 128, 199, 44, 188,
+    79, 244, 19, 181, 156, 180, 248, 245, 148, 150, 128, 33, 154, 73, 192, 167, 180, 140, 18, 144,
+    216, 136, 37, 97, 28, 1, 140, 94,
 ];
 
 async fn setup_sqlite_video(
@@ -176,7 +176,10 @@ async fn serve_mock_redis_conn<S>(
                     i += 2;
                 }
                 let msg_id = "1700000000000-0".to_string();
-                stream_entries.lock().unwrap().push_back((msg_id.clone(), job_id));
+                stream_entries
+                    .lock()
+                    .unwrap()
+                    .push_back((msg_id.clone(), job_id));
                 let resp = format!("${}\r\n{}\r\n", msg_id.len(), msg_id);
                 write_half.write_all(resp.as_bytes()).await.unwrap();
             }
@@ -294,9 +297,9 @@ async fn redis_streams_broker_handles_auth_crlf_bulk_framing_and_streams_roundtr
 async fn redis_streams_broker_tls_roundtrip_over_rediss() {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = rustls_pki_types::CertificateDer::from(TEST_CERT_DER.to_vec());
-    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(
-        rustls_pki_types::PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()),
-    );
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+        TEST_KEY_DER.to_vec(),
+    ));
     let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -733,14 +736,10 @@ async fn http_queue_bridge_roundtrip_and_broker_backed_cas_ack() {
 #[cfg(feature = "http-bridge")]
 #[test]
 fn http_queue_bridge_rejects_ssrf_urls() {
-    assert!(HttpQueueBridgeBroker::new(
-        "http://127.0.0.1:8080/publish",
-        None,
-        None,
-        None,
-        false,
-    )
-    .is_err());
+    assert!(
+        HttpQueueBridgeBroker::new("http://127.0.0.1:8080/publish", None, None, None, false,)
+            .is_err()
+    );
 
     assert!(HttpQueueBridgeBroker::new(
         "http://169.254.169.254/latest/meta-data",
@@ -777,7 +776,10 @@ async fn connect_job_queue_with_config_wires_sql_redis_and_http_bridge() {
         };
         let http_q = connect_job_queue_with_config(&backend, &http_cfg).unwrap();
         let j2 = http_q.enqueue("vid_cfg", 2).await.unwrap();
-        assert_eq!(http_q.claim_next("w-http", 30).await.unwrap().unwrap().id, j2);
+        assert_eq!(
+            http_q.claim_next("w-http", 30).await.unwrap().unwrap().id,
+            j2
+        );
         http_q.complete(&j2, "w-http").await.unwrap();
         assert!(state
             .lock()

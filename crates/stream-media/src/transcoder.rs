@@ -26,9 +26,8 @@ use crate::process::{
     FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
 };
 use crate::splitter::{
-    build_audio_extract_args, build_chunk_video_args_with_hw_options,
-    build_concat_list_content, build_direct_cmaf_concat_args, build_gop_split_args,
-    parse_chunk_index, should_split_transcode,
+    build_audio_extract_args, build_chunk_video_args_with_hw_options, build_concat_list_content,
+    build_direct_cmaf_concat_args, build_gop_split_args, parse_chunk_index, should_split_transcode,
 };
 use crate::{
     can_remux_compatible_rung, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder,
@@ -1046,8 +1045,7 @@ impl FfmpegTranscoder {
             let visual_source = lowest_encoded_path.as_deref().unwrap_or(&req.input_path);
 
             let poster = req.output_dir.join("poster.jpg");
-            let thumb_args =
-                build_thumbnail_args(visual_source, &poster, req.probe.duration_secs);
+            let thumb_args = build_thumbnail_args(visual_source, &poster, req.probe.duration_secs);
             let (thumb_res, storyboard_res) = tokio::join!(
                 run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &cancel),
                 generate_storyboard_nonfatal_with_timeout(
@@ -1146,8 +1144,11 @@ impl TranscodeEngine for FfmpegTranscoder {
             })?;
 
         let chunk_pattern = src_chunks_dir.join("chunk_%04d.mkv");
-        let split_args =
-            build_gop_split_args(&req.input_path, &chunk_pattern, req.chunk_segment_secs.max(1));
+        let split_args = build_gop_split_args(
+            &req.input_path,
+            &chunk_pattern,
+            req.chunk_segment_secs.max(1),
+        );
         match run_ffmpeg_subprocess(&split_args, None, self.transcode_timeout, &cancel).await {
             Ok(()) => {}
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
@@ -1204,11 +1205,8 @@ impl TranscodeEngine for FfmpegTranscoder {
             build_thumbnail_args(&req.input_path, &poster_out, req.probe.duration_secs);
         let audio_fut = async {
             if plan.include_audio {
-                let audio_args = build_audio_extract_args(
-                    &req.input_path,
-                    &audio_out,
-                    plan_audio_kbps(&plan),
-                );
+                let audio_args =
+                    build_audio_extract_args(&req.input_path, &audio_out, plan_audio_kbps(&plan));
                 run_ffmpeg_subprocess(&audio_args, None, self.transcode_timeout, &cancel).await?;
                 Ok::<Option<PathBuf>, CoreError>(Some(audio_out))
             } else {
@@ -1262,14 +1260,13 @@ impl TranscodeEngine for FfmpegTranscoder {
         let mut jobs = Vec::with_capacity(req.rungs.len());
         let mut out_paths = Vec::with_capacity(req.rungs.len());
         for rung in &req.rungs {
-            let profile_name = stream_core::StorageKeys::validate_profile_segment(&rung.profile_name)?;
+            let profile_name =
+                stream_core::StorageKeys::validate_profile_segment(&rung.profile_name)?;
             let list_content = build_concat_list_content(&rung.chunk_rel_paths)?;
             let list_file = req
                 .chunks_root_dir
                 .join(format!("concat_{profile_name}.txt"));
-            let out_mp4 = req
-                .output_dir
-                .join(format!("video_{profile_name}.mp4"));
+            let out_mp4 = req.output_dir.join(format!("video_{profile_name}.mp4"));
             validate_local_media_input_path(&list_file)?;
             validate_local_media_input_path(&out_mp4)?;
             out_paths.push(out_mp4.clone());
@@ -1314,7 +1311,9 @@ impl TranscodeEngine for FfmpegTranscoder {
                 height: rung.height,
                 fps: rung.fps.map(f64::from),
                 bitrate_kbps: rung.bitrate_kbps,
-                audio_kbps: req.include_audio.then(|| rung.audio_kbps.unwrap_or(DEFAULT_AUDIO_KBPS)),
+                audio_kbps: req
+                    .include_audio
+                    .then(|| rung.audio_kbps.unwrap_or(DEFAULT_AUDIO_KBPS)),
                 file_path: out_mp4,
                 size_bytes,
             })
@@ -1957,7 +1956,10 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder, use_hw_scale: 
         let split_labels: String = (0..plan.rungs.len())
             .map(|idx| format!("[v{idx}_in]"))
             .collect();
-        let mut graph = format!("[0:v]setpts=PTS-STARTPTS,split={}{split_labels}", plan.rungs.len());
+        let mut graph = format!(
+            "[0:v]setpts=PTS-STARTPTS,split={}{split_labels}",
+            plan.rungs.len()
+        );
         for (idx, rung) in plan.rungs.iter().enumerate() {
             let scale = format_hw_scale_filter(encoder, rung.target_width, rung.target_height);
             graph.push_str(&format!(";[v{idx}_in]{scale}[v{idx}]"));

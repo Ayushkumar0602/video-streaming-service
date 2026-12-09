@@ -1514,8 +1514,14 @@ fn three_plane_v1alpha2_manifest_value(ctx: &BlueprintContext, worker_executor: 
         obj.insert("ecs_cluster".into(), json!("${ECS_CLUSTER_NAME}"));
         obj.insert("ecs_task_definition".into(), json!("stream-worker"));
         obj.insert("ecs_launch_type".into(), json!("FARGATE"));
-        obj.insert("ecs_subnets".into(), json!(["${PRIVATE_SUBNET_A}", "${PRIVATE_SUBNET_B}"]));
-        obj.insert("ecs_security_groups".into(), json!(["${WORKER_SECURITY_GROUP}"]));
+        obj.insert(
+            "ecs_subnets".into(),
+            json!(["${PRIVATE_SUBNET_A}", "${PRIVATE_SUBNET_B}"]),
+        );
+        obj.insert(
+            "ecs_security_groups".into(),
+            json!(["${WORKER_SECURITY_GROUP}"]),
+        );
         obj.insert("worker_image".into(), json!(ctx.worker_image));
     } else if worker_executor == "kubernetes_job" {
         let obj = compute.as_object_mut().unwrap();
@@ -1523,7 +1529,10 @@ fn three_plane_v1alpha2_manifest_value(ctx: &BlueprintContext, worker_executor: 
         obj.insert("worker_image".into(), json!(ctx.worker_image));
     } else if worker_executor == "external_webhook" {
         let obj = compute.as_object_mut().unwrap();
-        obj.insert("webhook_url".into(), json!("https://${WORKER_HTTP_HOST}/invoke"));
+        obj.insert(
+            "webhook_url".into(),
+            json!("https://${WORKER_HTTP_HOST}/invoke"),
+        );
         obj.insert("webhook_envelope_mode".into(), json!("signed_job_token"));
     }
 
@@ -1535,7 +1544,10 @@ fn three_plane_v1alpha2_manifest_value(ctx: &BlueprintContext, worker_executor: 
         "distributed_split_min_secs": ctx.distributed_split_min_secs,
     });
     if let Some(fps) = ctx.max_fps {
-        media_defaults.as_object_mut().unwrap().insert("max_fps".into(), json!(fps));
+        media_defaults
+            .as_object_mut()
+            .unwrap()
+            .insert("max_fps".into(), json!(fps));
     }
 
     json!({
@@ -1581,7 +1593,9 @@ fn three_plane_queue_env_pairs(ctx: &BlueprintContext) -> Vec<Value> {
     let mut pairs = vec![json!({ "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend })];
     match ctx.queue_backend.as_str() {
         "redis_streams" => {
-            pairs.push(json!({ "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" }));
+            pairs.push(
+                json!({ "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" }),
+            );
         }
         "http_bridge" => {
             pairs.push(json!({ "name": "STREAM_QUEUE__BRIDGE_PUBLISH_URL", "value": "${STREAM_QUEUE_BRIDGE_PUBLISH_URL}" }));
@@ -1619,13 +1633,19 @@ fn three_plane_control_and_playback_env_pairs(
         }),
     ];
     if ctx.auth_mode == "disabled" {
-        pairs.push(json!({ "name": "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_INGEST", "value": "true" }));
+        pairs.push(
+            json!({ "name": "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_INGEST", "value": "true" }),
+        );
         if !is_control_plane {
-            pairs.push(json!({ "name": "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN", "value": "true" }));
+            pairs.push(
+                json!({ "name": "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN", "value": "true" }),
+            );
         }
     }
     if ctx.auth_mode == "oidc" {
-        pairs.push(json!({ "name": "STREAM_AUTH__OIDC_JWKS_URI", "value": "${STREAM_OIDC_JWKS_URI}" }));
+        pairs.push(
+            json!({ "name": "STREAM_AUTH__OIDC_JWKS_URI", "value": "${STREAM_OIDC_JWKS_URI}" }),
+        );
     }
     if ctx.kms_provider != "local" {
         pairs.push(json!({ "name": "STREAM_KMS__ENDPOINT", "value": "${STREAM_KMS_ENDPOINT}" }));
@@ -1638,13 +1658,18 @@ fn three_plane_control_and_playback_env_pairs(
     }
     if is_control_plane {
         pairs.extend(three_plane_queue_env_pairs(ctx));
-        pairs.push(json!({ "name": "STREAM_SECURITY__ADMIN_LISTEN_ADDR", "value": "0.0.0.0:9090" }));
+        pairs
+            .push(json!({ "name": "STREAM_SECURITY__ADMIN_LISTEN_ADDR", "value": "0.0.0.0:9090" }));
         pairs.push(json!({
             "name": "STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN",
             "value": ctx.public_expose_admin.to_string()
         }));
-        pairs.push(json!({ "name": "STREAM_TRANSCODER__PROFILES", "value": ctx.media_profiles_figment() }));
-        pairs.push(json!({ "name": "STREAM_TRANSCODER__ENCRYPTION_MODE", "value": ctx.encryption_mode }));
+        pairs.push(
+            json!({ "name": "STREAM_TRANSCODER__PROFILES", "value": ctx.media_profiles_figment() }),
+        );
+        pairs.push(
+            json!({ "name": "STREAM_TRANSCODER__ENCRYPTION_MODE", "value": ctx.encryption_mode }),
+        );
         pairs.push(json!({
             "name": "STREAM_TRANSCODER__REMUX_IF_COMPATIBLE",
             "value": ctx.remux_if_compatible.to_string()
@@ -1698,17 +1723,26 @@ fn three_plane_ecs_secrets(ctx: &BlueprintContext, is_control_plane: bool) -> Ve
 
 fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
     let worker_args: Vec<&str> = if ctx.worker_mode == "worker-once" {
-        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker-once", "--claim-next"]
+        vec![
+            "--config",
+            "/etc/stream/stream.toml",
+            "--mode",
+            "worker-once",
+            "--claim-next",
+        ]
     } else {
         vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
     };
     let mut cp_volumes = vec![json!({ "name": "tmp", "host": {} })];
-    let mut cp_mounts = vec![json!({ "sourceVolume": "tmp", "containerPath": "/tmp", "readOnly": false })];
+    let mut cp_mounts =
+        vec![json!({ "sourceVolume": "tmp", "containerPath": "/tmp", "readOnly": false })];
     if ctx.db == "sqlite" {
         cp_volumes.push(json!({ "name": "data", "host": {} }));
-        cp_mounts.push(json!({ "sourceVolume": "data", "containerPath": "/data", "readOnly": false }));
+        cp_mounts
+            .push(json!({ "sourceVolume": "data", "containerPath": "/data", "readOnly": false }));
     }
-    let mut worker_env = vec![json!({ "name": "STREAM_CONTROL_PLANE_URL", "value": "${STREAM_CONTROL_PLANE_URL}" })];
+    let mut worker_env =
+        vec![json!({ "name": "STREAM_CONTROL_PLANE_URL", "value": "${STREAM_CONTROL_PLANE_URL}" })];
     worker_env.extend(three_plane_queue_env_pairs(ctx));
     worker_env.extend([
         json!({ "name": "STREAM_TRANSCODER__ACCEL", "value": ctx.accel }),
@@ -1863,37 +1897,95 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
     });
 
     let mut cp_env: Vec<Value> = three_plane_control_and_playback_env_pairs(ctx, true);
-    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_MASTER_KEY", "master-key"));
-    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_DATABASE__URL", "database-url"));
-    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN", "admin-bootstrap-token"));
-    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__PLAYBACK_SIGNING_SECRET", "playback-signing-secret"));
-    cp_env.push(three_plane_k8s_secret_env("stream-worker-secrets", "STREAM_WORKER_CONTROL_TOKEN", "worker-control-token"));
+    cp_env.push(three_plane_k8s_secret_env(
+        "stream-secrets",
+        "STREAM_MASTER_KEY",
+        "master-key",
+    ));
+    cp_env.push(three_plane_k8s_secret_env(
+        "stream-secrets",
+        "STREAM_DATABASE__URL",
+        "database-url",
+    ));
+    cp_env.push(three_plane_k8s_secret_env(
+        "stream-secrets",
+        "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN",
+        "admin-bootstrap-token",
+    ));
+    cp_env.push(three_plane_k8s_secret_env(
+        "stream-secrets",
+        "STREAM_AUTH__PLAYBACK_SIGNING_SECRET",
+        "playback-signing-secret",
+    ));
+    cp_env.push(three_plane_k8s_secret_env(
+        "stream-worker-secrets",
+        "STREAM_WORKER_CONTROL_TOKEN",
+        "worker-control-token",
+    ));
     if ctx.auth_mode == "jwt" {
-        cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__JWT_HS256_SECRET", "jwt-hs256-secret"));
+        cp_env.push(three_plane_k8s_secret_env(
+            "stream-secrets",
+            "STREAM_AUTH__JWT_HS256_SECRET",
+            "jwt-hs256-secret",
+        ));
     }
     if ctx.kms_provider == "vault_transit" {
-        cp_env.push(three_plane_k8s_secret_env("stream-secrets", "VAULT_TOKEN", "vault-token"));
+        cp_env.push(three_plane_k8s_secret_env(
+            "stream-secrets",
+            "VAULT_TOKEN",
+            "vault-token",
+        ));
     }
 
     let mut pb_env: Vec<Value> = three_plane_control_and_playback_env_pairs(ctx, false);
-    pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_MASTER_KEY", "master-key"));
-    pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_DATABASE__URL", "database-url"));
-    pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__PLAYBACK_SIGNING_SECRET", "playback-signing-secret"));
+    pb_env.push(three_plane_k8s_secret_env(
+        "stream-secrets",
+        "STREAM_MASTER_KEY",
+        "master-key",
+    ));
+    pb_env.push(three_plane_k8s_secret_env(
+        "stream-secrets",
+        "STREAM_DATABASE__URL",
+        "database-url",
+    ));
+    pb_env.push(three_plane_k8s_secret_env(
+        "stream-secrets",
+        "STREAM_AUTH__PLAYBACK_SIGNING_SECRET",
+        "playback-signing-secret",
+    ));
     if ctx.auth_mode == "jwt" {
-        pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__JWT_HS256_SECRET", "jwt-hs256-secret"));
+        pb_env.push(three_plane_k8s_secret_env(
+            "stream-secrets",
+            "STREAM_AUTH__JWT_HS256_SECRET",
+            "jwt-hs256-secret",
+        ));
     }
     if ctx.kms_provider == "vault_transit" {
-        pb_env.push(three_plane_k8s_secret_env("stream-secrets", "VAULT_TOKEN", "vault-token"));
+        pb_env.push(three_plane_k8s_secret_env(
+            "stream-secrets",
+            "VAULT_TOKEN",
+            "vault-token",
+        ));
     }
 
     let worker_args: Vec<&str> = if ctx.worker_mode == "worker-once" {
-        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker-once", "--claim-next"]
+        vec![
+            "--config",
+            "/etc/stream/stream.toml",
+            "--mode",
+            "worker-once",
+            "--claim-next",
+        ]
     } else {
         vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
     };
     let mut worker_env = vec![
         json!({ "name": "STREAM_CONTROL_PLANE_URL", "value": format!("http://stream-control-plane:{}", ctx.server_port) }),
-        three_plane_k8s_secret_env("stream-worker-secrets", "STREAM_WORKER_CONTROL_TOKEN", "worker-control-token"),
+        three_plane_k8s_secret_env(
+            "stream-worker-secrets",
+            "STREAM_WORKER_CONTROL_TOKEN",
+            "worker-control-token",
+        ),
     ];
     worker_env.extend(three_plane_queue_env_pairs(ctx));
     worker_env.extend([
@@ -2104,8 +2196,13 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
         }));
     }
 
-    let manifest_yaml = serde_yaml::to_string(&three_plane_v1alpha2_manifest_value(ctx, "kubernetes_job"))
-        .map_err(|err| ApiError(CoreError::External(format!("yaml serialization error: {err}"))))?;
+    let manifest_yaml =
+        serde_yaml::to_string(&three_plane_v1alpha2_manifest_value(ctx, "kubernetes_job"))
+            .map_err(|err| {
+                ApiError(CoreError::External(format!(
+                    "yaml serialization error: {err}"
+                )))
+            })?;
     let commented_manifest = manifest_yaml
         .lines()
         .map(|l| format!("# {l}"))
@@ -2201,15 +2298,33 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
         let val = pair["value"].as_str().unwrap().to_string();
         cp_env.insert(name, json!(val));
     }
-    cp_env.insert("STREAM_SERVER__CORS_ALLOWED_ORIGINS".into(), json!("${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}"));
-    cp_env.insert("STREAM_SERVER__RATE_LIMIT_RPS".into(), json!("${STREAM_RATE_LIMIT_RPS:-60}"));
+    cp_env.insert(
+        "STREAM_SERVER__CORS_ALLOWED_ORIGINS".into(),
+        json!("${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}"),
+    );
+    cp_env.insert(
+        "STREAM_SERVER__RATE_LIMIT_RPS".into(),
+        json!("${STREAM_RATE_LIMIT_RPS:-60}"),
+    );
     cp_env.insert("STREAM_MASTER_KEY".into(), json!("${STREAM_MASTER_KEY}"));
     cp_env.insert("STREAM_DATABASE__URL".into(), json!(db_url));
-    cp_env.insert("STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN".into(), json!("${STREAM_ADMIN_BOOTSTRAP_TOKEN}"));
-    cp_env.insert("STREAM_AUTH__PLAYBACK_SIGNING_SECRET".into(), json!("${STREAM_PLAYBACK_SIGNING_SECRET}"));
-    cp_env.insert("STREAM_WORKER_CONTROL_TOKEN".into(), json!("${STREAM_WORKER_CONTROL_TOKEN}"));
+    cp_env.insert(
+        "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN".into(),
+        json!("${STREAM_ADMIN_BOOTSTRAP_TOKEN}"),
+    );
+    cp_env.insert(
+        "STREAM_AUTH__PLAYBACK_SIGNING_SECRET".into(),
+        json!("${STREAM_PLAYBACK_SIGNING_SECRET}"),
+    );
+    cp_env.insert(
+        "STREAM_WORKER_CONTROL_TOKEN".into(),
+        json!("${STREAM_WORKER_CONTROL_TOKEN}"),
+    );
     if ctx.auth_mode == "jwt" {
-        cp_env.insert("STREAM_AUTH__JWT_HS256_SECRET".into(), json!("${STREAM_JWT_HS256_SECRET}"));
+        cp_env.insert(
+            "STREAM_AUTH__JWT_HS256_SECRET".into(),
+            json!("${STREAM_JWT_HS256_SECRET}"),
+        );
     }
     if ctx.kms_provider == "vault_transit" {
         cp_env.insert("VAULT_TOKEN".into(), json!("${VAULT_TOKEN}"));
@@ -2241,7 +2356,10 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
             json!({ "postgres": { "condition": "service_healthy" } }),
         );
     } else {
-        cp_svc.as_object_mut().unwrap().insert("volumes".into(), json!(["stream_data:/data"]));
+        cp_svc
+            .as_object_mut()
+            .unwrap()
+            .insert("volumes".into(), json!(["stream_data:/data"]));
     }
     services.insert("control-plane".into(), cp_svc);
 
@@ -2251,13 +2369,25 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
         let val = pair["value"].as_str().unwrap().to_string();
         pb_env.insert(name, json!(val));
     }
-    pb_env.insert("STREAM_SERVER__CORS_ALLOWED_ORIGINS".into(), json!("${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}"));
-    pb_env.insert("STREAM_SERVER__RATE_LIMIT_RPS".into(), json!("${STREAM_RATE_LIMIT_RPS:-60}"));
+    pb_env.insert(
+        "STREAM_SERVER__CORS_ALLOWED_ORIGINS".into(),
+        json!("${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}"),
+    );
+    pb_env.insert(
+        "STREAM_SERVER__RATE_LIMIT_RPS".into(),
+        json!("${STREAM_RATE_LIMIT_RPS:-60}"),
+    );
     pb_env.insert("STREAM_MASTER_KEY".into(), json!("${STREAM_MASTER_KEY}"));
     pb_env.insert("STREAM_DATABASE__URL".into(), json!(db_url));
-    pb_env.insert("STREAM_AUTH__PLAYBACK_SIGNING_SECRET".into(), json!("${STREAM_PLAYBACK_SIGNING_SECRET}"));
+    pb_env.insert(
+        "STREAM_AUTH__PLAYBACK_SIGNING_SECRET".into(),
+        json!("${STREAM_PLAYBACK_SIGNING_SECRET}"),
+    );
     if ctx.auth_mode == "jwt" {
-        pb_env.insert("STREAM_AUTH__JWT_HS256_SECRET".into(), json!("${STREAM_JWT_HS256_SECRET}"));
+        pb_env.insert(
+            "STREAM_AUTH__JWT_HS256_SECRET".into(),
+            json!("${STREAM_JWT_HS256_SECRET}"),
+        );
     }
     if ctx.kms_provider == "vault_transit" {
         pb_env.insert("VAULT_TOKEN".into(), json!("${VAULT_TOKEN}"));
@@ -2285,12 +2415,21 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
         "restart": "unless-stopped"
     });
     if ctx.db == "sqlite" {
-        pb_svc.as_object_mut().unwrap().insert("volumes".into(), json!(["stream_data:/data"]));
+        pb_svc
+            .as_object_mut()
+            .unwrap()
+            .insert("volumes".into(), json!(["stream_data:/data"]));
     }
     services.insert("playback".into(), pb_svc);
 
     let worker_cmd: Vec<&str> = if ctx.worker_mode == "worker-once" {
-        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker-once", "--claim-next"]
+        vec![
+            "--config",
+            "/etc/stream/stream.toml",
+            "--mode",
+            "worker-once",
+            "--claim-next",
+        ]
     } else {
         vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
     };

@@ -146,7 +146,10 @@ pub(crate) fn has_uri_or_ffmpeg_protocol_scheme(raw: &str) -> bool {
         let is_windows_drive = prefix.len() == 1 && prefix.bytes().all(|b| b.is_ascii_alphabetic());
         if !is_windows_drive
             && prefix.len() >= 2
-            && prefix.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && prefix
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
             && prefix
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b','))
@@ -254,7 +257,9 @@ pub async fn run_sandboxed_command(
 
     let mut stdout_task = AbortOnDrop::new(tokio::spawn(async move {
         match stdout_stream {
-            Some(stream) => read_bounded_stdout(stream, limits.max_stdout_bytes, on_stdout_line).await,
+            Some(stream) => {
+                read_bounded_stdout(stream, limits.max_stdout_bytes, on_stdout_line).await
+            }
             None => (Vec::new(), false),
         }
     }));
@@ -317,7 +322,11 @@ pub async fn run_sandboxed_command(
                 timeout_duration.as_millis()
             )))
         }
-        WaitOutcome::Completed(status_res, (stdout, stdout_truncated), (stderr_tail, stderr_truncated)) => {
+        WaitOutcome::Completed(
+            status_res,
+            (stdout, stdout_truncated),
+            (stderr_tail, stderr_truncated),
+        ) => {
             pg_guard.disarm();
             let status = status_res
                 .map_err(|err| CoreError::Media(format!("failed awaiting subprocess: {err}")))?;
@@ -347,6 +356,7 @@ fn kill_process_group(child_pid: Option<u32>) {
             if pgid > 0 {
                 // SAFETY: Subprocesses are spawned with `process_group(0)`, so `pgid == pid > 0`
                 // targets only the isolated child process group rather than the caller's group.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe {
                     libc::killpg(pgid, libc::SIGKILL);
                 }
@@ -592,7 +602,14 @@ mod tests {
         harden_ffmpeg_input_args(&mut single);
         assert_eq!(
             single,
-            vec!["-y", "-protocol_whitelist", "file,pipe", "-i", "in.mp4", "out.mp4"]
+            vec![
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                "in.mp4",
+                "out.mp4"
+            ]
         );
 
         let mut multi = vec![

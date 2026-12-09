@@ -1,0 +1,56 @@
+version: 0.2
+
+# AWS CodeBuild buildspec for the 4 hardened 3-plane images:
+# control-plane, playback, worker, all-in-one.
+# Configure optional Secrets Manager / Parameter Store env vars if mirroring to GHCR:
+#   GHCR_USERNAME, GHCR_TOKEN (scopes: write:packages)
+
+env:
+  variables:
+    AWS_DEFAULT_REGION: us-east-1
+    ECR_REPO: video-streaming-service
+    TARGETS: "control-plane playback worker all-in-one"
+    GHCR_REGISTRY: ghcr.io
+    GHCR_OWNER: ayushkumar0602
+
+phases:
+  pre_build:
+    commands:
+      - set -euo pipefail
+      - AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+      - ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+      - IMAGE_TAG="${IMAGE_TAG:-${CODEBUILD_RESOLVED_SOURCE_VERSION:-latest}}"
+      - SHORT_TAG="$(printf '%s' "$IMAGE_TAG" | cut -c1-12)"
+      - echo "Logging in to Amazon ECR (${ECR_REGISTRY})..."
+      - aws ecr get-login-password --region "${AWS_DEFAULT_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+      - |
+        if [ -n "${GHCR_TOKEN:-}" ] && [ -n "${GHCR_USERNAME:-}" ]; then
+          echo "Logging in to GitHub Container Registry (${GHCR_REGISTRY})..."
+          printf '%s' "${GHCR_TOKEN}" | docker login "${GHCR_REGISTRY}" -u "${GHCR_USERNAME}" --password-stdin
+        fi
+
+  build:
+    commands:
+      - set -euo pipefail
+      - |
+        for target in ${TARGETS}; do
+          echo "=== Building Docker target: ${target} ==="
+          ecr_base="${ECR_REGISTRY}/${ECR_REPO}"
+          docker build \
+            --file Dockerfile \
+            --target "${target}" \
+            --tag "${ecr_base}:${target}-${SHORT_TAG}" \
+            --tag "${ecr_base}:${target}-latest" \
+            .
+          docker push "${ecr_base}:${target}-${SHORT_TAG}"
+          docker push "${ecr_base}:${target}-latest"
+          if [ -n "${GHCR_TOKEN:-}" ] && [ -n "${GHCR_USERNAME:-}" ]; then
+            ghcr_base="${GHCR_REGISTRY}/${GHCR_OWNER}/video-streaming-service-${target}"
+            docker tag "${ecr_base}:${target}-${SHORT_TAG}" "${ghcr_base}:sha-${SHORT_TAG}"
+            docker tag "${ecr_base}:${target}-${SHORT_TAG}" "${ghcr_base}:main"
+            docker tag "${ecr_base}:${target}-${SHORT_TAG}" "${ghcr_base}:latest"
+            docker push "${ghcr_base}:sha-${SHORT_TAG}"
+            docker push "${ghcr_base}:main"
+            docker push "${ghcr_base}:latest"
+          fi
+        done

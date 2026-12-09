@@ -656,7 +656,8 @@ async fn sqlite_reclaim_or_deadletter_expired_leases_recovers_and_deadletters_zo
 }
 
 #[tokio::test]
-async fn sqlite_fail_with_options_non_retryable_marks_job_dead_and_enqueue_admitted_enforces_quota() {
+async fn sqlite_fail_with_options_non_retryable_marks_job_dead_and_enqueue_admitted_enforces_quota()
+{
     use stream_core::TenantQuotaPolicy;
 
     let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
@@ -695,10 +696,7 @@ async fn sqlite_fail_with_options_non_retryable_marks_job_dead_and_enqueue_admit
     );
 
     // Second admitted enqueue hits max_active_jobs=1 and keeps vid_q_2 in Uploading
-    let err = queue
-        .enqueue_admitted_job("vid_q_2", 3)
-        .await
-        .unwrap_err();
+    let err = queue.enqueue_admitted_job("vid_q_2", 3).await.unwrap_err();
     assert!(matches!(err, CoreError::QuotaExceeded(_)));
     assert_eq!(
         meta.get_video("vid_q_2").await.unwrap().status,

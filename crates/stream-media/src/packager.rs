@@ -972,9 +972,7 @@ async fn run_packager_subprocess(
     let output = run_sandboxed_command(cmd, SubprocessLimits::for_transcode(timeout), cancel, None)
         .await
         .map_err(|err| match err {
-            CoreError::Media(msg) => {
-                CoreError::Media(format!("failed to execute {binary}: {msg}"))
-            }
+            CoreError::Media(msg) => CoreError::Media(format!("failed to execute {binary}: {msg}")),
             other => other,
         })?;
 

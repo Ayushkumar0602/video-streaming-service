@@ -597,17 +597,20 @@ async fn create_video_inner(
         expires_at: now + ChronoDuration::seconds(retention_secs),
     };
 
-    let abort_staged_upload = |h: Option<UploadHandle>, mp_id: Option<String>, target_key: String| {
-        let upload_storage = Arc::clone(&upload_storage);
-        async move {
-            if let Some(ref handle) = h {
-                let _ = upload_storage.abort_upload(handle).await;
+    let abort_staged_upload =
+        |h: Option<UploadHandle>, mp_id: Option<String>, target_key: String| {
+            let upload_storage = Arc::clone(&upload_storage);
+            async move {
+                if let Some(ref handle) = h {
+                    let _ = upload_storage.abort_upload(handle).await;
+                }
+                if let Some(ref mp) = mp_id {
+                    let _ = upload_storage
+                        .abort_multipart_upload_by_key(&target_key, mp)
+                        .await;
+                }
             }
-            if let Some(ref mp) = mp_id {
-                let _ = upload_storage.abort_multipart_upload_by_key(&target_key, mp).await;
-            }
-        }
-    };
+        };
 
     if let (Some(idem_key), Some(tenant_scope_str), Some(req_hash)) =
         (idempotency_key, tenant_scope_str, request_hash)
@@ -632,8 +635,12 @@ async fn create_video_inner(
             .await
         {
             Ok(Some(existing)) => {
-                abort_staged_upload(handle, multipart_upload_id, upload_session.target_key.clone())
-                    .await;
+                abort_staged_upload(
+                    handle,
+                    multipart_upload_id,
+                    upload_session.target_key.clone(),
+                )
+                .await;
                 return Ok(build_replayed_create_response(&existing, is_tus));
             }
             Ok(None) => {
@@ -643,8 +650,12 @@ async fn create_video_inner(
                     .await;
             }
             Err(err) => {
-                abort_staged_upload(handle, multipart_upload_id, upload_session.target_key.clone())
-                    .await;
+                abort_staged_upload(
+                    handle,
+                    multipart_upload_id,
+                    upload_session.target_key.clone(),
+                )
+                .await;
                 return Err(ApiError(err));
             }
         }
@@ -653,7 +664,12 @@ async fn create_video_inner(
         .check_and_reserve_tenant_quota(&asset, &upload_session, None)
         .await
     {
-        abort_staged_upload(handle, multipart_upload_id, upload_session.target_key.clone()).await;
+        abort_staged_upload(
+            handle,
+            multipart_upload_id,
+            upload_session.target_key.clone(),
+        )
+        .await;
         return Err(ApiError(err));
     } else {
         let _ = state
@@ -1119,7 +1135,13 @@ pub async fn put_upload(
 
     if let Err(err) = state
         .metadata
-        .record_upload_chunk_with_quota_check(&session.id, writer_lease.token(), 0, total_written, None)
+        .record_upload_chunk_with_quota_check(
+            &session.id,
+            writer_lease.token(),
+            0,
+            total_written,
+            None,
+        )
         .await
     {
         let _ = storage.delete_prefix(&session.target_key).await;

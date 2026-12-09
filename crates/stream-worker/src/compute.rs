@@ -1,12 +1,10 @@
 //! Embedded compute executor and adapter/crypto re-exports.
 
 use async_trait::async_trait;
-use stream_core::{
-    ComputeDispatchReceipt, ComputeDispatchRequest, ComputeExecutor, CoreResult,
-};
 pub use stream_core::{
     is_aes128_encryption_mode, resolve_aes128_derivation_secret, StaticAes128KeyProvider,
 };
+use stream_core::{ComputeDispatchReceipt, ComputeDispatchRequest, ComputeExecutor, CoreResult};
 
 pub use crate::adapters::{
     AwsSigV4Config, EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor,

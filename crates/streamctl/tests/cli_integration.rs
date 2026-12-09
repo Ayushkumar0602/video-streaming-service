@@ -1419,7 +1419,13 @@ updated_at = "2026-12-01T00:00:00Z"
     let _ = ctx_dev_err;
     let (ctx_ok_code, _ctx_ok_out, ctx_ok_err) = run_ctl(
         &h.cfg_path,
-        &["--context", "dev-check", "--tls-insecure", "context", "list"],
+        &[
+            "--context",
+            "dev-check",
+            "--tls-insecure",
+            "context",
+            "list",
+        ],
     )
     .await;
     assert_eq!(ctx_ok_code, 0);
@@ -1518,7 +1524,10 @@ spec:
     .await;
     assert_eq!(apply_code, 0, "streamctl apply failed: {apply_err}");
     let apply_json: Value = serde_json::from_str(&apply_out).expect("apply json");
-    assert_eq!(apply_json["tenant_quotas_reconciled"], serde_json::json!(["*"]));
+    assert_eq!(
+        apply_json["tenant_quotas_reconciled"],
+        serde_json::json!(["*"])
+    );
 
     let persisted_q = h
         .metadata

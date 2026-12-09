@@ -81,7 +81,9 @@ fn nvenc_with_cuda_scale_builds_zero_copy_gpu_filtergraph() {
     let hwaccel_pos = joined
         .find("-hwaccel cuda -hwaccel_output_format cuda")
         .expect("CUDA hwaccel flags must be present");
-    let input_pos = joined.find("-i /tmp/in.mp4").expect("-i input must be present");
+    let input_pos = joined
+        .find("-i /tmp/in.mp4")
+        .expect("-i input must be present");
     assert!(
         hwaccel_pos < input_pos,
         "CUDA hwaccel flags must precede -i input: {joined}"
@@ -108,7 +110,9 @@ fn nvenc_with_cuda_scale_builds_zero_copy_gpu_filtergraph() {
         },
     )
     .join(" ");
-    assert!(medium_args.contains("[0:v]setpts=PTS-STARTPTS,scale_cuda=w=1280:h=720:format=yuv420p[v0]"));
+    assert!(
+        medium_args.contains("[0:v]setpts=PTS-STARTPTS,scale_cuda=w=1280:h=720:format=yuv420p[v0]")
+    );
     assert!(medium_args.contains("-preset p4"));
     assert!(medium_args.contains("-spatial-aq 1"));
 
@@ -357,8 +361,14 @@ fn max_fps_validation_and_serde_backwards_compat() {
     assert!(validate_max_fps(Some(1)).is_ok());
     assert!(validate_max_fps(Some(30)).is_ok());
     assert!(validate_max_fps(Some(240)).is_ok());
-    assert!(matches!(validate_max_fps(Some(0)), Err(CoreError::Validation(_))));
-    assert!(matches!(validate_max_fps(Some(241)), Err(CoreError::Validation(_))));
+    assert!(matches!(
+        validate_max_fps(Some(0)),
+        Err(CoreError::Validation(_))
+    ));
+    assert!(matches!(
+        validate_max_fps(Some(241)),
+        Err(CoreError::Validation(_))
+    ));
 
     let caps: MediaCapabilities =
         serde_json::from_str(r#"{"ffmpeg_available":true,"ffprobe_available":true,"shaka_available":false,"encoder":"libx264"}"#)
@@ -462,9 +472,16 @@ async fn live_ffmpeg_transcode_caps_60fps_source_to_30fps_and_disables_remux() {
 
     let inspector = FfprobeInspector::new();
     let probe = inspector.probe(&input_mp4).await.unwrap();
-    assert!((probe.fps - 60.0).abs() < 1.0, "expected ~60fps, got {}", probe.fps);
+    assert!(
+        (probe.fps - 60.0).abs() < 1.0,
+        "expected ~60fps, got {}",
+        probe.fps
+    );
 
-    let profiles = vec![built_in_profiles().into_iter().find(|p| p.name == "360p").unwrap()];
+    let profiles = vec![built_in_profiles()
+        .into_iter()
+        .find(|p| p.name == "360p")
+        .unwrap()];
     let req = TranscodeRequest {
         video_id: "vid_cap_30".into(),
         input_path: input_mp4,
@@ -492,7 +509,10 @@ async fn live_ffmpeg_transcode_caps_60fps_source_to_30fps_and_disables_remux() {
     assert_eq!(artifacts.tracks.len(), 1);
     assert_eq!(artifacts.tracks[0].fps, Some(30.0));
 
-    let out_probe = inspector.probe(&artifacts.tracks[0].file_path).await.unwrap();
+    let out_probe = inspector
+        .probe(&artifacts.tracks[0].file_path)
+        .await
+        .unwrap();
     assert!(
         (out_probe.fps - 30.0).abs() < 0.5,
         "expected transcoded output capped at ~30fps, got {}",
@@ -594,7 +614,10 @@ fn build_hw_scale_probe_args_builds_1frame_filtergraph_probes() {
     assert!(vaapi.contains("scale_vaapi=w=32:h=32:format=nv12"));
     assert!(vaapi.contains("-c:v h264_vaapi"));
 
-    assert_eq!(build_hw_scale_probe_args(DetectedEncoder::VideoToolbox), None);
+    assert_eq!(
+        build_hw_scale_probe_args(DetectedEncoder::VideoToolbox),
+        None
+    );
     assert_eq!(build_hw_scale_probe_args(DetectedEncoder::Libx264), None);
 }
 
@@ -675,10 +698,17 @@ async fn live_ffmpeg_transcodes_fractional_fps_over_cap_without_remux_bypass() {
 
     let inspector = FfprobeInspector::new();
     let probe = inspector.probe(&input_mp4).await.unwrap();
-    assert!((probe.fps - 30.4).abs() < 0.2, "expected ~30.4fps, got {}", probe.fps);
+    assert!(
+        (probe.fps - 30.4).abs() < 0.2,
+        "expected ~30.4fps, got {}",
+        probe.fps
+    );
     assert_eq!(probe.pix_fmt.as_deref(), Some("yuv420p"));
 
-    let profiles = vec![built_in_profiles().into_iter().find(|p| p.name == "360p").unwrap()];
+    let profiles = vec![built_in_profiles()
+        .into_iter()
+        .find(|p| p.name == "360p")
+        .unwrap()];
     let req = TranscodeRequest {
         video_id: "vid_cap_304".into(),
         input_path: input_mp4,
@@ -707,7 +737,10 @@ async fn live_ffmpeg_transcodes_fractional_fps_over_cap_without_remux_bypass() {
     assert_eq!(artifacts.tracks.len(), 1);
     assert_eq!(artifacts.tracks[0].fps, Some(30.0));
 
-    let out_probe = inspector.probe(&artifacts.tracks[0].file_path).await.unwrap();
+    let out_probe = inspector
+        .probe(&artifacts.tracks[0].file_path)
+        .await
+        .unwrap();
     assert!(
         (out_probe.fps - 30.0).abs() < 0.2,
         "expected 30.4fps source to re-encode to 30fps instead of remuxing, got {}",

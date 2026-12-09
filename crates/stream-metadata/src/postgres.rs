@@ -198,7 +198,8 @@ impl PostgresMetadataStore {
                     {
                         if let Some(max_bytes) = policy.max_storage_bytes {
                             let usage = get_tenant_usage_pg_tx(&mut tx, scoped, now).await?;
-                            let projected = usage.used_storage_bytes.saturating_add(additional_bytes);
+                            let projected =
+                                usage.used_storage_bytes.saturating_add(additional_bytes);
                             if projected > max_bytes {
                                 return Err(CoreError::QuotaExceeded(format!(
                                     "tenant '{}' storage usage ({} + {} = {} bytes) exceeds max_storage_bytes ({max_bytes} bytes)",
@@ -3762,7 +3763,9 @@ pub async fn check_tenant_active_jobs_quota_pg_tx(
         .map_err(map_sqlx_err)?
     };
     let active_jobs = u32::try_from(active_jobs_i64).map_err(|_| {
-        CoreError::Database(format!("out-of-range u32 in 'active_jobs': {active_jobs_i64}"))
+        CoreError::Database(format!(
+            "out-of-range u32 in 'active_jobs': {active_jobs_i64}"
+        ))
     })?;
     if active_jobs >= max_jobs {
         return Err(CoreError::QuotaExceeded(format!(
@@ -3900,7 +3903,9 @@ async fn get_tenant_usage_pg_tx(
         tenant_id: label,
         used_storage_bytes,
         active_uploads: u32::try_from(active_uploads).map_err(|_| {
-            CoreError::Database(format!("out-of-range u32 in 'active_uploads': {active_uploads}"))
+            CoreError::Database(format!(
+                "out-of-range u32 in 'active_uploads': {active_uploads}"
+            ))
         })?,
         active_jobs: u32::try_from(active_jobs).map_err(|_| {
             CoreError::Database(format!("out-of-range u32 in 'active_jobs': {active_jobs}"))

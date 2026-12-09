@@ -226,7 +226,12 @@ pub async fn list_videos(
         None
     };
 
-    let direct_segment_uris = state.runtime_policy.get().await.abr_player.direct_segment_uris;
+    let direct_segment_uris = state
+        .runtime_policy
+        .get()
+        .await
+        .abr_player
+        .direct_segment_uris;
     let mut videos = Vec::with_capacity(assets.len());
     for asset in assets {
         if matches!(asset.status, VideoStatus::Deleted | VideoStatus::Deleting) {
@@ -279,7 +284,12 @@ pub async fn get_video(
     } else {
         None
     };
-    let direct_segment_uris = state.runtime_policy.get().await.abr_player.direct_segment_uris;
+    let direct_segment_uris = state
+        .runtime_policy
+        .get()
+        .await
+        .abr_player
+        .direct_segment_uris;
     Ok(Json(VideoResponse::from_asset(
         &state,
         asset,

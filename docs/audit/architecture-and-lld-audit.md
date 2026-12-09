@@ -1,5 +1,7 @@
 # Architecture & Low-Level Design (LLD) Audit
 
+> **Status: HISTORICAL AUDIT — SUPERSEDED (2026-11-29).** Claims below (such as hardcoded `AllowAllAuthPolicy`, missing Postgres support, missing presigned multipart, and unencrypted `r2-runtime.json`) reflect an earlier milestone and no longer describe the current codebase. For current behavior, see [`usage-docs/README.md`](../../usage-docs/README.md) and [`docs/superpowers/specs/2026-12-06-three-plane-production-architecture-design.md`](../superpowers/specs/2026-12-06-three-plane-production-architecture-design.md).
+
 > **Scope:** Deep code-level audit of `stream-core`, `stream-storage`, `stream-metadata`, `stream-queue`, `stream-media`, `stream-worker`, `stream-api`, `stream-server`, and `web/` against **high-scale production reliability**, **resource efficiency**, and **SOLID / LLD cleanliness**.
 
 ---

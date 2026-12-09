@@ -35,12 +35,13 @@ When `[security].admin_bootstrap_token` is set, presenting it in `X-Admin-Token:
 
 ---
 
-## 3. Private Playback Tokens (`?token=...`)
+## 3. Private Playback Credentials (`X-Playback-Token`, Signed Cookie, `?token=...`)
 
-When `allow_public_streams = false`, browser players (`hls.js`, `<video>`, Safari native HLS) cannot easily attach `Authorization` headers to every playlist and segment URL.
-- When `playback_signing_secret` is configured (`>= 32` bytes), `GET /v1/videos` and `GET /v1/videos/{id}` automatically compute and include `playback_token` (scoped specifically to that `video_id` and bounded by `playback_token_ttl_secs`). Note: `jwt_hs256_secret` does **not** act as a fallback for `?token=` playback signing.
-- Appending `?token=<playback_token>` to `/streams/{id}/master.m3u8`, `/streams/{id}/{*path}`, `/streams/{id}/encryption.key`, and `/v1/videos/{id}/abr-config` authorizes playback without exposing API keys to end users.
-- Cache headers automatically clamp private token responses (`private, max-age=<min(remaining_token_ttl, intended_ttl)>` or `private, no-store`).
+When `allow_public_streams = false`:
+- `VideoResponse` suppresses unsigned `direct_hls_url` and `direct_dash_url` (`null`) so raw CDN/origin URLs cannot leak past access checks.
+- When `playback_signing_secret` is configured (`>= 32` bytes), `GET /v1/videos` and `GET /v1/videos/{id}` return `playback_token` scoped strictly to that `video_id`.
+- Callers can authenticate stream requests cleanly via `POST /v1/videos/{id}/playback-session` (sets `HttpOnly` `stream_pb` cookie scoped to `/streams/{id}`, with `; Secure` on non-loopback HTTPS independent of origin HSTS settings), via `X-Playback-Token`, or via `?token=<playback_token>` (propagated onto relative child manifests post-cache and redacted in `TraceLayer` spans).
+- Cache headers automatically clamp private token responses (`private, max-age=<min(remaining_token_ttl, intended_ttl)>` with `Vary: Origin, Cookie, X-Playback-Token`, or `private, no-store`).
 
 ---
 
@@ -80,10 +81,26 @@ Response prints `key` / `secret` **once only** (`sk_live_...`); only SHA-256 has
 
 ---
 
-## 5. Production Network Hardening Checklist
+## 5. Per-Tenant Quotas & Admission Ceilings (`/v1/admin/quotas*`)
+
+Admins and operators can inspect live tenant consumption (`GET /v1/admin/quotas`, `GET /v1/admin/quotas/{tenant_id}`), while admins can enforce per-tenant or wildcard `"*"` global default quotas via `PUT /v1/admin/quotas/{tenant_id}` and `DELETE /v1/admin/quotas/{tenant_id}` (or declaratively via `kind: TenantQuota` in `streamstudio.io/v1alpha2` manifests):
+
+| Field | Type | Enforcement Point | Description |
+| :--- | :--- | :--- | :--- |
+| `max_storage_bytes` | `Option<u64>` | `POST /v1/videos`, upload completion | Caps total active raw + packaged storage bytes per tenant. |
+| `max_concurrent_uploads` | `Option<u32>` | `POST /v1/videos` | Caps simultaneous `uploading` sessions per tenant. |
+| `max_active_jobs` | `Option<u32>` | Upload completion / queue dispatch | Caps concurrent `queued` + `running` transcode jobs per tenant. |
+| `max_video_duration_secs` | `Option<u64>` | Worker `ffprobe` admission | Rejects source videos exceeding the duration ceiling (`failed` with quota error). |
+| `max_source_pixels` | `Option<u64>` | Worker `ffprobe` admission | Rejects source frames whose `width * height` exceeds the pixel ceiling (e.g. `8294400` for 4K). |
+
+> **Wildcard Fallback (`"*"`):** If a specific `tenant_id` has no custom row, admission checks automatically fall back to the `"*"` quota policy when defined. `GET /v1/admin/quotas/{tenant_id}` returns both `policy` (tenant-specific) and `effective_policy` (resolved after `"*"` fallback) alongside live `usage`.
+
+---
+
+## 6. Production Network Hardening Checklist
 
 1. **Set `STREAM_MASTER_KEY`** (`>= 32` random bytes) and keep `security.allow_plaintext_dev_secrets = false`.
 2. **Isolate Control Plane traffic:** Set `security.admin_listen_addr = "127.0.0.1:9090"` (or private VPC SG IP) and `security.public_expose_admin = false`. The public listener then returns `404` on `/admin/*`, `/v1/admin/*`, `/v1/storage/*`, `/v1/audit/events`, and `/v1/diagnostics/logs`.
 3. **Restrict CORS:** Set `[server].cors_allowed_origins = ["https://app.yourdomain.com"]`.
-4. **Enable `security.hardened = true`** so startup refuses misconfigured open admin routes or wildcard CORS combined with enforced auth.
+4. **Enable `security.hardened = true`** so startup (and persisted DB auth policy reloads) enforces authenticated data-plane access (unless `allow_unauthenticated_ingest = true`), active rate limiting (unless `allow_unmetered_hardened = true`), non-wildcard CORS with auth, authenticated admin routes, and encrypted secrets.
 5. **Lock private endpoints:** Keep `storage.allow_private_endpoints = false` and `webhooks.allow_private_urls = false` to prevent SSRF probing of cloud metadata (`169.254.169.254`) or internal VPC services.

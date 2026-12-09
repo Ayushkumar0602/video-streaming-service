@@ -1,5 +1,7 @@
 # Architectural Audit & Pluggable "Core Box + Attachments" Blueprint
 
+> **Status: HISTORICAL AUDIT — SUPERSEDED (2026-11-29).** Most items flagged here (`NoopEdgeUrlSigner` default, plaintext `r2-runtime.json`, missing AzBlob/GCS/BYOS, missing audit events, single-node state) have since been implemented and refactored into the 3-plane architecture. See [`usage-docs/README.md`](../usage-docs/README.md) and [`docs/superpowers/specs/2026-12-06-three-plane-production-architecture-design.md`](./superpowers/specs/2026-12-06-three-plane-production-architecture-design.md) for current contracts.
+
 **Audience:** Platform engineering, infrastructure architects, and external developer integrators  
 **Scope:** Complete code-backed audit of hidden flaws, cloud egress/cost traps, multi-node deployment blockers, security gaps, and the target **"Core Box + External Attachments"** architecture supporting AWS, Cloudflare, Azure, GCP, and custom self-hosted stacks via **Manifest Files or Admin UI**.
 

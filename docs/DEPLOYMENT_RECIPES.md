@@ -1,6 +1,8 @@
 # Deployment Recipes — Vendor-Independent Multi-Infra Guide
 
-Your organization receives **zero-config container images** (`control-plane`, `worker`, `all-in-one`) plus **`streamctl`**. All compute topologies, database connections, object storage backends, security policies, ABR tuning, and monitoring stacks are configured declaratively via environment variables and `streamstudio.io/v1alpha1` manifests.
+> **Status: HISTORICAL RECIPES — SUPERSEDED (2026-12-02).** These early 2-plane (`api` + `worker`) recipes predate the dedicated **3-plane split** (`stream-control-plane`, `stream-playback`, `stream-worker`), `three-plane-ecs` / `three-plane-eks` / `three-plane-compose` / `external-custom-worker` blueprints, `streamstudio.io/v1alpha2`, and hardened `docker-compose.production.yml`. Any sizing/cost assumptions in these recipes are **illustrative estimates only**; measure real workload throughput with [`scripts/benchmark_transcode.py`](../scripts/benchmark_transcode.py). For current production deployment guides, see [`usage-docs/README.md`](../usage-docs/README.md) and [`usage-docs/06-declarative-manifests-and-streamctl.md`](../usage-docs/06-declarative-manifests-and-streamctl.md).
+
+Your organization uses container images (`control-plane`, `playback`, `worker`, `all-in-one`) plus `streamctl`. All compute topologies, database connections, object storage backends, security policies, ABR tuning, and monitoring stacks are configured declaratively via environment variables and `streamstudio.io/v1alpha1` / `v1alpha2` manifests.
 
 See [`MANIFEST_REFERENCE.md`](./MANIFEST_REFERENCE.md) for the complete schema and [`USAGE.md`](./USAGE.md) for client SDK integration.
 

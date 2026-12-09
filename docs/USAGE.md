@@ -1,6 +1,8 @@
 # Video Streaming Service — Operator & Developer Usage Guide
 
-This guide covers everything needed to **deploy the split container images**, **configure storage, policies, and compute scaling declaratively** (without hardcoding infrastructure), and **integrate client applications** for upload, transcode orchestration, and adaptive bitrate playback.
+> **Status: HISTORICAL GUIDE — SUPERSEDED (2026-12-02).** This early guide describes the older 3-target `uid=999` container layout and `v1alpha1` schema. The current 4-target non-root (`10001:10001`) 3-plane images (`control-plane`, `playback`, `worker`, `all-in-one`), `streamstudio.io/v1alpha2`, and canonical API/config docs live in [`usage-docs/README.md`](../usage-docs/README.md).
+
+This guide covers deploying the legacy split container images, configuring storage, policies, and compute scaling declaratively, and integrating client applications.
 
 > See also: [`DEPLOYMENT_RECIPES.md`](./DEPLOYMENT_RECIPES.md) (EC2+EC2, EC2+ECS, EKS+KEDA, EC2+Functions, Prometheus/Grafana) and [`MANIFEST_REFERENCE.md`](./MANIFEST_REFERENCE.md) (`streamstudio.io/v1alpha1` schema).
 

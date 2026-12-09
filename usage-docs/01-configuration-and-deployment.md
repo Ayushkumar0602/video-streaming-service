@@ -8,7 +8,15 @@ Configuration is loaded in strict precedence order:
 
 ---
 
-## 1. `stream-server` CLI Flags
+## 1. Binaries & `stream-server` CLI Flags
+
+Four deployment binaries exist alongside the monolithic `stream-server` entrypoint:
+- **`stream-control-plane`**: Control Plane API, `/admin/` UI, `/v1/internal/workers/*`, DB migrations, and leader maintenance (`--config`, `--web-dir`, `--otlp-endpoint`).
+- **`stream-playback`**: Lean edge streaming plane (`/streams/*`, `/watch/*`, `/v1/videos/{id}/abr-config`) with zero FFmpeg or DB migrations (`--config`, `--otlp-endpoint`).
+- **`stream-worker`**: Worker Plane (`--mode worker|worker-once|worker-http`, `--control-plane-url`, `--control-token`) supporting DB-less HTTPS operation or direct DB polling without running migrations or `HotReloadableAuthPolicy`.
+- **`stream-server`**: Unified binary supporting every `--mode` (`all` default composes Control Plane + Playback + Worker for single-node dev).
+
+### `stream-server` CLI Flags
 
 | Flag | Env Equivalent | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -19,7 +27,7 @@ Configuration is loaded in strict precedence order:
 | `--web-dir <DIR>` | — | Optional | `./web` | Directory containing static player and `/admin` dashboard assets. |
 | `--otlp-endpoint <URL>` | `STREAM_OBSERVABILITY__OTLP_ENDPOINT` | Optional | `None` | OpenTelemetry OTLP/HTTP trace exporter URL. |
 
-### Server Execution Modes (`--mode`)
+### Server Execution Modes (`--mode`) & Container Targets
 
 | Mode | Purpose | When to Use |
 | :--- | :--- | :--- |
@@ -29,6 +37,15 @@ Configuration is loaded in strict precedence order:
 | `worker-once` | Claims and processes one job (`--claim-next` or `--job-id`) then exits | Serverless containers (AWS ECS `RunTask`, Kubernetes `Job`, Cloud Run Jobs). |
 | `worker-http` | Stateless HTTP serverless worker listener (`POST /invoke` with `SignedExecutionEnvelope`) | Event-driven HTTP worker invocations behind internal dispatch bridges. |
 
+#### 4-Target Multi-Arch Container Packaging (`Dockerfile` & `docker-compose.production.yml`)
+The repository [`Dockerfile`](../Dockerfile) pins base images by `@sha256:` digest and builds 4 non-root (`10001:10001`) runtime targets:
+- `control-plane`: `stream-control-plane` + `streamctl` + `/app/web/` (built-in `CMD ["stream-control-plane", "--healthcheck"]`; zero `ffmpeg` / `packager`).
+- `playback`: `stream-playback` edge delivery plane (`CMD ["stream-playback", "--healthcheck"]`; zero `ffmpeg` / `web/`).
+- `worker`: `stream-worker` + `ffmpeg` + `ffprobe` + Shaka `packager` (`HEALTHCHECK NONE`).
+- `all-in-one`: unified `stream-server` + `streamctl` + `/app/web/` + media toolchain (`CMD ["stream-server", "--healthcheck"]`).
+
+[`docker-compose.production.yml`](../docker-compose.production.yml) runs the full 3-plane PostgreSQL stack with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `10001:10001` non-root UID/GID, bounded `tmpfs` scratch mounts, and shared `STREAM_MASTER_KEY` or `[kms]` settings forwarded identically to both `control-plane` and `playback`.
+
 ---
 
 ## 2. Standalone Environment Variables (Outside `STREAM_*__`)
@@ -37,7 +54,10 @@ Configuration is loaded in strict precedence order:
 | :--- | :--- | :--- |
 | `STREAM_MASTER_KEY` | **Required in production** (or set `security.allow_plaintext_dev_secrets = true`) | AEAD key encrypting/decrypting stored S3/R2/Auth secrets and deriving AES-128 media content keys (`>= 32` chars or 32-byte key / hex). |
 | `STREAM_MASTER_KEY_ID` | Optional | Key identifier tagged on encrypted secret envelopes. |
-| `STREAM_DISPATCH_WEBHOOK_SECRET` | Optional (`>= 32` chars; required when `--mode worker-http` if `STREAM_MASTER_KEY` and `auth.jwt_hs256_secret` are unset) | Signs outgoing dispatch webhooks and authenticates `/v1/internal/workers/jobs/*` job tokens & `--mode worker-http` requests (falls back to `STREAM_MASTER_KEY` then `auth.jwt_hs256_secret`, `>= 32` bytes). |
+| `STREAM_WORKER_CONTROL_TOKEN` | Conditional (`>= 32` bytes) | Dedicated shared Bearer token authenticating DB-less remote workers on `POST /v1/internal/workers/jobs/claim` (and `stream-worker --control-token`). **Cannot** fall back to `[webhooks].secret` or `[auth].jwt_hs256_secret`. |
+| `STREAM_DISPATCH_WEBHOOK_SECRET` | Optional (`>= 32` bytes; fallback for `STREAM_MASTER_KEY` on dispatch/worker-http HMAC signing) | Signs outgoing dispatch webhooks (`SignedExecutionEnvelope`), authenticates `--mode worker-http` `/invoke`, and validates `worker-control` requests (`>= 32` bytes strictly enforced; excludes `webhooks.secret` and `jwt_hs256_secret`). |
+| `STREAM_CONTROL_PLANE_URL` | Optional (`stream-worker` HTTP mode) | When set, `stream-worker` uses `HttpWorkerControlClient` over HTTPS instead of connecting directly to PostgreSQL/SQLite or requiring `STREAM_MASTER_KEY`. |
+| `STREAM_WORKER__EXECUTOR_KIND` | Optional | Sets the `executor_kind` label reported in `/v1/admin/workers` (defaults to `"worker-once"` in one-shot mode, `"remote_http"` over HTTPS, or `"embedded"` in daemon mode). |
 | `AWS_ACCESS_KEY_ID` / `S3_ACCESS_KEY_ID` | Conditional (`storage.backend = "s3"`) | Primary S3/R2/Spaces access key (or IAM instance/task role when omitted on AWS). |
 | `AWS_SECRET_ACCESS_KEY` / `S3_SECRET_ACCESS_KEY` | Conditional (`storage.backend = "s3"`) | Primary S3/R2/Spaces secret key. |
 | `AWS_SESSION_TOKEN` | Optional | Temporary STS session token for AWS credentials. |
@@ -63,6 +83,8 @@ All sections are **optional** unless marked conditional below (built-in defaults
 | `enable_upload_resumption` | `bool` | `true` | Allows client resumption across retries via `upload_fingerprint`. |
 | `rate_limit_rps` | `u32` | `0` (`disabled`) | Control-plane token bucket RPS per tenant/client IP (`0` disables). |
 | `rate_limit_burst` | `u32` | `60` | Must be `> 0` when `rate_limit_rps > 0`. |
+| `streams_rate_limit_rps` | `u32` | `0` (`disabled`) | High-throughput per-IP token-bucket RPS on `/streams/{id}/*` delivery routes (`0` disables). |
+| `streams_rate_limit_burst` | `u32` | `300` | Burst capacity for `/streams/{id}/*` rate limiter (must be `> 0` when `streams_rate_limit_rps > 0`). |
 | `trusted_proxies` | `Vec<String>` | `[]` | Reverse proxy IPs/CIDRs trusted for `X-Forwarded-For` / `X-Real-IP`. |
 | `shutdown_grace_secs` | `u64` | `15` | HTTP graceful connection drain timeout on SIGTERM/SIGINT. |
 | `readiness_timeout_ms` | `u64` | `1000` | Timeout for `GET /healthz/ready` DB check. |
@@ -103,23 +125,42 @@ Note: Most pipeline fields can be overridden live without restart via `RuntimePo
 
 | Key | Type | Default | Constraints / Notes |
 | :--- | :--- | :--- | :--- |
-| `accel` | `String` | `"auto"` | `"auto"`, `"videotoolbox"`, `"nvenc"`, `"qsv"`, `"vaapi"`, `"cpu"`. |
+| `accel` | `String` | `"auto"` | `"auto"`, `"videotoolbox"`, `"nvenc"`, `"qsv"`, `"vaapi"`, `"cpu"`. Probes device/filter support at runtime (`scale_cuda`/`scale_qsv`/`scale_vaapi` zero-copy when supported) and falls back cleanly to CPU `libx264`. |
 | `packager` | `String` | `"auto"` | `"auto"` (Shaka if available else FFmpeg), `"shaka"`, `"ffmpeg"`. |
 | `packaging_layout` | `String` | `"single_file"` | `"single_file"` (VOD byte-range `.mp4`) or `"multi_segment"` (`.m4s` chunk files). |
 | `max_concurrent_jobs` | `usize` | `2` | Worker concurrency semaphore limit. |
 | `segment_duration_secs` | `u32` | `2` (static) / `4` (`RuntimePolicy`) | CMAF segment duration in seconds (`1..=60` in `RuntimePolicy`; static TOML requires an exact multiple of `keyframe_interval_secs`). |
 | `keyframe_interval_secs` | `u32` | `2` | Forced GOP alignment interval. |
-| `chunk_split_min_duration_secs` | `u32` | `0` (`disabled`) | Minimum video length (s) before GOP-split parallel chunk transcoding activates. |
+| `chunk_split_min_duration_secs` | `u32` | `0` (`disabled`) | Minimum video length (s) before single-worker GOP-split parallel chunk transcoding activates. |
 | `chunk_segment_secs` | `u32` | `20` | Target chunk length (s) when split transcoding is enabled (`>= keyframe_interval_secs`). |
 | `chunk_max_parallel` | `usize` | `2` | Max parallel chunk encodes per job (`>= 1`). |
+| `distributed_chunking` | `bool` | `false` | Enables multi-worker distributed GOP chunk DAG (`split -> parallel chunk sub-jobs -> stitch`) over `/v1/internal/workers/jobs/*`. |
+| `distributed_split_min_secs` | `u64` | `300` | Minimum source duration (s) before distributed GOP chunking activates (`>= 1`). |
 | `profiles` | `Vec<String>` | `["360p","480p","720p","1080p"]` | Built-ins: `"360p"`, `"480p"`, `"720p"`, `"1080p"`, `"1440p"`, `"2160p"`, plus keys in `[transcoder.custom_profiles.*]`. |
 | `raw_staging_dir` | `String` | `"./data/tmp"` | Local scratch directory for staging & intermediate fMP4 outputs. |
 | `min_free_staging_bytes` | `u64` | `536870912` (512 MiB) | Disk pressure safety guard; workers skip claiming new jobs below threshold (`0` disables). |
 | `remux_if_compatible` | `bool` | `false` | Fast lossless remux when source already matches H.264/AAC target rung. |
 | `encryption_mode` | `String` | `"none"` | `"none"` or `"aes128"` (`"cenc_clear_key"` is unsupported and rejected with validation error). |
-| `encode_preset` | `String` | `"veryfast"` | `"ultrafast"`, `"superfast"`, `"veryfast"`, `"faster"`, `"fast"`, `"medium"`. |
+| `encode_preset` | `String` | `"veryfast"` | `"ultrafast"`, `"superfast"`, `"veryfast"`, `"faster"`, `"fast"`, `"medium"`, `"slow"`, `"slower"`, `"veryslow"` (mapped to NVENC `p1`..`p7`, or explicit `p1`..`p7` on NVENC). |
 | `ffmpeg_threads` | `usize` | `0` (`auto`) | FFmpeg `-threads` cap per encode. |
+| `max_fps` | `Option<u32>` | `None` | Optional output framerate ceiling (`1..=240` fps; `None` preserves source fps clamped to `15..=60`). |
+| `probe_timeout_secs` | `u64` | `60` | Wall-clock timeout in seconds for sandboxed `ffprobe` / capability checks (`> 0`). |
+| `transcode_timeout_secs` | `u64` | `7200` | Wall-clock timeout in seconds per `ffmpeg` / `packager` invocation before `-pgid SIGKILL` (`> 0`). |
 | `custom_profiles.<name>` | Table | `{}` | Each entry defines `max_width`, `max_height`, `crf`, `maxrate_kbps`, `audio_kbps`. |
+
+### `[queue]` (`STREAM_QUEUE__*`)
+
+| Key | Type | Default | Constraints / Notes |
+| :--- | :--- | :--- | :--- |
+| `backend` | `String` | `"sql"` | `"sql"` (Postgres/SQLite polling + `LISTEN job_enqueued`), `"redis_streams"` (`XADD`/`XGROUP`/`XREADGROUP`/`XACK`), or `"http_bridge"`. |
+| `redis_url` | `Option<String>` | `None` | Required for `"redis_streams"` (`redis://` or `rediss://`). Credentials redacted in debug logs. |
+| `redis_stream_key` | `String` | `"stream:jobs"` | Redis Stream key name. |
+| `redis_consumer_group` | `String` | `"stream-workers"` | Redis Streams consumer group name. |
+| `redis_consumer_name` | `Option<String>` | `None` | Optional consumer identifier (defaults to instance/worker hostname). |
+| `redis_tls` | `bool` | `false` | Forces TLS even on `redis://` URLs (`rediss://` enables TLS automatically). |
+| `bridge_publish_url` / `bridge_receive_url` / `bridge_ack_url` | `Option<String>` | `None` | Webhook queue URLs when `backend = "http_bridge"`. SSRF-validated unless `allow_private_endpoints = true`. |
+| `bridge_auth_token` | `Option<String>` | `None` | Bearer token attached to HTTP queue bridge calls (redacted in `Debug`). |
+| `allow_private_endpoints` | `bool` | `false` | Permits loopback/private bridge endpoints in dev/VPC deployments. |
 
 ### `[webhooks]` (`STREAM_WEBHOOKS__*`)
 
@@ -153,14 +194,32 @@ Note: Most pipeline fields can be overridden live without restart via `RuntimePo
 | `protect_admin_routes` | `bool` | `true` | Enforces admin authentication on admin/storage/audit/diagnostics routes. |
 | `admin_bootstrap_token` | `Option<String>` | `None` | Bootstrap secret accepted via `X-Admin-Token` or `Authorization: Bearer` when setting up initial RBAC keys. |
 | `allow_unauthenticated_admin` | `bool` | `false` | **Dev only.** Required to bind non-loopback `host` with `protect_admin_routes = false` or no admin credentials. |
+| `allow_unauthenticated_ingest` | `bool` | `false` | Explicit opt-in required if running `hardened = true` with `auth.mode = "disabled"`. |
+| `allow_unmetered_hardened` | `bool` | `false` | Explicit opt-in required if running `hardened = true` with `server.rate_limit_rps = 0`. |
 | `allow_plaintext_dev_secrets` | `bool` | `false` | **Dev only.** Permits `NoopDevCipher` when `STREAM_MASTER_KEY` is unset. |
-| `hardened` | `bool` | `false` | **Recommended in production.** Fails startup if `cors_allowed_origins` has `"*"` with auth enabled, if admin routes are unauthenticated, or if plaintext dev secrets are enabled. |
+| `hardened` | `bool` | `false` | **Recommended in production.** Fails startup (and rejects persisted DB `"disabled"` auth rows on reload) if `auth.mode = "disabled"` without `allow_unauthenticated_ingest = true`, if `rate_limit_rps = 0` without `allow_unmetered_hardened = true`, if wildcard `"*"` CORS is paired with auth, if admin routes are unauthenticated, or if plaintext dev secrets are enabled. |
 | `admin_listen_addr` | `Option<String>` | `None` | Dedicated internal socket address (e.g. `"127.0.0.1:9090"`) serving `/admin` & `/v1/admin/*` routes. |
 | `public_expose_admin` | `bool` | `true` | Set `false` together with `admin_listen_addr` so public traffic returns `404` on `/admin/*`, `/v1/admin/*`, `/v1/storage/*`, `/v1/audit/events`. |
 | `embed_frame_ancestors` | `Vec<String>` | `[]` (`'self'`) | Allowed CSP `frame-ancestors` origins for `/watch/{id}` embeds. Overridable via `RuntimePolicy.security`. |
 | `enable_hsts` | `bool` | `true` | Emits `Strict-Transport-Security` over HTTPS / `X-Forwarded-Proto: https`. |
 | `hsts_max_age_secs` | `u64` | `31536000` | HSTS `max-age` directive in seconds. |
 | `csp_extra_media_origins` | `Vec<String>` | `[]` | Extra origins added to CSP `media-src` and `connect-src`. |
+
+### `[kms]` (`STREAM_KMS__*`)
+
+External KMS / HSM envelope encryption for stored storage credentials & auth secrets (configure identically on `control-plane` and `playback` when using external KMS instead of `STREAM_MASTER_KEY`):
+
+| Key | Type | Default | Constraints / Notes |
+| :--- | :--- | :--- | :--- |
+| `provider` | `String` | `"local"` | `"local"` (uses `STREAM_MASTER_KEY`), `"vault_transit"` (HashiCorp Vault Transit `/v1/{mount}/encrypt|decrypt/{key_id}`), or `"aws_kms_http"` (AWS KMS SigV4 `GenerateDataKey` / `Decrypt`). |
+| `endpoint` | `Option<String>` | `None` | Base URL for Vault Transit (`https://vault.example.com`) or custom AWS KMS HTTP endpoint. SSRF-checked unless `allow_private_endpoints = true`. |
+| `key_id` | `Option<String>` | `None` | Vault Transit key name or AWS KMS Key ID / ARN / alias (required for external KMS providers). |
+| `vault_mount` | `String` | `"transit"` | Vault Transit secrets-engine mount path. |
+| `vault_token` | `Option<String>` | `None` | Vault token (falls back to `VAULT_TOKEN` env var when unset; redacted in `Debug`). |
+| `vault_namespace` | `Option<String>` | `None` | Optional Vault Enterprise / HCP Vault `X-Vault-Namespace` header. |
+| `aws_region` | `Option<String>` | `None` | AWS region for `aws_kms_http` SigV4 signing (falls back to `AWS_REGION` / `us-east-1`). |
+| `timeout_secs` | `u64` | `10` | HTTP request timeout in seconds (`> 0`). |
+| `allow_private_endpoints` | `bool` | `false` | Allows private/loopback KMS URLs (for local Vault dev or mock KMS; cloud IMDS `169.254.169.254` remains blocked). |
 
 ### `[observability]` (`STREAM_OBSERVABILITY__*`)
 

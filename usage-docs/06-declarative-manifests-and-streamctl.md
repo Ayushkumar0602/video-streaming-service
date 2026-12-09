@@ -1,16 +1,17 @@
 # 06 — Declarative Manifests, GitOps API & `streamctl` CLI Reference
 
-Every cluster policy, worker executor, storage attachment, delivery tuning knob, and security header can be managed declaratively via YAML/JSON manifests (`api_version: streamstudio.io/v1alpha1`) using either HTTP APIs or `streamctl`.
+Platform policies, worker executors, storage attachments, per-tenant quotas, playback-plane security, and distributed transcoding settings can be managed declaratively via YAML/JSON manifests (`api_version: streamstudio.io/v1alpha1` or additive `streamstudio.io/v1alpha2`) using either HTTP APIs or `streamctl`.
 
 ---
 
-## 1. Declarative Resource Kinds (`streamstudio.io/v1alpha1`)
+## 1. Declarative Resource Kinds (`streamstudio.io/v1alpha1` & `streamstudio.io/v1alpha2`)
 
 Supported `kind` values (combinable in multi-document `---` YAML streams):
-1. `DeploymentManifest` — Full desired cluster state snapshot (persisted as immutable revision history + updates runtime policy & storage profiles).
-2. `RuntimePolicy` — Live hot-reloadable policy (`auth_idp`, `media_defaults`, `abr_player`, `edge_delivery`, `retention`, `security`, `observability`).
+1. `DeploymentManifest` — Full desired cluster state snapshot (persisted as immutable revision history + updates runtime policy, storage profiles, and optional `v1alpha2` `playback_plane`, `distributed_transcode`, and `quotas`). Applying an older `v1alpha1` manifest performs a **non-destructive merge** (unset `quotas` / `playback_plane` / `distributed_transcode` fields are preserved rather than wiped).
+2. `RuntimePolicy` — Live hot-reloadable policy (`auth_idp`, `media_defaults`, `abr_player`, `edge_delivery`, `retention`, `security`, `observability`, plus optional `v1alpha2` `playback_plane` and `distributed_transcode`).
 3. `DispatchPolicy` — Worker topology & compute dispatch settings (`ComputeAttachmentSpec`).
 4. `StorageProfile` — Single external/BYOS storage profile (`StorageProfileManifestSpec`).
+5. `TenantQuota` (`streamstudio.io/v1alpha2`) — Per-tenant or `"*"` global default admission & media ceilings (`max_storage_bytes`, `max_concurrent_uploads`, `max_active_jobs`, `max_video_duration_secs`, `max_source_pixels`).
 
 ### Complete Annotated Multi-Resource YAML Example
 
@@ -72,10 +73,13 @@ spec:
     profiles: ["360p", "480p", "720p", "1080p", "1440p", "2160p"] # >= 1 valid profile
     remux_if_compatible: true           # Optional (default false)
     encryption_mode: aes128             # none | aes128
-    encode_preset: veryfast             # ultrafast | superfast | veryfast | faster | fast | medium
+    encode_preset: veryfast             # ultrafast | superfast | veryfast | faster | fast | medium | slow | slower | veryslow (or p1..p7 for nvenc)
     ffmpeg_threads: 0                   # Optional (0 = auto)
+    max_fps: null                       # Optional: 1..=240 fps cap (null preserves source clamped 15..=60)
     segment_duration_secs: 4            # Optional (default 4)
     gop_size: 96                        # Optional (default 96)
+    distributed_chunking: false         # Optional: multi-worker GOP split -> parallel chunk -> stitch
+    distributed_split_min_secs: 300     # Optional: min video duration (s) before distributed chunking activates
   abr_player:
     strategy: youtube_balanced          # Optional (default "youtube_balanced")
     default_bandwidth_bps: 8000000      # 50000..=500000000 (default 8000000)
@@ -103,6 +107,28 @@ spec:
     grafana_enabled: true               # Default true
     scrape_interval: "15s"              # Default "15s"
     worker_metrics_listen_addr: null    # Optional
+  # Optional streamstudio.io/v1alpha2 additive blocks:
+  playback_plane:
+    auth_mode: jwt                      # Optional: disabled | api_key | jwt | oidc
+    cookie_enabled: true                # Optional: POST /v1/videos/{id}/playback-session signed cookie toggle
+    suppress_unsigned_direct_urls: true # Optional: suppress unsigned direct_*_url on private streams
+    streams_rate_limit_rps: 200         # Optional: /streams/{id}/* token-bucket RPS (0 disables)
+    streams_rate_limit_burst: 600       # Optional: > 0 when streams_rate_limit_rps > 0
+  distributed_transcode:
+    enabled: true                       # Optional: enables split -> parallel chunk -> stitch DAG
+    split_min_secs: 300                 # Optional: >= 1s threshold
+---
+api_version: streamstudio.io/v1alpha2
+kind: TenantQuota
+metadata:
+  name: tenant-acme-quota
+spec:
+  tenant_id: acme                       # "*" for global fallback default
+  max_storage_bytes: 107374182400       # 100 GiB
+  max_concurrent_uploads: 20
+  max_active_jobs: 10
+  max_video_duration_secs: 7200
+  max_source_pixels: 8294400            # Up to 3840x2160 (4K)
 ---
 api_version: streamstudio.io/v1alpha1
 kind: StorageProfile
@@ -144,7 +170,7 @@ spec:
 | `POST /v1/admin/manifests/batch` | `?dry_run=bool&prune=bool&force_prune=bool` | Atomically validates & applies multi-document YAML/JSON stream with compensation rollback on failure. `prune=true` removes global profiles absent from manifest (`409` if active videos exist unless `force_prune=true`). |
 | `POST /v1/admin/manifest/rollback/{version}` | — | Promotes historical manifest revision back to active & broadcasts runtime update. |
 | `GET /v1/admin/runtime-policy` | — | Returns redacted live `RuntimePolicySnapshot`. |
-| `GET /v1/admin/blueprints/{target}` | `?db=&topology=&worker_mode=&api_image=&worker_image=&format=raw\|json` | Generates zero-secret deployment artifacts for `env`, `docker-compose`, `k8s-scaledjob`, `ecs-fargate`, `systemd`. |
+| `GET /v1/admin/blueprints/{target}` | `?db=&topology=&worker_mode=&api_image=&playback_image=&worker_image=&format=raw\|json` | Generates zero-secret deployment artifacts for legacy targets (`env`, `docker-compose`, `k8s-scaledjob`, `ecs-fargate`, `systemd`) and 3-plane targets (`three-plane-ecs`, `three-plane-eks`, `three-plane-compose`, `external-custom-worker`). |
 
 ---
 
@@ -174,4 +200,4 @@ spec:
 | `streamctl jobs <action>` | `list [--status S --limit N]`, `watch [job_id] [--interval-ms 1500 --status S --limit N]`, `retry <job_id>`, `cancel <job_id>` | Monitors, retries, or cancels transcode jobs. |
 | `streamctl audit` | `--limit <1..=500>` (default `50`) | Fetches immutable control-plane security audit trail. |
 | `streamctl auth <action>` | `whoami`, `status`, `set-policy --mode ... [--allow-public-streams bool --playback-token-ttl-secs N --jwt-issuer ... --jwt-audience ... --oidc-jwks-uri ... --oidc-tenant-claim ... --jwt-hs256-secret ... --playback-signing-secret ...]`, `keys list`, `keys create --name N --role R [--tenant T --ttl-days D]`, `keys revoke <id>` | Full CLI auth & RBAC key lifecycle management. |
-| `streamctl blueprint <target>` | `env\|docker-compose\|k8s-scaledjob\|ecs-fargate\|systemd` (API-generated) or `observability\|storage-profile\|ec2-ecs\|eks-multi-cluster\|ec2-lambda-http\|ec2-compose` (local bundle) `[--db postgres\|sqlite --topology split\|all --worker-mode worker-once\|worker --api-image ... --worker-image ... -o file]` | Exports deployment manifests & env templates directly from live cluster state or local client bundle generators. |
+| `streamctl blueprint <target>` | `env\|docker-compose\|k8s-scaledjob\|ecs-fargate\|systemd\|three-plane-ecs\|three-plane-eks\|three-plane-compose\|external-custom-worker` (API-generated) or `observability\|storage-profile\|ec2-ecs\|eks-multi-cluster\|ec2-lambda-http\|ec2-compose` (local bundle) `[--db postgres\|sqlite --topology split\|all --worker-mode worker-once\|worker --api-image ... --playback-image ... --worker-image ... -o file]` | Exports 3-plane or single-node deployment manifests & env templates directly from live cluster state or local client bundle generators. |

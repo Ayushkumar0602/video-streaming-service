@@ -219,3 +219,97 @@ jobs:
         uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           category: "/language:${{ matrix.language }}"
+
+  three-plane-chaos-e2e:
+    name: Three-Plane Chaos & BYO Worker E2E (Postgres + MinIO)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: stream
+          POSTGRES_PASSWORD: e2e-test-only-password
+          POSTGRES_DB: stream
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U stream -d stream"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install system dependencies (ffmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Start MinIO object storage
+        run: |
+          minio_user="e2e_$(openssl rand -hex 6)"
+          minio_pass="e2e_$(openssl rand -hex 16)"
+          echo "::add-mask::${minio_user}"
+          echo "::add-mask::${minio_pass}"
+          {
+            echo "E2E_S3_ACCESS_KEY=${minio_user}"
+            echo "E2E_S3_SECRET_KEY=${minio_pass}"
+          } >> "${GITHUB_ENV}"
+          docker run -d --rm \
+            --name stream-e2e-minio \
+            -p 127.0.0.1:9000:9000 \
+            --tmpfs /data:rw,uid=65532,gid=65532 \
+            -e "MINIO_ROOT_USER=${minio_user}" \
+            -e "MINIO_ROOT_PASSWORD=${minio_pass}" \
+            cgr.dev/chainguard/minio:latest server /data
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live >/dev/null; then
+              echo "MinIO is healthy"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs stream-e2e-minio || true
+          exit 1
+
+      - name: Build streaming plane binaries
+        env:
+          CARGO_BUILD_JOBS: "3"
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo build --bins
+
+      - name: Run Python self-tests and 3-plane chaos + BYO worker E2E
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          python3 -B -m py_compile \
+            examples/custom-python-worker/worker.py \
+            scripts/e2e_three_plane_chaos.py
+          python3 -B examples/custom-python-worker/worker.py --self-test
+          python3 -B scripts/e2e_three_plane_chaos.py --self-test
+          python3 -B scripts/e2e_three_plane_chaos.py \
+            --database-url "postgresql://stream:e2e-test-only-password@127.0.0.1:5432/stream" \
+            --s3-endpoint "http://127.0.0.1:9000" \
+            --s3-bucket "stream-e2e" \
+            --s3-region "us-east-1" \
+            --s3-access-key "${E2E_S3_ACCESS_KEY}" \
+            --s3-secret-key "${E2E_S3_SECRET_KEY}" \
+            --sync-timeout-secs 70
+
+      - name: Cleanup MinIO container
+        if: always()
+        run: docker rm -f stream-e2e-minio || true

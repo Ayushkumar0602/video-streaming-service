@@ -120,6 +120,25 @@ impl StorageKeys {
         validate_relative_path(rel_path)
     }
 
+    /// Validates an ABR profile name used in staging filenames (`video_{profile}.mp4`, `concat_{profile}.txt`).
+    pub fn validate_profile_segment(profile_name: &str) -> CoreResult<&str> {
+        let trimmed = profile_name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains("..")
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(CoreError::Validation(format!(
+                "invalid ABR profile name '{profile_name}'"
+            )));
+        }
+        Ok(trimmed)
+    }
+
     /// Returns the staging object key for a presigned direct-to-object-store upload (`uploads/{upload_id}/presigned`).
     pub fn upload_presigned(upload_id: &str) -> CoreResult<String> {
         validate_id(upload_id, "upload_id")?;

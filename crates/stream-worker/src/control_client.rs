@@ -949,8 +949,7 @@ impl DirectSqlWorkerClient {
                 if policy.media.segment_duration_secs > 0 {
                     transcoder.segment_duration_secs = policy.media.segment_duration_secs;
                 }
-                transcoder.distributed_chunking =
-                    transcoder.distributed_chunking || policy.media.distributed_chunking;
+                transcoder.distributed_chunking = policy.media.distributed_chunking;
                 if policy.media.distributed_split_min_secs > 0 {
                     transcoder.distributed_split_min_secs =
                         policy.media.distributed_split_min_secs;
@@ -1015,8 +1014,39 @@ impl DirectSqlWorkerClient {
         Ok((opts, encryption))
     }
 
-    async fn cleanup_published_artifacts(&self, storage_location: &str, video_id: &str) {
-        let storage = match self.storage_resolver.resolve_internal(storage_location) {
+    async fn resolve_storage_for_video(
+        &self,
+        storage_location: &str,
+        tenant_id: Option<&str>,
+    ) -> CoreResult<Arc<dyn StorageBackend>> {
+        match self
+            .storage_resolver
+            .resolve_for_tenant(storage_location, tenant_id)
+        {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                let _ = self.storage_resolver.sync_from_store().await;
+                match self
+                    .storage_resolver
+                    .resolve_for_tenant(storage_location, tenant_id)
+                {
+                    Ok(s) => Ok(s),
+                    Err(_) => self.storage_resolver.resolve_internal(storage_location),
+                }
+            }
+        }
+    }
+
+    async fn cleanup_published_artifacts(
+        &self,
+        storage_location: &str,
+        tenant_id: Option<&str>,
+        video_id: &str,
+    ) {
+        let storage = match self
+            .resolve_storage_for_video(storage_location, tenant_id)
+            .await
+        {
             Ok(storage) => storage,
             Err(err) => {
                 warn!(
@@ -1433,20 +1463,34 @@ impl WorkerControlClient for DirectSqlWorkerClient {
     ) -> CoreResult<Vec<String>> {
         let ctx = self.get_context(job_id)?;
         let video_id = &ctx.job.video_id;
+        stream_core::validate_unique_chunk_fanout_indices(&req.chunks)?;
         let tmp_prefix = StorageKeys::chunk_tmp_prefix(video_id)?;
         let video_root = StorageKeys::video_root(video_id)?;
         for chunk in &req.chunks {
-            if !chunk.chunk_source_key.starts_with(&tmp_prefix) {
+            let Some(rel) = chunk.chunk_source_key.strip_prefix(&tmp_prefix) else {
                 return Err(CoreError::Validation(format!(
                     "chunk source key '{}' must be under '{tmp_prefix}'",
+                    chunk.chunk_source_key
+                )));
+            };
+            let canonical = StorageKeys::chunk_intermediate(video_id, rel)?;
+            if canonical != chunk.chunk_source_key {
+                return Err(CoreError::Validation(format!(
+                    "chunk source key '{}' is not canonical under '{tmp_prefix}'",
                     chunk.chunk_source_key
                 )));
             }
         }
         if let Some(ref audio_key) = req.parent_meta.audio_key {
-            if !audio_key.starts_with(&tmp_prefix) {
+            let Some(rel) = audio_key.strip_prefix(&tmp_prefix) else {
                 return Err(CoreError::Validation(format!(
                     "audio key '{audio_key}' must be under '{tmp_prefix}'"
+                )));
+            };
+            let canonical = StorageKeys::chunk_intermediate(video_id, rel)?;
+            if canonical != *audio_key {
+                return Err(CoreError::Validation(format!(
+                    "audio key '{audio_key}' is not canonical under '{tmp_prefix}'"
                 )));
             }
         }
@@ -1458,11 +1502,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         .into_iter()
         .flatten()
         {
-            if !key_opt.starts_with(&video_root) {
+            let Some(rel) = key_opt.strip_prefix(&video_root) else {
                 return Err(CoreError::Validation(format!(
                     "artifact key '{key_opt}' escapes '{video_root}'"
                 )));
-            }
+            };
+            StorageKeys::validate_relative_path(rel)?;
         }
 
         let parent_meta_json = serde_json::to_string(&req.parent_meta).map_err(|err| {
@@ -1514,12 +1559,37 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         req: &WorkerChunkCompleteRequest,
     ) -> CoreResult<Option<String>> {
         let ctx = self.get_context(job_id)?;
+        if ctx.job.job_kind != "chunk" {
+            return Err(CoreError::Validation(format!(
+                "job '{job_id}' has kind '{}', expected 'chunk'",
+                ctx.job.job_kind
+            )));
+        }
+        if ctx.job.chunk_index != Some(req.chunk_index) {
+            return Err(CoreError::Validation(format!(
+                "chunk_index mismatch for job '{job_id}': payload={}, expected={:?}",
+                req.chunk_index, ctx.job.chunk_index
+            )));
+        }
+        if req.tracks.is_empty() {
+            return Err(CoreError::Validation(
+                "chunk completion requires at least one encoded track".to_string(),
+            ));
+        }
         let video_id = &ctx.job.video_id;
         let tmp_prefix = StorageKeys::chunk_tmp_prefix(video_id)?;
         for track in &req.tracks {
-            if !track.object_key.starts_with(&tmp_prefix) {
+            StorageKeys::validate_profile_segment(&track.profile_name)?;
+            let Some(rel) = track.object_key.strip_prefix(&tmp_prefix) else {
                 return Err(CoreError::Validation(format!(
                     "chunk track key '{}' must be under '{tmp_prefix}'",
+                    track.object_key
+                )));
+            };
+            let canonical = StorageKeys::chunk_intermediate(video_id, rel)?;
+            if canonical != track.object_key {
+                return Err(CoreError::Validation(format!(
+                    "chunk track key '{}' is not canonical under '{tmp_prefix}'",
                     track.object_key
                 )));
             }
@@ -1741,8 +1811,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
 
         if let Ok(video) = self.metadata.get_video(video_id).await {
             if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
-                self.cleanup_published_artifacts(&video.storage_location, video_id)
-                    .await;
+                self.cleanup_published_artifacts(
+                    &video.storage_location,
+                    video.tenant_id.as_deref(),
+                    video_id,
+                )
+                .await;
                 self.cancel_job(job_id, "job cancelled or parent video deleted")
                     .await?;
                 return Err(CoreError::Cancelled);
@@ -1788,8 +1862,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         }
 
         if permanent {
-            self.cleanup_published_artifacts(&ctx.storage_location, video_id)
-                .await;
+            self.cleanup_published_artifacts(
+                &ctx.storage_location,
+                ctx.tenant_id.as_deref(),
+                video_id,
+            )
+            .await;
             let outbox_entry = build_webhook_outbox_entry(
                 &self.config,
                 WebhookEvent::failed(video_id, err, ctx.webhook_url.clone()),
@@ -1850,8 +1928,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
 
         if let Ok(video) = self.metadata.get_video(video_id).await {
             if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
-                self.cleanup_published_artifacts(&video.storage_location, video_id)
-                    .await;
+                self.cleanup_published_artifacts(
+                    &video.storage_location,
+                    video.tenant_id.as_deref(),
+                    video_id,
+                )
+                .await;
                 self.cancel_job(job_id, "job cancelled or parent video deleted")
                     .await?;
                 return Ok(());
@@ -1903,8 +1985,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         let ctx = self.get_context(job_id)?;
         if let Ok(video) = self.metadata.get_video(&ctx.job.video_id).await {
             if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
-                self.cleanup_published_artifacts(&video.storage_location, &ctx.job.video_id)
-                    .await;
+                self.cleanup_published_artifacts(
+                    &video.storage_location,
+                    video.tenant_id.as_deref(),
+                    &ctx.job.video_id,
+                )
+                .await;
             }
         }
         if let Err(err) = self.queue.complete(job_id, &ctx.worker_id).await {
@@ -1936,17 +2022,21 @@ impl WorkerControlClient for DirectSqlWorkerClient {
     ) -> CoreResult<()> {
         // When `cmaf_only` is true (`attempt > 1` pre-upload cleanup), clear only the CMAF prefix;
         // on failure/deletion cleanup, clear all published artifact prefixes unless video is Ready.
-        let ctx_loc = self
+        let (ctx_loc, ctx_tenant) = self
             .get_context(job_id)
-            .map(|c| c.storage_location)
-            .unwrap_or_else(|_| manifest.storage_location.clone());
+            .map(|c| (c.storage_location, c.tenant_id))
+            .unwrap_or_else(|_| (manifest.storage_location.clone(), manifest.tenant_id.clone()));
         if let Ok(video) = self.metadata.get_video(&manifest.video_id).await {
             if video.status == VideoStatus::Ready {
                 return Ok(());
             }
             if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
-                self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
-                    .await;
+                self.cleanup_published_artifacts(
+                    &ctx_loc,
+                    video.tenant_id.as_deref().or(ctx_tenant.as_deref()),
+                    &manifest.video_id,
+                )
+                .await;
                 return Ok(());
             }
         }
@@ -1956,7 +2046,8 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 if !cmaf_only {
                     if let (Some(chunk_idx), Ok(storage)) = (
                         manifest.chunk_index,
-                        self.storage_resolver.resolve_internal(&ctx_loc),
+                        self.resolve_storage_for_video(&ctx_loc, ctx_tenant.as_deref())
+                            .await,
                     ) {
                         if let Ok(chunk_out_prefix) = StorageKeys::chunk_intermediate(
                             &manifest.video_id,
@@ -1968,7 +2059,10 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 }
             }
             DistributedJobKind::Stitch => {
-                if let Ok(storage) = self.storage_resolver.resolve_internal(&ctx_loc) {
+                if let Ok(storage) = self
+                    .resolve_storage_for_video(&ctx_loc, ctx_tenant.as_deref())
+                    .await
+                {
                     if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(&manifest.video_id) {
                         if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
                             warn!(
@@ -1982,7 +2076,10 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             }
             DistributedJobKind::Full | DistributedJobKind::Split => {
                 if cmaf_only {
-                    match self.storage_resolver.resolve_internal(&ctx_loc) {
+                    match self
+                        .resolve_storage_for_video(&ctx_loc, ctx_tenant.as_deref())
+                        .await
+                    {
                         Ok(storage) => {
                             if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(&manifest.video_id) {
                                 if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
@@ -2004,8 +2101,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                         }
                     }
                 } else {
-                    self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
-                        .await;
+                    self.cleanup_published_artifacts(
+                        &ctx_loc,
+                        ctx_tenant.as_deref(),
+                        &manifest.video_id,
+                    )
+                    .await;
                 }
             }
         }

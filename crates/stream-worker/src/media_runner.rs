@@ -1603,6 +1603,8 @@ impl MediaPipelineRunner {
                 chunk_index: Some(chunk_idx),
                 total_chunks: Some(total_chunks),
                 chunk_source_key: Some(chunk_key.clone()),
+                source_width: Some(probe.display_width),
+                source_height: Some(probe.display_height),
                 target_fps: Some(split_artifacts.target_fps),
                 include_audio: false,
                 profiles: split_artifacts.planned_profiles.clone(),
@@ -1659,9 +1661,10 @@ impl MediaPipelineRunner {
             WorkerActiveState::Active => {}
         }
 
+        let chunk_meta = manifest.chunk_meta.as_ref();
         let chunk_idx = manifest
             .chunk_index
-            .or_else(|| manifest.chunk_meta.as_ref().and_then(|m| m.chunk_index))
+            .or_else(|| chunk_meta.and_then(|m| m.chunk_index))
             .unwrap_or(0);
         let chunk_filename = format!("chunk_{chunk_idx:04}.mkv");
         let chunk_path = staging_dir.join(&chunk_filename);
@@ -1686,7 +1689,7 @@ impl MediaPipelineRunner {
         }
 
         let probe_started = std::time::Instant::now();
-        let probe = tokio::select! {
+        let mut probe = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(RunnerFailure::plain(CoreError::Cancelled)),
             res = self.inspector.probe(&chunk_path) => res.map_err(RunnerFailure::plain)?,
@@ -1696,10 +1699,24 @@ impl MediaPipelineRunner {
             u64::try_from(probe_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
 
-        let effective_transcoder = self.build_effective_transcoder_config(manifest, probe.fps);
-        let profiles = manifest
-            .chunk_meta
-            .as_ref()
+        // Lock target FPS and target display geometry to split's authoritative plan so every
+        // chunk encodes identical timebase/GOP/dimensions even on VFR or short-tail sources.
+        let planned_fps = chunk_meta.and_then(|m| m.target_fps).filter(|&f| f > 0);
+        if let Some(fps) = planned_fps {
+            probe.fps = f64::from(fps);
+        }
+        if let (Some(w), Some(h)) = (
+            chunk_meta.and_then(|m| m.source_width).filter(|&w| w > 0),
+            chunk_meta.and_then(|m| m.source_height).filter(|&h| h > 0),
+        ) {
+            probe.display_width = w;
+            probe.display_height = h;
+        }
+        let mut effective_transcoder = self.build_effective_transcoder_config(manifest, probe.fps);
+        if let Some(fps) = planned_fps {
+            effective_transcoder.max_fps = Some(fps);
+        }
+        let profiles = chunk_meta
             .filter(|m| !m.profiles.is_empty())
             .map(|m| m.profiles.clone())
             .unwrap_or_else(|| {
@@ -1712,6 +1729,9 @@ impl MediaPipelineRunner {
                     manifest.transcode.profiles.clone()
                 }
             });
+        for profile in &profiles {
+            StorageKeys::validate_profile_segment(&profile.name).map_err(RunnerFailure::plain)?;
+        }
 
         let chunk_out_dir = staging_dir.join(format!("out_{chunk_idx:04}"));
         let tx_started = std::time::Instant::now();
@@ -1884,7 +1904,9 @@ impl MediaPipelineRunner {
         let mut download_plan: Vec<(String, PathBuf)> = Vec::new();
         for chunk in &completed_chunks {
             for track in &chunk.tracks {
-                let rel = format!("out_{:04}/video_{}.mp4", chunk.chunk_index, track.profile_name);
+                let profile_name = StorageKeys::validate_profile_segment(&track.profile_name)
+                    .map_err(RunnerFailure::plain)?;
+                let rel = format!("out_{:04}/video_{profile_name}.mp4", chunk.chunk_index);
                 download_plan.push((track.object_key.clone(), chunks_root.join(rel)));
             }
         }
@@ -1894,13 +1916,18 @@ impl MediaPipelineRunner {
 
         let dl_started = std::time::Instant::now();
         let keys: Vec<String> = download_plan.iter().map(|(k, _)| k.clone()).collect();
-        let targets = self
-            .control
-            .presign_downloads(&manifest.job_id, &keys)
-            .await
-            .map_err(RunnerFailure::plain)?;
-        let target_map: HashMap<String, WorkerPresignedDownloadTarget> =
-            targets.into_iter().map(|t| (t.key.clone(), t)).collect();
+        let mut target_map: HashMap<String, WorkerPresignedDownloadTarget> =
+            HashMap::with_capacity(keys.len());
+        for key_batch in keys.chunks(1000) {
+            let targets = self
+                .control
+                .presign_downloads(&manifest.job_id, key_batch)
+                .await
+                .map_err(RunnerFailure::plain)?;
+            for t in targets {
+                target_map.insert(t.key.clone(), t);
+            }
+        }
 
         let dl_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ARTIFACT_UPLOADS));
         let mut dl_tasks = JoinSet::new();
@@ -1970,35 +1997,36 @@ impl MediaPipelineRunner {
         let concat_started = std::time::Instant::now();
         let mut concat_rungs = Vec::with_capacity(meta.profiles.len());
         for profile in &meta.profiles {
+            let profile_name = StorageKeys::validate_profile_segment(&profile.name)
+                .map_err(RunnerFailure::plain)?;
             let mut rel_paths = Vec::with_capacity(completed_chunks.len());
             let mut sample_track: Option<&ChunkOutputTrack> = None;
             for chunk in &completed_chunks {
                 let track = chunk
                     .tracks
                     .iter()
-                    .find(|t| t.profile_name == profile.name)
+                    .find(|t| t.profile_name == profile_name)
                     .ok_or_else(|| {
                         RunnerFailure::plain(CoreError::Validation(format!(
-                            "chunk {} missing output track for profile '{}'",
-                            chunk.chunk_index, profile.name
+                            "chunk {} missing output track for profile '{profile_name}'",
+                            chunk.chunk_index
                         )))
                     })?;
                 if sample_track.is_none() {
                     sample_track = Some(track);
                 }
                 rel_paths.push(PathBuf::from(format!(
-                    "out_{:04}/video_{}.mp4",
-                    chunk.chunk_index, profile.name
+                    "out_{:04}/video_{profile_name}.mp4",
+                    chunk.chunk_index
                 )));
             }
             let sample = sample_track.ok_or_else(|| {
                 RunnerFailure::plain(CoreError::Validation(format!(
-                    "missing sample track for profile '{}'",
-                    profile.name
+                    "missing sample track for profile '{profile_name}'"
                 )))
             })?;
             concat_rungs.push(ConcatRungSpec {
-                profile_name: profile.name.clone(),
+                profile_name: profile_name.to_string(),
                 codec: profile.codec,
                 width: sample.width,
                 height: sample.height,

@@ -11,3 +11,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_parent_kind_status
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_unique_stitch_per_parent
     ON jobs (parent_job_id)
     WHERE job_kind = 'stitch' AND parent_job_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_unique_chunk_index_per_parent
+    ON jobs (parent_job_id, chunk_index)
+    WHERE job_kind = 'chunk' AND parent_job_id IS NOT NULL;

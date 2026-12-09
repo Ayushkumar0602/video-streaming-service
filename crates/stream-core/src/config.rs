@@ -598,6 +598,10 @@ fn default_chunk_max_parallel() -> usize {
     2
 }
 
+fn default_distributed_split_min_secs() -> u64 {
+    300
+}
+
 fn default_min_free_staging_bytes() -> u64 {
     512 * 1024 * 1024
 }
@@ -659,6 +663,12 @@ pub struct TranscoderConfig {
     pub chunk_segment_secs: u32,
     #[serde(default = "default_chunk_max_parallel")]
     pub chunk_max_parallel: usize,
+    /// Enables multi-worker distributed GOP chunk fan-out (`split -> chunk -> stitch`).
+    #[serde(default)]
+    pub distributed_chunking: bool,
+    /// Minimum source duration in seconds before distributed chunking activates (default `300`, >= `1`).
+    #[serde(default = "default_distributed_split_min_secs")]
+    pub distributed_split_min_secs: u64,
     #[serde(deserialize_with = "deserialize_string_or_seq")]
     pub profiles: Vec<String>,
     pub raw_staging_dir: String,
@@ -701,6 +711,8 @@ impl Default for TranscoderConfig {
             chunk_split_min_duration_secs: 0,
             chunk_segment_secs: default_chunk_segment_secs(),
             chunk_max_parallel: default_chunk_max_parallel(),
+            distributed_chunking: false,
+            distributed_split_min_secs: default_distributed_split_min_secs(),
             profiles: vec![
                 "360p".to_string(),
                 "480p".to_string(),
@@ -1496,6 +1508,11 @@ impl AppConfig {
                 "transcoder.chunk_segment_secs ({}) must be >= transcoder.keyframe_interval_secs ({}) when chunk_split_min_duration_secs > 0",
                 self.transcoder.chunk_segment_secs, self.transcoder.keyframe_interval_secs
             )));
+        }
+        if self.transcoder.distributed_split_min_secs == 0 {
+            return Err(CoreError::Validation(
+                "transcoder.distributed_split_min_secs must be at least 1".to_string(),
+            ));
         }
         if self.transcoder.raw_staging_dir.trim().is_empty() {
             return Err(CoreError::Validation(

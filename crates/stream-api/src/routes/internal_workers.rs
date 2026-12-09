@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -19,12 +19,15 @@ use sha2::{Digest, Sha256};
 use stream_core::{
     is_aes128_encryption_mode, mint_job_token_with_lease, new_id,
     resolve_aes128_derivation_secret, resolve_effective_packaging_layout, verify_job_token,
-    AdminJobRecord, AdminWorkerRecord, AppConfig, BoxAsyncRead, ClusterEvent, CoreError, CoreResult,
-    EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, Rendition, SignedExecutionEnvelope,
-    SignedJobClaims, StaticAes128KeyProvider, StorageKeys, VideoAsset, VideoStatus, WebhookEvent,
+    AdminJobRecord, AdminWorkerRecord, AppConfig, BoxAsyncRead, ClusterEvent,
+    ComputeDispatchRequest, CoreError, CoreResult, DistributedChunkMeta, EncryptionKeyProvider,
+    ExecutionLogEntry, HeartbeatOutcome, Rendition, SignedExecutionEnvelope, SignedJobClaims,
+    StaticAes128KeyProvider, StorageKeys, TranscodeJob, VideoAsset, VideoStatus, WebhookEvent,
     WebhookOutboxEntry, WebhookOutboxStatus, WorkerCallbackUrls, WorkerCapabilities,
-    WorkerEncryptionSpec, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
-    WorkerJobManifest, WorkerPresignedUploadTarget, WorkerTranscodeOptions, MIN_HMAC_SECRET_BYTES,
+    WorkerChunkCompleteRequest, WorkerChunkFanoutRequest, WorkerEncryptionSpec,
+    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
+    WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
+    MIN_HMAC_SECRET_BYTES,
 };
 use stream_http_core::resolve_storage_with_sync;
 use subtle::ConstantTimeEq;
@@ -54,12 +57,26 @@ pub fn routes() -> Router<AppState> {
             post(presign_worker_uploads),
         )
         .route(
+            "/v1/internal/workers/jobs/{job_id}/presign-downloads",
+            post(presign_worker_downloads),
+        )
+        .route(
             "/v1/internal/workers/jobs/{job_id}/source",
             get(download_worker_source),
         )
         .route(
             "/v1/internal/workers/jobs/{job_id}/object/{*key}",
-            put(upload_worker_object).layer(DefaultBodyLimit::disable()),
+            get(download_worker_object)
+                .put(upload_worker_object)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/fanout",
+            post(complete_worker_split_fanout),
+        )
+        .route(
+            "/v1/internal/workers/jobs/{job_id}/chunk-complete",
+            post(complete_worker_chunk),
         )
         .route(
             "/v1/internal/workers/jobs/{job_id}/progress",
@@ -112,6 +129,27 @@ pub struct WorkerPresignUploadsRequest {
 #[derive(Debug, Serialize)]
 pub struct WorkerPresignUploadsResponse {
     pub targets: Vec<WorkerPresignedUploadTarget>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerPresignDownloadsResponse {
+    pub targets: Vec<WorkerPresignedDownloadTarget>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerFanoutAck {
+    pub ok: bool,
+    pub job_id: String,
+    pub video_id: String,
+    pub chunk_job_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerChunkCompleteAck {
+    pub ok: bool,
+    pub job_id: String,
+    pub video_id: String,
+    pub stitch_job_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -492,6 +530,32 @@ async fn mark_worker_job_finished_heartbeat(state: &AppState, worker_id: &str) {
     }
 }
 
+async fn notify_dispatch_bridge_for_jobs(
+    state: &AppState,
+    video: &VideoAsset,
+    jobs: &[TranscodeJob],
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let dispatch_policy = state.runtime_policy.get().await.dispatch;
+    for job in jobs {
+        state.dispatch_bridge.notify_job_enqueued(
+            dispatch_policy.clone(),
+            ComputeDispatchRequest {
+                job_id: job.id.clone(),
+                video_id: job.video_id.clone(),
+                storage_location: video.storage_location.clone(),
+                tenant_id: video.tenant_id.clone(),
+            },
+        );
+    }
+}
+
+fn is_root_or_split_job_kind(job_kind: &str) -> bool {
+    matches!(job_kind, "" | "full" | "split")
+}
+
 async fn fail_pre_dispatch_job(
     state: &AppState,
     job: &stream_core::TranscodeJob,
@@ -519,7 +583,7 @@ async fn fail_pre_dispatch_job(
                 outbox_entry.as_ref(),
             )
             .await;
-    } else if video.status == VideoStatus::Processing {
+    } else if video.status == VideoStatus::Processing && is_root_or_split_job_kind(&job.job_kind) {
         let _ = state
             .metadata
             .transition_video_status(&video.id, VideoStatus::Queued, Some(0), None)
@@ -651,6 +715,11 @@ async fn resolve_transcode_and_encryption(
         if policy.media.segment_duration_secs > 0 {
             transcoder.segment_duration_secs = policy.media.segment_duration_secs;
         }
+        transcoder.distributed_chunking =
+            transcoder.distributed_chunking || policy.media.distributed_chunking;
+        if policy.media.distributed_split_min_secs > 0 {
+            transcoder.distributed_split_min_secs = policy.media.distributed_split_min_secs;
+        }
         gop_size = policy.media.gop_size;
     }
 
@@ -674,6 +743,8 @@ async fn resolve_transcode_and_encryption(
         chunk_split_min_duration_secs: transcoder.chunk_split_min_duration_secs,
         chunk_segment_secs: transcoder.chunk_segment_secs,
         chunk_max_parallel: transcoder.chunk_max_parallel,
+        distributed_chunking: transcoder.distributed_chunking,
+        distributed_split_min_secs: transcoder.distributed_split_min_secs.max(1),
         probe_timeout_secs: transcoder.probe_timeout_secs,
         transcode_timeout_secs: transcoder.transcode_timeout_secs,
     };
@@ -814,6 +885,7 @@ async fn cleanup_published_artifacts(
         StorageKeys::poster_thumbnail(video_id),
         StorageKeys::storyboard_sprite(video_id),
         StorageKeys::storyboard_vtt(video_id),
+        StorageKeys::chunk_tmp_prefix(video_id),
     ]
     .into_iter()
     .flatten()
@@ -952,7 +1024,15 @@ async fn prepare_http_job_manifest(
     ) {
         Ok(tok) => tok,
         Err(err) => {
-            release_claimed_manifest_on_error(state, &job.id, &job.video_id, worker_id, &err).await;
+            release_claimed_manifest_on_error(
+                state,
+                &job.id,
+                &job.video_id,
+                &job.job_kind,
+                worker_id,
+                &err,
+            )
+            .await;
             return Err(ApiError(err));
         }
     };
@@ -965,14 +1045,23 @@ async fn prepare_http_job_manifest(
             job.id
         )),
         Err(err) => {
-            release_claimed_manifest_on_error(state, &job.id, &job.video_id, worker_id, &err).await;
+            release_claimed_manifest_on_error(
+                state,
+                &job.id,
+                &job.video_id,
+                &job.job_kind,
+                worker_id,
+                &err,
+            )
+            .await;
             return Err(ApiError(err));
         }
     };
 
+    let progress_init = (video.status != VideoStatus::Processing).then_some(0);
     if let Err(err) = state
         .metadata
-        .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
+        .transition_video_status(&job.video_id, VideoStatus::Processing, progress_init, None)
         .await
     {
         if matches!(err, CoreError::InvalidState { .. }) {
@@ -1069,8 +1158,20 @@ async fn prepare_http_job_manifest(
             "{base_url}/v1/internal/workers/jobs/{}/presign-uploads",
             job.id
         )),
+        presign_downloads_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/presign-downloads",
+            job.id
+        )),
         progress_url: Some(format!(
             "{base_url}/v1/internal/workers/jobs/{}/progress",
+            job.id
+        )),
+        fanout_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/fanout",
+            job.id
+        )),
+        chunk_complete_url: Some(format!(
+            "{base_url}/v1/internal/workers/jobs/{}/chunk-complete",
             job.id
         )),
         complete_url: Some(format!(
@@ -1082,6 +1183,11 @@ async fn prepare_http_job_manifest(
             job.id
         )),
     };
+
+    let parsed_chunk_meta: Option<DistributedChunkMeta> = job
+        .chunk_meta_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
 
     Ok(PrepareHttpJobOutcome::Ready(Box::new(WorkerJobManifest {
         job_id: job.id.clone(),
@@ -1100,7 +1206,10 @@ async fn prepare_http_job_manifest(
         delete_raw_after_ready,
         transcode,
         encryption,
-        job_kind: "full".to_string(),
+        job_kind: job.job_kind.clone(),
+        parent_job_id: job.parent_job_id.clone(),
+        chunk_index: job.chunk_index,
+        chunk_meta: parsed_chunk_meta,
         callbacks: Some(callbacks),
         max_video_duration_secs: quota_policy
             .as_ref()
@@ -1430,6 +1539,135 @@ async fn presign_worker_uploads(
     Ok(Json(WorkerPresignUploadsResponse { targets }))
 }
 
+fn validate_chunk_intermediate_key(
+    video_id: &str,
+    raw_key: &str,
+    field: &str,
+) -> Result<(String, String), ApiError> {
+    if raw_key.contains("..") {
+        return Err(ApiError(CoreError::Validation(format!(
+            "{field} '{raw_key}' contains forbidden traversal sequence"
+        ))));
+    }
+    let tmp_prefix = StorageKeys::chunk_tmp_prefix(video_id).map_err(ApiError)?;
+    let Some(tmp_rel) = raw_key.strip_prefix(&tmp_prefix) else {
+        return Err(ApiError(CoreError::Forbidden(format!(
+            "{field} '{raw_key}' escapes intermediate prefix '{tmp_prefix}'"
+        ))));
+    };
+    let canonical = StorageKeys::chunk_intermediate(video_id, tmp_rel).map_err(ApiError)?;
+    if canonical != *raw_key {
+        return Err(ApiError(CoreError::Validation(format!(
+            "{field} '{raw_key}' is not canonical under '{tmp_prefix}'"
+        ))));
+    }
+    let video_root = StorageKeys::video_root(video_id).map_err(ApiError)?;
+    let rel_under_video = canonical
+        .strip_prefix(&video_root)
+        .unwrap_or("")
+        .to_string();
+    Ok((canonical, rel_under_video))
+}
+
+async fn presign_worker_downloads(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(req): Json<WorkerPresignUploadsRequest>,
+) -> Result<Json<WorkerPresignDownloadsResponse>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    if req.keys.len() > MAX_PRESIGN_KEYS_PER_REQUEST {
+        return Err(ApiError(CoreError::Validation(format!(
+            "too many keys in presign-downloads request (max {MAX_PRESIGN_KEYS_PER_REQUEST})"
+        ))));
+    }
+
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let verified = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        req.worker_id.as_deref(),
+        req.attempt,
+        false,
+    )?;
+
+    let mut validated_keys = Vec::with_capacity(req.keys.len());
+    for raw_key in &req.keys {
+        validated_keys.push(validate_chunk_intermediate_key(
+            &video_id,
+            raw_key,
+            "download key",
+        )?);
+    }
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "video '{video_id}' is deleting or deleted"
+        ))));
+    }
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
+
+    let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri).await;
+    let mut fallback_token: Option<String> = None;
+    let mut targets = Vec::with_capacity(validated_keys.len());
+
+    for (full_key, rel_under_video) in validated_keys {
+        if let Some(signed_url) = storage.presign_get(&full_key, presign_ttl).await? {
+            targets.push(WorkerPresignedDownloadTarget {
+                key: full_key,
+                get_url: signed_url,
+                headers: HashMap::new(),
+            });
+        } else {
+            let token = match &fallback_token {
+                Some(tok) => tok.clone(),
+                None => {
+                    let tok = match &auth {
+                        WorkerCallerAuth::JobToken { raw_token, .. } => raw_token.clone(),
+                        WorkerCallerAuth::ControlSecret => {
+                            let secret = resolve_job_token_secret(&state).ok_or_else(|| {
+                                ApiError(CoreError::Unauthorized(
+                                    "worker job token signing secret is not configured".into(),
+                                ))
+                            })?;
+                            mint_job_token_with_lease(
+                                &secret,
+                                job_id.clone(),
+                                video_id.clone(),
+                                video.tenant_id.clone(),
+                                Utc::now().timestamp() + presign_ttl as i64,
+                                verified.worker_id.clone(),
+                                verified.attempt,
+                            )?
+                        }
+                    };
+                    fallback_token = Some(tok.clone());
+                    tok
+                }
+            };
+            targets.push(WorkerPresignedDownloadTarget {
+                key: full_key,
+                get_url: format!(
+                    "{base_url}/v1/internal/workers/jobs/{job_id}/object/{rel_under_video}"
+                ),
+                headers: HashMap::from([("authorization".to_string(), format!("Bearer {token}"))]),
+            });
+        }
+    }
+
+    Ok(Json(WorkerPresignDownloadsResponse { targets }))
+}
+
 async fn download_worker_source(
     State(state): State<AppState>,
     AxumPath(job_id): AxumPath<String>,
@@ -1463,7 +1701,14 @@ async fn download_worker_source(
         ))));
     }
 
-    let source_key = if let Some(key) = video
+    let source_key = if let Some(job) = state.queue.get_job(&job_id).await? {
+        if job.video_id != claims.video_id {
+            return Err(ApiError(CoreError::Forbidden(
+                "job token video_id does not match job record".into(),
+            )));
+        }
+        resolve_source_key(&job, &video)?
+    } else if let Some(key) = video
         .source_key
         .as_deref()
         .map(str::trim)
@@ -1475,6 +1720,13 @@ async fn download_worker_source(
         StorageKeys::raw_source(&video.id, &ext)?
     };
 
+    let expected_root = StorageKeys::video_root(&claims.video_id)?;
+    if !source_key.starts_with(&expected_root) {
+        return Err(ApiError(CoreError::Forbidden(format!(
+            "source key '{source_key}' escapes video prefix '{expected_root}'"
+        ))));
+    }
+
     let storage = resolve_storage_with_sync(
         &state.storage_resolver,
         &video.storage_location,
@@ -1484,6 +1736,79 @@ async fn download_worker_source(
     let meta = storage.stat(&source_key).await?;
     let byte_stream = storage
         .open_read_known_size(&source_key, meta.size, None)
+        .await?;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.size));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    let content_type = meta
+        .content_type
+        .as_deref()
+        .and_then(|ct| HeaderValue::from_str(ct).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    resp_headers.insert(header::CONTENT_TYPE, content_type);
+
+    let body = Body::from_stream(
+        byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
+    );
+    Ok((StatusCode::OK, resp_headers, body).into_response())
+}
+
+async fn download_worker_object(
+    State(state): State<AppState>,
+    AxumPath((job_id, key)): AxumPath<(String, String)>,
+    Query(query): Query<WorkerObjectQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let claims =
+        verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
+    if claims.worker_id.is_some() || claims.attempt.is_some() {
+        let job_record = state.metadata.get_admin_job(&job_id).await?;
+        let token_auth = WorkerCallerAuth::JobToken {
+            claims: claims.clone(),
+            raw_token: String::new(),
+        };
+        let _ = verify_active_lease_ownership(
+            &job_id,
+            job_record.as_ref(),
+            &token_auth,
+            None,
+            None,
+            false,
+        )?;
+    }
+
+    if key.contains("..") {
+        return Err(ApiError(CoreError::Validation(format!(
+            "object key '{key}' contains forbidden traversal sequence"
+        ))));
+    }
+    let normalized_rel = StorageKeys::validate_relative_path(&key)?;
+    let full_key = format!(
+        "{}{normalized_rel}",
+        StorageKeys::video_root(&claims.video_id)?
+    );
+
+    let video = state.metadata.get_video(&claims.video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::NotFound(format!(
+            "video '{}'",
+            claims.video_id
+        ))));
+    }
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
+    let meta = storage.stat(&full_key).await?;
+    let byte_stream = storage
+        .open_read_known_size(&full_key, meta.size, None)
         .await?;
 
     let mut resp_headers = HeaderMap::new();
@@ -1689,19 +2014,255 @@ async fn release_claimed_manifest_on_error(
     state: &AppState,
     job_id: &str,
     video_id: &str,
+    job_kind: &str,
     worker_id: &str,
     err: &CoreError,
 ) {
-    let _ = state
-        .metadata
-        .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
-        .await;
+    if is_root_or_split_job_kind(job_kind) {
+        let _ = state
+            .metadata
+            .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
+            .await;
+    }
     if state.queue.release_lease(job_id, worker_id).await.is_err() {
         let _ = state
             .queue
             .fail(job_id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
             .await;
     }
+}
+
+async fn complete_worker_split_fanout(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<WorkerChunkFanoutRequest>,
+) -> Result<Json<WorkerFanoutAck>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let verified = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        body.worker_id.as_deref(),
+        body.attempt,
+        false,
+    )?;
+
+    if body.chunks.is_empty() {
+        return Err(ApiError(CoreError::Validation(
+            "chunks fan-out list must not be empty".into(),
+        )));
+    }
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if matches!(
+        video.status,
+        VideoStatus::Deleting | VideoStatus::Deleted | VideoStatus::Ready | VideoStatus::Failed
+    ) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "video '{video_id}' is in terminal status '{}'",
+            video.status
+        ))));
+    }
+
+    for chunk in &body.chunks {
+        let (canonical_src, _) = validate_chunk_intermediate_key(
+            &video_id,
+            &chunk.chunk_source_key,
+            "chunk_source_key",
+        )?;
+        let parsed_child: DistributedChunkMeta =
+            serde_json::from_str(&chunk.chunk_meta_json).map_err(|err| {
+                ApiError(CoreError::Validation(format!(
+                    "invalid child chunk_meta_json for chunk {}: {err}",
+                    chunk.chunk_index
+                )))
+            })?;
+        if let Some(ref inner_src) = parsed_child.chunk_source_key {
+            let (canonical_inner, _) = validate_chunk_intermediate_key(
+                &video_id,
+                inner_src,
+                "chunk_meta.chunk_source_key",
+            )?;
+            if canonical_inner != canonical_src {
+                return Err(ApiError(CoreError::Validation(format!(
+                    "chunk {} chunk_meta.chunk_source_key mismatch",
+                    chunk.chunk_index
+                ))));
+            }
+        }
+    }
+
+    if let Some(ref audio_key) = body.parent_meta.audio_key {
+        let _ = validate_chunk_intermediate_key(&video_id, audio_key, "audio_key")?;
+    }
+    validate_optional_video_artifact_key(
+        &video_id,
+        body.parent_meta.poster_key.as_deref(),
+        "poster_key",
+    )?;
+    validate_optional_video_artifact_key(
+        &video_id,
+        body.parent_meta.storyboard_sprite_key.as_deref(),
+        "storyboard_sprite_key",
+    )?;
+    validate_optional_video_artifact_key(
+        &video_id,
+        body.parent_meta.storyboard_vtt_key.as_deref(),
+        "storyboard_vtt_key",
+    )?;
+
+    let parent_meta_json = serde_json::to_string(&body.parent_meta).map_err(|err| {
+        ApiError(CoreError::External(format!(
+            "failed serializing parent chunk meta: {err}"
+        )))
+    })?;
+    let expected_attempt = u32::try_from(verified.attempt.max(1)).unwrap_or(1);
+    let created = state
+        .queue
+        .enqueue_chunk_fanout(
+            &job_id,
+            &verified.worker_id,
+            expected_attempt,
+            Some(&parent_meta_json),
+            &body.chunks,
+        )
+        .await?;
+
+    let now = Utc::now();
+    for (stage, elapsed_ms) in &body.parent_meta.stage_timings_ms {
+        let trimmed = stage.trim();
+        if !trimmed.is_empty() {
+            let _ = state
+                .metadata
+                .record_video_stage_timing(&video_id, trimmed, *elapsed_ms, now)
+                .await;
+        }
+    }
+    let _ = state
+        .metadata
+        .set_video_stage_progress(&video_id, 20, Some("transcoding_chunks"))
+        .await;
+
+    mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
+    notify_dispatch_bridge_for_jobs(&state, &video, &created).await;
+    record_worker_log(
+        &state,
+        &job_id,
+        &video_id,
+        Some(verified.worker_id.as_str()),
+        "INFO",
+        "split_fanout",
+        format!("fanned out {} distributed GOP chunk sub-jobs", created.len()),
+    )
+    .await;
+
+    Ok(Json(WorkerFanoutAck {
+        ok: true,
+        job_id,
+        video_id,
+        chunk_job_ids: created.into_iter().map(|j| j.id).collect(),
+    }))
+}
+
+async fn complete_worker_chunk(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<WorkerChunkCompleteRequest>,
+) -> Result<Json<WorkerChunkCompleteAck>, ApiError> {
+    validate_job_id_segment(&job_id)?;
+    let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
+    let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let verified = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        body.worker_id.as_deref(),
+        body.attempt,
+        false,
+    )?;
+
+    let video = state.metadata.get_video(&video_id).await?;
+    if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+        return Err(ApiError(CoreError::Conflict(format!(
+            "video '{video_id}' is deleting or deleted"
+        ))));
+    }
+
+    for (idx, track) in body.tracks.iter().enumerate() {
+        let _ = validate_chunk_intermediate_key(
+            &video_id,
+            &track.object_key,
+            &format!("tracks[{idx}].object_key"),
+        )?;
+    }
+
+    let chunk_meta = DistributedChunkMeta {
+        chunk_index: Some(body.chunk_index),
+        chunk_output_keys: body.tracks.clone(),
+        stage_timings_ms: body.stage_timings_ms.clone(),
+        ..Default::default()
+    };
+    let chunk_meta_json = serde_json::to_string(&chunk_meta).map_err(|err| {
+        ApiError(CoreError::External(format!(
+            "failed serializing chunk completion meta: {err}"
+        )))
+    })?;
+    let expected_attempt = u32::try_from(verified.attempt.max(1)).unwrap_or(1);
+    let stitch_opt = state
+        .queue
+        .try_complete_chunk_and_enqueue_stitch(
+            &job_id,
+            &verified.worker_id,
+            expected_attempt,
+            &chunk_meta_json,
+        )
+        .await?;
+
+    let now = Utc::now();
+    for (stage, elapsed_ms) in &body.stage_timings_ms {
+        let trimmed = stage.trim();
+        if !trimmed.is_empty() {
+            let _ = state
+                .metadata
+                .record_video_stage_timing(
+                    &video_id,
+                    &format!("chunk_{}_{}", body.chunk_index, trimmed),
+                    *elapsed_ms,
+                    now,
+                )
+                .await;
+        }
+    }
+
+    mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
+    if let Some(ref stitch_job) = stitch_opt {
+        notify_dispatch_bridge_for_jobs(&state, &video, std::slice::from_ref(stitch_job)).await;
+    }
+    record_worker_log(
+        &state,
+        &job_id,
+        &video_id,
+        Some(verified.worker_id.as_str()),
+        "INFO",
+        "chunk_completed",
+        format!(
+            "completed distributed chunk {} (enqueued_stitch={})",
+            body.chunk_index,
+            stitch_opt.is_some()
+        ),
+    )
+    .await;
+
+    Ok(Json(WorkerChunkCompleteAck {
+        ok: true,
+        job_id,
+        video_id,
+        stitch_job_id: stitch_opt.map(|j| j.id),
+    }))
 }
 
 async fn complete_job_if_leased(
@@ -1925,7 +2486,8 @@ async fn report_worker_complete(
         .storage_resolver
         .delete_raw_after_ready(&video.storage_location)
         .unwrap_or(state.config.storage.delete_raw_after_ready);
-    if delete_raw_after_ready {
+    let is_stitch_job = job_record.as_ref().is_some_and(|j| j.job_kind == "stitch");
+    if delete_raw_after_ready || is_stitch_job {
         if let Ok(job_storage) = resolve_storage_with_sync(
             &state.storage_resolver,
             &video.storage_location,
@@ -1933,14 +2495,28 @@ async fn report_worker_complete(
         )
         .await
         {
-            if let Ok(raw_prefix) = StorageKeys::raw_prefix(&video_id) {
-                if let Err(err) = job_storage.delete_prefix(&raw_prefix).await {
-                    warn!(
-                        job_id = %job_id,
-                        video_id = %video_id,
-                        error = %err,
-                        "failed deleting raw prefix after video became ready"
-                    );
+            if delete_raw_after_ready {
+                if let Ok(raw_prefix) = StorageKeys::raw_prefix(&video_id) {
+                    if let Err(err) = job_storage.delete_prefix(&raw_prefix).await {
+                        warn!(
+                            job_id = %job_id,
+                            video_id = %video_id,
+                            error = %err,
+                            "failed deleting raw prefix after video became ready"
+                        );
+                    }
+                }
+            }
+            if is_stitch_job {
+                if let Ok(tmp_prefix) = StorageKeys::chunk_tmp_prefix(&video_id) {
+                    if let Err(err) = job_storage.delete_prefix(&tmp_prefix).await {
+                        warn!(
+                            job_id = %job_id,
+                            video_id = %video_id,
+                            error = %err,
+                            "failed deleting tmp_chunks prefix after stitch completion"
+                        );
+                    }
                 }
             }
         }
@@ -2052,6 +2628,14 @@ async fn fail_worker_job_inner(
     .await;
 
     if permanent {
+        cleanup_published_artifacts(
+            state,
+            &video.storage_location,
+            video.tenant_id.as_deref(),
+            video_id,
+            false,
+        )
+        .await;
         let outbox_entry = build_webhook_outbox_entry(
             &state.config,
             WebhookEvent::failed(video_id, error_message, video.webhook_url.clone()),
@@ -2074,7 +2658,11 @@ async fn fail_worker_job_inner(
                 video_id: video_id.to_string(),
             })
             .await;
-    } else if video.status == VideoStatus::Processing {
+    } else if video.status == VideoStatus::Processing
+        && job_record
+            .as_ref()
+            .is_none_or(|j| is_root_or_split_job_kind(&j.job_kind))
+    {
         let _ = state
             .metadata
             .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
@@ -2177,7 +2765,11 @@ async fn release_worker_job(
         return Err(ApiError(err));
     }
 
-    if video.status == VideoStatus::Processing {
+    if video.status == VideoStatus::Processing
+        && job_record
+            .as_ref()
+            .is_none_or(|j| is_root_or_split_job_kind(&j.job_kind))
+    {
         let _ = state
             .metadata
             .transition_video_status(&video_id, VideoStatus::Queued, Some(0), None)
@@ -2222,14 +2814,73 @@ async fn cleanup_worker_job(
 
     let video = state.metadata.get_video(&video_id).await?;
     if video.status != VideoStatus::Ready {
-        cleanup_published_artifacts(
-            &state,
-            &video.storage_location,
-            video.tenant_id.as_deref(),
-            &video_id,
-            body.cmaf_only,
-        )
-        .await;
+        let terminal_or_cancel = body.cancel
+            || matches!(
+                video.status,
+                VideoStatus::Deleting | VideoStatus::Deleted | VideoStatus::Failed
+            );
+        if terminal_or_cancel {
+            cleanup_published_artifacts(
+                &state,
+                &video.storage_location,
+                video.tenant_id.as_deref(),
+                &video_id,
+                body.cmaf_only,
+            )
+            .await;
+        } else if let Some(ref jr) = job_record {
+            match jr.job_kind.as_str() {
+                "chunk" => {
+                    if !body.cmaf_only {
+                        if let (Some(chunk_idx), Ok(storage)) = (
+                            jr.chunk_index,
+                            resolve_storage_with_sync(
+                                &state.storage_resolver,
+                                &video.storage_location,
+                                video.tenant_id.as_deref(),
+                            )
+                            .await,
+                        ) {
+                            if let Ok(chunk_out_prefix) = StorageKeys::chunk_intermediate(
+                                &video_id,
+                                &format!("out_{chunk_idx:04}"),
+                            ) {
+                                let _ = storage.delete_prefix(&format!("{chunk_out_prefix}/")).await;
+                            }
+                        }
+                    }
+                }
+                "stitch" => {
+                    cleanup_published_artifacts(
+                        &state,
+                        &video.storage_location,
+                        video.tenant_id.as_deref(),
+                        &video_id,
+                        true,
+                    )
+                    .await;
+                }
+                _ => {
+                    cleanup_published_artifacts(
+                        &state,
+                        &video.storage_location,
+                        video.tenant_id.as_deref(),
+                        &video_id,
+                        body.cmaf_only,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            cleanup_published_artifacts(
+                &state,
+                &video.storage_location,
+                video.tenant_id.as_deref(),
+                &video_id,
+                body.cmaf_only,
+            )
+            .await;
+        }
     }
 
     if body.cancel {

@@ -26,6 +26,19 @@ impl StorageKeys {
         Ok(format!("videos/{video_id}/cmaf/"))
     }
 
+    /// Returns the distributed chunk intermediate prefix for `video_id` (`videos/{video_id}/tmp_chunks/`).
+    pub fn chunk_tmp_prefix(video_id: &str) -> CoreResult<String> {
+        validate_id(video_id, "video_id")?;
+        Ok(format!("videos/{video_id}/tmp_chunks/"))
+    }
+
+    /// Returns a validated distributed chunk intermediate key (`videos/{video_id}/tmp_chunks/{rel_path}`).
+    pub fn chunk_intermediate(video_id: &str, rel_path: &str) -> CoreResult<String> {
+        validate_id(video_id, "video_id")?;
+        let normalized = validate_relative_path(rel_path)?;
+        Ok(format!("videos/{video_id}/tmp_chunks/{normalized}"))
+    }
+
     /// Returns the raw source object key (`videos/{video_id}/raw/source.{ext}`).
     pub fn raw_source(video_id: &str, ext: &str) -> CoreResult<String> {
         validate_id(video_id, "video_id")?;
@@ -244,6 +257,16 @@ mod tests {
             StorageKeys::cmaf_file("vid_1", "v_720p/seg_00001.m4s").unwrap(),
             "videos/vid_1/cmaf/v_720p/seg_00001.m4s"
         );
+        assert_eq!(
+            StorageKeys::chunk_tmp_prefix("vid_1").unwrap(),
+            "videos/vid_1/tmp_chunks/"
+        );
+        assert_eq!(
+            StorageKeys::chunk_intermediate("vid_1", "out_0001/video_720p.mp4").unwrap(),
+            "videos/vid_1/tmp_chunks/out_0001/video_720p.mp4"
+        );
+        assert!(StorageKeys::chunk_intermediate("vid_1", "../secret").is_err());
+        assert!(StorageKeys::chunk_intermediate("../vid_1", "chunk_0000.mkv").is_err());
         assert_eq!(
             StorageKeys::poster_thumbnail("vid_1").unwrap(),
             "videos/vid_1/thumbnails/poster.jpg"

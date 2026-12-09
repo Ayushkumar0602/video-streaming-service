@@ -16,15 +16,18 @@ use stream_api::{
     TokenBucketRateLimiter,
 };
 use stream_core::{
-    mint_job_token, AppConfig, AudioCodec, BoxAsyncRead, ByteStream, CancellationRegistry, Codec,
+    mint_job_token, AbrProfile, AppConfig, AudioCodec, BoxAsyncRead, ByteStream,
+    CancellationRegistry, Codec, ComputeAttachmentSpec, ComputeDispatchRequest, ConcatChunksRequest,
     CoreError, CoreResult, DefaultStorageResolver, EncodedTrack, ExecutionLogFilter,
-    HeartbeatOutcome, InProcessControlBus, JobQueue, MediaCapabilities, MediaInspector, MediaProbe,
-    MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner, NoopJobDispatcher, ObjectMeta,
-    PackageArtifacts, PackageRequest, Packager, ProgressSink, Rendition, SignedJobClaims,
-    StorageBackend, StorageBackendKind, StorageKeys, StorageResolver, TranscodeArtifacts,
-    TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, UploadSession, VideoAsset,
-    VideoStatus, WorkerCapabilities, WorkerCompletionReport, WorkerHeartbeatRequest,
-    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest, WorkerPresignedUploadTarget,
+    HeartbeatOutcome, InProcessControlBus, JobDispatcherPort, JobQueue, MediaCapabilities,
+    MediaInspector, MediaProbe, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner,
+    NoopJobDispatcher, ObjectMeta, PackageArtifacts, PackageRequest, Packager, ProgressSink,
+    Rendition, SignedJobClaims, SplitChunksArtifacts, SplitChunksRequest, StorageBackend,
+    StorageBackendKind, StorageKeys, StorageResolver, TranscodeArtifacts, TranscodeEngine,
+    TranscodeJob, TranscodeRequest, UploadHandle, UploadSession, VideoAsset, VideoStatus,
+    WorkerCapabilities, WorkerChunkCompleteRequest, WorkerChunkFanoutRequest,
+    WorkerCompletionReport, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
+    WorkerJobManifest, WorkerPresignedUploadTarget,
 };
 use stream_metadata::SqliteMetadataStore;
 use stream_queue::SqliteJobQueue;
@@ -2096,4 +2099,489 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
         .find(|w| w.worker_id == "byo-fail-w")
         .unwrap();
     assert_eq!(fail_w.active_jobs, 0);
+}
+
+#[derive(Default)]
+struct RecordingDispatcher {
+    dispatched: std::sync::Mutex<Vec<ComputeDispatchRequest>>,
+}
+
+impl RecordingDispatcher {
+    fn take_job_ids(&self) -> Vec<String> {
+        let mut guard = self.dispatched.lock().unwrap();
+        let ids = guard.iter().map(|r| r.job_id.clone()).collect();
+        guard.clear();
+        ids
+    }
+}
+
+impl JobDispatcherPort for RecordingDispatcher {
+    fn notify_job_enqueued(&self, _spec: ComputeAttachmentSpec, req: ComputeDispatchRequest) {
+        self.dispatched.lock().unwrap().push(req);
+    }
+}
+
+struct DistributedStubTranscoder {
+    chunk1_failed_once: AtomicBool,
+    chunk_inputs_seen: std::sync::Mutex<Vec<String>>,
+    concat_saw_chunks: std::sync::Mutex<Vec<String>>,
+}
+
+impl DistributedStubTranscoder {
+    fn new() -> Self {
+        Self {
+            chunk1_failed_once: AtomicBool::new(false),
+            chunk_inputs_seen: std::sync::Mutex::new(Vec::new()),
+            concat_saw_chunks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl TranscodeEngine for DistributedStubTranscoder {
+    async fn transcode(
+        &self,
+        _req: TranscodeRequest,
+        _progress: ProgressSink,
+        _cancel: CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        panic!("distributed HTTP test should not fall back to single-node transcode");
+    }
+
+    async fn split_source_chunks(
+        &self,
+        req: SplitChunksRequest,
+        _cancel: CancellationToken,
+    ) -> CoreResult<SplitChunksArtifacts> {
+        let raw_bytes = tokio::fs::read(&req.input_path).await.unwrap();
+        assert_eq!(raw_bytes, b"distributed-http-raw-source");
+
+        tokio::fs::create_dir_all(&req.output_dir).await.unwrap();
+        let mut chunk_paths = Vec::new();
+        for idx in 0..3u32 {
+            let p = req.output_dir.join(format!("chunk_{idx:04}.mkv"));
+            tokio::fs::write(&p, format!("raw-chunk-{idx}").as_bytes())
+                .await
+                .unwrap();
+            chunk_paths.push(p);
+        }
+        let audio_path = req.output_dir.join("audio.m4a");
+        tokio::fs::write(&audio_path, b"extracted-audio-aac").await.unwrap();
+        let poster_path = req.output_dir.join("poster.jpg");
+        tokio::fs::write(&poster_path, b"jpeg-poster").await.unwrap();
+
+        let planned_profiles = vec![AbrProfile {
+            name: "720p".into(),
+            max_width: 1280,
+            max_height: 720,
+            crf: 22,
+            maxrate_kbps: 2800,
+            bufsize_kbps: 5600,
+            audio_kbps: 128,
+            codec: Codec::H264,
+        }];
+        Ok(SplitChunksArtifacts {
+            chunk_paths,
+            audio_path: Some(audio_path),
+            poster_path: Some(poster_path),
+            storyboard_sprite_path: None,
+            storyboard_vtt_path: None,
+            planned_profiles,
+            target_fps: 30,
+            include_audio: true,
+        })
+    }
+
+    async fn transcode_chunk_video(
+        &self,
+        req: TranscodeRequest,
+        progress: ProgressSink,
+        _cancel: CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        let input_bytes = tokio::fs::read(&req.input_path).await.unwrap();
+        let input_str = String::from_utf8_lossy(&input_bytes).to_string();
+        let fname = req
+            .input_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        self.chunk_inputs_seen
+            .lock()
+            .unwrap()
+            .push(format!("{fname}:{input_str}"));
+
+        // Verify chunk_0001 receives ONLY its own chunk bytes (not raw source), and simulate one transient crash
+        assert!(
+            input_str.starts_with("raw-chunk-"),
+            "chunk worker downloaded wrong source payload: {input_str}"
+        );
+        if fname.contains("chunk_0001") && !self.chunk1_failed_once.swap(true, Ordering::SeqCst) {
+            return Err(CoreError::Media("transient HTTP chunk_0001 error".into()));
+        }
+
+        tokio::fs::create_dir_all(&req.output_dir).await.unwrap();
+        let out_path = req.output_dir.join("video_720p.mp4");
+        tokio::fs::write(&out_path, format!("encoded-{input_str}").as_bytes())
+            .await
+            .unwrap();
+        progress(100);
+        Ok(TranscodeArtifacts {
+            tracks: vec![EncodedTrack {
+                profile_name: "720p".into(),
+                codec: Codec::H264,
+                audio_codec: None,
+                width: 1280,
+                height: 720,
+                fps: Some(30.0),
+                bitrate_kbps: 2800,
+                audio_kbps: None,
+                file_path: out_path,
+                size_bytes: Some(18),
+            }],
+            poster_path: None,
+            storyboard_sprite_path: None,
+            storyboard_vtt_path: None,
+        })
+    }
+
+    async fn concat_chunk_rungs(
+        &self,
+        req: ConcatChunksRequest,
+        _cancel: CancellationToken,
+    ) -> CoreResult<Vec<EncodedTrack>> {
+        assert!(req.include_audio);
+        assert!(req.output_dir.join("audio.m4a").is_file());
+        tokio::fs::create_dir_all(&req.output_dir).await.unwrap();
+
+        let rung = &req.rungs[0];
+        let mut combined = Vec::new();
+        for rel in &rung.chunk_rel_paths {
+            let bytes = tokio::fs::read(req.chunks_root_dir.join(rel)).await.unwrap();
+            let s = String::from_utf8_lossy(&bytes).to_string();
+            self.concat_saw_chunks.lock().unwrap().push(s.clone());
+            combined.extend_from_slice(bytes.as_slice());
+        }
+        let out_path = req.output_dir.join(format!("video_{}.mp4", rung.profile_name));
+        tokio::fs::write(&out_path, &combined).await.unwrap();
+        Ok(vec![EncodedTrack {
+            profile_name: rung.profile_name.clone(),
+            codec: rung.codec,
+            audio_codec: Some(AudioCodec::Aac),
+            width: rung.width,
+            height: rung.height,
+            fps: rung.fps.map(f64::from),
+            bitrate_kbps: rung.bitrate_kbps,
+            audio_kbps: rung.audio_kbps,
+            file_path: out_path,
+            size_bytes: Some(combined.len() as u64),
+        }])
+    }
+}
+
+#[tokio::test]
+async fn distributed_chunk_http_worker_dag_e2e_with_dispatch_bridge_and_security_fencing() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let dir = TempDir::new().unwrap();
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+
+    let (mut state, metadata, storage, _) = setup_control_plane_with_cfg(&dir, |cfg| {
+        cfg.storage.delete_raw_after_ready = false;
+        cfg.transcoder.encryption_mode = "none".into();
+        cfg.transcoder.distributed_chunking = true;
+        cfg.transcoder.distributed_split_min_secs = 10;
+        cfg.transcoder.profiles = vec!["720p".into()];
+    })
+    .await;
+    state.dispatch_bridge = Arc::clone(&dispatcher) as Arc<dyn JobDispatcherPort>;
+    let app = build_control_plane_router(state.clone(), None);
+
+    let root_job_id = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_http_dist",
+        Some("https://hooks.example.test/http-dist"),
+        3,
+        b"distributed-http-raw-source",
+    )
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app.clone()).await.unwrap();
+    });
+
+    let transcoder = Arc::new(DistributedStubTranscoder::new());
+    let staging_a = dir.path().join("http-worker-a");
+    let staging_b = dir.path().join("http-worker-b");
+    std::fs::create_dir_all(&staging_a).unwrap();
+    std::fs::create_dir_all(&staging_b).unwrap();
+
+    let client_a = Arc::new(
+        HttpWorkerControlClient::new(format!("http://{addr}"), Some(WORKER_SECRET.to_string()))
+            .unwrap()
+            .with_worker_id("http-dist-a")
+            .with_retry_after_secs(0),
+    );
+    let client_b = Arc::new(
+        HttpWorkerControlClient::new(format!("http://{addr}"), Some(WORKER_SECRET.to_string()))
+            .unwrap()
+            .with_worker_id("http-dist-b")
+            .with_retry_after_secs(0),
+    );
+
+    let runner_a = MediaPipelineRunner::new(
+        client_a,
+        Arc::new(StubInspector),
+        Arc::clone(&transcoder) as Arc<dyn TranscodeEngine>,
+        Arc::new(StubPackager),
+        MediaRunnerConfig {
+            worker_id: "http-dist-a".into(),
+            executor_kind: "remote_http".into(),
+            raw_staging_dir: staging_a,
+            retry_after_secs: 0,
+            ..Default::default()
+        },
+    );
+    let runner_b = MediaPipelineRunner::new(
+        client_b,
+        Arc::new(StubInspector),
+        Arc::clone(&transcoder) as Arc<dyn TranscodeEngine>,
+        Arc::new(StubPackager),
+        MediaRunnerConfig {
+            worker_id: "http-dist-b".into(),
+            executor_kind: "remote_http".into(),
+            raw_staging_dir: staging_b,
+            retry_after_secs: 0,
+            ..Default::default()
+        },
+    );
+
+    // Phase 1: Worker A claims and executes root job -> /fanout enqueues 3 chunk jobs & wakes DispatchBridge
+    let executed_root = runner_a
+        .execute_next(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(executed_root.as_deref(), Some(root_job_id.as_str()));
+
+    let fanned_dispatches = dispatcher.take_job_ids();
+    assert_eq!(
+        fanned_dispatches.len(),
+        3,
+        "DispatchBridge must wake for all 3 chunk sub-jobs: {fanned_dispatches:?}"
+    );
+    assert_eq!(
+        metadata.get_video("vid_http_dist").await.unwrap().status,
+        VideoStatus::Processing
+    );
+
+    // Security fencing check on HTTP endpoints before running chunks:
+    // Claim chunk 0 directly with a test worker and probe cross-video + stale-lease guards
+    let http = reqwest::Client::new();
+    let probe_claim = http
+        .post(format!("http://{addr}/v1/internal/workers/jobs/claim"))
+        .bearer_auth(WORKER_SECRET)
+        .json(&serde_json::json!({
+            "worker_id": "sec-probe-worker",
+            "job_id": fanned_dispatches[0],
+            "lease_secs": 30
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_claim.status(), StatusCode::OK);
+    let probe_manifest: WorkerJobManifest = probe_claim.json().await.unwrap();
+    assert_eq!(probe_manifest.job_kind, "chunk");
+    assert_eq!(probe_manifest.chunk_index, Some(0));
+
+    // Cross-video key in /presign-downloads MUST return 403 Forbidden
+    let xvid_dl = http
+        .post(format!(
+            "http://{addr}/v1/internal/workers/jobs/{}/presign-downloads",
+            probe_manifest.job_id
+        ))
+        .bearer_auth(&probe_manifest.lease_token)
+        .json(&serde_json::json!({
+            "keys": ["videos/other_video/tmp_chunks/chunk_0000.mkv"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xvid_dl.status(), StatusCode::FORBIDDEN);
+
+    // Cross-video key in /chunk-complete MUST return 403 Forbidden
+    let xvid_cc = http
+        .post(format!(
+            "http://{addr}/v1/internal/workers/jobs/{}/chunk-complete",
+            probe_manifest.job_id
+        ))
+        .bearer_auth(&probe_manifest.lease_token)
+        .json(&WorkerChunkCompleteRequest {
+            chunk_index: 0,
+            tracks: vec![stream_core::ChunkOutputTrack {
+                profile_name: "720p".into(),
+                object_key: "videos/other_video/tmp_chunks/out_0000/video_720p.mp4".into(),
+                width: 1280,
+                height: 720,
+                bitrate_kbps: 2800,
+                fps: Some(30),
+            }],
+            stage_timings_ms: HashMap::new(),
+            worker_id: Some("sec-probe-worker".into()),
+            attempt: Some(1),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xvid_cc.status(), StatusCode::FORBIDDEN);
+
+    // Stale attempt in /chunk-complete MUST return 409 Conflict
+    let stale_cc = http
+        .post(format!(
+            "http://{addr}/v1/internal/workers/jobs/{}/chunk-complete",
+            probe_manifest.job_id
+        ))
+        .bearer_auth(&probe_manifest.lease_token)
+        .json(&WorkerChunkCompleteRequest {
+            chunk_index: 0,
+            tracks: vec![],
+            stage_timings_ms: HashMap::new(),
+            worker_id: Some("sec-probe-worker".into()),
+            attempt: Some(99),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_cc.status(), StatusCode::CONFLICT);
+
+    // Cross-video /fanout guard using stale/wrong path on probe job
+    let bad_fanout = http
+        .post(format!(
+            "http://{addr}/v1/internal/workers/jobs/{}/fanout",
+            probe_manifest.job_id
+        ))
+        .bearer_auth(&probe_manifest.lease_token)
+        .json(&WorkerChunkFanoutRequest {
+            chunks: vec![stream_core::ChunkFanoutItem {
+                chunk_index: 0,
+                chunk_source_key: "videos/other_video/tmp_chunks/chunk_0000.mkv".into(),
+                chunk_meta_json: "{}".into(),
+            }],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_fanout.status(), StatusCode::FORBIDDEN);
+
+    // Release probe lease cleanly and verify video remains Processing
+    let rel_res = http
+        .post(format!(
+            "http://{addr}/v1/internal/workers/jobs/{}/release",
+            probe_manifest.job_id
+        ))
+        .bearer_auth(&probe_manifest.lease_token)
+        .json(&serde_json::json!({ "reason": "probe done" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel_res.status(), StatusCode::OK);
+    assert_eq!(
+        metadata.get_video("vid_http_dist").await.unwrap().status,
+        VideoStatus::Processing
+    );
+
+    // Phase 2 & 3: Drive HTTP workers A and B until video reaches Ready (includes transient chunk_0001 retry!)
+    for step in 0..20 {
+        if metadata.get_video("vid_http_dist").await.unwrap().status == VideoStatus::Ready {
+            break;
+        }
+        let res = if step % 2 == 0 {
+            runner_a.execute_next(CancellationToken::new()).await
+        } else {
+            runner_b.execute_next(CancellationToken::new()).await
+        };
+        if let Err(err) = res {
+            // Transient chunk_0001 error keeps video in Processing (NEVER reverts to Queued!)
+            assert!(err.to_string().contains("transient HTTP chunk_0001 error"));
+            assert_eq!(
+                metadata.get_video("vid_http_dist").await.unwrap().status,
+                VideoStatus::Processing
+            );
+        }
+    }
+
+    let vid_done = metadata.get_video("vid_http_dist").await.unwrap();
+    assert_eq!(vid_done.status, VideoStatus::Ready);
+    assert_eq!(vid_done.progress_pct, 100);
+
+    // DispatchBridge must have fired 1 more time for the stitch job!
+    let stitch_dispatches = dispatcher.take_job_ids();
+    assert_eq!(
+        stitch_dispatches.len(),
+        1,
+        "DispatchBridge must wake once for stitch job: {stitch_dispatches:?}"
+    );
+
+    // Verify chunk_0001 retried once, chunks 0 and 2 ran once, and stitch concatenated chunks 0, 1, 2 in order
+    let seen_chunks = transcoder.chunk_inputs_seen.lock().unwrap().clone();
+    assert_eq!(seen_chunks.len(), 4, "3 chunks + 1 retry = 4 executions: {seen_chunks:?}");
+    let concat_seen = transcoder.concat_saw_chunks.lock().unwrap().clone();
+    assert_eq!(
+        concat_seen,
+        vec![
+            "encoded-raw-chunk-0",
+            "encoded-raw-chunk-1",
+            "encoded-raw-chunk-2"
+        ]
+    );
+
+    // Verify CMAF + poster exist and tmp_chunks/ was completely cleaned up after stitch!
+    assert!(
+        storage
+            .stat(&StorageKeys::cmaf_master_hls("vid_http_dist").unwrap())
+            .await
+            .is_ok()
+    );
+    assert!(
+        storage
+            .stat(&StorageKeys::poster_thumbnail("vid_http_dist").unwrap())
+            .await
+            .is_ok()
+    );
+    for idx in 0..3u32 {
+        assert!(
+            storage
+                .stat(
+                    &StorageKeys::chunk_intermediate("vid_http_dist", &format!("chunk_{idx:04}.mkv"))
+                        .unwrap()
+                )
+                .await
+                .is_err(),
+            "chunk_{idx:04}.mkv must be deleted after stitch"
+        );
+        assert!(
+            storage
+                .stat(
+                    &StorageKeys::chunk_intermediate(
+                        "vid_http_dist",
+                        &format!("out_{idx:04}/video_720p.mp4")
+                    )
+                    .unwrap()
+                )
+                .await
+                .is_err(),
+            "out_{idx:04}/video_720p.mp4 must be deleted after stitch"
+        );
+    }
+    assert!(
+        storage
+            .stat(&StorageKeys::chunk_intermediate("vid_http_dist", "audio.m4a").unwrap())
+            .await
+            .is_err()
+    );
+
+    server_handle.abort();
 }

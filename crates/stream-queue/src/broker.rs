@@ -24,7 +24,9 @@ use stream_core::CoreError;
 use stream_core::{resolve_validated_socket_addrs, validate_webhook_target_url, QueueConfig};
 #[cfg(all(feature = "redis-queue", not(feature = "http-bridge")))]
 use stream_core::QueueConfig;
-use stream_core::{CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, TranscodeJob};
+use stream_core::{
+    ChunkFanoutItem, CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, TranscodeJob,
+};
 #[cfg(feature = "redis-queue")]
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 #[cfg(feature = "redis-queue")]
@@ -1321,6 +1323,10 @@ impl JobQueue for BrokerBackedJobQueue {
             .await
     }
 
+    async fn get_job(&self, job_id: &str) -> CoreResult<Option<TranscodeJob>> {
+        self.durable.get_job(job_id).await
+    }
+
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
         self.durable.heartbeat(job_id, worker_id, lease_secs).await
     }
@@ -1464,6 +1470,80 @@ impl JobQueue for BrokerBackedJobQueue {
             self.wake.notify_waiters();
         }
         Ok(report)
+    }
+
+    async fn enqueue_chunk_fanout(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
+        let created = self
+            .durable
+            .enqueue_chunk_fanout(
+                parent_job_id,
+                worker_id,
+                expected_attempt,
+                parent_meta_json,
+                chunks,
+            )
+            .await?;
+        let receipt = self.pending_acks.lock().unwrap().remove(parent_job_id);
+        if let Some(receipt) = receipt {
+            self.ack_best_effort(parent_job_id, &receipt).await;
+        }
+        for child in &created {
+            let msg = BrokerJobMessage::new(child.id.clone(), child.video_id.clone());
+            if let Err(err) = self.broker.publish_job(&msg).await {
+                tracing::warn!(
+                    broker = self.broker.broker_name(),
+                    job_id = %child.id,
+                    error = %err,
+                    "failed external broker push for distributed chunk job; SQL polling fallback intact"
+                );
+            }
+        }
+        if !created.is_empty() {
+            self.wake.notify_waiters();
+        }
+        Ok(created)
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        let stitch_opt = self
+            .durable
+            .try_complete_chunk_and_enqueue_stitch(
+                chunk_job_id,
+                worker_id,
+                expected_attempt,
+                chunk_meta_json,
+            )
+            .await?;
+        let receipt = self.pending_acks.lock().unwrap().remove(chunk_job_id);
+        if let Some(receipt) = receipt {
+            self.ack_best_effort(chunk_job_id, &receipt).await;
+        }
+        if let Some(ref stitch_job) = stitch_opt {
+            let msg = BrokerJobMessage::new(stitch_job.id.clone(), stitch_job.video_id.clone());
+            if let Err(err) = self.broker.publish_job(&msg).await {
+                tracing::warn!(
+                    broker = self.broker.broker_name(),
+                    job_id = %stitch_job.id,
+                    error = %err,
+                    "failed external broker push for stitch job; SQL polling fallback intact"
+                );
+            }
+            self.wake.notify_waiters();
+        }
+        Ok(stitch_opt)
     }
 }
 

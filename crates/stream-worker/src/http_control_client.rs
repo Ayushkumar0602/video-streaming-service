@@ -10,12 +10,15 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    AppConfig, CoreError, CoreResult, StorageKeys, WorkerCapabilities, WorkerCompletionReport,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
+    AppConfig, CoreError, CoreResult, StorageKeys, WorkerCapabilities, WorkerChunkCompleteRequest,
+    WorkerChunkFanoutRequest, WorkerCompletionReport, WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
 };
 use tracing::warn;
 
-use crate::control_client::{PresignedUploadTarget, WorkerActiveState, WorkerControlClient};
+use crate::control_client::{
+    PresignedDownloadTarget, PresignedUploadTarget, WorkerActiveState, WorkerControlClient,
+};
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
@@ -47,6 +50,23 @@ struct PresignUploadsResponse {
     targets: Vec<PresignedUploadTarget>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PresignDownloadsResponse {
+    targets: Vec<PresignedDownloadTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FanoutResponse {
+    #[serde(default)]
+    chunk_job_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkCompleteResponse {
+    #[serde(default)]
+    stitch_job_id: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct ProgressBody<'a> {
     progress_pct: u8,
@@ -64,6 +84,8 @@ struct FailBody<'a> {
     error: &'a str,
     retryable: bool,
     worker_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_secs: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,6 +127,7 @@ pub struct HttpWorkerControlClient {
     worker_id: String,
     lease_secs: u64,
     max_retries: usize,
+    retry_after_secs: Option<i64>,
     http: reqwest::Client,
     job_tokens: Arc<Mutex<HashMap<String, String>>>,
     cancelled_jobs: Arc<Mutex<HashSet<String>>>,
@@ -153,6 +176,7 @@ impl HttpWorkerControlClient {
             worker_id: "worker-http-default".to_string(),
             lease_secs: DEFAULT_LEASE_SECS,
             max_retries: DEFAULT_MAX_RETRIES,
+            retry_after_secs: None,
             http,
             job_tokens: Arc::new(Mutex::new(HashMap::new())),
             cancelled_jobs: Arc::new(Mutex::new(HashSet::new())),
@@ -194,6 +218,12 @@ impl HttpWorkerControlClient {
     /// Caps transient HTTP retries on network/5xx errors (default 2 retries = 3 attempts).
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries.min(10);
+        self
+    }
+
+    /// Overrides `retry_after_secs` sent to `/fail` on transient job failures.
+    pub fn with_retry_after_secs(mut self, retry_after_secs: i64) -> Self {
+        self.retry_after_secs = Some(retry_after_secs.max(0));
         self
     }
 
@@ -581,6 +611,101 @@ impl WorkerControlClient for HttpWorkerControlClient {
             .collect())
     }
 
+    async fn presign_downloads(
+        &self,
+        job_id: &str,
+        keys: &[String],
+    ) -> CoreResult<Vec<PresignedDownloadTarget>> {
+        validate_job_id(job_id)?;
+        validate_upload_keys(keys)?;
+        let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/presign-downloads"));
+        let bearer = self.bearer_for_job(job_id, None);
+        let body = PresignUploadsBody { keys };
+        let resp = self
+            .send_with_retry("presign_downloads", || {
+                let mut r = self.http.post(&url).json(&body);
+                if let Some(ref tok) = bearer {
+                    r = r.bearer_auth(tok);
+                }
+                r
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp.bytes().await.unwrap_or_default();
+            return Err(map_http_error(status, &bytes, "presign_downloads"));
+        }
+        let parsed: PresignDownloadsResponse = resp.json().await.map_err(|err| {
+            CoreError::External(format!("failed decoding presign-downloads response: {err}"))
+        })?;
+        Ok(parsed
+            .targets
+            .into_iter()
+            .map(|mut t| {
+                t.get_url = self.resolve_url(&t.get_url);
+                t
+            })
+            .collect())
+    }
+
+    async fn complete_split_fanout(
+        &self,
+        job_id: &str,
+        req: &WorkerChunkFanoutRequest,
+    ) -> CoreResult<Vec<String>> {
+        validate_job_id(job_id)?;
+        let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/fanout"));
+        let bearer = self.bearer_for_job(job_id, None);
+        let resp = self
+            .send_with_retry("fanout", || {
+                let mut r = self.http.post(&url).json(req);
+                if let Some(ref tok) = bearer {
+                    r = r.bearer_auth(tok);
+                }
+                r
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp.bytes().await.unwrap_or_default();
+            return Err(map_http_error(status, &bytes, "fanout"));
+        }
+        let parsed: FanoutResponse = resp.json().await.map_err(|err| {
+            CoreError::External(format!("failed decoding fanout response: {err}"))
+        })?;
+        self.forget_job(job_id);
+        Ok(parsed.chunk_job_ids)
+    }
+
+    async fn complete_chunk(
+        &self,
+        job_id: &str,
+        req: &WorkerChunkCompleteRequest,
+    ) -> CoreResult<Option<String>> {
+        validate_job_id(job_id)?;
+        let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/chunk-complete"));
+        let bearer = self.bearer_for_job(job_id, None);
+        let resp = self
+            .send_with_retry("chunk_complete", || {
+                let mut r = self.http.post(&url).json(req);
+                if let Some(ref tok) = bearer {
+                    r = r.bearer_auth(tok);
+                }
+                r
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp.bytes().await.unwrap_or_default();
+            return Err(map_http_error(status, &bytes, "chunk_complete"));
+        }
+        let parsed: ChunkCompleteResponse = resp.json().await.map_err(|err| {
+            CoreError::External(format!("failed decoding chunk-complete response: {err}"))
+        })?;
+        self.forget_job(job_id);
+        Ok(parsed.stitch_job_id)
+    }
+
     async fn report_progress(&self, job_id: &str, pct: u8, stage: &str) -> CoreResult<()> {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/progress"));
@@ -636,6 +761,7 @@ impl WorkerControlClient for HttpWorkerControlClient {
             error: err,
             retryable,
             worker_id: &self.worker_id,
+            retry_after_secs: self.retry_after_secs,
         };
         let resp = self
             .send_with_retry("fail", || {

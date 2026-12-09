@@ -936,6 +936,10 @@ async fn orchestrator_terminal_failure_and_upload_expiry_commit_video_failed_out
         lease_expires_at: None,
         next_run_at: Utc::now(),
         last_error: None,
+        parent_job_id: None,
+        job_kind: "full".into(),
+        chunk_index: None,
+        chunk_meta_json: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };

@@ -10,12 +10,14 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
 use stream_core::{
-    new_id, AdminWorkerRecord, AppConfig, BoxAsyncRead, CoreError, CoreResult,
-    EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, JobQueue, MetadataStore,
-    ProgressSink, StorageBackend, StorageKeys, StorageResolver, TranscodeJob, VideoAsset,
-    VideoStatus, WebhookEvent, WorkerCapabilities, WorkerCompletionReport, WorkerEncryptionSpec,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
-    WorkerPresignedUploadTarget, WorkerTranscodeOptions,
+    new_id, AdminWorkerRecord, AppConfig, BoxAsyncRead,
+    ComputeDispatchRequest, CoreError, CoreResult, DistributedChunkMeta, DistributedJobKind,
+    EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, JobDispatcherPort, JobQueue,
+    MetadataStore, ProgressSink, StorageBackend, StorageKeys, StorageResolver, TranscodeJob,
+    VideoAsset, VideoStatus, WebhookEvent, WorkerCapabilities, WorkerChunkCompleteRequest,
+    WorkerChunkFanoutRequest, WorkerCompletionReport, WorkerEncryptionSpec, WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
+    WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
 };
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -27,6 +29,9 @@ use crate::OutboxDispatcher;
 
 /// Wire DTO describing a Control-Plane-signed object PUT target for worker artifact uploads.
 pub type PresignedUploadTarget = WorkerPresignedUploadTarget;
+
+/// Wire DTO describing a Control-Plane-signed object GET target for worker intermediate downloads.
+pub type PresignedDownloadTarget = WorkerPresignedDownloadTarget;
 
 /// Lifecycle state of the parent video observed from the Control Plane during job execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,33 @@ pub trait WorkerControlClient: Send + Sync {
         job_id: &str,
         keys: &[String],
     ) -> CoreResult<Vec<PresignedUploadTarget>>;
+    async fn presign_downloads(
+        &self,
+        _job_id: &str,
+        _keys: &[String],
+    ) -> CoreResult<Vec<PresignedDownloadTarget>> {
+        Err(CoreError::Validation(
+            "presign_downloads is not implemented on this worker control client".into(),
+        ))
+    }
+    async fn complete_split_fanout(
+        &self,
+        _job_id: &str,
+        _req: &WorkerChunkFanoutRequest,
+    ) -> CoreResult<Vec<String>> {
+        Err(CoreError::Validation(
+            "complete_split_fanout is not implemented on this worker control client".into(),
+        ))
+    }
+    async fn complete_chunk(
+        &self,
+        _job_id: &str,
+        _req: &WorkerChunkCompleteRequest,
+    ) -> CoreResult<Option<String>> {
+        Err(CoreError::Validation(
+            "complete_chunk is not implemented on this worker control client".into(),
+        ))
+    }
     async fn report_progress(&self, job_id: &str, pct: u8, stage: &str) -> CoreResult<()>;
     async fn complete(&self, job_id: &str, report: &WorkerCompletionReport) -> CoreResult<()>;
     async fn fail(&self, job_id: &str, err: &str, retryable: bool) -> CoreResult<()>;
@@ -137,6 +169,19 @@ pub trait WorkerTransferAdapter: Send + Sync {
         src_path: &Path,
         cancel: &CancellationToken,
     ) -> CoreResult<()>;
+
+    /// Downloads an intermediate object (chunk source, encoded chunk track, audio) to `dest_path`.
+    async fn download_key_to_file(
+        &self,
+        _manifest: &WorkerJobManifest,
+        _target: &PresignedDownloadTarget,
+        _dest_path: &Path,
+        _cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        Err(CoreError::Validation(
+            "download_key_to_file is not implemented on this transfer adapter".into(),
+        ))
+    }
 }
 
 /// Pure HTTP object transfer adapter using presigned `GET source_get_url` and `PUT put_url`.
@@ -338,6 +383,94 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
                 resp.status()
             )));
         }
+        Ok(())
+    }
+
+    async fn download_key_to_file(
+        &self,
+        _manifest: &WorkerJobManifest,
+        target: &PresignedDownloadTarget,
+        dest_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let get_url = target.get_url.trim();
+        if !(get_url.starts_with("http://") || get_url.starts_with("https://")) {
+            return Err(CoreError::Validation(format!(
+                "presigned download target for '{}' has unsupported get_url scheme",
+                target.key
+            )));
+        }
+        if let Some(parent) = dest_path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed creating parent directory for '{}': {err}",
+                    dest_path.display()
+                ))
+            })?;
+        }
+
+        let mut req = self.http.get(get_url);
+        for (name, value) in &target.headers {
+            req = req.header(name, value);
+        }
+        let mut resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = req.send() => res.map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed downloading intermediate '{}' via HTTP: {err}",
+                    target.key
+                ))
+            })?,
+        };
+        if !resp.status().is_success() {
+            return Err(CoreError::Storage(format!(
+                "intermediate download for '{}' failed with HTTP {}",
+                target.key,
+                resp.status()
+            )));
+        }
+
+        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed creating intermediate destination '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
+        loop {
+            let chunk_opt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = resp.chunk() => res.map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed streaming intermediate '{}': {err}",
+                        target.key
+                    ))
+                })?,
+            };
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = file.write_all(&chunk) => res.map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed writing intermediate '{}': {err}",
+                        dest_path.display()
+                    ))
+                })?,
+            }
+        }
+        file.flush().await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed flushing intermediate '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
         Ok(())
     }
 }
@@ -544,6 +677,87 @@ impl WorkerTransferAdapter for DirectSqlTransferAdapter {
             res = storage.put_stream(&target.key, reader) => res.map(|_| ()),
         }
     }
+
+    async fn download_key_to_file(
+        &self,
+        manifest: &WorkerJobManifest,
+        target: &PresignedDownloadTarget,
+        dest_path: &Path,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let expected_prefix = StorageKeys::video_root(&manifest.video_id)?;
+        let rel = target.key.strip_prefix(&expected_prefix).ok_or_else(|| {
+            CoreError::Forbidden(format!(
+                "download key '{}' escapes video prefix '{expected_prefix}'",
+                target.key
+            ))
+        })?;
+        StorageKeys::validate_relative_path(rel)?;
+
+        if let Some(parent) = dest_path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed creating parent directory for '{}': {err}",
+                    dest_path.display()
+                ))
+            })?;
+        }
+
+        let storage = self.resolve_storage(manifest).await?;
+        if let Some(src) = storage.local_file_path(&target.key) {
+            if let Ok(meta) = tokio::fs::symlink_metadata(&src).await {
+                if meta.file_type().is_file() && tokio::fs::hard_link(&src, dest_path).await.is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+
+        let byte_stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = storage.open_read(&target.key, None) => res?,
+        };
+        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed creating intermediate destination '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
+        let mut reader = StreamReader::new(
+            byte_stream.map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
+        );
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = tokio::io::AsyncReadExt::read(&mut reader, &mut buf) => {
+                    res.map_err(|err| CoreError::Storage(format!("failed reading '{}': {err}", target.key)))?
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = file.write_all(&buf[..n]) => {
+                    res.map_err(|err| CoreError::Storage(format!("failed writing '{}': {err}", dest_path.display())))?
+                }
+            }
+        }
+        file.flush().await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed flushing intermediate '{}': {err}",
+                dest_path.display()
+            ))
+        })?;
+        Ok(())
+    }
 }
 
 /// Outcome of preparing a claimed [`TranscodeJob`] inside [`DirectSqlWorkerClient`].
@@ -574,6 +788,7 @@ pub struct DirectSqlWorkerClient {
     config: AppConfig,
     worker: WorkerConfig,
     worker_loop_active: Arc<AtomicBool>,
+    dispatch_bridge: Option<Arc<dyn JobDispatcherPort>>,
     jobs: Arc<Mutex<HashMap<String, SqlJobContext>>>,
 }
 
@@ -599,7 +814,43 @@ impl DirectSqlWorkerClient {
             config,
             worker,
             worker_loop_active,
+            dispatch_bridge: None,
             jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Attaches an optional [`JobDispatcherPort`] so distributed fan-out/fan-in sub-jobs trigger
+    /// eager compute dispatch wakeups in SQL mode.
+    pub fn with_dispatch_bridge(mut self, bridge: Arc<dyn JobDispatcherPort>) -> Self {
+        self.dispatch_bridge = Some(bridge);
+        self
+    }
+
+    async fn notify_dispatched_jobs(&self, ctx: &SqlJobContext, jobs: &[TranscodeJob]) {
+        let Some(ref bridge) = self.dispatch_bridge else {
+            return;
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        let dispatch_spec = self
+            .metadata
+            .get_runtime_policy()
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.dispatch)
+            .unwrap_or_default();
+        for job in jobs {
+            bridge.notify_job_enqueued(
+                dispatch_spec.clone(),
+                ComputeDispatchRequest {
+                    job_id: job.id.clone(),
+                    video_id: job.video_id.clone(),
+                    storage_location: ctx.storage_location.clone(),
+                    tenant_id: ctx.tenant_id.clone(),
+                },
+            );
         }
     }
 
@@ -698,6 +949,12 @@ impl DirectSqlWorkerClient {
                 if policy.media.segment_duration_secs > 0 {
                     transcoder.segment_duration_secs = policy.media.segment_duration_secs;
                 }
+                transcoder.distributed_chunking =
+                    transcoder.distributed_chunking || policy.media.distributed_chunking;
+                if policy.media.distributed_split_min_secs > 0 {
+                    transcoder.distributed_split_min_secs =
+                        policy.media.distributed_split_min_secs;
+                }
                 gop_size = policy.media.gop_size;
             }
             Ok(None) => {}
@@ -730,6 +987,8 @@ impl DirectSqlWorkerClient {
             chunk_split_min_duration_secs: transcoder.chunk_split_min_duration_secs,
             chunk_segment_secs: transcoder.chunk_segment_secs,
             chunk_max_parallel: transcoder.chunk_max_parallel,
+            distributed_chunking: transcoder.distributed_chunking,
+            distributed_split_min_secs: transcoder.distributed_split_min_secs.max(1),
             probe_timeout_secs: transcoder.probe_timeout_secs,
             transcode_timeout_secs: transcoder.transcode_timeout_secs,
         };
@@ -787,6 +1046,11 @@ impl DirectSqlWorkerClient {
         if let Ok(vtt_key) = StorageKeys::storyboard_vtt(video_id) {
             if let Err(err) = storage.delete_prefix(&vtt_key).await {
                 warn!(video_id = %video_id, error = %err, "failed to clean up storyboard vtt");
+            }
+        }
+        if let Ok(tmp_prefix) = StorageKeys::chunk_tmp_prefix(video_id) {
+            if let Err(err) = storage.delete_prefix(&tmp_prefix).await {
+                warn!(video_id = %video_id, error = %err, "failed to clean up tmp_chunks prefix");
             }
         }
     }
@@ -907,9 +1171,14 @@ impl DirectSqlWorkerClient {
             }
         }
 
+        let progress_init = if video.status == VideoStatus::Processing {
+            None
+        } else {
+            Some(0)
+        };
         if let Err(err) = self
             .metadata
-            .transition_video_status(&job.video_id, VideoStatus::Processing, Some(0), None)
+            .transition_video_status(&job.video_id, VideoStatus::Processing, progress_init, None)
             .await
         {
             if matches!(err, CoreError::InvalidState { .. }) {
@@ -949,6 +1218,11 @@ impl DirectSqlWorkerClient {
             }
         };
 
+        let parsed_chunk_meta: Option<DistributedChunkMeta> = job
+            .chunk_meta_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+
         let lease_secs = u64::try_from(self.worker.lease_secs.max(1)).unwrap_or(60);
         Ok(PreparedSqlJob::Ready(Box::new(WorkerJobManifest {
             job_id: job.id.clone(),
@@ -967,7 +1241,10 @@ impl DirectSqlWorkerClient {
             delete_raw_after_ready,
             transcode,
             encryption,
-            job_kind: "full".to_string(),
+            job_kind: job.job_kind.clone(),
+            parent_job_id: job.parent_job_id.clone(),
+            chunk_index: job.chunk_index,
+            chunk_meta: parsed_chunk_meta,
             callbacks: None,
             max_video_duration_secs: quota_policy
                 .as_ref()
@@ -1124,6 +1401,187 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         Ok(out)
     }
 
+    async fn presign_downloads(
+        &self,
+        job_id: &str,
+        keys: &[String],
+    ) -> CoreResult<Vec<PresignedDownloadTarget>> {
+        let ctx = self.get_context(job_id)?;
+        let expected_prefix = StorageKeys::video_root(&ctx.job.video_id)?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if !key.starts_with(&expected_prefix) {
+                return Err(CoreError::Forbidden(format!(
+                    "download key '{key}' escapes video prefix '{expected_prefix}'"
+                )));
+            }
+            let rel = key.strip_prefix(&expected_prefix).unwrap_or("");
+            StorageKeys::validate_relative_path(rel)?;
+            out.push(PresignedDownloadTarget {
+                key: key.clone(),
+                get_url: format!("direct://{key}"),
+                headers: HashMap::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn complete_split_fanout(
+        &self,
+        job_id: &str,
+        req: &WorkerChunkFanoutRequest,
+    ) -> CoreResult<Vec<String>> {
+        let ctx = self.get_context(job_id)?;
+        let video_id = &ctx.job.video_id;
+        let tmp_prefix = StorageKeys::chunk_tmp_prefix(video_id)?;
+        let video_root = StorageKeys::video_root(video_id)?;
+        for chunk in &req.chunks {
+            if !chunk.chunk_source_key.starts_with(&tmp_prefix) {
+                return Err(CoreError::Validation(format!(
+                    "chunk source key '{}' must be under '{tmp_prefix}'",
+                    chunk.chunk_source_key
+                )));
+            }
+        }
+        if let Some(ref audio_key) = req.parent_meta.audio_key {
+            if !audio_key.starts_with(&tmp_prefix) {
+                return Err(CoreError::Validation(format!(
+                    "audio key '{audio_key}' must be under '{tmp_prefix}'"
+                )));
+            }
+        }
+        for key_opt in [
+            req.parent_meta.poster_key.as_deref(),
+            req.parent_meta.storyboard_sprite_key.as_deref(),
+            req.parent_meta.storyboard_vtt_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !key_opt.starts_with(&video_root) {
+                return Err(CoreError::Validation(format!(
+                    "artifact key '{key_opt}' escapes '{video_root}'"
+                )));
+            }
+        }
+
+        let parent_meta_json = serde_json::to_string(&req.parent_meta).map_err(|err| {
+            CoreError::External(format!("failed serializing parent chunk meta: {err}"))
+        })?;
+        let created = self
+            .queue
+            .enqueue_chunk_fanout(
+                job_id,
+                &ctx.worker_id,
+                ctx.job.attempts.max(1),
+                Some(&parent_meta_json),
+                &req.chunks,
+            )
+            .await?;
+
+        let now = Utc::now();
+        for (stage, elapsed_ms) in &req.parent_meta.stage_timings_ms {
+            let trimmed = stage.trim();
+            if !trimmed.is_empty() {
+                let _ = self
+                    .metadata
+                    .record_video_stage_timing(video_id, trimmed, *elapsed_ms, now)
+                    .await;
+            }
+        }
+        let _ = self
+            .metadata
+            .set_video_stage_progress(video_id, 20, Some("transcoding_chunks"))
+            .await;
+
+        self.notify_dispatched_jobs(&ctx, &created).await;
+        self.record_job_log(
+            job_id,
+            video_id,
+            &ctx.worker_id,
+            "INFO",
+            "split_fanout",
+            format!("fanned out {} distributed GOP chunk sub-jobs", created.len()),
+        )
+        .await;
+        self.remove_context(job_id);
+        Ok(created.into_iter().map(|j| j.id).collect())
+    }
+
+    async fn complete_chunk(
+        &self,
+        job_id: &str,
+        req: &WorkerChunkCompleteRequest,
+    ) -> CoreResult<Option<String>> {
+        let ctx = self.get_context(job_id)?;
+        let video_id = &ctx.job.video_id;
+        let tmp_prefix = StorageKeys::chunk_tmp_prefix(video_id)?;
+        for track in &req.tracks {
+            if !track.object_key.starts_with(&tmp_prefix) {
+                return Err(CoreError::Validation(format!(
+                    "chunk track key '{}' must be under '{tmp_prefix}'",
+                    track.object_key
+                )));
+            }
+        }
+
+        let chunk_meta = DistributedChunkMeta {
+            chunk_index: Some(req.chunk_index),
+            chunk_output_keys: req.tracks.clone(),
+            stage_timings_ms: req.stage_timings_ms.clone(),
+            ..Default::default()
+        };
+        let chunk_meta_json = serde_json::to_string(&chunk_meta).map_err(|err| {
+            CoreError::External(format!("failed serializing chunk completion meta: {err}"))
+        })?;
+
+        let stitch_opt = self
+            .queue
+            .try_complete_chunk_and_enqueue_stitch(
+                job_id,
+                &ctx.worker_id,
+                ctx.job.attempts.max(1),
+                &chunk_meta_json,
+            )
+            .await?;
+
+        let now = Utc::now();
+        for (stage, elapsed_ms) in &req.stage_timings_ms {
+            let trimmed = stage.trim();
+            if !trimmed.is_empty() {
+                let _ = self
+                    .metadata
+                    .record_video_stage_timing(
+                        video_id,
+                        &format!("chunk_{}_{}", req.chunk_index, trimmed),
+                        *elapsed_ms,
+                        now,
+                    )
+                    .await;
+            }
+        }
+
+        if let Some(ref stitch_job) = stitch_opt {
+            self.notify_dispatched_jobs(&ctx, std::slice::from_ref(stitch_job))
+                .await;
+        }
+        self.record_job_log(
+            job_id,
+            video_id,
+            &ctx.worker_id,
+            "INFO",
+            "chunk_completed",
+            format!(
+                "completed distributed chunk {} (enqueued_stitch={})",
+                req.chunk_index,
+                stitch_opt.is_some()
+            ),
+        )
+        .await;
+        self.remove_context(job_id);
+        Ok(stitch_opt.map(|j| j.id))
+    }
+
     async fn report_progress(&self, job_id: &str, pct: u8, stage: &str) -> CoreResult<()> {
         let ctx = self.get_context(job_id)?;
         match self
@@ -1243,6 +1701,24 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             );
         }
 
+        if ctx.job.job_kind == "stitch" {
+            if let Ok(job_storage) = self
+                .storage_resolver
+                .resolve_for_tenant(&ctx.storage_location, ctx.tenant_id.as_deref())
+            {
+                if let Ok(tmp_prefix) = StorageKeys::chunk_tmp_prefix(video_id) {
+                    if let Err(err) = job_storage.delete_prefix(&tmp_prefix).await {
+                        warn!(
+                            job_id = %job_id,
+                            video_id = %video_id,
+                            error = %err,
+                            "failed to clean up tmp_chunks prefix after stitch completion"
+                        );
+                    }
+                }
+            }
+        }
+
         if has_outbox {
             self.dispatch_or_wake_outbox().await;
         }
@@ -1312,6 +1788,8 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         }
 
         if permanent {
+            self.cleanup_published_artifacts(&ctx.storage_location, video_id)
+                .await;
             let outbox_entry = build_webhook_outbox_entry(
                 &self.config,
                 WebhookEvent::failed(video_id, err, ctx.webhook_url.clone()),
@@ -1347,12 +1825,14 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                     );
                 }
             }
-        } else if let Ok(current) = self.metadata.get_video(video_id).await {
-            if current.status == VideoStatus::Processing {
-                let _ = self
-                    .metadata
-                    .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
-                    .await;
+        } else if matches!(ctx.job.job_kind.as_str(), "full" | "split") {
+            if let Ok(current) = self.metadata.get_video(video_id).await {
+                if current.status == VideoStatus::Processing {
+                    let _ = self
+                        .metadata
+                        .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
+                        .await;
+                }
             }
         }
         self.remove_context(job_id);
@@ -1385,10 +1865,12 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             defer_lease_secs = defer_after.map(|d| d.as_secs()),
             "releasing job lease cleanly back to pending queue"
         );
-        let _ = self
-            .metadata
-            .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
-            .await;
+        if matches!(ctx.job.job_kind.as_str(), "full" | "split") {
+            let _ = self
+                .metadata
+                .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
+                .await;
+        }
         let release_res = if let Some(delay) = defer_after {
             self.queue
                 .release_lease_after(job_id, &ctx.worker_id, delay)
@@ -1462,32 +1944,70 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             if video.status == VideoStatus::Ready {
                 return Ok(());
             }
+            if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+                self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
+                    .await;
+                return Ok(());
+            }
         }
-        if cmaf_only {
-            match self.storage_resolver.resolve_internal(&ctx_loc) {
-                Ok(storage) => {
+
+        match manifest.parsed_job_kind() {
+            DistributedJobKind::Chunk => {
+                if !cmaf_only {
+                    if let (Some(chunk_idx), Ok(storage)) = (
+                        manifest.chunk_index,
+                        self.storage_resolver.resolve_internal(&ctx_loc),
+                    ) {
+                        if let Ok(chunk_out_prefix) = StorageKeys::chunk_intermediate(
+                            &manifest.video_id,
+                            &format!("out_{chunk_idx:04}"),
+                        ) {
+                            let _ = storage.delete_prefix(&format!("{chunk_out_prefix}/")).await;
+                        }
+                    }
+                }
+            }
+            DistributedJobKind::Stitch => {
+                if let Ok(storage) = self.storage_resolver.resolve_internal(&ctx_loc) {
                     if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(&manifest.video_id) {
                         if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
                             warn!(
                                 video_id = %manifest.video_id,
                                 error = %err,
-                                "failed to clean up cmaf prefix before retry upload"
+                                "failed to clean up cmaf prefix on stitch cleanup"
                             );
                         }
                     }
                 }
-                Err(err) => {
-                    warn!(
-                        video_id = %manifest.video_id,
-                        storage_location = %ctx_loc,
-                        error = %err,
-                        "failed to resolve storage backend for cmaf pre-upload cleanup"
-                    );
+            }
+            DistributedJobKind::Full | DistributedJobKind::Split => {
+                if cmaf_only {
+                    match self.storage_resolver.resolve_internal(&ctx_loc) {
+                        Ok(storage) => {
+                            if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(&manifest.video_id) {
+                                if let Err(err) = storage.delete_prefix(&cmaf_prefix).await {
+                                    warn!(
+                                        video_id = %manifest.video_id,
+                                        error = %err,
+                                        "failed to clean up cmaf prefix before retry upload"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                video_id = %manifest.video_id,
+                                storage_location = %ctx_loc,
+                                error = %err,
+                                "failed to resolve storage backend for cmaf pre-upload cleanup"
+                            );
+                        }
+                    }
+                } else {
+                    self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
+                        .await;
                 }
             }
-        } else {
-            self.cleanup_published_artifacts(&ctx_loc, &manifest.video_id)
-                .await;
         }
         Ok(())
     }

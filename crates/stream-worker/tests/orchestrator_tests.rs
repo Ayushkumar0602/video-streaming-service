@@ -1266,6 +1266,10 @@ fn test_job(video_id: &str) -> TranscodeJob {
         lease_expires_at: None,
         next_run_at: now,
         last_error: None,
+        parent_job_id: None,
+        job_kind: "full".to_string(),
+        chunk_index: None,
+        chunk_meta_json: None,
         created_at: now,
         updated_at: now,
     }
@@ -3124,6 +3128,10 @@ async fn orchestrator_reads_runtime_policy_overrides_at_job_claim_time() {
         lease_expires_at: Some(now + chrono::Duration::seconds(60)),
         next_run_at: now,
         last_error: None,
+        parent_job_id: None,
+        job_kind: "full".to_string(),
+        chunk_index: None,
+        chunk_meta_json: None,
         created_at: now,
         updated_at: now,
     };
@@ -3539,6 +3547,10 @@ async fn runtime_policy_segment_duration_secs_propagates_to_packager_with_gop_al
         lease_expires_at: Some(now + chrono::Duration::seconds(60)),
         next_run_at: now,
         last_error: None,
+        parent_job_id: None,
+        job_kind: "full".to_string(),
+        chunk_index: None,
+        chunk_meta_json: None,
         created_at: now,
         updated_at: now,
     };

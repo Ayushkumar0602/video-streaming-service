@@ -2370,6 +2370,9 @@ impl MetadataStore for SqliteMetadataStore {
                 j.claimed_by,
                 j.lease_expires_at,
                 j.last_error,
+                j.job_kind,
+                j.parent_job_id,
+                j.chunk_index,
                 v.stage_detail,
                 COALESCE(v.progress_pct, 0) AS progress_pct,
                 j.created_at,
@@ -2415,6 +2418,9 @@ impl MetadataStore for SqliteMetadataStore {
                 j.claimed_by,
                 j.lease_expires_at,
                 j.last_error,
+                j.job_kind,
+                j.parent_job_id,
+                j.chunk_index,
                 v.stage_detail,
                 COALESCE(v.progress_pct, 0) AS progress_pct,
                 j.created_at,
@@ -2448,6 +2454,9 @@ impl MetadataStore for SqliteMetadataStore {
                 j.claimed_by,
                 j.lease_expires_at,
                 j.last_error,
+                j.job_kind,
+                j.parent_job_id,
+                j.chunk_index,
                 v.stage_detail,
                 COALESCE(v.progress_pct, 0) AS progress_pct,
                 j.created_at,
@@ -2488,6 +2497,9 @@ impl MetadataStore for SqliteMetadataStore {
                     j.status,
                     j.claimed_by,
                     j.max_attempts,
+                    j.job_kind,
+                    j.parent_job_id,
+                    j.chunk_index,
                     j.created_at,
                     v.status AS video_status
                  FROM jobs j
@@ -2555,6 +2567,12 @@ impl MetadataStore for SqliteMetadataStore {
             .map_err(map_sqlx_err)?;
 
             let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
+            let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
+            let chunk_index_raw: Option<i64> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
+            let chunk_index = chunk_index_raw
+                .map(|v| i64_to_u32(v, "chunk_index"))
+                .transpose()?;
             let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
 
             Ok(AdminJobRecord {
@@ -2571,6 +2589,9 @@ impl MetadataStore for SqliteMetadataStore {
                 created_at: from_sqlite_ts(&created_raw, "created_at")?,
                 updated_at: now,
                 is_lease_expired: false,
+                job_kind,
+                parent_job_id,
+                chunk_index,
             })
         }
         .await;
@@ -2609,6 +2630,9 @@ impl MetadataStore for SqliteMetadataStore {
                     j.attempts,
                     j.max_attempts,
                     j.last_error,
+                    j.job_kind,
+                    j.parent_job_id,
+                    j.chunk_index,
                     j.created_at,
                     v.status AS video_status,
                     v.stage_detail,
@@ -2672,6 +2696,12 @@ impl MetadataStore for SqliteMetadataStore {
             let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
             let progress_raw: i64 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
             let existing_error: Option<String> = row.try_get("last_error").map_err(map_sqlx_err)?;
+            let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
+            let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
+            let chunk_index_raw: Option<i64> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
+            let chunk_index = chunk_index_raw
+                .map(|v| i64_to_u32(v, "chunk_index"))
+                .transpose()?;
             let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
 
             Ok(AdminJobRecord {
@@ -2688,6 +2718,9 @@ impl MetadataStore for SqliteMetadataStore {
                 created_at: from_sqlite_ts(&created_raw, "created_at")?,
                 updated_at: now,
                 is_lease_expired: false,
+                job_kind,
+                parent_job_id,
+                chunk_index,
             })
         }
         .await;
@@ -4164,7 +4197,7 @@ pub async fn check_tenant_active_jobs_quota_sqlite_tx(
     let label = scoped.unwrap_or("*");
     let active_jobs_i64: i64 = if let Some(tid) = scoped {
         sqlx::query_scalar(
-            "SELECT COUNT(*)
+            "SELECT COUNT(DISTINCT j.video_id)
              FROM jobs j
              INNER JOIN videos v ON v.id = j.video_id
              WHERE v.tenant_id = ?1
@@ -4177,7 +4210,7 @@ pub async fn check_tenant_active_jobs_quota_sqlite_tx(
         .map_err(map_sqlx_err)?
     } else {
         sqlx::query_scalar(
-            "SELECT COUNT(*)
+            "SELECT COUNT(DISTINCT j.video_id)
              FROM jobs j
              INNER JOIN videos v ON v.id = j.video_id
              WHERE v.tenant_id IS NULL
@@ -4255,7 +4288,7 @@ async fn get_tenant_usage_sqlite_tx(
             .map_err(map_sqlx_err)?;
 
             let aj: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)
+                "SELECT COUNT(DISTINCT j.video_id)
                  FROM jobs j
                  INNER JOIN videos v ON v.id = j.video_id
                  WHERE v.tenant_id = ?1
@@ -4311,7 +4344,7 @@ async fn get_tenant_usage_sqlite_tx(
             .map_err(map_sqlx_err)?;
 
             let aj: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)
+                "SELECT COUNT(DISTINCT j.video_id)
                  FROM jobs j
                  INNER JOIN videos v ON v.id = j.video_id
                  WHERE v.tenant_id IS NULL
@@ -4457,6 +4490,12 @@ fn row_to_admin_job_record(row: &SqliteRow, now: DateTime<Utc>) -> CoreResult<Ad
         .map(|raw| from_sqlite_ts(raw, "lease_expires_at"))
         .transpose()?;
     let is_lease_expired = is_lease_expired_at(&status, lease_expires_at, now);
+    let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
+    let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
+    let chunk_index_raw: Option<i64> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
+    let chunk_index = chunk_index_raw
+        .map(|v| i64_to_u32(v, "chunk_index"))
+        .transpose()?;
 
     Ok(AdminJobRecord {
         job_id: row.try_get("job_id").map_err(map_sqlx_err)?,
@@ -4472,6 +4511,9 @@ fn row_to_admin_job_record(row: &SqliteRow, now: DateTime<Utc>) -> CoreResult<Ad
         created_at: from_sqlite_ts(&created_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_raw, "updated_at")?,
         is_lease_expired,
+        job_kind,
+        parent_job_id,
+        chunk_index,
     })
 }
 

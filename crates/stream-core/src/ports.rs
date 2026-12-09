@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     AbrProfile, AccelMode, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord,
     AdminVideoRecord, AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState,
-    Codec, ComputeAttachmentSpec, ComputeDispatchReceipt, ComputeDispatchRequest, CoreError,
-    CoreResult, DeletionJobRecord, DeploymentManifestRecord, ExecutionLogEntry,
+    ChunkFanoutItem, Codec, ComputeAttachmentSpec, ComputeDispatchReceipt, ComputeDispatchRequest,
+    CoreError, CoreResult, DeletionJobRecord, DeploymentManifestRecord, ExecutionLogEntry,
     ExecutionLogFilter, ExpiredLeaseSweepReport, IdempotencyRecord, JobQueueSummary, ManifestMode,
     MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
     RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
@@ -160,6 +160,61 @@ pub struct TranscodeArtifacts {
     pub poster_path: Option<PathBuf>,
     pub storyboard_sprite_path: Option<PathBuf>,
     pub storyboard_vtt_path: Option<PathBuf>,
+}
+
+/// Input specification for Phase 1 (`split`) of distributed GOP chunked transcoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitChunksRequest {
+    pub video_id: String,
+    pub input_path: PathBuf,
+    pub output_dir: PathBuf,
+    pub probe: MediaProbe,
+    pub profiles: Vec<AbrProfile>,
+    pub segment_duration_secs: u32,
+    pub keyframe_interval_secs: u32,
+    pub chunk_segment_secs: u32,
+    pub chunk_max_parallel: usize,
+    #[serde(default)]
+    pub max_fps: Option<u32>,
+}
+
+/// Artifacts produced by [`TranscodeEngine::split_source_chunks`].
+///
+/// If `chunk_paths.len() <= 1`, the caller should fall back to single-node `Full` transcoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitChunksArtifacts {
+    pub chunk_paths: Vec<PathBuf>,
+    pub audio_path: Option<PathBuf>,
+    pub poster_path: Option<PathBuf>,
+    pub storyboard_sprite_path: Option<PathBuf>,
+    pub storyboard_vtt_path: Option<PathBuf>,
+    pub planned_profiles: Vec<AbrProfile>,
+    pub target_fps: u32,
+    pub include_audio: bool,
+}
+
+/// Per-rung specification for lossless concat stitching in [`ConcatChunksRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConcatRungSpec {
+    pub profile_name: String,
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
+    pub audio_kbps: Option<u32>,
+    pub fps: Option<u32>,
+    /// Chunk file paths relative to `ConcatChunksRequest::chunks_root_dir`, ordered by `chunk_index`.
+    pub chunk_rel_paths: Vec<PathBuf>,
+}
+
+/// Input specification for Phase 3 (`stitch`) lossless concat across chunk rungs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConcatChunksRequest {
+    pub video_id: String,
+    pub chunks_root_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub include_audio: bool,
+    pub rungs: Vec<ConcatRungSpec>,
 }
 
 /// Input specification for packaging transcoded tracks into CMAF HLS/DASH outputs.
@@ -1231,6 +1286,10 @@ pub trait JobQueue: Send + Sync {
     ) -> CoreResult<Option<TranscodeJob>> {
         Ok(None)
     }
+    /// Looks up a single durable job record by `job_id` without modifying its lease state.
+    async fn get_job(&self, _job_id: &str) -> CoreResult<Option<TranscodeJob>> {
+        Ok(None)
+    }
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()>;
     /// Renews the worker lease for `job_id` and checks whether the parent video was deleted or
     /// cancelled remotely, returning [`HeartbeatOutcome::CancelRequested`] if so.
@@ -1291,6 +1350,36 @@ pub trait JobQueue: Send + Sync {
     ) -> CoreResult<ExpiredLeaseSweepReport> {
         Ok(ExpiredLeaseSweepReport::default())
     }
+
+    /// Atomically transitions a leased `'full'`/`'split'` parent job to `'completed'` (`job_kind = 'split'`)
+    /// and inserts `N` pending `'chunk'` sub-jobs while keeping `videos.status = 'processing'`.
+    async fn enqueue_chunk_fanout(
+        &self,
+        _parent_job_id: &str,
+        _worker_id: &str,
+        _expected_attempt: u32,
+        _parent_meta_json: Option<&str>,
+        _chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
+        Err(CoreError::Validation(
+            "distributed chunk fan-out is not supported on this job queue".into(),
+        ))
+    }
+
+    /// Atomically marks a leased `'chunk'` job completed with `chunk_meta_json` and, when all
+    /// sibling `'chunk'` jobs sharing `parent_job_id` are completed, atomically inserts 1 `'stitch'`
+    /// job guarded by `idx_jobs_unique_stitch_per_parent`.
+    async fn try_complete_chunk_and_enqueue_stitch(
+        &self,
+        _chunk_job_id: &str,
+        _worker_id: &str,
+        _expected_attempt: u32,
+        _chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        Err(CoreError::Validation(
+            "distributed chunk fan-in is not supported on this job queue".into(),
+        ))
+    }
 }
 
 /// Port for inspecting source media streams and geometry (e.g., via `ffprobe`).
@@ -1308,6 +1397,38 @@ pub trait TranscodeEngine: Send + Sync {
         progress: ProgressSink,
         cancel: CancellationToken,
     ) -> CoreResult<TranscodeArtifacts>;
+
+    /// Splits a long source video into GOP-aligned video-only chunks plus optional audio/poster/storyboard.
+    async fn split_source_chunks(
+        &self,
+        _req: SplitChunksRequest,
+        _cancel: CancellationToken,
+    ) -> CoreResult<SplitChunksArtifacts> {
+        Err(CoreError::Media(
+            "distributed chunk splitting is not implemented by this transcoder".into(),
+        ))
+    }
+
+    /// Transcodes a single GOP chunk into video-only ABR rung tracks (`-an`, no poster/storyboard, no re-split).
+    async fn transcode_chunk_video(
+        &self,
+        req: TranscodeRequest,
+        progress: ProgressSink,
+        cancel: CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        self.transcode(req, progress, cancel).await
+    }
+
+    /// Losslessly concatenates per-rung encoded chunk MP4 files (`-c copy`) for `stitch` phase.
+    async fn concat_chunk_rungs(
+        &self,
+        _req: ConcatChunksRequest,
+        _cancel: CancellationToken,
+    ) -> CoreResult<Vec<EncodedTrack>> {
+        Err(CoreError::Media(
+            "distributed chunk concatenation is not implemented by this transcoder".into(),
+        ))
+    }
 }
 
 /// Port for packaging encoded tracks into CMAF HLS/DASH playlists and segments.

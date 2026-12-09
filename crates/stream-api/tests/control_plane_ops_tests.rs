@@ -3236,10 +3236,7 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
         ecs_doc["playback_task_definition"]["containerDefinitions"][0]["image"],
         "ghcr.io/acme/playback:v2"
     );
-    assert_eq!(
-        ecs_doc["worker_task_definition"]["family"],
-        "stream-worker"
-    );
+    assert_eq!(ecs_doc["worker_task_definition"]["family"], "stream-worker");
     assert_eq!(
         ecs_doc["manifest_v1alpha2_example"]["api_version"],
         "streamstudio.io/v1alpha2"
@@ -3252,7 +3249,8 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     );
     assert!(ecs_raw.contains("STREAM_SERVER__CORS_ALLOWED_ORIGINS"));
     assert!(ecs_raw.contains("STREAM_SERVER__RATE_LIMIT_RPS"));
-    let cp_mounts = ecs_doc["control_plane_task_definition"]["containerDefinitions"][0]["mountPoints"]
+    let cp_mounts = ecs_doc["control_plane_task_definition"]["containerDefinitions"][0]
+        ["mountPoints"]
         .as_array()
         .unwrap();
     assert!(cp_mounts.iter().any(|m| m["containerPath"] == "/tmp"));
@@ -3365,7 +3363,10 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     assert!(svcs.contains_key("playback"));
     assert!(svcs.contains_key("worker"));
     assert_eq!(svcs["control-plane"]["read_only"].as_bool(), Some(true));
-    assert_eq!(svcs["playback"]["build"]["target"].as_str(), Some("playback"));
+    assert_eq!(
+        svcs["playback"]["build"]["target"].as_str(),
+        Some("playback")
+    );
     assert_eq!(svcs["worker"]["build"]["target"].as_str(), Some("worker"));
     assert!(!comp_content.contains("STREAM_KMS__ENDPOINT"));
     assert!(!comp_content.contains("STREAM_QUEUE__REDIS_URL"));
@@ -3412,7 +3413,8 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     assert!(ecs_vault_content.contains("VAULT_TOKEN"));
     assert!(ecs_vault_content.contains("STREAM_QUEUE__BRIDGE_PUBLISH_URL"));
     assert!(ecs_vault_content.contains("STREAM_SECURITY__ALLOW_UNAUTHENTICATED_INGEST"));
-    let ecs_cp_env = ecs_vault_doc["control_plane_task_definition"]["containerDefinitions"][0]["environment"]
+    let ecs_cp_env = ecs_vault_doc["control_plane_task_definition"]["containerDefinitions"][0]
+        ["environment"]
         .as_array()
         .unwrap();
     assert!(
@@ -3421,7 +3423,8 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
             .any(|e| e["name"] == "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN"),
         "control-plane should require admin bootstrap token rather than ALLOW_UNAUTHENTICATED_ADMIN"
     );
-    let ecs_pb_env = ecs_vault_doc["playback_task_definition"]["containerDefinitions"][0]["environment"]
+    let ecs_pb_env = ecs_vault_doc["playback_task_definition"]["containerDefinitions"][0]
+        ["environment"]
         .as_array()
         .unwrap();
     assert!(
@@ -3430,11 +3433,13 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
             .any(|e| e["name"] == "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN" && e["value"] == "true"),
         "playback must emit STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN=true when auth_mode=disabled"
     );
-    assert!(ecs_vault_doc["control_plane_task_definition"]["containerDefinitions"][0]["mountPoints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["containerPath"] == "/data"));
+    assert!(
+        ecs_vault_doc["control_plane_task_definition"]["containerDefinitions"][0]["mountPoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["containerPath"] == "/data")
+    );
 
     let eks_vault_resp = app2
         .clone()
@@ -3486,9 +3491,9 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
             && e["valueFrom"]["secretKeyRef"]["name"] == "stream-secrets"
             && e["valueFrom"]["secretKeyRef"]["key"] == "vault-token"
     }));
-    assert!(eks_pb_env
-        .iter()
-        .any(|e| e["name"] == "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN" && e["value"] == "true"));
+    assert!(eks_pb_env.iter().any(
+        |e| e["name"] == "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN" && e["value"] == "true"
+    ));
 
     let comp_vault_resp = app2
         .oneshot(
@@ -3518,11 +3523,9 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
             .as_str(),
         Some("true")
     );
-    assert!(
-        comp_vault_yaml["services"]["control-plane"]["environment"]
-            .get("STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN")
-            .is_none()
-    );
+    assert!(comp_vault_yaml["services"]["control-plane"]["environment"]
+        .get("STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN")
+        .is_none());
 
     // 4. external-custom-worker
     let cw_resp = app

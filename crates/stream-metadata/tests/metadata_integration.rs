@@ -2514,7 +2514,11 @@ async fn get_admin_job_returns_oldest_job_beyond_200_limit() {
     assert_eq!(found.job_id, "job_205_000");
     assert_eq!(found.video_id, "vid_205_000");
     assert_eq!(found.status, "queued");
-    assert!(store.get_admin_job("missing_job_id").await.unwrap().is_none());
+    assert!(store
+        .get_admin_job("missing_job_id")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

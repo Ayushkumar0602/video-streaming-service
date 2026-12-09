@@ -47,6 +47,15 @@ The repository [`Dockerfile`](../Dockerfile) pins base images by `@sha256:` dige
 
 [`docker-compose.production.yml`](../docker-compose.production.yml) runs the full 3-plane PostgreSQL stack with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `10001:10001` non-root UID/GID, bounded `tmpfs` scratch mounts, and shared `STREAM_MASTER_KEY` or `[kms]` settings forwarded identically to both `control-plane` and `playback`.
 
+#### Prebuilt Images (GitHub Container Registry & AWS CodeBuild / ECR)
+- **GitHub Container Registry (GHCR, published by [`.github/workflows/publish-images.yml`](../.github/workflows/publish-images.yml) on `main` pushes and `v*` tags):**
+  - `ghcr.io/ayushkumar0602/video-streaming-service-control-plane:main` (or `:latest`, `:sha-<commit>`)
+  - `ghcr.io/ayushkumar0602/video-streaming-service-playback:main` (or `:latest`, `:sha-<commit>`)
+  - `ghcr.io/ayushkumar0602/video-streaming-service-worker:main` (or `:latest`, `:sha-<commit>`)
+  - `ghcr.io/ayushkumar0602/video-streaming-service-all-in-one:main` (or `:latest`, `:sha-<commit>`)
+- **AWS CodeBuild & Amazon ECR ([`buildspec.yml`](../buildspec.yml)):**
+  - CodeBuild project `video-streaming-service-images` (`us-east-1`, `aws/codebuild/standard:7.0`, `privilegedMode: true`) builds all 4 targets from [`Dockerfile`](../Dockerfile) and pushes to `735235877772.dkr.ecr.us-east-1.amazonaws.com/video-streaming-service:<target>-latest` (and optional GHCR mirror when `GHCR_USERNAME` + `GHCR_TOKEN` are supplied via Secrets Manager).
+
 ---
 
 ## 2. Standalone Environment Variables (Outside `STREAM_*__`)

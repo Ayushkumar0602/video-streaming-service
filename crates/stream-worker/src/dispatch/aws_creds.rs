@@ -262,33 +262,33 @@ impl AwsCredentialChain {
     }
 
     async fn resolve_ecs_container_credentials(&self) -> CoreResult<ResolvedAwsCredentials> {
-        let (target_url, use_ssrf_dns) = if let Some(rel) =
-            env_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
-        {
-            if rel.starts_with("//")
-                || rel
-                    .bytes()
-                    .any(|b| matches!(b, b'@' | b'#' | b'\\') || b.is_ascii_control())
-                || rel.chars().any(char::is_whitespace)
-            {
-                return Err(CoreError::Validation(
-                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI contains invalid path characters".into(),
-                ));
-            }
-            let base = self.ecs_metadata_base_url.trim_end_matches('/');
-            let url = if rel.starts_with('/') {
-                format!("{base}{rel}")
+        let (target_url, use_ssrf_dns) =
+            if let Some(rel) = env_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+                if rel.starts_with("//")
+                    || rel
+                        .bytes()
+                        .any(|b| matches!(b, b'@' | b'#' | b'\\') || b.is_ascii_control())
+                    || rel.chars().any(char::is_whitespace)
+                {
+                    return Err(CoreError::Validation(
+                        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI contains invalid path characters"
+                            .into(),
+                    ));
+                }
+                let base = self.ecs_metadata_base_url.trim_end_matches('/');
+                let url = if rel.starts_with('/') {
+                    format!("{base}{rel}")
+                } else {
+                    format!("{base}/{rel}")
+                };
+                (url, false)
+            } else if let Some(full) = env_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
+                validate_container_full_uri(&full)?
             } else {
-                format!("{base}/{rel}")
+                return Err(CoreError::External(
+                    "ECS container credential environment variables are unset".into(),
+                ));
             };
-            (url, false)
-        } else if let Some(full) = env_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
-            validate_container_full_uri(&full)?
-        } else {
-            return Err(CoreError::External(
-                "ECS container credential environment variables are unset".into(),
-            ));
-        };
 
         let auth_token = resolve_container_auth_token().await?;
         let client = if use_ssrf_dns {
@@ -361,7 +361,9 @@ impl AwsCredentialChain {
             .send()
             .await
             .map_err(|err| {
-                CoreError::External(format!("STS AssumeRoleWithWebIdentity request failed: {err}"))
+                CoreError::External(format!(
+                    "STS AssumeRoleWithWebIdentity request failed: {err}"
+                ))
             })?;
 
         let status = resp.status();
@@ -393,10 +395,7 @@ impl AwsCredentialChain {
             .or_else(|| env_non_empty("AWS_DEFAULT_REGION"));
 
         if let Some(r) = effective_region {
-            if !r
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if !r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 return Err(CoreError::Validation(format!(
                     "invalid AWS region '{r}' for STS regional endpoint"
                 )));
@@ -662,21 +661,20 @@ fn parse_sts_response(body: &str) -> CoreResult<ResolvedAwsCredentials> {
         let val: Value = serde_json::from_str(trimmed)
             .map_err(|err| CoreError::External(format!("invalid STS JSON response: {err}")))?;
         let creds_val = val
-            .pointer("/AssumeRoleWithWebIdentityResponse/AssumeRoleWithWebIdentityResult/Credentials")
+            .pointer(
+                "/AssumeRoleWithWebIdentityResponse/AssumeRoleWithWebIdentityResult/Credentials",
+            )
             .or_else(|| val.pointer("/Credentials"))
             .unwrap_or(&val);
         return parse_json_credentials(creds_val, "STS AssumeRoleWithWebIdentity");
     }
 
-    let access_key_id = extract_xml_tag(trimmed, "AccessKeyId").ok_or_else(|| {
-        CoreError::External("STS XML response missing <AccessKeyId>".into())
-    })?;
-    let secret_access_key = extract_xml_tag(trimmed, "SecretAccessKey").ok_or_else(|| {
-        CoreError::External("STS XML response missing <SecretAccessKey>".into())
-    })?;
+    let access_key_id = extract_xml_tag(trimmed, "AccessKeyId")
+        .ok_or_else(|| CoreError::External("STS XML response missing <AccessKeyId>".into()))?;
+    let secret_access_key = extract_xml_tag(trimmed, "SecretAccessKey")
+        .ok_or_else(|| CoreError::External("STS XML response missing <SecretAccessKey>".into()))?;
     let session_token = extract_xml_tag(trimmed, "SessionToken");
-    let expires_at = extract_xml_tag(trimmed, "Expiration")
-        .and_then(|s| parse_expiration_str(&s));
+    let expires_at = extract_xml_tag(trimmed, "Expiration").and_then(|s| parse_expiration_str(&s));
 
     Ok(ResolvedAwsCredentials {
         access_key_id,

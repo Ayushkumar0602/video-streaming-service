@@ -99,9 +99,9 @@ impl MaintenanceCoordinator {
         } else {
             None
         };
-        let should_dispatch = dispatch_policy.as_ref().is_some_and(|p| {
-            !p.worker_executor.trim().eq_ignore_ascii_case("none")
-        });
+        let should_dispatch = dispatch_policy
+            .as_ref()
+            .is_some_and(|p| !p.worker_executor.trim().eq_ignore_ascii_case("none"));
 
         for (job_id, video_id) in &report.requeued {
             warn!(

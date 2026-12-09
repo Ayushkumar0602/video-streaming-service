@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use stream_core::{CoreResult, StagingDiskProbe};
 pub use stream_core::OsStagingDiskProbe;
+use stream_core::{CoreResult, StagingDiskProbe};
 use tracing::warn;
 
 /// Computes conservative staging disk requirement (`2.5x * source_bytes + headroom_bytes`)

@@ -21,9 +21,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response as AxumResponse};
 use axum::routing::{any, get, options, post};
 use axum::Router;
-use stream_http_core::{
-    apply_http_layers, http_metrics_middleware, public_metrics_exposed,
-};
+use stream_http_core::{apply_http_layers, http_metrics_middleware, public_metrics_exposed};
 use tower_http::services::ServeDir;
 
 pub use stream_http_core::{
@@ -120,7 +118,10 @@ fn control_plane_base_router(state: AppState) -> Router {
     router
         .merge(control_plane_routes)
         .merge(internal_workers::routes())
-        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
         .with_state(state)
 }
 
@@ -204,7 +205,10 @@ pub fn build_admin_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
         .merge(rate_limited_admin)
         .merge(internal_workers::routes())
-        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
         .with_state(state);
 
     if let Some(dir) = web_dir {

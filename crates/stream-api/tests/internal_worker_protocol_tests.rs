@@ -17,15 +17,15 @@ use stream_api::{
 };
 use stream_core::{
     mint_job_token, AbrProfile, AppConfig, AudioCodec, BoxAsyncRead, ByteStream,
-    CancellationRegistry, Codec, ComputeAttachmentSpec, ComputeDispatchRequest, ConcatChunksRequest,
-    CoreError, CoreResult, DefaultStorageResolver, EncodedTrack, ExecutionLogFilter,
-    HeartbeatOutcome, InProcessControlBus, JobDispatcherPort, JobQueue, MediaCapabilities,
-    MediaInspector, MediaProbe, MetadataStore, NoopDiagnosticsLogStore, NoopEdgeUrlSigner,
-    NoopJobDispatcher, ObjectMeta, PackageArtifacts, PackageRequest, Packager, ProgressSink,
-    Rendition, SignedJobClaims, SplitChunksArtifacts, SplitChunksRequest, StorageBackend,
-    StorageBackendKind, StorageKeys, StorageResolver, TranscodeArtifacts, TranscodeEngine,
-    TranscodeJob, TranscodeRequest, UploadHandle, UploadSession, VideoAsset, VideoStatus,
-    WorkerCapabilities, WorkerChunkCompleteRequest, WorkerChunkFanoutRequest,
+    CancellationRegistry, Codec, ComputeAttachmentSpec, ComputeDispatchRequest,
+    ConcatChunksRequest, CoreError, CoreResult, DefaultStorageResolver, EncodedTrack,
+    ExecutionLogFilter, HeartbeatOutcome, InProcessControlBus, JobDispatcherPort, JobQueue,
+    MediaCapabilities, MediaInspector, MediaProbe, MetadataStore, NoopDiagnosticsLogStore,
+    NoopEdgeUrlSigner, NoopJobDispatcher, ObjectMeta, PackageArtifacts, PackageRequest, Packager,
+    ProgressSink, Rendition, SignedJobClaims, SplitChunksArtifacts, SplitChunksRequest,
+    StorageBackend, StorageBackendKind, StorageKeys, StorageResolver, TranscodeArtifacts,
+    TranscodeEngine, TranscodeJob, TranscodeRequest, UploadHandle, UploadSession, VideoAsset,
+    VideoStatus, WorkerCapabilities, WorkerChunkCompleteRequest, WorkerChunkFanoutRequest,
     WorkerCompletionReport, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
     WorkerJobManifest, WorkerPresignedUploadTarget,
 };
@@ -79,7 +79,10 @@ impl Drop for WorkerEnvGuard {
     }
 }
 
-async fn setup_control_plane_with_cfg<F>(dir: &TempDir, customize: F) -> (
+async fn setup_control_plane_with_cfg<F>(
+    dir: &TempDir,
+    customize: F,
+) -> (
     AppState,
     Arc<SqliteMetadataStore>,
     Arc<dyn StorageBackend>,
@@ -358,7 +361,10 @@ async fn http_worker_protocol_full_lifecycle() {
     assert_eq!(hb_body.status, WorkerHeartbeatStatus::Continue);
     assert!(hb_body.lease_expires_at.is_some());
 
-    let workers = metadata.list_active_workers(Utc::now(), 60, 10).await.unwrap();
+    let workers = metadata
+        .list_active_workers(Utc::now(), 60, 10)
+        .await
+        .unwrap();
     assert!(workers.iter().any(|w| w.worker_id == "ext-w1"));
 
     // 5. presign-uploads rejects path traversal & cross-video escape with 400
@@ -372,10 +378,14 @@ async fn http_worker_protocol_full_lifecycle() {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri(format!("/v1/internal/workers/jobs/{job_id}/presign-uploads"))
+                    .uri(format!(
+                        "/v1/internal/workers/jobs/{job_id}/presign-uploads"
+                    ))
                     .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_vec(&json!({ "keys": [bad_key] })).unwrap()))
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "keys": [bad_key] })).unwrap(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -395,7 +405,9 @@ async fn http_worker_protocol_full_lifecycle() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/internal/workers/jobs/{job_id}/presign-uploads"))
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{job_id}/presign-uploads"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -524,12 +536,10 @@ async fn http_worker_protocol_full_lifecycle() {
     assert_eq!(outbox[0].event_type, "video.ready");
 
     // Raw source was deleted because delete_raw_after_ready = true
-    assert!(
-        storage
-            .stat(&StorageKeys::raw_source("vid_proto_1", "mp4").unwrap())
-            .await
-            .is_err()
-    );
+    assert!(storage
+        .stat(&StorageKeys::raw_source("vid_proto_1", "mp4").unwrap())
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -538,8 +548,15 @@ async fn http_worker_heartbeat_signals_cancel_after_admin_delete() {
     let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
     let dir = TempDir::new().unwrap();
     let (state, _metadata, storage, app) = setup_control_plane(&dir, false, "none").await;
-    let job_id =
-        seed_queued_job(&state, storage.as_ref(), "vid_cancel_1", None, 3, b"raw-bytes").await;
+    let job_id = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_cancel_1",
+        None,
+        3,
+        b"raw-bytes",
+    )
+    .await;
 
     let claim_res = app
         .clone()
@@ -561,10 +578,8 @@ async fn http_worker_heartbeat_signals_cancel_after_admin_delete() {
         .await
         .unwrap();
     assert_eq!(claim_res.status(), StatusCode::OK);
-    let manifest: WorkerJobManifest = serde_json::from_slice(
-        &claim_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let manifest: WorkerJobManifest =
+        serde_json::from_slice(&claim_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let job_token = manifest.lease_token.clone();
 
     // Delete video mid-job via public API
@@ -675,7 +690,11 @@ async fn http_worker_fail_records_retry_and_dead_letter_outbox() {
         metadata.get_video("vid_fail_1").await.unwrap().status,
         VideoStatus::Queued
     );
-    assert!(metadata.list_admin_outbox(None, 10).await.unwrap().is_empty());
+    assert!(metadata
+        .list_admin_outbox(None, 10)
+        .await
+        .unwrap()
+        .is_empty());
 
     // Attempt 2 claim and exhaust
     let claim2 = app
@@ -736,7 +755,9 @@ async fn http_worker_fail_records_retry_and_dead_letter_outbox() {
         })
         .await
         .unwrap();
-    assert!(logs.iter().any(|l| l.stage.as_deref() == Some("dead_letter")));
+    assert!(logs
+        .iter()
+        .any(|l| l.stage.as_deref() == Some("dead_letter")));
 }
 
 struct StubInspector;
@@ -770,9 +791,13 @@ impl TranscodeEngine for StubTranscoder {
     ) -> CoreResult<TranscodeArtifacts> {
         tokio::fs::create_dir_all(&req.output_dir).await.unwrap();
         let track_path = req.output_dir.join("720p.mp4");
-        tokio::fs::write(&track_path, b"encoded-720p").await.unwrap();
+        tokio::fs::write(&track_path, b"encoded-720p")
+            .await
+            .unwrap();
         let poster_path = req.output_dir.join("poster.jpg");
-        tokio::fs::write(&poster_path, b"jpeg-poster").await.unwrap();
+        tokio::fs::write(&poster_path, b"jpeg-poster")
+            .await
+            .unwrap();
         progress(100);
         Ok(TranscodeArtifacts {
             tracks: vec![EncodedTrack {
@@ -808,9 +833,12 @@ impl Packager for StubPackager {
         tokio::fs::write(req.output_dir.join("master.m3u8"), b"#EXTM3U\n")
             .await
             .unwrap();
-        tokio::fs::write(req.output_dir.join("720p/media.m3u8"), b"#EXTM3U\n#EXT-X-ENDLIST\n")
-            .await
-            .unwrap();
+        tokio::fs::write(
+            req.output_dir.join("720p/media.m3u8"),
+            b"#EXTM3U\n#EXT-X-ENDLIST\n",
+        )
+        .await
+        .unwrap();
         tokio::fs::write(req.output_dir.join("720p/init.mp4"), b"ftypmp42")
             .await
             .unwrap();
@@ -882,10 +910,7 @@ async fn http_worker_control_client_and_runner_e2e_over_tcp() {
         runner_cfg,
     );
 
-    let executed = runner
-        .execute_next(CancellationToken::new())
-        .await
-        .unwrap();
+    let executed = runner.execute_next(CancellationToken::new()).await.unwrap();
     assert_eq!(executed.as_deref(), Some(job_id.as_str()));
 
     let vid = metadata.get_video("vid_e2e_http_1").await.unwrap();
@@ -904,18 +929,14 @@ async fn http_worker_control_client_and_runner_e2e_over_tcp() {
     assert_eq!(outbox[0].event_type, "video.ready");
 
     // Packaged artifacts landed in Control Plane storage via HTTP PUT fallback
-    assert!(
-        storage
-            .stat(&StorageKeys::cmaf_master_hls("vid_e2e_http_1").unwrap())
-            .await
-            .is_ok()
-    );
-    assert!(
-        storage
-            .stat(&StorageKeys::poster_thumbnail("vid_e2e_http_1").unwrap())
-            .await
-            .is_ok()
-    );
+    assert!(storage
+        .stat(&StorageKeys::cmaf_master_hls("vid_e2e_http_1").unwrap())
+        .await
+        .is_ok());
+    assert!(storage
+        .stat(&StorageKeys::poster_thumbnail("vid_e2e_http_1").unwrap())
+        .await
+        .is_ok());
 
     server_handle.abort();
 }
@@ -927,8 +948,7 @@ async fn http_worker_rejects_tampered_tokens_and_object_traversal() {
     let dir = TempDir::new().unwrap();
     let (state, _metadata, storage, _app) = setup_control_plane(&dir, false, "none").await;
     let admin_app = build_admin_router(state.clone(), None);
-    let job_id =
-        seed_queued_job(&state, storage.as_ref(), "vid_sec_1", None, 3, b"sec-raw").await;
+    let job_id = seed_queued_job(&state, storage.as_ref(), "vid_sec_1", None, 3, b"sec-raw").await;
 
     // 1. Dedicated admin listener mounts /v1/internal/workers/* and enforces bearer auth
     let claim_unauth = admin_app
@@ -959,10 +979,8 @@ async fn http_worker_rejects_tampered_tokens_and_object_traversal() {
         .await
         .unwrap();
     assert_eq!(claim_ok.status(), StatusCode::OK);
-    let manifest: WorkerJobManifest = serde_json::from_slice(
-        &claim_ok.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let manifest: WorkerJobManifest =
+        serde_json::from_slice(&claim_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let valid_tok = manifest.lease_token.clone();
 
     // 2. Scoped /source and /object reject static control secret (must be job_token!) & wrong job_id
@@ -1100,7 +1118,8 @@ async fn control_secret_resolves_job_beyond_200_job_cap() {
         .unwrap();
     assert_eq!(status_res.status(), StatusCode::OK);
     let body: Value =
-        serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(body["state"], "active");
 }
 
@@ -1115,7 +1134,11 @@ impl JobQueue for FailingOnceQueue {
     async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
         self.inner.enqueue(video_id, max_attempts).await
     }
-    async fn claim_next(&self, worker_id: &str, lease_secs: i64) -> CoreResult<Option<TranscodeJob>> {
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lease_secs: i64,
+    ) -> CoreResult<Option<TranscodeJob>> {
         self.inner.claim_next(worker_id, lease_secs).await
     }
     async fn claim_job_by_id(
@@ -1124,7 +1147,9 @@ impl JobQueue for FailingOnceQueue {
         worker_id: &str,
         lease_secs: i64,
     ) -> CoreResult<Option<TranscodeJob>> {
-        self.inner.claim_job_by_id(job_id, worker_id, lease_secs).await
+        self.inner
+            .claim_job_by_id(job_id, worker_id, lease_secs)
+            .await
     }
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
         self.inner.heartbeat(job_id, worker_id, lease_secs).await
@@ -1135,7 +1160,9 @@ impl JobQueue for FailingOnceQueue {
         worker_id: &str,
         lease_secs: i64,
     ) -> CoreResult<HeartbeatOutcome> {
-        self.inner.heartbeat_checked(job_id, worker_id, lease_secs).await
+        self.inner
+            .heartbeat_checked(job_id, worker_id, lease_secs)
+            .await
     }
     async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
         self.complete_calls.fetch_add(1, Ordering::SeqCst);
@@ -1151,7 +1178,9 @@ impl JobQueue for FailingOnceQueue {
         error: &str,
         retry_after_secs: i64,
     ) -> CoreResult<()> {
-        self.inner.fail(job_id, worker_id, error, retry_after_secs).await
+        self.inner
+            .fail(job_id, worker_id, error, retry_after_secs)
+            .await
     }
     async fn fail_with_options(
         &self,
@@ -1174,7 +1203,9 @@ impl JobQueue for FailingOnceQueue {
         worker_id: &str,
         delay: std::time::Duration,
     ) -> CoreResult<()> {
-        self.inner.release_lease_after(job_id, worker_id, delay).await
+        self.inner
+            .release_lease_after(job_id, worker_id, delay)
+            .await
     }
 }
 
@@ -1222,10 +1253,8 @@ async fn complete_propagates_transient_queue_error_and_allows_clean_idempotent_r
         .await
         .unwrap();
     assert_eq!(claim_res.status(), StatusCode::OK);
-    let manifest: WorkerJobManifest = serde_json::from_slice(
-        &claim_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let manifest: WorkerJobManifest =
+        serde_json::from_slice(&claim_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let job_token = manifest.lease_token.clone();
 
     let report = WorkerCompletionReport {
@@ -1257,7 +1286,12 @@ async fn complete_propagates_transient_queue_error_and_allows_clean_idempotent_r
     assert_eq!(comp1.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(failing_queue.complete_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        metadata.get_admin_job(&job_id).await.unwrap().unwrap().status,
+        metadata
+            .get_admin_job(&job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "running" // still leased in DB!
     );
 
@@ -1278,7 +1312,12 @@ async fn complete_propagates_transient_queue_error_and_allows_clean_idempotent_r
     assert_eq!(comp2.status(), StatusCode::OK);
     assert_eq!(failing_queue.complete_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
-        metadata.get_admin_job(&job_id).await.unwrap().unwrap().status,
+        metadata
+            .get_admin_job(&job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "completed"
     );
     assert_eq!(metadata.list_admin_outbox(None, 10).await.unwrap().len(), 1);
@@ -1362,8 +1401,15 @@ async fn complete_rejects_cross_video_playlist_key_and_presign_error_releases_le
 
     // Part A: cross-video rendition.playlist_key is rejected with 400
     let app_normal = build_control_plane_router(state.clone(), None);
-    let job_a =
-        seed_queued_job(&state, base_storage.as_ref(), "vid_pl_guard", None, 3, b"raw").await;
+    let job_a = seed_queued_job(
+        &state,
+        base_storage.as_ref(),
+        "vid_pl_guard",
+        None,
+        3,
+        b"raw",
+    )
+    .await;
     let claim_a = app_normal
         .clone()
         .oneshot(
@@ -1378,10 +1424,8 @@ async fn complete_rejects_cross_video_playlist_key_and_presign_error_releases_le
         .await
         .unwrap();
     assert_eq!(claim_a.status(), StatusCode::OK);
-    let m_a: WorkerJobManifest = serde_json::from_slice(
-        &claim_a.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let m_a: WorkerJobManifest =
+        serde_json::from_slice(&claim_a.into_body().collect().await.unwrap().to_bytes()).unwrap();
 
     for bad_pl in [
         "videos/other_video/cmaf/720p/media.m3u8",
@@ -1516,10 +1560,8 @@ async fn stale_worker_token_fenced_after_lease_expiry_and_reclaim() {
         .await
         .unwrap();
     assert_eq!(claim_a.status(), StatusCode::OK);
-    let manifest_a: WorkerJobManifest = serde_json::from_slice(
-        &claim_a.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let manifest_a: WorkerJobManifest =
+        serde_json::from_slice(&claim_a.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(manifest_a.attempt, 1);
 
     // 2. Simulate lease expiry in SQLite and Worker B claiming Attempt 2
@@ -1549,10 +1591,8 @@ async fn stale_worker_token_fenced_after_lease_expiry_and_reclaim() {
         .await
         .unwrap();
     assert_eq!(claim_b.status(), StatusCode::OK);
-    let manifest_b: WorkerJobManifest = serde_json::from_slice(
-        &claim_b.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let manifest_b: WorkerJobManifest =
+        serde_json::from_slice(&claim_b.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(manifest_b.attempt, 2);
 
     // 3. Stale Worker A tries /presign-uploads, /complete, /fail, /release with its unexpired Attempt 1 token -> all 409 Conflict!
@@ -1561,7 +1601,9 @@ async fn stale_worker_token_fenced_after_lease_expiry_and_reclaim() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/internal/workers/jobs/{job_id}/presign-uploads"))
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{job_id}/presign-uploads"
+                ))
                 .header(
                     header::AUTHORIZATION,
                     format!("Bearer {}", manifest_a.lease_token),
@@ -1677,7 +1719,11 @@ async fn stale_worker_token_fenced_after_lease_expiry_and_reclaim() {
     assert_eq!(mid_job.attempt, 2);
     let mid_video = metadata.get_video("vid_fence_1").await.unwrap();
     assert_eq!(mid_video.status, VideoStatus::Processing);
-    assert!(metadata.get_renditions("vid_fence_1").await.unwrap().is_empty());
+    assert!(metadata
+        .get_renditions("vid_fence_1")
+        .await
+        .unwrap()
+        .is_empty());
     assert!(storage
         .stat(&StorageKeys::raw_source("vid_fence_1", "mp4").unwrap())
         .await
@@ -1764,8 +1810,7 @@ async fn worker_control_rejects_webhook_jwt_and_short_secrets() {
         cfg.auth.jwt_hs256_secret = Some(jwt_secret.into());
     })
     .await;
-    let _job_id =
-        seed_queued_job(&state, storage.as_ref(), "vid_sec_iso", None, 3, b"raw").await;
+    let _job_id = seed_queued_job(&state, storage.as_ref(), "vid_sec_iso", None, 3, b"raw").await;
 
     // 1. With worker env vars unset, neither webhooks.secret nor jwt_hs256_secret may claim jobs
     {
@@ -1965,10 +2010,16 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
     })
     .await;
 
-    let job_ok =
-        seed_queued_job(&state, storage.as_ref(), "vid_hb_ok", None, 2, b"raw-ok").await;
-    let job_fail =
-        seed_queued_job(&state, storage.as_ref(), "vid_hb_fail", None, 1, b"raw-fail").await;
+    let job_ok = seed_queued_job(&state, storage.as_ref(), "vid_hb_ok", None, 2, b"raw-ok").await;
+    let job_fail = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_hb_fail",
+        None,
+        1,
+        b"raw-fail",
+    )
+    .await;
 
     // Claim job_ok with total_staging_bytes = 0 (BYO worker without disk telemetry)
     let claim_ok = app
@@ -1993,10 +2044,8 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
         .await
         .unwrap();
     assert_eq!(claim_ok.status(), StatusCode::OK);
-    let m_ok: WorkerJobManifest = serde_json::from_slice(
-        &claim_ok.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let m_ok: WorkerJobManifest =
+        serde_json::from_slice(&claim_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
 
     // Overview must NOT report staging pressure for BYO worker omitting disk stats (total_staging_bytes == 0)
     let overview_res = app
@@ -2011,14 +2060,16 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
         .await
         .unwrap();
     assert_eq!(overview_res.status(), StatusCode::OK);
-    let overview_json: Value = serde_json::from_slice(
-        &overview_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let overview_json: Value =
+        serde_json::from_slice(&overview_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(overview_json["staging_pressure_active"], false);
 
     // While running, active_jobs == 1
-    let workers_mid = metadata.list_active_workers(Utc::now(), 90, 10).await.unwrap();
+    let workers_mid = metadata
+        .list_active_workers(Utc::now(), 90, 10)
+        .await
+        .unwrap();
     let byo_mid = workers_mid
         .iter()
         .find(|w| w.worker_id == "byo-no-disk")
@@ -2032,7 +2083,10 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/internal/workers/jobs/{job_ok}/complete"))
-                .header(header::AUTHORIZATION, format!("Bearer {}", m_ok.lease_token))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", m_ok.lease_token),
+                )
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&WorkerCompletionReport::default()).unwrap(),
@@ -2042,7 +2096,10 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
         .await
         .unwrap();
     assert_eq!(comp_res.status(), StatusCode::OK);
-    let workers_after = metadata.list_active_workers(Utc::now(), 90, 10).await.unwrap();
+    let workers_after = metadata
+        .list_active_workers(Utc::now(), 90, 10)
+        .await
+        .unwrap();
     let byo_after = workers_after
         .iter()
         .find(|w| w.worker_id == "byo-no-disk")
@@ -2070,10 +2127,9 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
         .await
         .unwrap();
     assert_eq!(claim_fail.status(), StatusCode::OK);
-    let m_fail: WorkerJobManifest = serde_json::from_slice(
-        &claim_fail.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let m_fail: WorkerJobManifest =
+        serde_json::from_slice(&claim_fail.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
 
     let fail_res = app
         .oneshot(
@@ -2093,7 +2149,10 @@ async fn worker_heartbeat_resets_active_jobs_on_finish_and_ignores_byo_without_d
         .await
         .unwrap();
     assert_eq!(fail_res.status(), StatusCode::OK);
-    let workers_fail = metadata.list_active_workers(Utc::now(), 90, 10).await.unwrap();
+    let workers_fail = metadata
+        .list_active_workers(Utc::now(), 90, 10)
+        .await
+        .unwrap();
     let fail_w = workers_fail
         .iter()
         .find(|w| w.worker_id == "byo-fail-w")
@@ -2166,9 +2225,13 @@ impl TranscodeEngine for DistributedStubTranscoder {
             chunk_paths.push(p);
         }
         let audio_path = req.output_dir.join("audio.m4a");
-        tokio::fs::write(&audio_path, b"extracted-audio-aac").await.unwrap();
+        tokio::fs::write(&audio_path, b"extracted-audio-aac")
+            .await
+            .unwrap();
         let poster_path = req.output_dir.join("poster.jpg");
-        tokio::fs::write(&poster_path, b"jpeg-poster").await.unwrap();
+        tokio::fs::write(&poster_path, b"jpeg-poster")
+            .await
+            .unwrap();
 
         let planned_profiles = vec![AbrProfile {
             name: "720p".into(),
@@ -2257,12 +2320,16 @@ impl TranscodeEngine for DistributedStubTranscoder {
         let rung = &req.rungs[0];
         let mut combined = Vec::new();
         for rel in &rung.chunk_rel_paths {
-            let bytes = tokio::fs::read(req.chunks_root_dir.join(rel)).await.unwrap();
+            let bytes = tokio::fs::read(req.chunks_root_dir.join(rel))
+                .await
+                .unwrap();
             let s = String::from_utf8_lossy(&bytes).to_string();
             self.concat_saw_chunks.lock().unwrap().push(s.clone());
             combined.extend_from_slice(bytes.as_slice());
         }
-        let out_path = req.output_dir.join(format!("video_{}.mp4", rung.profile_name));
+        let out_path = req
+            .output_dir
+            .join(format!("video_{}.mp4", rung.profile_name));
         tokio::fs::write(&out_path, &combined).await.unwrap();
         Ok(vec![EncodedTrack {
             profile_name: rung.profile_name.clone(),
@@ -2527,7 +2594,11 @@ async fn distributed_chunk_http_worker_dag_e2e_with_dispatch_bridge_and_security
 
     // Verify chunk_0001 retried once, chunks 0 and 2 ran once, and stitch concatenated chunks 0, 1, 2 in order
     let seen_chunks = transcoder.chunk_inputs_seen.lock().unwrap().clone();
-    assert_eq!(seen_chunks.len(), 4, "3 chunks + 1 retry = 4 executions: {seen_chunks:?}");
+    assert_eq!(
+        seen_chunks.len(),
+        4,
+        "3 chunks + 1 retry = 4 executions: {seen_chunks:?}"
+    );
     let concat_seen = transcoder.concat_saw_chunks.lock().unwrap().clone();
     assert_eq!(
         concat_seen,
@@ -2539,24 +2610,23 @@ async fn distributed_chunk_http_worker_dag_e2e_with_dispatch_bridge_and_security
     );
 
     // Verify CMAF + poster exist and tmp_chunks/ was completely cleaned up after stitch!
-    assert!(
-        storage
-            .stat(&StorageKeys::cmaf_master_hls("vid_http_dist").unwrap())
-            .await
-            .is_ok()
-    );
-    assert!(
-        storage
-            .stat(&StorageKeys::poster_thumbnail("vid_http_dist").unwrap())
-            .await
-            .is_ok()
-    );
+    assert!(storage
+        .stat(&StorageKeys::cmaf_master_hls("vid_http_dist").unwrap())
+        .await
+        .is_ok());
+    assert!(storage
+        .stat(&StorageKeys::poster_thumbnail("vid_http_dist").unwrap())
+        .await
+        .is_ok());
     for idx in 0..3u32 {
         assert!(
             storage
                 .stat(
-                    &StorageKeys::chunk_intermediate("vid_http_dist", &format!("chunk_{idx:04}.mkv"))
-                        .unwrap()
+                    &StorageKeys::chunk_intermediate(
+                        "vid_http_dist",
+                        &format!("chunk_{idx:04}.mkv")
+                    )
+                    .unwrap()
                 )
                 .await
                 .is_err(),
@@ -2576,12 +2646,10 @@ async fn distributed_chunk_http_worker_dag_e2e_with_dispatch_bridge_and_security
             "out_{idx:04}/video_720p.mp4 must be deleted after stitch"
         );
     }
-    assert!(
-        storage
-            .stat(&StorageKeys::chunk_intermediate("vid_http_dist", "audio.m4a").unwrap())
-            .await
-            .is_err()
-    );
+    assert!(storage
+        .stat(&StorageKeys::chunk_intermediate("vid_http_dist", "audio.m4a").unwrap())
+        .await
+        .is_err());
 
     server_handle.abort();
 }
@@ -2603,8 +2671,15 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
     policy.media.distributed_chunking = false;
     metadata.upsert_runtime_policy(&policy).await.unwrap();
 
-    let root_job_id =
-        seed_queued_job(&state, storage.as_ref(), "vid_http_guards", None, 3, b"raw-src").await;
+    let root_job_id = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_http_guards",
+        None,
+        3,
+        b"raw-src",
+    )
+    .await;
     let claim_root_res = app
         .clone()
         .oneshot(
@@ -2626,7 +2701,12 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .unwrap();
     assert_eq!(claim_root_res.status(), StatusCode::OK);
     let root_manifest: WorkerJobManifest = serde_json::from_slice(
-        &claim_root_res.into_body().collect().await.unwrap().to_bytes(),
+        &claim_root_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert!(
@@ -2640,7 +2720,9 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/internal/workers/jobs/{root_job_id}/chunk-complete"))
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{root_job_id}/chunk-complete"
+                ))
                 .header(
                     header::AUTHORIZATION,
                     format!("Bearer {}", root_manifest.lease_token),
@@ -2748,10 +2830,18 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .unwrap();
     assert_eq!(valid_fanout_res.status(), StatusCode::OK);
     let fanout_json: Value = serde_json::from_slice(
-        &valid_fanout_res.into_body().collect().await.unwrap().to_bytes(),
+        &valid_fanout_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
-    let chunk0_id = fanout_json["chunk_job_ids"][0].as_str().unwrap().to_string();
+    let chunk0_id = fanout_json["chunk_job_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let claim_c0_res = app
         .clone()
@@ -2773,10 +2863,9 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .await
         .unwrap();
     assert_eq!(claim_c0_res.status(), StatusCode::OK);
-    let c0_manifest: WorkerJobManifest = serde_json::from_slice(
-        &claim_c0_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let c0_manifest: WorkerJobManifest =
+        serde_json::from_slice(&claim_c0_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
 
     // chunk_index mismatch (1 != Some(0)) -> 400 Bad Request
     let mismatch_cc = app
@@ -2784,7 +2873,9 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"))
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"
+                ))
                 .header(
                     header::AUTHORIZATION,
                     format!("Bearer {}", c0_manifest.lease_token),
@@ -2821,7 +2912,9 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"))
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"
+                ))
                 .header(
                     header::AUTHORIZATION,
                     format!("Bearer {}", c0_manifest.lease_token),
@@ -2846,7 +2939,9 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"))
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"
+                ))
                 .header(
                     header::AUTHORIZATION,
                     format!("Bearer {}", c0_manifest.lease_token),

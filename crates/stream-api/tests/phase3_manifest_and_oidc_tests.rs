@@ -2469,15 +2469,9 @@ spec:
         .await
         .unwrap();
     assert_eq!(export_resp.status(), StatusCode::OK);
-    let export_json: Value = serde_json::from_slice(
-        &export_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
-    )
-    .unwrap();
+    let export_json: Value =
+        serde_json::from_slice(&export_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(export_json["spec"]["quotas"].as_array().unwrap().len(), 2);
 
     // 4. Applying an old v1alpha1 DeploymentManifest lacking quotas / playback_plane / distributed_transcode
@@ -2692,15 +2686,9 @@ spec:
         .await
         .unwrap();
     assert_eq!(dry_bad_resp.status(), StatusCode::OK);
-    let dry_bad_json: Value = serde_json::from_slice(
-        &dry_bad_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
-    )
-    .unwrap();
+    let dry_bad_json: Value =
+        serde_json::from_slice(&dry_bad_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(dry_bad_json["valid"], false);
 }
 
@@ -2802,12 +2790,7 @@ spec:
         .unwrap();
     let session_status = session_resp.status();
     let session_headers = session_resp.headers().clone();
-    let session_bytes = session_resp
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
+    let session_bytes = session_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(
         session_status,
         StatusCode::OK,
@@ -2859,7 +2842,9 @@ spec:
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/streams/vid-cookie-toggle/master.m3u8?token={tok}"))
+                .uri(format!(
+                    "/streams/vid-cookie-toggle/master.m3u8?token={tok}"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )

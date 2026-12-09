@@ -1517,8 +1517,8 @@ impl MediaPipelineRunner {
         let mut poster_key = None;
         if let Some(poster_path) = split_artifacts.poster_path.as_deref() {
             if tokio::fs::try_exists(poster_path).await.unwrap_or(false) {
-                let key =
-                    StorageKeys::poster_thumbnail(&manifest.video_id).map_err(RunnerFailure::plain)?;
+                let key = StorageKeys::poster_thumbnail(&manifest.video_id)
+                    .map_err(RunnerFailure::plain)?;
                 poster_key = Some(key.clone());
                 upload_items.push(ArtifactUploadItem {
                     key,
@@ -1545,8 +1545,8 @@ impl MediaPipelineRunner {
         let mut storyboard_vtt_key = None;
         if let Some(vtt_path) = split_artifacts.storyboard_vtt_path.as_deref() {
             if tokio::fs::try_exists(vtt_path).await.unwrap_or(false) {
-                let key =
-                    StorageKeys::storyboard_vtt(&manifest.video_id).map_err(RunnerFailure::plain)?;
+                let key = StorageKeys::storyboard_vtt(&manifest.video_id)
+                    .map_err(RunnerFailure::plain)?;
                 storyboard_vtt_key = Some(key.clone());
                 upload_items.push(ArtifactUploadItem {
                     key,

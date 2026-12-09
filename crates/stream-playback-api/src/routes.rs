@@ -98,9 +98,12 @@ pub async fn get_master_m3u8(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage =
-        resolve_storage_with_sync(&state.storage_resolver, &video.storage_location, video.tenant_id.as_deref())
-            .await?;
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
 
     let runtime_policy = state.runtime_policy.get().await;
     let delivery = resolve_effective_delivery(&state, &video.storage_location, &runtime_policy);
@@ -162,9 +165,12 @@ pub async fn get_manifest_mpd(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage =
-        resolve_storage_with_sync(&state.storage_resolver, &video.storage_location, video.tenant_id.as_deref())
-            .await?;
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
 
     if !video.has_dash {
         return Ok(json_error_response(
@@ -279,9 +285,12 @@ pub async fn get_stream_artifact(
         Ok(video) => video,
         Err(early_resp) => return Ok(early_resp),
     };
-    let storage =
-        resolve_storage_with_sync(&state.storage_resolver, &video.storage_location, video.tenant_id.as_deref())
-            .await?;
+    let storage = resolve_storage_with_sync(
+        &state.storage_resolver,
+        &video.storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await?;
 
     let is_storyboard_vtt = path == "storyboard.vtt" || path == "thumbnails/storyboard.vtt";
     let storage_key = if path == "poster.jpg" || path == "thumbnails/poster.jpg" {
@@ -310,11 +319,7 @@ pub async fn get_stream_artifact(
         let cache_key = ManifestCacheKey {
             video_id: id.clone(),
             artifact_path: path.clone(),
-            variant_key: scoped_manifest_variant_key(
-                &state,
-                "",
-                unsigned_rewrite_base.as_deref(),
-            ),
+            variant_key: scoped_manifest_variant_key(&state, "", unsigned_rewrite_base.as_deref()),
         };
         let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (template, cache_hit) = fetch_or_render_manifest_template(
@@ -372,11 +377,7 @@ pub async fn get_stream_artifact(
         let cache_key = ManifestCacheKey {
             video_id: id.clone(),
             artifact_path: "storyboard.vtt".to_string(),
-            variant_key: scoped_manifest_variant_key(
-                &state,
-                "",
-                unsigned_rewrite_base.as_deref(),
-            ),
+            variant_key: scoped_manifest_variant_key(&state, "", unsigned_rewrite_base.as_deref()),
         };
         let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
         let (template, cache_hit) = fetch_or_render_manifest_template(
@@ -1202,8 +1203,12 @@ async fn is_aes128_enabled_for_video(
     if stream_core::is_aes128_encryption_mode(global_mode) {
         return Ok(true);
     }
-    let Ok(storage) =
-        resolve_storage_with_sync(&state.storage_resolver, storage_location, video.tenant_id.as_deref()).await
+    let Ok(storage) = resolve_storage_with_sync(
+        &state.storage_resolver,
+        storage_location,
+        video.tenant_id.as_deref(),
+    )
+    .await
     else {
         return Ok(false);
     };
@@ -2026,7 +2031,10 @@ pub fn playback_api_routes(state: PlaybackState) -> Router {
     Router::new()
         .route("/watch/{id}", get(watch_video))
         .route("/v1/videos/{id}/abr-config", get(get_video_abr_config))
-        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
         .with_state(state)
 }
 
@@ -2069,7 +2077,10 @@ pub fn playback_stream_routes(state: PlaybackState) -> Router {
             state.clone(),
             streams_rate_limit_middleware,
         ))
-        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
         .with_state(state)
 }
 
@@ -2097,10 +2108,12 @@ pub fn build_playback_router(state: PlaybackState) -> Router {
         health_router = health_router.route("/metrics", any(not_found_handler));
     }
     let health_router = health_router
-        .layer(middleware::from_fn_with_state(metrics, http_metrics_middleware))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            http_metrics_middleware,
+        ))
         .with_state(state.clone());
 
     let router = health_router.merge(playback_routes(state));
     apply_http_layers(router, middleware_state)
 }
-

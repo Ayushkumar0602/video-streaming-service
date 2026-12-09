@@ -290,8 +290,14 @@ fn ffmpeg_input_args_enforce_file_pipe_whitelist() {
         "veryfast",
         0,
     );
-    assert_whitelists_before_every_input(&ladder_args, "file,pipe", Some(USER_MEDIA_FORMAT_WHITELIST));
-    assert!(!USER_MEDIA_FORMAT_WHITELIST.split(',').any(|f| f == "concat"));
+    assert_whitelists_before_every_input(
+        &ladder_args,
+        "file,pipe",
+        Some(USER_MEDIA_FORMAT_WHITELIST),
+    );
+    assert!(!USER_MEDIA_FORMAT_WHITELIST
+        .split(',')
+        .any(|f| f == "concat"));
 
     let vaapi_ladder_args = build_video_ladder_args(
         Path::new("/tmp/in.mp4"),
@@ -311,7 +317,11 @@ fn ffmpeg_input_args_enforce_file_pipe_whitelist() {
     );
 
     let probe_args = FfprobeInspector::build_probe_args(Path::new("/tmp/in.mp4"));
-    assert_whitelists_before_every_input(&probe_args, "file,pipe", Some(USER_MEDIA_FORMAT_WHITELIST));
+    assert_whitelists_before_every_input(
+        &probe_args,
+        "file,pipe",
+        Some(USER_MEDIA_FORMAT_WHITELIST),
+    );
 
     let concat_args = build_concat_args(
         Path::new("/tmp/chunks/concat_360p.txt"),
@@ -326,28 +336,44 @@ fn ffmpeg_input_args_enforce_file_pipe_whitelist() {
         "360p",
         true,
     );
-    assert_whitelists_before_every_input(&remux_args, "file,pipe", Some(USER_MEDIA_FORMAT_WHITELIST));
+    assert_whitelists_before_every_input(
+        &remux_args,
+        "file,pipe",
+        Some(USER_MEDIA_FORMAT_WHITELIST),
+    );
 
     let split_args = build_gop_split_args(
         Path::new("/tmp/in.mp4"),
         Path::new("/tmp/chunks/chunk_%04d.mkv"),
         20,
     );
-    assert_whitelists_before_every_input(&split_args, "file,pipe", Some(USER_MEDIA_FORMAT_WHITELIST));
+    assert_whitelists_before_every_input(
+        &split_args,
+        "file,pipe",
+        Some(USER_MEDIA_FORMAT_WHITELIST),
+    );
 
     let audio_args = build_audio_extract_args(
         Path::new("/tmp/in.mp4"),
         Path::new("/tmp/out/audio.m4a"),
         128,
     );
-    assert_whitelists_before_every_input(&audio_args, "file,pipe", Some(USER_MEDIA_FORMAT_WHITELIST));
+    assert_whitelists_before_every_input(
+        &audio_args,
+        "file,pipe",
+        Some(USER_MEDIA_FORMAT_WHITELIST),
+    );
 
     let thumb_args = build_thumbnail_args(
         Path::new("/tmp/in.mp4"),
         Path::new("/tmp/out/poster.jpg"),
         10.0,
     );
-    assert_whitelists_before_every_input(&thumb_args, "file,pipe", Some(USER_MEDIA_FORMAT_WHITELIST));
+    assert_whitelists_before_every_input(
+        &thumb_args,
+        "file,pipe",
+        Some(USER_MEDIA_FORMAT_WHITELIST),
+    );
 
     let sb_plan = compute_storyboard_plan(10.0).unwrap();
     let sb_args = build_storyboard_args(

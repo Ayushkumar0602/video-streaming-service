@@ -17,9 +17,9 @@ use stream_core::{
     ClusterEvent, CoreError, DeploymentManifestRecord, JobQueueAttachmentSpec,
     ManifestDryRunReport, ManifestMetadata, ManifestResource, MetadataStoreAttachmentSpec,
     PlatformManifestSpec, PlatformManifestV1, PlaybackPlaneSpec, RuntimePolicySnapshot,
-    SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec, StorageProfileRecord, StorageProfileRegistry,
-    StorageProfileSettingsPatch, TenantQuotaPolicy, TenantQuotaSpec, TenantScope,
-    MANIFEST_API_VERSION, MANIFEST_KIND,
+    SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec,
+    StorageProfileRecord, StorageProfileRegistry, StorageProfileSettingsPatch, TenantQuotaPolicy,
+    TenantQuotaSpec, TenantScope, MANIFEST_API_VERSION, MANIFEST_KIND,
 };
 
 use crate::error::ApiError;
@@ -211,10 +211,7 @@ pub async fn dry_run_manifest(
         parsed.spec.edge_delivery.edge_signing_mode.as_deref(),
         &mut warnings,
     );
-    collect_playback_plane_warnings(
-        parsed.spec.playback_plane.as_ref(),
-        &mut warnings,
-    );
+    collect_playback_plane_warnings(parsed.spec.playback_plane.as_ref(), &mut warnings);
     if parsed.spec.compute.topology != state.config.server.mode.as_str()
         && parsed.spec.compute.topology != "embedded"
     {
@@ -957,8 +954,7 @@ async fn build_effective_redacted_manifest(
                     pp.cookie_enabled = Some(policy.abr_player.cookie_enabled);
                 }
                 if pp.suppress_unsigned_direct_urls.is_some() {
-                    pp.suppress_unsigned_direct_urls =
-                        Some(!policy.abr_player.direct_segment_uris);
+                    pp.suppress_unsigned_direct_urls = Some(!policy.abr_player.direct_segment_uris);
                 }
             }
             return Ok(parsed.redacted());
@@ -1780,8 +1776,7 @@ fn compute_manifest_diff(current: &PlatformManifestV1, next: &PlatformManifestV1
     {
         diffs.push("distributed_transcode updated".to_string());
     }
-    if next.spec.playback_plane.is_some()
-        && current.spec.playback_plane != next.spec.playback_plane
+    if next.spec.playback_plane.is_some() && current.spec.playback_plane != next.spec.playback_plane
     {
         diffs.push("playback_plane updated".to_string());
     }

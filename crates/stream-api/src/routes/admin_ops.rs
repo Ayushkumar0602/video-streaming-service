@@ -909,7 +909,9 @@ async fn is_staging_under_pressure(state: &AppState, now: DateTime<Utc>) -> bool
             .filter(|w| !w.is_stale && w.total_staging_bytes > 0)
             .collect();
         if !with_telemetry.is_empty() {
-            return with_telemetry.iter().any(|w| w.free_staging_bytes < min_free);
+            return with_telemetry
+                .iter()
+                .any(|w| w.free_staging_bytes < min_free);
         }
     }
     if state.config.server.mode == ServerMode::Api {

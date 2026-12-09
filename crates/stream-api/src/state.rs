@@ -17,8 +17,7 @@ use stream_http_core::{
     effective_allow_public_streams as shared_effective_allow_public_streams,
     effective_auth_mode as shared_effective_auth_mode,
     effective_playback_signer as shared_effective_playback_signer,
-    resolve_storage_with_sync as shared_resolve_storage_with_sync,
-    spawn_control_bus_listener,
+    resolve_storage_with_sync as shared_resolve_storage_with_sync, spawn_control_bus_listener,
     verify_playback_query_token as shared_verify_playback_query_token, ControlBusSyncDeps,
     HttpMiddlewareState,
 };
@@ -400,7 +399,7 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use stream_core::{
-        AuthMode, AuthPolicyState, ClusterEvent, CachedManifest, InProcessControlBus,
+        AuthMode, AuthPolicyState, CachedManifest, ClusterEvent, InProcessControlBus,
         ManifestCacheKey, ManifestMode, NoopDiagnosticsLogStore, NoopEdgeUrlSigner,
         NoopJobDispatcher, NoopMetricsRecorder, StorageBackendKind,
     };
@@ -467,7 +466,9 @@ mod tests {
             ready_cache: Arc::new(crate::cache::BoundedReadyStatusCache::default()),
             url_signer: Arc::new(NoopEdgeUrlSigner),
             rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
-            streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
+            streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(
+                &cfg.server,
+            )),
             idempotency_locks: IdempotencyLockPool::default(),
             playback_signer: None,
             metrics: Arc::new(NoopMetricsRecorder),

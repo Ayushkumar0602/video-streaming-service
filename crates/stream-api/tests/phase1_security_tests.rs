@@ -939,9 +939,8 @@ async fn runtime_auth_policy_toggle_to_private_never_serves_cached_public_manife
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let body =
-            String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
-                .unwrap();
+        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
         assert!(
             body.contains("https://cdn.example.com"),
             "public manifest {uri} should contain CDN URL before toggle: {body}"
@@ -1002,9 +1001,8 @@ async fn runtime_auth_policy_toggle_to_private_never_serves_cached_public_manife
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let body =
-            String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
-                .unwrap();
+        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
         assert!(
             !body.contains("https://cdn.example.com"),
             "private manifest {uri} served stale cached public CDN URL: {body}"
@@ -1318,7 +1316,8 @@ async fn private_playback_accepts_header_and_cookie_tokens() {
     cfg.transcoder.encryption_mode = "aes128".into();
 
     let (_dir, state, app, metadata) = setup_private_auth_test_env(cfg.clone(), None).await;
-    seed_private_playback_fixture(&metadata, &state.storage, "vid-p1-cookie", Some("tenant-a")).await;
+    seed_private_playback_fixture(&metadata, &state.storage, "vid-p1-cookie", Some("tenant-a"))
+        .await;
 
     // 1. Unauthenticated and cross-tenant playback-session requests fail closed.
     let unauth_session = app
@@ -1427,7 +1426,10 @@ async fn private_playback_accepts_header_and_cookie_tokens() {
             .oneshot(
                 Request::builder()
                     .uri(uri)
-                    .header(header::COOKIE, format!("other=1; {cookie_pair}; trailing=ok"))
+                    .header(
+                        header::COOKIE,
+                        format!("other=1; {cookie_pair}; trailing=ok"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1436,7 +1438,12 @@ async fn private_playback_accepts_header_and_cookie_tokens() {
         assert_eq!(resp.status(), StatusCode::OK, "Cookie auth failed on {uri}");
         if uri.ends_with(".m3u8") {
             let body = String::from_utf8(
-                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
             )
             .unwrap();
             assert!(
@@ -1508,7 +1515,12 @@ async fn private_playback_accepts_header_and_cookie_tokens() {
         );
         if uri.ends_with(".m3u8") {
             let body = String::from_utf8(
-                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
             )
             .unwrap();
             assert!(
@@ -1717,8 +1729,7 @@ async fn private_master_and_variant_playlist_propagate_query_token_when_used() {
     policy.abr_player.direct_segment_uris = false;
     state.runtime_policy.set(policy).await;
 
-    seed_private_playback_fixture(&metadata, &state.storage, "vid-p1-prop", Some("tenant-a"))
-        .await;
+    seed_private_playback_fixture(&metadata, &state.storage, "vid-p1-prop", Some("tenant-a")).await;
 
     let signer = state.effective_playback_signer().await.unwrap();
     let tok1 = signer.sign("vid-p1-prop", Some(300)).unwrap();
@@ -1940,9 +1951,8 @@ async fn private_master_and_variant_playlist_propagate_query_token_when_used() {
         )),
         "API-proxied key URI must still receive ?token=: {edge_media_body}"
     );
-    assert!(edge_media_body.contains(
-        "https://cdn.example.com/videos/vid-p1-edgeprop/cmaf/v_360p/seg_00001.m4s?exp="
-    ));
+    assert!(edge_media_body
+        .contains("https://cdn.example.com/videos/vid-p1-edgeprop/cmaf/v_360p/seg_00001.m4s?exp="));
     assert!(
         !edge_media_body.contains(&format!("&token={etok}")),
         "CDN-signed segment URL must NOT receive playback ?token=: {edge_media_body}"
@@ -1953,8 +1963,10 @@ async fn private_master_and_variant_playlist_propagate_query_token_when_used() {
     );
 
     // 6. Existing query parameters preserve '?' and append '&token=<tok>'.
-    let existing_query_hls = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8?profiles=360p\n";
-    let propagated_existing = stream_api::propagate_playback_token_to_hls(existing_query_hls, &etok);
+    let existing_query_hls =
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nv_360p/playlist.m3u8?profiles=360p\n";
+    let propagated_existing =
+        stream_api::propagate_playback_token_to_hls(existing_query_hls, &etok);
     assert!(
         propagated_existing.contains(&format!("v_360p/playlist.m3u8?profiles=360p&token={etok}")),
         "expected &token= when query string already exists: {propagated_existing}"
@@ -1984,7 +1996,9 @@ fn redact_uri_for_logs_strips_playback_token() {
         "/streams/vid1/master.m3u8"
     );
     assert_eq!(
-        stream_api::redact_uri_for_logs("/streams/vid1/master.m3u8?token=a&profiles=360p&token=b#frag"),
+        stream_api::redact_uri_for_logs(
+            "/streams/vid1/master.m3u8?token=a&profiles=360p&token=b#frag"
+        ),
         "/streams/vid1/master.m3u8?token=REDACTED&profiles=360p&token=REDACTED#frag"
     );
     assert_eq!(
@@ -1992,7 +2006,9 @@ fn redact_uri_for_logs_strips_playback_token() {
         "/streams/vid1/master.m3u8?token=REDACTED&profiles=720p"
     );
     assert_eq!(
-        stream_api::redact_uri_for_logs("/streams/vid1/master.m3u8?%54OKEN=123.abc&page_%74oken=keep"),
+        stream_api::redact_uri_for_logs(
+            "/streams/vid1/master.m3u8?%54OKEN=123.abc&page_%74oken=keep"
+        ),
         "/streams/vid1/master.m3u8?token=REDACTED&page_%74oken=keep"
     );
 }
@@ -2073,7 +2089,10 @@ async fn trace_layer_redacts_playback_query_token_in_spans() {
     assert_eq!(resp.status(), StatusCode::OK);
 
     let uris = captured.lock().unwrap();
-    assert!(!uris.is_empty(), "expected TraceLayer to record a request span URI");
+    assert!(
+        !uris.is_empty(),
+        "expected TraceLayer to record a request span URI"
+    );
     assert!(
         uris.iter()
             .all(|u| !u.contains(&tok) && u.contains("token=REDACTED")),

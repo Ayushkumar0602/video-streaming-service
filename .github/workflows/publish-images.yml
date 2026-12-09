@@ -33,6 +33,7 @@ jobs:
       matrix:
         target:
           - control-plane
+          - playback
           - worker
           - all-in-one
     steps:

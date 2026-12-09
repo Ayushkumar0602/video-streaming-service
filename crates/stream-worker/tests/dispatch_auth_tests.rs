@@ -237,7 +237,10 @@ async fn ecs_adapter_uses_container_credentials_and_attaches_security_token() {
     let meta_captured = meta_reqs.lock().unwrap();
     assert_eq!(meta_captured.len(), 1);
     assert_eq!(
-        meta_captured[0].headers.get("authorization").map(String::as_str),
+        meta_captured[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
         Some("ecs-auth-secret-99")
     );
 
@@ -248,7 +251,9 @@ async fn ecs_adapter_uses_container_credentials_and_attaches_security_token() {
         headers.get("x-amz-security-token").map(String::as_str),
         Some("container-session-token-xyz")
     );
-    let auth = headers.get("authorization").expect("authorization required");
+    let auth = headers
+        .get("authorization")
+        .expect("authorization required");
     assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=ASIACONTAINERKEY123/"));
     assert!(auth.contains("/us-east-1/ecs/aws4_request"));
     assert!(auth.contains("x-amz-security-token"));
@@ -290,10 +295,7 @@ async fn ecs_adapter_uses_container_full_uri_with_auth_token_file_and_rejects_ss
     let chain = AwsCredentialChain::new().with_imds_disabled(true);
     let resolved: ResolvedAwsCredentials = chain.resolve().await.unwrap();
     assert_eq!(resolved.access_key_id, "ASIAFULLURIKEY");
-    assert_eq!(
-        resolved.session_token.as_deref(),
-        Some("full-uri-session")
-    );
+    assert_eq!(resolved.session_token.as_deref(), Some("full-uri-session"));
     assert_eq!(
         meta_reqs.lock().unwrap()[0]
             .headers
@@ -315,7 +317,10 @@ async fn ecs_adapter_uses_container_full_uri_with_auth_token_file_and_rejects_ss
             .resolve()
             .await
             .expect_err("unsafe AWS_CONTAINER_CREDENTIALS_FULL_URI must fail");
-        assert!(matches!(err, CoreError::External(_) | CoreError::Validation(_)));
+        assert!(matches!(
+            err,
+            CoreError::External(_) | CoreError::Validation(_)
+        ));
     }
 }
 
@@ -396,10 +401,7 @@ async fn aws_credential_chain_supports_irsa_sts_json_and_xml() {
         .await
         .unwrap();
     assert_eq!(creds_xml.access_key_id, "ASIAIRSAXML2");
-    assert_eq!(
-        creds_xml.session_token.as_deref(),
-        Some("irsa-xml-session")
-    );
+    assert_eq!(creds_xml.session_token.as_deref(), Some("irsa-xml-session"));
 }
 
 #[tokio::test]

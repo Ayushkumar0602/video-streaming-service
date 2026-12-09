@@ -118,7 +118,10 @@ async fn seed_ready_video(
     let master_key = StorageKeys::cmaf_master_hls(video_id).unwrap();
     let master_body = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nv_720p/prog.m3u8\n";
     storage
-        .put_bytes(&master_key, bytes::Bytes::from_static(master_body.as_bytes()))
+        .put_bytes(
+            &master_key,
+            bytes::Bytes::from_static(master_body.as_bytes()),
+        )
         .await
         .unwrap();
 }
@@ -221,8 +224,7 @@ async fn playback_router_serves_streams_and_abr_config_and_rejects_control_admin
 #[tokio::test]
 async fn playback_router_enforces_401_on_private_streams_and_accepts_signed_playback_token() {
     let secret = "playback-isolation-secret-32-bytes!";
-    let (_dir, state, storage) =
-        setup_playback_state(false, AuthMode::ApiKey, Some(secret)).await;
+    let (_dir, state, storage) = setup_playback_state(false, AuthMode::ApiKey, Some(secret)).await;
     seed_ready_video(state.metadata.as_ref(), storage.as_ref(), "vid_pb_priv_1").await;
 
     let app = build_playback_router(state);
@@ -287,8 +289,9 @@ async fn streams_burst_rate_limiter_enforces_independent_stream_ceiling() {
 
     state.config.server.streams_rate_limit_rps = 5;
     state.config.server.streams_rate_limit_burst = 2;
-    state.streams_rate_limiter =
-        Arc::new(TokenBucketRateLimiter::streams_from_config(&state.config.server));
+    state.streams_rate_limiter = Arc::new(TokenBucketRateLimiter::streams_from_config(
+        &state.config.server,
+    ));
 
     let app = build_playback_router(state);
 
@@ -304,7 +307,11 @@ async fn streams_burst_rate_limiter_enforces_independent_stream_ceiling() {
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "burst attempt {attempt} allowed");
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "burst attempt {attempt} allowed"
+        );
     }
 
     let limited = app
@@ -336,8 +343,8 @@ async fn streams_burst_rate_limiter_enforces_independent_stream_ceiling() {
 }
 
 #[tokio::test]
-async fn playback_plane_cookie_enabled_false_rejects_stream_pb_cookie_while_allowing_header_and_query()
-{
+async fn playback_plane_cookie_enabled_false_rejects_stream_pb_cookie_while_allowing_header_and_query(
+) {
     let secret = "0123456789abcdef0123456789abcdef";
     let (_dir, state, storage) =
         setup_playback_state(false, AuthMode::Disabled, Some(secret)).await;

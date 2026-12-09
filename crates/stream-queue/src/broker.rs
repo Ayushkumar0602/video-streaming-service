@@ -20,15 +20,18 @@ use reqwest::redirect;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "redis-queue", feature = "http-bridge", test))]
 use stream_core::CoreError;
-#[cfg(feature = "http-bridge")]
-use stream_core::{resolve_validated_socket_addrs, validate_webhook_target_url, QueueConfig};
 #[cfg(all(feature = "redis-queue", not(feature = "http-bridge")))]
 use stream_core::QueueConfig;
+#[cfg(feature = "http-bridge")]
+use stream_core::{resolve_validated_socket_addrs, validate_webhook_target_url, QueueConfig};
 use stream_core::{
     ChunkFanoutItem, CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, TranscodeJob,
 };
 #[cfg(feature = "redis-queue")]
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    ReadBuf,
+};
 #[cfg(feature = "redis-queue")]
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -206,22 +209,20 @@ fn parse_redis_url(raw: &str, force_tls: bool) -> CoreResult<RedisEndpoint> {
         match host_port.split_once(':') {
             Some((h, p_str)) => {
                 if h.is_empty() {
-                    return Err(CoreError::Validation(
-                        "empty host in Redis URL".to_string(),
-                    ));
+                    return Err(CoreError::Validation("empty host in Redis URL".to_string()));
                 }
                 let p = p_str
                     .parse::<u16>()
                     .ok()
                     .filter(|&p| p > 0)
-                    .ok_or_else(|| CoreError::Validation("invalid port in Redis URL".to_string()))?;
+                    .ok_or_else(|| {
+                        CoreError::Validation("invalid port in Redis URL".to_string())
+                    })?;
                 (h.to_string(), p)
             }
             None => {
                 if host_port.is_empty() {
-                    return Err(CoreError::Validation(
-                        "empty host in Redis URL".to_string(),
-                    ));
+                    return Err(CoreError::Validation("empty host in Redis URL".to_string()));
                 }
                 (host_port.to_string(), 6379)
             }
@@ -693,7 +694,9 @@ impl RedisStreamsBroker {
         let port = self.endpoint.port;
         let tcp = tokio::time::timeout(self.io_timeout, TcpStream::connect((host, port)))
             .await
-            .map_err(|_| CoreError::External(format!("Redis connect to '{host}:{port}' timed out")))?
+            .map_err(|_| {
+                CoreError::External(format!("Redis connect to '{host}:{port}' timed out"))
+            })?
             .map_err(|err| {
                 CoreError::External(format!("failed to connect Redis '{host}:{port}': {err}"))
             })?;
@@ -708,19 +711,19 @@ impl RedisStreamsBroker {
                 rustls_pki_types::ServerName::try_from(host.to_string()).map_err(|err| {
                     CoreError::Validation(format!("invalid TLS server name '{host}': {err}"))
                 })?;
-            let tls_stream = tokio::time::timeout(
-                self.io_timeout,
-                connector.connect(server_name, tcp),
-            )
-            .await
-            .map_err(|_| {
-                CoreError::External(format!("Redis TLS handshake with '{host}:{port}' timed out"))
-            })?
-            .map_err(|err| {
-                CoreError::External(format!(
-                    "Redis TLS handshake with '{host}:{port}' failed: {err}"
-                ))
-            })?;
+            let tls_stream =
+                tokio::time::timeout(self.io_timeout, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| {
+                        CoreError::External(format!(
+                            "Redis TLS handshake with '{host}:{port}' timed out"
+                        ))
+                    })?
+                    .map_err(|err| {
+                        CoreError::External(format!(
+                            "Redis TLS handshake with '{host}:{port}' failed: {err}"
+                        ))
+                    })?;
             RedisStream::Tls(Box::new(tls_stream))
         } else {
             RedisStream::Plain(tcp)
@@ -1131,10 +1134,9 @@ impl QueueBrokerTransport for HttpQueueBridgeBroker {
                 .get(parsed_url)
                 .timeout(max_wait + Duration::from_secs(5)),
         );
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| CoreError::External(format!("HTTP queue bridge receive error: {err}")))?;
+        let resp = req.send().await.map_err(|err| {
+            CoreError::External(format!("HTTP queue bridge receive error: {err}"))
+        })?;
         if resp.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
         }

@@ -17,17 +17,16 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stream_core::{
-    is_aes128_encryption_mode, mint_job_token_with_lease, new_id,
-    resolve_aes128_derivation_secret, resolve_effective_packaging_layout, verify_job_token,
-    AdminJobRecord, AdminWorkerRecord, AppConfig, BoxAsyncRead, ClusterEvent,
-    ComputeDispatchRequest, CoreError, CoreResult, DistributedChunkMeta, EncryptionKeyProvider,
-    ExecutionLogEntry, HeartbeatOutcome, Rendition, SignedExecutionEnvelope, SignedJobClaims,
-    StaticAes128KeyProvider, StorageKeys, TranscodeJob, VideoAsset, VideoStatus, WebhookEvent,
-    WebhookOutboxEntry, WebhookOutboxStatus, WorkerCallbackUrls, WorkerCapabilities,
-    WorkerChunkCompleteRequest, WorkerChunkFanoutRequest, WorkerEncryptionSpec,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
-    WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
-    MIN_HMAC_SECRET_BYTES,
+    is_aes128_encryption_mode, mint_job_token_with_lease, new_id, resolve_aes128_derivation_secret,
+    resolve_effective_packaging_layout, verify_job_token, AdminJobRecord, AdminWorkerRecord,
+    AppConfig, BoxAsyncRead, ClusterEvent, ComputeDispatchRequest, CoreError, CoreResult,
+    DistributedChunkMeta, EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, Rendition,
+    SignedExecutionEnvelope, SignedJobClaims, StaticAes128KeyProvider, StorageKeys, TranscodeJob,
+    VideoAsset, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    WorkerCallbackUrls, WorkerCapabilities, WorkerChunkCompleteRequest, WorkerChunkFanoutRequest,
+    WorkerEncryptionSpec, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
+    WorkerJobManifest, WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget,
+    WorkerTranscodeOptions, MIN_HMAC_SECRET_BYTES,
 };
 use stream_http_core::resolve_storage_with_sync;
 use subtle::ConstantTimeEq;
@@ -437,8 +436,7 @@ fn verify_active_lease_ownership(
     payload_attempt: Option<i32>,
     allow_already_completed_match: bool,
 ) -> Result<VerifiedLeaseOwner, ApiError> {
-    let job =
-        job_record.ok_or_else(|| ApiError(CoreError::NotFound(format!("job '{job_id}'"))))?;
+    let job = job_record.ok_or_else(|| ApiError(CoreError::NotFound(format!("job '{job_id}'"))))?;
     let status_ok = is_leased_job_status(&job.status)
         || (allow_already_completed_match && job.status.eq_ignore_ascii_case("completed"));
     if !status_ok {
@@ -803,10 +801,7 @@ fn resolve_extension(source_key: Option<&str>, original_filename: Option<&str>) 
     }
 }
 
-fn build_webhook_outbox_entry(
-    cfg: &AppConfig,
-    event: WebhookEvent,
-) -> Option<WebhookOutboxEntry> {
+fn build_webhook_outbox_entry(cfg: &AppConfig, event: WebhookEvent) -> Option<WebhookOutboxEntry> {
     let target_url = event
         .override_url
         .as_deref()
@@ -869,7 +864,9 @@ async fn cleanup_published_artifacts(
     video_id: &str,
     cmaf_only: bool,
 ) {
-    let Ok(storage) = resolve_storage_with_sync(&state.storage_resolver, storage_location, tenant_id).await else {
+    let Ok(storage) =
+        resolve_storage_with_sync(&state.storage_resolver, storage_location, tenant_id).await
+    else {
         return;
     };
     if let Ok(cmaf_prefix) = StorageKeys::cmaf_prefix(video_id) {
@@ -914,7 +911,12 @@ async fn prepare_http_job_manifest(
         Err(err) => {
             let _ = state
                 .queue
-                .fail(&job.id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+                .fail(
+                    &job.id,
+                    worker_id,
+                    &err.to_string(),
+                    DEFAULT_RETRY_AFTER_SECS,
+                )
                 .await;
             return Err(ApiError(err));
         }
@@ -980,14 +982,14 @@ async fn prepare_http_job_manifest(
     let source_ext = resolve_extension(Some(&source_key), video.original_filename.as_deref());
     let source_size_bytes = storage.stat(&source_key).await.ok().map(|m| m.size);
 
-    let (transcode, encryption) = match resolve_transcode_and_encryption(state, &job.id, &video).await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
-            return Err(ApiError(err));
-        }
-    };
+    let (transcode, encryption) =
+        match resolve_transcode_and_encryption(state, &job.id, &video).await {
+            Ok(res) => res,
+            Err(err) => {
+                fail_pre_dispatch_job(state, job, &video, worker_id, &err).await;
+                return Err(ApiError(err));
+            }
+        };
     let quota_policy = match state
         .metadata
         .resolve_effective_tenant_quota(video.tenant_id.as_deref())
@@ -1529,7 +1531,9 @@ async fn presign_worker_uploads(
             };
             targets.push(WorkerPresignedUploadTarget {
                 key: full_key,
-                put_url: format!("{base_url}/v1/internal/workers/jobs/{job_id}/object/{normalized_rel}"),
+                put_url: format!(
+                    "{base_url}/v1/internal/workers/jobs/{job_id}/object/{normalized_rel}"
+                ),
                 headers: HashMap::from([("authorization".to_string(), format!("Bearer {token}"))]),
             });
         }
@@ -1739,10 +1743,7 @@ async fn download_worker_source(
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.size));
-    resp_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     let content_type = meta
         .content_type
         .as_deref()
@@ -1812,10 +1813,7 @@ async fn download_worker_object(
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.size));
-    resp_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     let content_type = meta
         .content_type
         .as_deref()
@@ -1880,10 +1878,10 @@ async fn upload_worker_object(
     )
     .await?;
 
-    let reader: BoxAsyncRead = Box::new(StreamReader::new(
-        body.into_data_stream()
-            .map(|res| res.map_err(|err| std::io::Error::other(err.to_string()))),
-    ));
+    let reader: BoxAsyncRead =
+        Box::new(StreamReader::new(body.into_data_stream().map(|res| {
+            res.map_err(|err| std::io::Error::other(err.to_string()))
+        })));
     let written = storage.put_stream(&full_key, reader).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -1962,26 +1960,21 @@ async fn get_worker_job_status(
     let job_cancelled = job_record
         .as_ref()
         .is_some_and(|j| j.status.eq_ignore_ascii_case("cancelled"));
-    let status = if job_cancelled || matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
-        "cancelled"
-    } else if video.status == VideoStatus::Ready {
-        "already_ready"
-    } else {
-        "active"
-    };
+    let status =
+        if job_cancelled || matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
+            "cancelled"
+        } else if video.status == VideoStatus::Ready {
+            "already_ready"
+        } else {
+            "active"
+        };
     Ok(Json(WorkerJobStatusResponse { state: status }))
 }
 
-fn validate_video_artifact_key(
-    video_id: &str,
-    raw: &str,
-    field: &str,
-) -> CoreResult<()> {
+fn validate_video_artifact_key(video_id: &str, raw: &str, field: &str) -> CoreResult<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::Validation(format!(
-            "{field} must not be empty"
-        )));
+        return Err(CoreError::Validation(format!("{field} must not be empty")));
     }
     if trimmed.contains("..") {
         return Err(CoreError::Validation(format!(
@@ -2026,7 +2019,12 @@ async fn release_claimed_manifest_on_error(
     if state.queue.release_lease(job_id, worker_id).await.is_err() {
         let _ = state
             .queue
-            .fail(job_id, worker_id, &err.to_string(), DEFAULT_RETRY_AFTER_SECS)
+            .fail(
+                job_id,
+                worker_id,
+                &err.to_string(),
+                DEFAULT_RETRY_AFTER_SECS,
+            )
             .await;
     }
 }
@@ -2068,8 +2066,8 @@ async fn complete_worker_split_fanout(
             &chunk.chunk_source_key,
             "chunk_source_key",
         )?;
-        let parsed_child: DistributedChunkMeta =
-            serde_json::from_str(&chunk.chunk_meta_json).map_err(|err| {
+        let parsed_child: DistributedChunkMeta = serde_json::from_str(&chunk.chunk_meta_json)
+            .map_err(|err| {
                 ApiError(CoreError::Validation(format!(
                     "invalid child chunk_meta_json for chunk {}: {err}",
                     chunk.chunk_index
@@ -2158,7 +2156,10 @@ async fn complete_worker_split_fanout(
         Some(verified.worker_id.as_str()),
         "INFO",
         "split_fanout",
-        format!("fanned out {} distributed GOP chunk sub-jobs", created.len()),
+        format!(
+            "fanned out {} distributed GOP chunk sub-jobs",
+            created.len()
+        ),
     )
     .await;
 
@@ -2305,7 +2306,11 @@ async fn complete_job_if_leased(
     }) {
         return Ok(false);
     }
-    match state.queue.complete(job_id, &verified_owner.worker_id).await {
+    match state
+        .queue
+        .complete(job_id, &verified_owner.worker_id)
+        .await
+    {
         Ok(()) => Ok(true),
         Err(CoreError::Conflict(msg)) => {
             let latest_matching_completed = state
@@ -2785,7 +2790,12 @@ async fn release_worker_job(
                 )
                 .await
         }
-        None => state.queue.release_lease(&job_id, &verified.worker_id).await,
+        None => {
+            state
+                .queue
+                .release_lease(&job_id, &verified.worker_id)
+                .await
+        }
     };
     if let Err(err) = release_res {
         return Err(ApiError(err));
@@ -2871,7 +2881,8 @@ async fn cleanup_worker_job(
                                 &video_id,
                                 &format!("out_{chunk_idx:04}"),
                             ) {
-                                let _ = storage.delete_prefix(&format!("{chunk_out_prefix}/")).await;
+                                let _ =
+                                    storage.delete_prefix(&format!("{chunk_out_prefix}/")).await;
                             }
                         }
                     }
@@ -2931,7 +2942,16 @@ async fn cleanup_worker_job(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("job cancelled or parent video deleted");
-        record_worker_log(&state, &job_id, &video_id, worker_id, "WARN", "cancelled", msg).await;
+        record_worker_log(
+            &state,
+            &job_id,
+            &video_id,
+            worker_id,
+            "WARN",
+            "cancelled",
+            msg,
+        )
+        .await;
     }
 
     Ok(Json(WorkerCallbackAck {

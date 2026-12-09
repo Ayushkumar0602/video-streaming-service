@@ -6,6 +6,7 @@ version: 0.2
 #   GHCR_USERNAME, GHCR_TOKEN (scopes: write:packages)
 
 env:
+  shell: bash
   variables:
     AWS_DEFAULT_REGION: us-east-1
     ECR_REPO: video-streaming-service

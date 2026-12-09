@@ -3382,6 +3382,7 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     let dir2 = TempDir::new().unwrap();
     let (_s2, _m2, app2) = setup_ops_state(&dir2, cfg2).await;
     let ecs_vault_resp = app2
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/v1/admin/blueprints/three-plane-ecs?db=sqlite")
@@ -3411,11 +3412,117 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     assert!(ecs_vault_content.contains("VAULT_TOKEN"));
     assert!(ecs_vault_content.contains("STREAM_QUEUE__BRIDGE_PUBLISH_URL"));
     assert!(ecs_vault_content.contains("STREAM_SECURITY__ALLOW_UNAUTHENTICATED_INGEST"));
+    let ecs_cp_env = ecs_vault_doc["control_plane_task_definition"]["containerDefinitions"][0]["environment"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !ecs_cp_env
+            .iter()
+            .any(|e| e["name"] == "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN"),
+        "control-plane should require admin bootstrap token rather than ALLOW_UNAUTHENTICATED_ADMIN"
+    );
+    let ecs_pb_env = ecs_vault_doc["playback_task_definition"]["containerDefinitions"][0]["environment"]
+        .as_array()
+        .unwrap();
+    assert!(
+        ecs_pb_env
+            .iter()
+            .any(|e| e["name"] == "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN" && e["value"] == "true"),
+        "playback must emit STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN=true when auth_mode=disabled"
+    );
     assert!(ecs_vault_doc["control_plane_task_definition"]["containerDefinitions"][0]["mountPoints"]
         .as_array()
         .unwrap()
         .iter()
         .any(|m| m["containerPath"] == "/data"));
+
+    let eks_vault_resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/three-plane-eks?db=postgres")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eks_vault_resp.status(), StatusCode::OK);
+    let eks_vault_json: Value = serde_json::from_slice(
+        &eks_vault_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let eks_vault_content = eks_vault_json["content"].as_str().unwrap();
+    let eks_vault_docs: Vec<serde_yaml::Value> =
+        serde_yaml::Deserializer::from_str(eks_vault_content)
+            .map(|doc| serde::Deserialize::deserialize(doc).expect("valid eks vault yaml"))
+            .collect();
+    let eks_cp_doc = eks_vault_docs
+        .iter()
+        .find(|d| d["kind"] == "Deployment" && d["metadata"]["name"] == "stream-control-plane")
+        .unwrap();
+    let eks_pb_doc = eks_vault_docs
+        .iter()
+        .find(|d| d["kind"] == "Deployment" && d["metadata"]["name"] == "stream-playback")
+        .unwrap();
+    let eks_cp_env = eks_cp_doc["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_sequence()
+        .unwrap();
+    assert!(eks_cp_env.iter().any(|e| {
+        e["name"] == "VAULT_TOKEN"
+            && e["valueFrom"]["secretKeyRef"]["name"] == "stream-secrets"
+            && e["valueFrom"]["secretKeyRef"]["key"] == "vault-token"
+    }));
+    let eks_pb_env = eks_pb_doc["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_sequence()
+        .unwrap();
+    assert!(eks_pb_env.iter().any(|e| {
+        e["name"] == "VAULT_TOKEN"
+            && e["valueFrom"]["secretKeyRef"]["name"] == "stream-secrets"
+            && e["valueFrom"]["secretKeyRef"]["key"] == "vault-token"
+    }));
+    assert!(eks_pb_env
+        .iter()
+        .any(|e| e["name"] == "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN" && e["value"] == "true"));
+
+    let comp_vault_resp = app2
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/three-plane-compose?db=postgres")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_vault_resp.status(), StatusCode::OK);
+    let comp_vault_json: Value = serde_json::from_slice(
+        &comp_vault_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let comp_vault_yaml: serde_yaml::Value =
+        serde_yaml::from_str(comp_vault_json["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        comp_vault_yaml["services"]["playback"]["environment"]
+            ["STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN"]
+            .as_str(),
+        Some("true")
+    );
+    assert!(
+        comp_vault_yaml["services"]["control-plane"]["environment"]
+            .get("STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN")
+            .is_none()
+    );
 
     // 4. external-custom-worker
     let cw_resp = app

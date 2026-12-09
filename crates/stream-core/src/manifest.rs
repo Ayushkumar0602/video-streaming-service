@@ -310,6 +310,10 @@ fn default_gop_size() -> u32 {
     96
 }
 
+fn default_distributed_split_min_secs() -> u64 {
+    300
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaDefaultsSpec {
@@ -324,6 +328,10 @@ pub struct MediaDefaultsSpec {
     pub segment_duration_secs: u32,
     #[serde(default = "default_gop_size")]
     pub gop_size: u32,
+    #[serde(default)]
+    pub distributed_chunking: bool,
+    #[serde(default = "default_distributed_split_min_secs")]
+    pub distributed_split_min_secs: u64,
 }
 
 impl Default for MediaDefaultsSpec {
@@ -342,6 +350,8 @@ impl Default for MediaDefaultsSpec {
             max_fps: None,
             segment_duration_secs: default_segment_duration_secs(),
             gop_size: default_gop_size(),
+            distributed_chunking: false,
+            distributed_split_min_secs: default_distributed_split_min_secs(),
         }
     }
 }
@@ -845,6 +855,11 @@ pub fn validate_media_defaults_with_custom(
 ) -> CoreResult<()> {
     crate::validate_encode_preset(&media.encode_preset)?;
     crate::validate_max_fps(media.max_fps)?;
+    if media.distributed_split_min_secs == 0 {
+        return Err(CoreError::Validation(
+            "spec.media_defaults.distributed_split_min_secs must be at least 1".into(),
+        ));
+    }
     if media.segment_duration_secs == 0 || media.segment_duration_secs > 60 {
         return Err(CoreError::Validation(format!(
             "spec.media_defaults.segment_duration_secs ({}) must be between 1 and 60 seconds",

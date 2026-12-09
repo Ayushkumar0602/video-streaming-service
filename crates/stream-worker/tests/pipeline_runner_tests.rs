@@ -410,6 +410,8 @@ fn synthetic_manifest(base_url: &str, with_aes128: bool) -> WorkerJobManifest {
             chunk_split_min_duration_secs: 0,
             chunk_segment_secs: 20,
             chunk_max_parallel: 2,
+            distributed_chunking: false,
+            distributed_split_min_secs: 300,
             probe_timeout_secs: 30,
             transcode_timeout_secs: 120,
         },
@@ -426,6 +428,9 @@ fn synthetic_manifest(base_url: &str, with_aes128: bool) -> WorkerJobManifest {
             None
         },
         job_kind: "full".into(),
+        parent_job_id: None,
+        chunk_index: None,
+        chunk_meta: None,
         callbacks: None,
         max_video_duration_secs: None,
         max_source_pixels: None,

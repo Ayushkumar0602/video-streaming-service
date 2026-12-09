@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use stream_core::{
-    new_id, AbrProfile, AccelMode, AudioCodec, CoreError, CoreResult, EncodedTrack, MediaProbe,
-    ProgressSink, TranscodeArtifacts, TranscodeEngine, TranscodeRequest,
+    new_id, AbrProfile, AccelMode, AudioCodec, ConcatChunksRequest, CoreError, CoreResult,
+    EncodedTrack, MediaProbe, ProgressSink, SplitChunksArtifacts, SplitChunksRequest,
+    TranscodeArtifacts, TranscodeEngine, TranscodeRequest,
 };
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -177,20 +178,23 @@ impl FfmpegTranscoder {
         probe_hw_scale_support_with_cancel(encoder, self.probe_timeout, cancel).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_video_transcode_pass(
         &self,
         req: &TranscodeRequest,
         plan: &AbrPlan,
         encoder: DetectedEncoder,
         supports_hw_scale: bool,
+        video_only_chunk: bool,
         progress: &ProgressSink,
         cancel: &CancellationToken,
     ) -> CoreResult<()> {
-        let used_chunked = if should_split_transcode(
-            req.probe.duration_secs,
-            req.chunk_split_min_duration_secs,
-            req.chunk_segment_secs,
-        ) {
+        let used_chunked = if !video_only_chunk
+            && should_split_transcode(
+                req.probe.duration_secs,
+                req.chunk_split_min_duration_secs,
+                req.chunk_segment_secs,
+            ) {
             self.transcode_chunked(req, plan, encoder, supports_hw_scale, progress, cancel)
                 .await?
         } else {
@@ -199,17 +203,28 @@ impl FfmpegTranscoder {
 
         if !used_chunked {
             let preset = resolve_effective_preset(req.encode_preset.as_deref());
-            let transcode_args = build_ffmpeg_args_with_hw_options(
-                &req.input_path,
-                &req.output_dir,
-                plan,
-                encoder,
-                VideoTranscodeOptions {
-                    preset,
-                    threads: req.ffmpeg_threads,
-                    supports_hw_scale,
-                },
-            );
+            let opts = VideoTranscodeOptions {
+                preset,
+                threads: req.ffmpeg_threads,
+                supports_hw_scale,
+            };
+            let transcode_args = if video_only_chunk {
+                build_chunk_video_args_with_hw_options(
+                    &req.input_path,
+                    &req.output_dir,
+                    plan,
+                    encoder,
+                    opts,
+                )
+            } else {
+                build_ffmpeg_args_with_hw_options(
+                    &req.input_path,
+                    &req.output_dir,
+                    plan,
+                    encoder,
+                    opts,
+                )
+            };
             run_ffmpeg_subprocess(
                 &transcode_args,
                 Some((req.probe.duration_secs, progress)),
@@ -737,26 +752,29 @@ async fn chunk_has_video_packets(
     Ok(packets > 0)
 }
 
-#[async_trait]
-impl TranscodeEngine for FfmpegTranscoder {
-    async fn transcode(
+impl FfmpegTranscoder {
+    async fn transcode_inner(
         &self,
         req: TranscodeRequest,
         progress: ProgressSink,
         cancel: CancellationToken,
+        video_only_chunk: bool,
     ) -> CoreResult<TranscodeArtifacts> {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
         validate_local_media_input_path(&req.input_path)?;
 
-        let plan = AbrLadderPlanner::plan_from_params_with_max_fps(
+        let mut plan = AbrLadderPlanner::plan_from_params_with_max_fps(
             &req.probe,
             &req.profiles,
             req.segment_duration_secs,
             req.keyframe_interval_secs,
             req.max_fps,
         )?;
+        if video_only_chunk {
+            plan.include_audio = false;
+        }
 
         let encoder = self.resolve_encoder(req.accel, &cancel).await?;
         let supports_hw_scale = self.resolve_hw_scale(encoder, &cancel).await?;
@@ -775,7 +793,8 @@ impl TranscodeEngine for FfmpegTranscoder {
             })?;
 
         let max_fps_blocks_remux = max_fps_exceeds_cap(req.probe.fps, req.max_fps);
-        let remux_only = !max_fps_blocks_remux
+        let remux_only = !video_only_chunk
+            && !max_fps_blocks_remux
             && req.remux_if_compatible
             && plan.rungs.len() == 1
             && can_remux_compatible_rung(&req.probe, &plan.rungs[0]);
@@ -802,7 +821,15 @@ impl TranscodeEngine for FfmpegTranscoder {
         } else {
             let use_hw_scale = supports_hw_scale && is_zero_copy_hw_compatible(&req.probe);
             if let Err(err) = self
-                .run_video_transcode_pass(&req, &plan, encoder, use_hw_scale, &progress, &cancel)
+                .run_video_transcode_pass(
+                    &req,
+                    &plan,
+                    encoder,
+                    use_hw_scale,
+                    video_only_chunk,
+                    &progress,
+                    &cancel,
+                )
                 .await
             {
                 if use_hw_scale && matches!(err, CoreError::Media(_)) && !cancel.is_cancelled() {
@@ -812,8 +839,16 @@ impl TranscodeEngine for FfmpegTranscoder {
                         error = %err,
                         "zero-copy GPU filtergraph failed; retrying with CPU scale fallback"
                     );
-                    self.run_video_transcode_pass(&req, &plan, encoder, false, &progress, &cancel)
-                        .await?;
+                    self.run_video_transcode_pass(
+                        &req,
+                        &plan,
+                        encoder,
+                        false,
+                        video_only_chunk,
+                        &progress,
+                        &cancel,
+                    )
+                    .await?;
                 } else {
                     return Err(err);
                 }
@@ -824,30 +859,36 @@ impl TranscodeEngine for FfmpegTranscoder {
             return Err(CoreError::Cancelled);
         }
 
-        // Prefer the smallest already-encoded rung (e.g., 360p) over re-decoding huge raw input
-        // for thumbnail and storyboard extraction, and run both extractions concurrently.
-        let lowest_encoded_path = plan
-            .rungs
-            .iter()
-            .min_by_key(|r| r.target_height)
-            .map(|r| req.output_dir.join(format!("video_{}.mp4", r.profile.name)))
-            .filter(|p| p.is_file());
-        let visual_source = lowest_encoded_path.as_deref().unwrap_or(&req.input_path);
+        let (poster_path, storyboard_sprite_path, storyboard_vtt_path) = if video_only_chunk {
+            (None, None, None)
+        } else {
+            // Prefer the smallest already-encoded rung (e.g., 360p) over re-decoding huge raw input
+            // for thumbnail and storyboard extraction, and run both extractions concurrently.
+            let lowest_encoded_path = plan
+                .rungs
+                .iter()
+                .min_by_key(|r| r.target_height)
+                .map(|r| req.output_dir.join(format!("video_{}.mp4", r.profile.name)))
+                .filter(|p| p.is_file());
+            let visual_source = lowest_encoded_path.as_deref().unwrap_or(&req.input_path);
 
-        let poster_path = req.output_dir.join("poster.jpg");
-        let thumb_args = build_thumbnail_args(visual_source, &poster_path, req.probe.duration_secs);
-        let (thumb_res, storyboard_res) = tokio::join!(
-            run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &cancel),
-            generate_storyboard_nonfatal_with_timeout(
-                visual_source,
-                &req.output_dir,
-                req.probe.duration_secs,
-                self.transcode_timeout,
-                &cancel,
-            ),
-        );
-        thumb_res?;
-        let (storyboard_sprite_path, storyboard_vtt_path) = storyboard_res?;
+            let poster = req.output_dir.join("poster.jpg");
+            let thumb_args =
+                build_thumbnail_args(visual_source, &poster, req.probe.duration_secs);
+            let (thumb_res, storyboard_res) = tokio::join!(
+                run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &cancel),
+                generate_storyboard_nonfatal_with_timeout(
+                    visual_source,
+                    &req.output_dir,
+                    req.probe.duration_secs,
+                    self.transcode_timeout,
+                    &cancel,
+                ),
+            );
+            thumb_res?;
+            let (sprite, vtt) = storyboard_res?;
+            (Some(poster), sprite, vtt)
+        };
 
         let audio_kbps = plan_audio_kbps(&plan);
         let mut tracks = Vec::with_capacity(plan.rungs.len());
@@ -874,10 +915,223 @@ impl TranscodeEngine for FfmpegTranscoder {
 
         Ok(TranscodeArtifacts {
             tracks,
-            poster_path: Some(poster_path),
+            poster_path,
             storyboard_sprite_path,
             storyboard_vtt_path,
         })
+    }
+}
+
+#[async_trait]
+impl TranscodeEngine for FfmpegTranscoder {
+    async fn transcode(
+        &self,
+        req: TranscodeRequest,
+        progress: ProgressSink,
+        cancel: CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        self.transcode_inner(req, progress, cancel, false).await
+    }
+
+    async fn transcode_chunk_video(
+        &self,
+        req: TranscodeRequest,
+        progress: ProgressSink,
+        cancel: CancellationToken,
+    ) -> CoreResult<TranscodeArtifacts> {
+        self.transcode_inner(req, progress, cancel, true).await
+    }
+
+    async fn split_source_chunks(
+        &self,
+        req: SplitChunksRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<SplitChunksArtifacts> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        validate_local_media_input_path(&req.input_path)?;
+
+        let plan = AbrLadderPlanner::plan_from_params_with_max_fps(
+            &req.probe,
+            &req.profiles,
+            req.segment_duration_secs,
+            req.keyframe_interval_secs,
+            req.max_fps,
+        )?;
+        let planned_profiles: Vec<AbrProfile> =
+            plan.rungs.iter().map(|r| r.profile.clone()).collect();
+
+        let src_chunks_dir = req.output_dir.join("src");
+        tokio::fs::create_dir_all(&src_chunks_dir)
+            .await
+            .map_err(|err| {
+                CoreError::Media(format!(
+                    "failed to create distributed chunk split directory '{}': {err}",
+                    src_chunks_dir.display()
+                ))
+            })?;
+
+        let chunk_pattern = src_chunks_dir.join("chunk_%04d.mkv");
+        let split_args =
+            build_gop_split_args(&req.input_path, &chunk_pattern, req.chunk_segment_secs.max(1));
+        match run_ffmpeg_subprocess(&split_args, None, self.transcode_timeout, &cancel).await {
+            Ok(()) => {}
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(err @ CoreError::Timeout(_)) => return Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    video_id = %req.video_id,
+                    error = %err,
+                    "distributed GOP split failed; falling back to single-node transcode"
+                );
+                return Ok(SplitChunksArtifacts {
+                    chunk_paths: Vec::new(),
+                    audio_path: None,
+                    poster_path: None,
+                    storyboard_sprite_path: None,
+                    storyboard_vtt_path: None,
+                    planned_profiles,
+                    target_fps: plan.target_fps,
+                    include_audio: plan.include_audio,
+                });
+            }
+        }
+
+        let probe_concurrency = resolve_chunk_probe_concurrency(req.chunk_max_parallel);
+        let chunk_paths = collect_sorted_chunks(
+            &src_chunks_dir,
+            probe_concurrency,
+            self.probe_timeout,
+            &cancel,
+        )
+        .await?;
+
+        if chunk_paths.len() <= 1 {
+            tracing::debug!(
+                video_id = %req.video_id,
+                chunk_count = chunk_paths.len(),
+                "distributed GOP split produced <= 1 valid chunk; falling back to single-node transcode"
+            );
+            return Ok(SplitChunksArtifacts {
+                chunk_paths: Vec::new(),
+                audio_path: None,
+                poster_path: None,
+                storyboard_sprite_path: None,
+                storyboard_vtt_path: None,
+                planned_profiles,
+                target_fps: plan.target_fps,
+                include_audio: plan.include_audio,
+            });
+        }
+
+        let audio_out = req.output_dir.join("audio.m4a");
+        let poster_out = req.output_dir.join("poster.jpg");
+        let thumb_args =
+            build_thumbnail_args(&req.input_path, &poster_out, req.probe.duration_secs);
+        let audio_fut = async {
+            if plan.include_audio {
+                let audio_args = build_audio_extract_args(
+                    &req.input_path,
+                    &audio_out,
+                    plan_audio_kbps(&plan),
+                );
+                run_ffmpeg_subprocess(&audio_args, None, self.transcode_timeout, &cancel).await?;
+                Ok::<Option<PathBuf>, CoreError>(Some(audio_out))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let (audio_res, thumb_res, storyboard_res) = tokio::join!(
+            audio_fut,
+            run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &cancel),
+            generate_storyboard_nonfatal_with_timeout(
+                &req.input_path,
+                &req.output_dir,
+                req.probe.duration_secs,
+                self.transcode_timeout,
+                &cancel,
+            ),
+        );
+        let audio_path = audio_res?;
+        thumb_res?;
+        let (storyboard_sprite_path, storyboard_vtt_path) = storyboard_res?;
+
+        Ok(SplitChunksArtifacts {
+            chunk_paths,
+            audio_path,
+            poster_path: Some(poster_out),
+            storyboard_sprite_path,
+            storyboard_vtt_path,
+            planned_profiles,
+            target_fps: plan.target_fps,
+            include_audio: plan.include_audio,
+        })
+    }
+
+    async fn concat_chunk_rungs(
+        &self,
+        req: ConcatChunksRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<Vec<EncodedTrack>> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if req.rungs.is_empty() {
+            return Err(CoreError::Validation(
+                "concat_chunk_rungs requires at least one rung".to_string(),
+            ));
+        }
+        tokio::fs::create_dir_all(&req.output_dir)
+            .await
+            .map_err(|err| {
+                CoreError::Media(format!(
+                    "failed to create concat output directory '{}': {err}",
+                    req.output_dir.display()
+                ))
+            })?;
+
+        let mut tracks = Vec::with_capacity(req.rungs.len());
+        for rung in &req.rungs {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let list_content = build_concat_list_content(&rung.chunk_rel_paths)?;
+            let list_file = req
+                .chunks_root_dir
+                .join(format!("concat_{}.txt", rung.profile_name));
+            tokio::fs::write(&list_file, list_content.as_bytes())
+                .await
+                .map_err(|err| {
+                    CoreError::Media(format!(
+                        "failed to write concat list '{}': {err}",
+                        list_file.display()
+                    ))
+                })?;
+
+            let out_mp4 = req
+                .output_dir
+                .join(format!("video_{}.mp4", rung.profile_name));
+            let concat_args = build_concat_args(&list_file, &out_mp4);
+            run_ffmpeg_subprocess(&concat_args, None, self.transcode_timeout, &cancel).await?;
+
+            let size_bytes = tokio::fs::metadata(&out_mp4).await.ok().map(|m| m.len());
+            tracks.push(EncodedTrack {
+                profile_name: rung.profile_name.clone(),
+                codec: rung.codec,
+                audio_codec: req.include_audio.then_some(AudioCodec::Aac),
+                width: rung.width,
+                height: rung.height,
+                fps: rung.fps.map(f64::from),
+                bitrate_kbps: rung.bitrate_kbps,
+                audio_kbps: req.include_audio.then(|| rung.audio_kbps.unwrap_or(DEFAULT_AUDIO_KBPS)),
+                file_path: out_mp4,
+                size_bytes,
+            });
+        }
+
+        Ok(tracks)
     }
 }
 

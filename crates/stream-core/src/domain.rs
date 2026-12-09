@@ -599,6 +599,123 @@ pub struct DeletionJobRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Distributed transcode DAG job kind (`full | split | chunk | stitch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistributedJobKind {
+    #[default]
+    Full,
+    Split,
+    Chunk,
+    Stitch,
+}
+
+impl DistributedJobKind {
+    /// Returns the canonical snake_case job kind string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Split => "split",
+            Self::Chunk => "chunk",
+            Self::Stitch => "stitch",
+        }
+    }
+}
+
+impl fmt::Display for DistributedJobKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DistributedJobKind {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "full" => Ok(Self::Full),
+            "split" => Ok(Self::Split),
+            "chunk" => Ok(Self::Chunk),
+            "stitch" => Ok(Self::Stitch),
+            other => Err(CoreError::Validation(format!(
+                "unknown distributed job_kind '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Single transcoded video rung output produced by a distributed `'chunk'` worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkOutputTrack {
+    pub profile_name: String,
+    pub object_key: String,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub fps: Option<u32>,
+}
+
+/// Ordered output summary for one completed chunk carried into the `'stitch'` job manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedChunkOutputs {
+    pub chunk_index: u32,
+    pub tracks: Vec<ChunkOutputTrack>,
+    #[serde(default)]
+    pub stage_timings_ms: HashMap<String, u64>,
+}
+
+/// Metadata attached to distributed `split`, `chunk`, and `stitch` jobs (`jobs.chunk_meta_json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DistributedChunkMeta {
+    pub chunk_index: Option<u32>,
+    pub total_chunks: Option<u32>,
+    pub chunk_source_key: Option<String>,
+    pub audio_key: Option<String>,
+    pub poster_key: Option<String>,
+    pub storyboard_sprite_key: Option<String>,
+    pub storyboard_vtt_key: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+    pub target_fps: Option<u32>,
+    pub include_audio: bool,
+    pub profiles: Vec<AbrProfile>,
+    pub chunk_output_keys: Vec<ChunkOutputTrack>,
+    pub completed_chunks: Vec<CompletedChunkOutputs>,
+    pub stage_timings_ms: HashMap<String, u64>,
+}
+
+/// Single child chunk job descriptor submitted during atomic `split -> chunk` fan-out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkFanoutItem {
+    pub chunk_index: u32,
+    pub chunk_source_key: String,
+    pub chunk_meta_json: String,
+}
+
+/// Request payload sent by a `'split'` worker to atomically enqueue `N` `'chunk'` sub-jobs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerChunkFanoutRequest {
+    pub parent_meta: DistributedChunkMeta,
+    pub chunks: Vec<ChunkFanoutItem>,
+    pub worker_id: Option<String>,
+    pub attempt: Option<i32>,
+}
+
+/// Request payload sent by a `'chunk'` worker on completing its assigned GOP chunk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerChunkCompleteRequest {
+    pub chunk_index: u32,
+    pub tracks: Vec<ChunkOutputTrack>,
+    pub stage_timings_ms: HashMap<String, u64>,
+    pub worker_id: Option<String>,
+    pub attempt: Option<i32>,
+}
+
 /// Durable background transcode job claimed with a timed worker lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscodeJob {
@@ -611,6 +728,14 @@ pub struct TranscodeJob {
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub next_run_at: DateTime<Utc>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub parent_job_id: Option<String>,
+    #[serde(default = "default_worker_job_kind")]
+    pub job_kind: String,
+    #[serde(default)]
+    pub chunk_index: Option<u32>,
+    #[serde(default)]
+    pub chunk_meta_json: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1090,6 +1215,8 @@ impl RuntimePolicySnapshot {
                     .keyframe_interval_secs
                     .saturating_mul(24)
                     .max(24),
+                distributed_chunking: cfg.transcoder.distributed_chunking,
+                distributed_split_min_secs: cfg.transcoder.distributed_split_min_secs,
             },
             auth: AuthIdpAttachmentSpec {
                 mode: cfg.auth.mode.as_str().to_string(),
@@ -1228,6 +1355,12 @@ pub struct AdminJobRecord {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub is_lease_expired: bool,
+    #[serde(default = "default_worker_job_kind")]
+    pub job_kind: String,
+    #[serde(default)]
+    pub parent_job_id: Option<String>,
+    #[serde(default)]
+    pub chunk_index: Option<u32>,
 }
 
 /// Live upload session visibility record returned by `GET /v1/admin/uploads`.
@@ -1657,6 +1790,10 @@ impl WorkerEncryptionSpec {
     }
 }
 
+fn default_distributed_split_min_secs() -> u64 {
+    300
+}
+
 /// Transcoding and packaging configuration resolved by the Control Plane for a single job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1676,6 +1813,10 @@ pub struct WorkerTranscodeOptions {
     pub chunk_split_min_duration_secs: u32,
     pub chunk_segment_secs: u32,
     pub chunk_max_parallel: usize,
+    #[serde(default)]
+    pub distributed_chunking: bool,
+    #[serde(default = "default_distributed_split_min_secs")]
+    pub distributed_split_min_secs: u64,
     pub probe_timeout_secs: u64,
     pub transcode_timeout_secs: u64,
 }
@@ -1700,6 +1841,8 @@ impl Default for WorkerTranscodeOptions {
             chunk_split_min_duration_secs: 0,
             chunk_segment_secs: 20,
             chunk_max_parallel: 2,
+            distributed_chunking: false,
+            distributed_split_min_secs: default_distributed_split_min_secs(),
             probe_timeout_secs: 30,
             transcode_timeout_secs: 3600,
         }
@@ -1712,6 +1855,9 @@ impl Default for WorkerTranscodeOptions {
 pub struct WorkerCallbackUrls {
     pub heartbeat_url: Option<String>,
     pub presign_uploads_url: Option<String>,
+    pub presign_downloads_url: Option<String>,
+    pub fanout_url: Option<String>,
+    pub chunk_complete_url: Option<String>,
     pub progress_url: Option<String>,
     pub complete_url: Option<String>,
     pub fail_url: Option<String>,
@@ -1737,7 +1883,7 @@ fn default_worker_lease_secs() -> u64 {
 ///
 /// Redacts `lease_token` and `source_get_url` in [`fmt::Debug`] so presigned signatures and
 /// scoped tokens never leak into logs.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerJobManifest {
     pub job_id: String,
@@ -1761,6 +1907,12 @@ pub struct WorkerJobManifest {
     pub encryption: Option<WorkerEncryptionSpec>,
     #[serde(default = "default_worker_job_kind")]
     pub job_kind: String,
+    #[serde(default)]
+    pub parent_job_id: Option<String>,
+    #[serde(default)]
+    pub chunk_index: Option<u32>,
+    #[serde(default)]
+    pub chunk_meta: Option<DistributedChunkMeta>,
     pub callbacks: Option<WorkerCallbackUrls>,
     /// Optional per-tenant maximum source video duration enforced post-probe before transcode.
     #[serde(default)]
@@ -1768,6 +1920,13 @@ pub struct WorkerJobManifest {
     /// Optional per-tenant maximum source frame pixels (`width * height`) enforced post-probe before transcode.
     #[serde(default)]
     pub max_source_pixels: Option<u64>,
+}
+
+impl WorkerJobManifest {
+    /// Parses [`Self::job_kind`] into [`DistributedJobKind`], defaulting unknown/empty strings to `Full`.
+    pub fn parsed_job_kind(&self) -> DistributedJobKind {
+        self.job_kind.parse().unwrap_or(DistributedJobKind::Full)
+    }
 }
 
 impl Default for WorkerJobManifest {
@@ -1790,6 +1949,9 @@ impl Default for WorkerJobManifest {
             transcode: WorkerTranscodeOptions::default(),
             encryption: None,
             job_kind: default_worker_job_kind(),
+            parent_job_id: None,
+            chunk_index: None,
+            chunk_meta: None,
             callbacks: None,
             max_video_duration_secs: None,
             max_source_pixels: None,
@@ -1886,6 +2048,34 @@ pub enum WorkerHeartbeatStatus {
 pub struct WorkerHeartbeatResponse {
     pub status: WorkerHeartbeatStatus,
     pub lease_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Presigned object download instruction returned by `/v1/internal/workers/jobs/{id}/presign-downloads`.
+///
+/// Redacts `get_url` in [`fmt::Debug`] so presigned signatures never leak in logs.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerPresignedDownloadTarget {
+    pub key: String,
+    pub get_url: String,
+    pub headers: HashMap<String, String>,
+}
+
+impl fmt::Debug for WorkerPresignedDownloadTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerPresignedDownloadTarget")
+            .field("key", &self.key)
+            .field(
+                "get_url",
+                &if self.get_url.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
 }
 
 /// Presigned object upload instruction returned by `/v1/internal/workers/jobs/{id}/presign-uploads`.

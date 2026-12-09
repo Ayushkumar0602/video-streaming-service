@@ -14,8 +14,9 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool};
 use stream_core::{
-    CoreError, CoreResult, ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, QueueBackendKind,
-    QueueConfig, TranscodeJob, VideoStatus,
+    ChunkFanoutItem, CompletedChunkOutputs, CoreError, CoreResult, DistributedChunkMeta,
+    ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, QueueBackendKind, QueueConfig,
+    TranscodeJob, VideoStatus,
 };
 use stream_metadata::{check_tenant_active_jobs_quota_sqlite_tx, MetadataBackend};
 use tracing::debug;
@@ -310,6 +311,7 @@ impl JobQueue for SqliteJobQueue {
                  WHERE id = ?4
                  RETURNING id, video_id, source_key, attempts, max_attempts,
                            claimed_by, lease_expires_at, next_run_at, last_error,
+                           parent_job_id, job_kind, chunk_index, chunk_meta_json,
                            created_at, updated_at",
             )
             .bind(worker_id)
@@ -376,6 +378,7 @@ impl JobQueue for SqliteJobQueue {
                )
              RETURNING id, video_id, source_key, attempts, max_attempts,
                        claimed_by, lease_expires_at, next_run_at, last_error,
+                       parent_job_id, job_kind, chunk_index, chunk_meta_json,
                        created_at, updated_at",
         )
         .bind(worker_id)
@@ -389,6 +392,22 @@ impl JobQueue for SqliteJobQueue {
         let job = updated_row.as_ref().map(row_to_transcode_job).transpose()?;
         tx.commit().await?;
         Ok(job)
+    }
+
+    async fn get_job(&self, job_id: &str) -> CoreResult<Option<TranscodeJob>> {
+        validate_non_empty(job_id, "job_id")?;
+        let row = sqlx::query(
+            "SELECT id, video_id, source_key, attempts, max_attempts,
+                    claimed_by, lease_expires_at, next_run_at, last_error,
+                    parent_job_id, job_kind, chunk_index, chunk_meta_json,
+                    created_at, updated_at
+             FROM jobs WHERE id = ?1 LIMIT 1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_transcode_job).transpose()
     }
 
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()> {
@@ -526,7 +545,7 @@ impl JobQueue for SqliteJobQueue {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
             let row = sqlx::query(
-                "SELECT status, claimed_by, attempts, max_attempts FROM jobs WHERE id = ?1",
+                "SELECT status, claimed_by, attempts, max_attempts, parent_job_id FROM jobs WHERE id = ?1",
             )
             .bind(job_id)
             .fetch_optional(tx.conn())
@@ -544,6 +563,7 @@ impl JobQueue for SqliteJobQueue {
 
             let attempts: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
             let max_attempts: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
 
             let now = Utc::now();
             let now_ts = to_sqlite_ts(now);
@@ -575,6 +595,24 @@ impl JobQueue for SqliteJobQueue {
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
+
+            if next_status == "dead" {
+                if let Some(ref pid) = parent_job_id {
+                    sqlx::query(
+                        "UPDATE jobs
+                         SET status = 'cancelled',
+                             last_error = COALESCE(last_error, 'sibling distributed job dead-lettered'),
+                             updated_at = ?1
+                         WHERE parent_job_id = ?2 AND status = 'pending' AND id != ?3",
+                    )
+                    .bind(&now_ts)
+                    .bind(pid)
+                    .bind(job_id)
+                    .execute(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+                }
+            }
 
             debug!(
                 job_id = %job_id,
@@ -622,6 +660,376 @@ impl JobQueue for SqliteJobQueue {
     ) -> CoreResult<ExpiredLeaseSweepReport> {
         self.reclaim_or_deadletter_expired_leases_inner(now, retry_after_secs)
             .await
+    }
+
+    async fn enqueue_chunk_fanout(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
+        validate_non_empty(parent_job_id, "parent_job_id")?;
+        validate_non_empty(worker_id, "worker_id")?;
+        if expected_attempt == 0 {
+            return Err(CoreError::Validation(
+                "expected_attempt must be at least 1".to_string(),
+            ));
+        }
+        if chunks.is_empty() {
+            return Err(CoreError::Validation(
+                "chunks fan-out list must not be empty".to_string(),
+            ));
+        }
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let parent_row = sqlx::query(
+                "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts, j.job_kind, v.status AS video_status
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE j.id = ?1",
+            )
+            .bind(parent_job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("job '{parent_job_id}'")))?;
+
+            let status: String = parent_row.try_get("status").map_err(map_sqlx_err)?;
+            let claimed_by: Option<String> = parent_row.try_get("claimed_by").map_err(map_sqlx_err)?;
+            let attempts_raw: i64 = parent_row.try_get("attempts").map_err(map_sqlx_err)?;
+            let max_attempts_raw: i64 = parent_row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let job_kind: String = parent_row.try_get("job_kind").map_err(map_sqlx_err)?;
+            let video_id: String = parent_row.try_get("video_id").map_err(map_sqlx_err)?;
+            let video_status: String = parent_row.try_get("video_status").map_err(map_sqlx_err)?;
+
+            if status != "leased"
+                || claimed_by.as_deref() != Some(worker_id)
+                || attempts_raw != i64::from(expected_attempt)
+            {
+                return Err(CoreError::Conflict(format!(
+                    "parent job '{parent_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt} (status={status}, claimed_by={claimed_by:?}, attempts={attempts_raw})"
+                )));
+            }
+            if !matches!(job_kind.as_str(), "full" | "split") {
+                return Err(CoreError::Conflict(format!(
+                    "job '{parent_job_id}' with kind '{job_kind}' cannot fan out chunks"
+                )));
+            }
+            if matches!(
+                video_status.as_str(),
+                "deleted" | "deleting" | "ready" | "failed"
+            ) {
+                return Err(CoreError::Conflict(format!(
+                    "video '{video_id}' is in terminal status '{video_status}'"
+                )));
+            }
+
+            let now_ts = to_sqlite_ts(Utc::now());
+            let updated = sqlx::query(
+                "UPDATE jobs
+                 SET status = 'completed',
+                     job_kind = 'split',
+                     lease_expires_at = NULL,
+                     chunk_meta_json = COALESCE(?1, chunk_meta_json),
+                     updated_at = ?2
+                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4 AND attempts = ?5",
+            )
+            .bind(parent_meta_json)
+            .bind(&now_ts)
+            .bind(parent_job_id)
+            .bind(worker_id)
+            .bind(i64::from(expected_attempt))
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            if updated.rows_affected() != 1 {
+                return Err(CoreError::Conflict(format!(
+                    "parent job '{parent_job_id}' changed concurrently during fan-out"
+                )));
+            }
+
+            let mut created = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                let child_id = stream_core::new_id();
+                let row = sqlx::query(
+                    "INSERT INTO jobs (
+                        id, video_id, source_key, status, attempts, max_attempts,
+                        claimed_by, lease_expires_at, next_run_at, last_error,
+                        parent_job_id, job_kind, chunk_index, chunk_meta_json,
+                        created_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?3, 'pending', 0, ?4,
+                        NULL, NULL, ?5, NULL,
+                        ?6, 'chunk', ?7, ?8,
+                        ?5, ?5
+                    )
+                    RETURNING id, video_id, source_key, attempts, max_attempts,
+                              claimed_by, lease_expires_at, next_run_at, last_error,
+                              parent_job_id, job_kind, chunk_index, chunk_meta_json,
+                              created_at, updated_at",
+                )
+                .bind(&child_id)
+                .bind(&video_id)
+                .bind(&chunk.chunk_source_key)
+                .bind(max_attempts_raw)
+                .bind(&now_ts)
+                .bind(parent_job_id)
+                .bind(i64::from(chunk.chunk_index))
+                .bind(&chunk.chunk_meta_json)
+                .fetch_one(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+                created.push(row_to_transcode_job(&row)?);
+            }
+            Ok(created)
+        }
+        .await;
+
+        match res {
+            Ok(created) => {
+                tx.commit().await?;
+                Ok(created)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        validate_non_empty(chunk_job_id, "chunk_job_id")?;
+        validate_non_empty(worker_id, "worker_id")?;
+        if expected_attempt == 0 {
+            return Err(CoreError::Validation(
+                "expected_attempt must be at least 1".to_string(),
+            ));
+        }
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let chunk_row = sqlx::query(
+                "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts,
+                        j.parent_job_id, j.job_kind, j.chunk_index, v.status AS video_status
+                 FROM jobs j
+                 INNER JOIN videos v ON v.id = j.video_id
+                 WHERE j.id = ?1",
+            )
+            .bind(chunk_job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("job '{chunk_job_id}'")))?;
+
+            let status: String = chunk_row.try_get("status").map_err(map_sqlx_err)?;
+            let claimed_by: Option<String> = chunk_row.try_get("claimed_by").map_err(map_sqlx_err)?;
+            let attempts_raw: i64 = chunk_row.try_get("attempts").map_err(map_sqlx_err)?;
+            let max_attempts_raw: i64 = chunk_row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let job_kind: String = chunk_row.try_get("job_kind").map_err(map_sqlx_err)?;
+            let parent_job_id: Option<String> =
+                chunk_row.try_get("parent_job_id").map_err(map_sqlx_err)?;
+            let video_id: String = chunk_row.try_get("video_id").map_err(map_sqlx_err)?;
+            let video_status: String = chunk_row.try_get("video_status").map_err(map_sqlx_err)?;
+
+            if status != "leased"
+                || claimed_by.as_deref() != Some(worker_id)
+                || attempts_raw != i64::from(expected_attempt)
+            {
+                return Err(CoreError::Conflict(format!(
+                    "chunk job '{chunk_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt} (status={status}, claimed_by={claimed_by:?}, attempts={attempts_raw})"
+                )));
+            }
+            if job_kind != "chunk" {
+                return Err(CoreError::Conflict(format!(
+                    "job '{chunk_job_id}' is '{job_kind}', expected 'chunk'"
+                )));
+            }
+            let Some(parent_job_id) = parent_job_id.filter(|s| !s.trim().is_empty()) else {
+                return Err(CoreError::Validation(format!(
+                    "chunk job '{chunk_job_id}' is missing parent_job_id"
+                )));
+            };
+
+            let now_ts = to_sqlite_ts(Utc::now());
+            let updated = sqlx::query(
+                "UPDATE jobs
+                 SET status = 'completed',
+                     lease_expires_at = NULL,
+                     chunk_meta_json = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4 AND attempts = ?5 AND job_kind = 'chunk'",
+            )
+            .bind(chunk_meta_json)
+            .bind(&now_ts)
+            .bind(chunk_job_id)
+            .bind(worker_id)
+            .bind(i64::from(expected_attempt))
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            if updated.rows_affected() != 1 {
+                return Err(CoreError::Conflict(format!(
+                    "chunk job '{chunk_job_id}' changed concurrently during completion"
+                )));
+            }
+
+            let counts_row = sqlx::query(
+                "SELECT COUNT(*) AS total,
+                        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt
+                 FROM jobs
+                 WHERE parent_job_id = ?1 AND job_kind = 'chunk'",
+            )
+            .bind(&parent_job_id)
+            .fetch_one(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            let total: i64 = counts_row.try_get("total").map_err(map_sqlx_err)?;
+            let completed_cnt: i64 = counts_row
+                .try_get::<Option<i64>, _>("completed_cnt")
+                .map_err(map_sqlx_err)?
+                .unwrap_or(0);
+
+            if total > 0 && video_status == "processing" {
+                let chunk_pct = (20 + ((completed_cnt * 60) / total)).clamp(20, 80);
+                let stage_detail = if completed_cnt >= total {
+                    "stitching_chunks".to_string()
+                } else {
+                    format!("transcoding_chunks ({completed_cnt}/{total})")
+                };
+                sqlx::query(
+                    "UPDATE videos
+                     SET progress_pct = CASE WHEN progress_pct < ?1 THEN ?1 ELSE progress_pct END,
+                         stage_detail = ?2,
+                         updated_at = ?3
+                     WHERE id = ?4 AND status = 'processing'",
+                )
+                .bind(chunk_pct)
+                .bind(&stage_detail)
+                .bind(&now_ts)
+                .bind(&video_id)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
+            if total == 0
+                || completed_cnt < total
+                || matches!(
+                    video_status.as_str(),
+                    "deleted" | "deleting" | "failed" | "ready"
+                )
+            {
+                return Ok(None);
+            }
+
+            let parent_row = sqlx::query(
+                "SELECT source_key, chunk_meta_json FROM jobs WHERE id = ?1 LIMIT 1",
+            )
+            .bind(&parent_job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            let (parent_source_key, parent_meta_raw) = match parent_row {
+                Some(r) => (
+                    r.try_get::<String, _>("source_key").map_err(map_sqlx_err)?,
+                    r.try_get::<Option<String>, _>("chunk_meta_json")
+                        .map_err(map_sqlx_err)?,
+                ),
+                None => (String::new(), None),
+            };
+
+            let mut stitch_meta: DistributedChunkMeta = parent_meta_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+
+            let sibling_rows = sqlx::query(
+                "SELECT chunk_index, chunk_meta_json
+                 FROM jobs
+                 WHERE parent_job_id = ?1 AND job_kind = 'chunk'
+                 ORDER BY chunk_index ASC, id ASC",
+            )
+            .bind(&parent_job_id)
+            .fetch_all(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let mut completed_chunks = Vec::with_capacity(sibling_rows.len());
+            for sib in sibling_rows {
+                let c_idx_raw: Option<i64> = sib.try_get("chunk_index").map_err(map_sqlx_err)?;
+                let c_idx = u32::try_from(c_idx_raw.unwrap_or(0)).unwrap_or(0);
+                let sib_meta_raw: Option<String> =
+                    sib.try_get("chunk_meta_json").map_err(map_sqlx_err)?;
+                let sib_meta: DistributedChunkMeta = sib_meta_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                completed_chunks.push(CompletedChunkOutputs {
+                    chunk_index: sib_meta.chunk_index.unwrap_or(c_idx),
+                    tracks: sib_meta.chunk_output_keys,
+                    stage_timings_ms: sib_meta.stage_timings_ms,
+                });
+            }
+            completed_chunks.sort_by_key(|c| c.chunk_index);
+            stitch_meta.completed_chunks = completed_chunks;
+            stitch_meta.total_chunks = Some(stitch_meta.completed_chunks.len() as u32);
+            let stitch_meta_json = serde_json::to_string(&stitch_meta).map_err(|err| {
+                CoreError::External(format!("failed serializing stitch chunk_meta_json: {err}"))
+            })?;
+
+            let stitch_id = stream_core::new_id();
+            let inserted = sqlx::query(
+                "INSERT INTO jobs (
+                    id, video_id, source_key, status, attempts, max_attempts,
+                    claimed_by, lease_expires_at, next_run_at, last_error,
+                    parent_job_id, job_kind, chunk_index, chunk_meta_json,
+                    created_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, 'pending', 0, ?4,
+                    NULL, NULL, ?5, NULL,
+                    ?6, 'stitch', NULL, ?7,
+                    ?5, ?5
+                )
+                ON CONFLICT (parent_job_id) WHERE job_kind = 'stitch' AND parent_job_id IS NOT NULL DO NOTHING
+                RETURNING id, video_id, source_key, attempts, max_attempts,
+                          claimed_by, lease_expires_at, next_run_at, last_error,
+                          parent_job_id, job_kind, chunk_index, chunk_meta_json,
+                          created_at, updated_at",
+            )
+            .bind(&stitch_id)
+            .bind(&video_id)
+            .bind(&parent_source_key)
+            .bind(max_attempts_raw)
+            .bind(&now_ts)
+            .bind(&parent_job_id)
+            .bind(&stitch_meta_json)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            inserted.as_ref().map(row_to_transcode_job).transpose()
+        }
+        .await;
+
+        match res {
+            Ok(maybe_stitch) => {
+                tx.commit().await?;
+                Ok(maybe_stitch)
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -708,7 +1116,8 @@ impl SqliteJobQueue {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
             let expired_rows = sqlx::query(
-                "SELECT j.id, j.video_id, j.attempts, j.max_attempts, j.claimed_by, v.status AS video_status
+                "SELECT j.id, j.video_id, j.attempts, j.max_attempts, j.claimed_by,
+                        j.job_kind, j.parent_job_id, v.status AS video_status
                  FROM jobs j
                  INNER JOIN videos v ON v.id = j.video_id
                  WHERE j.status = 'leased'
@@ -731,6 +1140,9 @@ impl SqliteJobQueue {
                 let attempts: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
                 let max_attempts: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
                 let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
+                let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
+                let parent_job_id: Option<String> =
+                    row.try_get("parent_job_id").map_err(map_sqlx_err)?;
                 let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
                 let worker_label = claimed_by.as_deref().unwrap_or("unknown");
 
@@ -780,18 +1192,32 @@ impl SqliteJobQueue {
                     .map_err(map_sqlx_err)?;
 
                     if updated.rows_affected() == 1 {
-                        sqlx::query(
-                            "UPDATE videos
-                             SET status = 'queued',
-                                 stage_detail = 'worker lease expired; re-queued',
-                                 updated_at = ?1
-                             WHERE id = ?2 AND status IN ('processing', 'uploading')",
-                        )
-                        .bind(&now_ts)
-                        .bind(&video_id)
-                        .execute(tx.conn())
-                        .await
-                        .map_err(map_sqlx_err)?;
+                        if matches!(job_kind.as_str(), "chunk" | "stitch") {
+                            sqlx::query(
+                                "UPDATE videos
+                                 SET stage_detail = 'worker chunk lease expired; re-queued',
+                                     updated_at = ?1
+                                 WHERE id = ?2 AND status = 'processing'",
+                            )
+                            .bind(&now_ts)
+                            .bind(&video_id)
+                            .execute(tx.conn())
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        } else {
+                            sqlx::query(
+                                "UPDATE videos
+                                 SET status = 'queued',
+                                     stage_detail = 'worker lease expired; re-queued',
+                                     updated_at = ?1
+                                 WHERE id = ?2 AND status IN ('processing', 'uploading')",
+                            )
+                            .bind(&now_ts)
+                            .bind(&video_id)
+                            .execute(tx.conn())
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
                         report.requeued.push((job_id, video_id));
                     }
                 } else {
@@ -830,7 +1256,22 @@ impl SqliteJobQueue {
                         .await
                         .map_err(map_sqlx_err)?;
                         if vid_updated.rows_affected() == 1 {
-                            report.dead_lettered.push((job_id, video_id, dead_msg));
+                            report.dead_lettered.push((job_id.clone(), video_id, dead_msg));
+                        }
+                        if let Some(ref pid) = parent_job_id {
+                            sqlx::query(
+                                "UPDATE jobs
+                                 SET status = 'cancelled',
+                                     last_error = COALESCE(last_error, 'sibling distributed job dead-lettered'),
+                                     updated_at = ?1
+                                 WHERE parent_job_id = ?2 AND status = 'pending' AND id != ?3",
+                            )
+                            .bind(&now_ts)
+                            .bind(pid)
+                            .bind(&job_id)
+                            .execute(tx.conn())
+                            .await
+                            .map_err(map_sqlx_err)?;
                         }
                     }
                 }
@@ -975,6 +1416,15 @@ fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {
     let next_run_at_raw: String = row.try_get("next_run_at").map_err(map_sqlx_err)?;
     let created_at_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
     let updated_at_raw: String = row.try_get("updated_at").map_err(map_sqlx_err)?;
+    let parent_job_id: Option<String> = row.try_get("parent_job_id").unwrap_or(None);
+    let job_kind: String = row
+        .try_get::<String, _>("job_kind")
+        .unwrap_or_else(|_| "full".to_string());
+    let chunk_index_raw: Option<i64> = row.try_get("chunk_index").unwrap_or(None);
+    let chunk_index = chunk_index_raw
+        .map(|v| i64_to_u32(v, "chunk_index"))
+        .transpose()?;
+    let chunk_meta_json: Option<String> = row.try_get("chunk_meta_json").unwrap_or(None);
 
     Ok(TranscodeJob {
         id: row.try_get("id").map_err(map_sqlx_err)?,
@@ -989,6 +1439,10 @@ fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {
             .transpose()?,
         next_run_at: from_sqlite_ts(&next_run_at_raw, "next_run_at")?,
         last_error: row.try_get("last_error").map_err(map_sqlx_err)?,
+        parent_job_id,
+        job_kind,
+        chunk_index,
+        chunk_meta_json,
         created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
     })

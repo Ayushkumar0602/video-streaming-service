@@ -30,14 +30,14 @@ pub use process::{
 pub use splitter::{
     build_audio_extract_args, build_chunk_video_args, build_chunk_video_args_with_hw_options,
     build_chunk_video_args_with_options, build_concat_args, build_concat_list_content,
-    build_gop_split_args, should_split_transcode,
+    build_direct_cmaf_concat_args, build_gop_split_args, should_split_transcode,
 };
 pub use transcoder::{
     build_ffmpeg_args, build_ffmpeg_args_with_hw_options, build_ffmpeg_args_with_options,
     build_remux_copy_args, build_storyboard_args, build_storyboard_vtt, build_thumbnail_args,
     build_video_ladder_args, build_video_ladder_args_with_hw_options, collect_sorted_chunks_with,
     collect_valid_chunks_parallel, collect_valid_chunks_parallel_with, compute_storyboard_plan,
-    is_zero_copy_hw_compatible, map_nvenc_preset, max_fps_exceeds_cap, parse_progress_line,
-    resolve_effective_preset, resolve_per_chunk_threads, FfmpegTranscoder, StoryboardPlan,
-    VideoTranscodeOptions,
+    concat_rungs_parallel_with, is_zero_copy_hw_compatible, map_nvenc_preset, max_fps_exceeds_cap,
+    parse_progress_line, resolve_effective_preset, resolve_per_chunk_threads, FfmpegTranscoder,
+    StoryboardPlan, VideoTranscodeOptions,
 };

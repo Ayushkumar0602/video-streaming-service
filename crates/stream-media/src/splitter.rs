@@ -185,8 +185,19 @@ pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> 
     Ok(out)
 }
 
-/// Builds the stream-copy `ffmpeg -f concat` command stitching encoded rung chunks into `output_mp4`.
+/// Builds the stream-copy `ffmpeg -f concat` command stitching encoded rung chunks into `output_mp4`
+/// with `-movflags +faststart` enabled for standalone MP4 delivery.
 pub fn build_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
+    build_concat_args_inner(list_file, output_mp4, true)
+}
+
+/// Builds the stream-copy `ffmpeg -f concat` command stitching encoded rung chunks into `output_mp4`
+/// without `-movflags +faststart`, avoiding a redundant second-pass rewrite before CMAF packaging.
+pub fn build_direct_cmaf_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
+    build_concat_args_inner(list_file, output_mp4, false)
+}
+
+fn build_concat_args_inner(list_file: &Path, output_mp4: &Path, faststart: bool) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
@@ -203,10 +214,11 @@ pub fn build_concat_args(list_file: &Path, output_mp4: &Path) -> Vec<String> {
         list_file.to_string_lossy().into_owned(),
         "-c".to_string(),
         "copy".to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        output_mp4.to_string_lossy().into_owned(),
     ];
+    if faststart {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+    args.push(output_mp4.to_string_lossy().into_owned());
     harden_ffmpeg_input_args(&mut args);
     args
 }

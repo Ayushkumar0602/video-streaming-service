@@ -13,11 +13,12 @@ use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use stream_core::{
     manifest::normalize_profile_delivery_options, parse_manifest_stream, validate_manifest_stream,
-    validate_storage_profiles, ClusterEvent, CoreError, DeploymentManifestRecord,
-    JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata, ManifestResource,
-    MetadataStoreAttachmentSpec, PlatformManifestSpec, PlatformManifestV1, RuntimePolicySnapshot,
-    SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec,
-    StorageProfileRecord, StorageProfileRegistry, StorageProfileSettingsPatch, TenantScope,
+    validate_storage_profiles, validate_tenant_quota_id, validate_tenant_quotas_batch, AuthMode,
+    ClusterEvent, CoreError, DeploymentManifestRecord, JobQueueAttachmentSpec,
+    ManifestDryRunReport, ManifestMetadata, ManifestResource, MetadataStoreAttachmentSpec,
+    PlatformManifestSpec, PlatformManifestV1, PlaybackPlaneSpec, RuntimePolicySnapshot,
+    SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec, StorageProfileRecord, StorageProfileRegistry,
+    StorageProfileSettingsPatch, TenantQuotaPolicy, TenantQuotaSpec, TenantScope,
     MANIFEST_API_VERSION, MANIFEST_KIND,
 };
 
@@ -51,6 +52,8 @@ pub struct ManifestBatchResponse {
     pub applied_resources: usize,
     pub storage_profiles_reconciled: Vec<String>,
     pub storage_profiles_pruned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tenant_quotas_reconciled: Vec<String>,
     pub runtime_policy: Option<RuntimePolicySnapshot>,
     pub revision: Option<ManifestRevisionSummary>,
     pub warnings: Vec<String>,
@@ -208,6 +211,10 @@ pub async fn dry_run_manifest(
         parsed.spec.edge_delivery.edge_signing_mode.as_deref(),
         &mut warnings,
     );
+    collect_playback_plane_warnings(
+        parsed.spec.playback_plane.as_ref(),
+        &mut warnings,
+    );
     if parsed.spec.compute.topology != state.config.server.mode.as_str()
         && parsed.spec.compute.topology != "embedded"
     {
@@ -274,10 +281,30 @@ pub async fn apply_manifest(
     preflight_storage_profiles(&state, &profile_refs, true).await?;
 
     reconcile_manifest_profiles(&state, &parsed).await?;
+    let prior_quotas = state.metadata.list_tenant_quotas().await?;
+    if let Some(ref quotas) = parsed.spec.quotas {
+        if let Err(err) = reconcile_tenant_quotas(&state, quotas).await {
+            let reconciled_tids: Vec<String> = quotas
+                .iter()
+                .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+                .collect();
+            compensate_tenant_quotas(&state, &prior_quotas, &reconciled_tids).await;
+            return Err(err);
+        }
+    }
 
     let current_policy = load_effective_runtime_policy(&state).await?;
     let next_policy = policy_from_deployment_manifest(&current_policy, &parsed);
-    persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
+    if let Err(err) = persist_and_broadcast_runtime_policy(&state, &next_policy).await {
+        if let Some(ref quotas) = parsed.spec.quotas {
+            let reconciled_tids: Vec<String> = quotas
+                .iter()
+                .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+                .collect();
+            compensate_tenant_quotas(&state, &prior_quotas, &reconciled_tids).await;
+        }
+        return Err(err);
+    }
 
     let actor = scope
         .subject
@@ -338,19 +365,29 @@ pub async fn batch_manifests(
         validate_manifest_stream(&resources, state.config.webhooks.allow_private_urls)?;
 
     let mut all_profiles: Vec<&StorageProfileManifestSpec> = Vec::new();
+    let mut all_quotas: Vec<&TenantQuotaSpec> = Vec::new();
     let mut has_storage_declarations = false;
     for resource in &resources {
         match resource {
             ManifestResource::Deployment(m) => {
                 has_storage_declarations = true;
                 all_profiles.extend(m.spec.storage_profiles.iter());
+                if let Some(ref quotas) = m.spec.quotas {
+                    all_quotas.extend(quotas.iter());
+                }
             }
             ManifestResource::StorageProfile(sp) => {
                 has_storage_declarations = true;
                 all_profiles.push(&sp.spec);
             }
+            ManifestResource::TenantQuota(tq) => {
+                all_quotas.push(&tq.spec);
+            }
             ManifestResource::RuntimePolicy(_) | ManifestResource::DispatchPolicy(_) => {}
         }
+    }
+    if !all_quotas.is_empty() {
+        validate_tenant_quotas_batch(all_quotas.iter().copied())?;
     }
     if !all_profiles.is_empty() {
         warnings.extend(validate_storage_profiles(
@@ -407,6 +444,12 @@ pub async fn batch_manifests(
         }
     }
 
+    let existing_quotas = state.metadata.list_tenant_quotas().await?;
+    let existing_quotas_by_tid: HashMap<String, TenantQuotaPolicy> = existing_quotas
+        .iter()
+        .map(|q| (q.tenant_id.clone(), q.clone()))
+        .collect();
+
     // 3. Compute proposed runtime policy, redacted YAML stream, and diff summary.
     let current_policy = load_effective_runtime_policy(&state).await?;
     let mut next_policy = current_policy.clone();
@@ -423,29 +466,59 @@ pub async fn batch_manifests(
                     m.spec.edge_delivery.edge_signing_mode.as_deref(),
                     &mut warnings,
                 );
+                collect_playback_plane_warnings(m.spec.playback_plane.as_ref(), &mut warnings);
                 policy_changed = true;
                 last_deployment = Some(m.as_ref());
             }
             ManifestResource::RuntimePolicy(rp) => {
-                next_policy.media = rp.spec.media_defaults.clone();
+                let mut next_media = rp.spec.media_defaults.clone();
+                if rp.spec.distributed_transcode.is_none()
+                    && !next_media.distributed_chunking
+                    && next_media.distributed_split_min_secs == 300
+                {
+                    next_media.distributed_chunking = next_policy.media.distributed_chunking;
+                    next_media.distributed_split_min_secs =
+                        next_policy.media.distributed_split_min_secs;
+                }
+                if rp.api_version.trim() == MANIFEST_API_VERSION && next_media.max_fps.is_none() {
+                    next_media.max_fps = next_policy.media.max_fps;
+                }
+                if let Some(ref dt) = rp.spec.distributed_transcode {
+                    if let Some(enabled) = dt.enabled {
+                        next_media.distributed_chunking = enabled;
+                    }
+                    if let Some(split_min_secs) = dt.split_min_secs {
+                        next_media.distributed_split_min_secs = split_min_secs;
+                    }
+                }
+                next_policy.media = next_media;
                 next_policy.auth = rp.spec.auth_idp.clone();
                 next_policy.abr_player = rp.spec.abr_player.clone();
                 next_policy.retention = rp.spec.retention.clone();
                 next_policy.security = rp.spec.security.clone();
                 next_policy.observability = rp.spec.observability.clone();
                 next_policy.edge_delivery = rp.spec.edge_delivery.clone();
+                if let Some(ref pp) = rp.spec.playback_plane {
+                    if let Some(auth_mode) = pp.auth_mode {
+                        next_policy.auth.mode = auth_mode.as_str().to_string();
+                    }
+                    if let Some(suppress) = pp.suppress_unsigned_direct_urls {
+                        next_policy.abr_player.direct_segment_uris = !suppress;
+                    }
+                }
                 collect_edge_signing_config_warnings(
                     &state,
                     rp.spec.edge_delivery.edge_signing_mode.as_deref(),
                     &mut warnings,
                 );
+                collect_playback_plane_warnings(rp.spec.playback_plane.as_ref(), &mut warnings);
                 policy_changed = true;
             }
             ManifestResource::DispatchPolicy(dp) => {
                 next_policy.dispatch = dp.spec.redacted();
                 policy_changed = true;
             }
-            ManifestResource::StorageProfile(_) => {}
+            ManifestResource::StorageProfile(_) | ManifestResource::TenantQuota(_) => {}
         }
         redacted_docs.push(resource.redacted().to_yaml()?);
     }
@@ -454,6 +527,15 @@ pub async fn batch_manifests(
     let reconciled_ids: Vec<String> = all_profiles
         .iter()
         .map(|p| p.id.trim().to_ascii_lowercase())
+        .collect();
+    let reconciled_quota_ids: Vec<String> = all_quotas
+        .iter()
+        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+        .collect();
+    let changed_quota_ids: Vec<String> = all_quotas
+        .iter()
+        .filter(|q| tenant_quota_differs(q, &existing_quotas_by_tid))
+        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
         .collect();
     let current_default_loc = state.storage_resolver.default_upload_location();
     let changed_profile_ids: Vec<String> = all_profiles
@@ -467,6 +549,7 @@ pub async fn batch_manifests(
         policy_changed,
         &changed_profile_ids,
         &prune_targets,
+        &changed_quota_ids,
     );
     if let Some(deployment) = last_deployment {
         let current_manifest = build_effective_redacted_manifest(&state).await?;
@@ -486,6 +569,7 @@ pub async fn batch_manifests(
             applied_resources: resources.len(),
             storage_profiles_reconciled: reconciled_ids,
             storage_profiles_pruned: prune_targets,
+            tenant_quotas_reconciled: reconciled_quota_ids,
             runtime_policy: policy_changed.then_some(next_policy.redacted()),
             revision: None,
             warnings,
@@ -513,11 +597,14 @@ pub async fn batch_manifests(
     let mutation_res = execute_batch_mutations(
         &state,
         &scope,
-        &all_profiles,
-        &prune_targets,
-        policy_changed.then_some(&next_policy),
-        last_deployment,
-        actor,
+        BatchMutationPlan {
+            all_profiles: &all_profiles,
+            prune_targets: &prune_targets,
+            all_quotas: &all_quotas,
+            next_policy: policy_changed.then_some(&next_policy),
+            last_deployment,
+            actor,
+        },
     )
     .await;
 
@@ -531,6 +618,8 @@ pub async fn batch_manifests(
                 &prune_targets,
                 &prior_default_target,
                 prior_runtime_policy.as_ref(),
+                &existing_quotas,
+                &reconciled_quota_ids,
             )
             .await;
             return Err(err);
@@ -556,6 +645,7 @@ pub async fn batch_manifests(
                 "applied_resources": resources.len(),
                 "storage_profiles_reconciled": reconciled_ids,
                 "storage_profiles_pruned": prune_targets,
+                "tenant_quotas_reconciled": reconciled_quota_ids,
                 "runtime_policy_version": saved_policy.as_ref().map(|p| p.version),
                 "warnings": warnings,
             }),
@@ -568,6 +658,7 @@ pub async fn batch_manifests(
         applied_resources: resources.len(),
         storage_profiles_reconciled: reconciled_ids,
         storage_profiles_pruned: prune_targets,
+        tenant_quotas_reconciled: reconciled_quota_ids,
         runtime_policy: saved_policy,
         revision: revision_summary,
         warnings,
@@ -621,6 +712,20 @@ pub async fn rollback_manifest(
         }
     }
     state.storage_resolver.sync_from_store().await?;
+
+    if let Some(ref target_quotas) = target_manifest.spec.quotas {
+        let existing_quotas = state.metadata.list_tenant_quotas().await?;
+        let keep_tids: HashSet<String> = target_quotas
+            .iter()
+            .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+            .collect();
+        reconcile_tenant_quotas_slice(&state, target_quotas).await?;
+        for prev in existing_quotas {
+            if !keep_tids.contains(&prev.tenant_id) {
+                let _ = state.metadata.delete_tenant_quota(&prev.tenant_id).await;
+            }
+        }
+    }
 
     let current_policy = load_effective_runtime_policy(&state).await?;
     let next_policy = policy_from_deployment_manifest(&current_policy, &target_manifest);
@@ -714,6 +819,12 @@ async fn build_effective_redacted_manifest(
 ) -> Result<PlatformManifestV1, ApiError> {
     let policy = load_effective_runtime_policy(state).await?;
     let live_profiles = export_live_storage_profiles(state).await;
+    let live_quotas = state.metadata.list_tenant_quotas().await?;
+    let exported_quotas = if live_quotas.is_empty() {
+        None
+    } else {
+        Some(live_quotas.iter().map(TenantQuotaSpec::from).collect())
+    };
 
     if let Some(active) = state.metadata.get_active_deployment_manifest().await? {
         if let Ok(mut parsed) = PlatformManifestV1::parse_yaml_or_json(&active.manifest_yaml) {
@@ -727,6 +838,22 @@ async fn build_effective_redacted_manifest(
             parsed.spec.edge_delivery = policy.edge_delivery.clone();
             if let Some(profiles) = live_profiles {
                 parsed.spec.storage_profiles = profiles;
+            }
+            if exported_quotas.is_some() {
+                parsed.spec.quotas = exported_quotas;
+            }
+            if let Some(ref mut dt) = parsed.spec.distributed_transcode {
+                dt.enabled = Some(policy.media.distributed_chunking);
+                dt.split_min_secs = Some(policy.media.distributed_split_min_secs);
+            }
+            if let Some(ref mut pp) = parsed.spec.playback_plane {
+                if let Ok(mode) = policy.auth.mode.trim().parse::<AuthMode>() {
+                    pp.auth_mode = Some(mode);
+                }
+                if pp.suppress_unsigned_direct_urls.is_some() {
+                    pp.suppress_unsigned_direct_urls =
+                        Some(!policy.abr_player.direct_segment_uris);
+                }
             }
             return Ok(parsed.redacted());
         }
@@ -777,6 +904,9 @@ async fn build_effective_redacted_manifest(
             security: policy.security,
             observability: policy.observability,
             edge_delivery: policy.edge_delivery,
+            playback_plane: None,
+            distributed_transcode: None,
+            quotas: exported_quotas,
         },
     };
     Ok(manifest.redacted())
@@ -797,7 +927,26 @@ fn policy_from_deployment_manifest(
     manifest: &PlatformManifestV1,
 ) -> RuntimePolicySnapshot {
     let mut next = current.clone();
-    next.media = manifest.spec.media_defaults.clone();
+    let mut next_media = manifest.spec.media_defaults.clone();
+    if manifest.spec.distributed_transcode.is_none()
+        && !next_media.distributed_chunking
+        && next_media.distributed_split_min_secs == 300
+    {
+        next_media.distributed_chunking = current.media.distributed_chunking;
+        next_media.distributed_split_min_secs = current.media.distributed_split_min_secs;
+    }
+    if manifest.api_version.trim() == MANIFEST_API_VERSION && next_media.max_fps.is_none() {
+        next_media.max_fps = current.media.max_fps;
+    }
+    if let Some(ref dt) = manifest.spec.distributed_transcode {
+        if let Some(enabled) = dt.enabled {
+            next_media.distributed_chunking = enabled;
+        }
+        if let Some(split_min_secs) = dt.split_min_secs {
+            next_media.distributed_split_min_secs = split_min_secs;
+        }
+    }
+    next.media = next_media;
     next.auth = manifest.spec.auth_idp.clone();
     next.dispatch = manifest.spec.compute.redacted();
     next.abr_player = manifest.spec.abr_player.clone();
@@ -805,7 +954,29 @@ fn policy_from_deployment_manifest(
     next.security = manifest.spec.security.clone();
     next.observability = manifest.spec.observability.clone();
     next.edge_delivery = manifest.spec.edge_delivery.clone();
+    if let Some(ref pp) = manifest.spec.playback_plane {
+        if let Some(auth_mode) = pp.auth_mode {
+            next.auth.mode = auth_mode.as_str().to_string();
+        }
+        if let Some(suppress) = pp.suppress_unsigned_direct_urls {
+            next.abr_player.direct_segment_uris = !suppress;
+        }
+    }
     next
+}
+
+fn collect_playback_plane_warnings(
+    playback: Option<&PlaybackPlaneSpec>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(pp) = playback else {
+        return;
+    };
+    if pp.streams_rate_limit_rps.is_some() || pp.streams_rate_limit_burst.is_some() {
+        warnings.push(
+            "playback_plane.streams_rate_limit_* changes require restarting stream-playback processes to reconfigure rate limiters".to_string(),
+        );
+    }
 }
 
 fn collect_edge_signing_config_warnings(
@@ -989,14 +1160,65 @@ async fn preflight_storage_profiles(
     Ok(())
 }
 
+async fn reconcile_tenant_quotas(
+    state: &AppState,
+    quotas: &[TenantQuotaSpec],
+) -> Result<(), ApiError> {
+    let refs: Vec<&TenantQuotaSpec> = quotas.iter().collect();
+    reconcile_tenant_quotas_refs(state, &refs).await
+}
+
+async fn reconcile_tenant_quotas_slice(
+    state: &AppState,
+    quotas: &[TenantQuotaSpec],
+) -> Result<(), ApiError> {
+    reconcile_tenant_quotas(state, quotas).await
+}
+
+async fn reconcile_tenant_quotas_refs(
+    state: &AppState,
+    quotas: &[&TenantQuotaSpec],
+) -> Result<(), ApiError> {
+    for quota in quotas {
+        let policy = quota.to_policy()?;
+        state.metadata.upsert_tenant_quota(&policy).await?;
+    }
+    Ok(())
+}
+
+async fn compensate_tenant_quotas(
+    state: &AppState,
+    prior_quotas: &[TenantQuotaPolicy],
+    reconciled_tids: &[String],
+) {
+    let prior_by_tid: HashMap<&str, &TenantQuotaPolicy> = prior_quotas
+        .iter()
+        .map(|q| (q.tenant_id.as_str(), q))
+        .collect();
+    for tid in reconciled_tids {
+        if let Some(prev) = prior_by_tid.get(tid.as_str()) {
+            if let Err(err) = state.metadata.upsert_tenant_quota(prev).await {
+                tracing::warn!(tenant_id = %tid, error = %err, "batch compensation failed restoring prior tenant quota");
+            }
+        } else if let Err(err) = state.metadata.delete_tenant_quota(tid).await {
+            tracing::warn!(tenant_id = %tid, error = %err, "batch compensation failed deleting new tenant quota");
+        }
+    }
+}
+
+struct BatchMutationPlan<'a> {
+    all_profiles: &'a [&'a StorageProfileManifestSpec],
+    prune_targets: &'a [String],
+    all_quotas: &'a [&'a TenantQuotaSpec],
+    next_policy: Option<&'a RuntimePolicySnapshot>,
+    last_deployment: Option<&'a PlatformManifestV1>,
+    actor: Option<String>,
+}
+
 async fn execute_batch_mutations(
     state: &AppState,
     scope: &TenantScope,
-    all_profiles: &[&StorageProfileManifestSpec],
-    prune_targets: &[String],
-    next_policy: Option<&RuntimePolicySnapshot>,
-    last_deployment: Option<&PlatformManifestV1>,
-    actor: Option<String>,
+    plan: BatchMutationPlan<'_>,
 ) -> Result<
     (
         Option<RuntimePolicySnapshot>,
@@ -1004,17 +1226,17 @@ async fn execute_batch_mutations(
     ),
     ApiError,
 > {
-    if !all_profiles.is_empty() {
-        reconcile_storage_profiles(state, all_profiles).await?;
+    if !plan.all_profiles.is_empty() {
+        reconcile_storage_profiles(state, plan.all_profiles).await?;
     }
-    if !prune_targets.is_empty() {
+    if !plan.prune_targets.is_empty() {
         if let Some(registry) = state.storage_resolver.as_profile_registry() {
             let admin_scope = TenantScope {
                 tenant_id: None,
                 subject: scope.subject.clone(),
                 roles: vec!["admin".into()],
             };
-            for target_id in prune_targets {
+            for target_id in plan.prune_targets {
                 registry
                     .delete_profile(target_id, &admin_scope, false)
                     .await?;
@@ -1022,14 +1244,18 @@ async fn execute_batch_mutations(
         }
     }
 
-    let saved_policy = if let Some(policy) = next_policy {
+    if !plan.all_quotas.is_empty() {
+        reconcile_tenant_quotas_refs(state, plan.all_quotas).await?;
+    }
+
+    let saved_policy = if let Some(policy) = plan.next_policy {
         Some(persist_and_broadcast_runtime_policy(state, policy).await?)
     } else {
         None
     };
 
-    let saved_revision = if let Some(deployment) = last_deployment {
-        Some(persist_redacted_revision(state, deployment, actor, "active").await?)
+    let saved_revision = if let Some(deployment) = plan.last_deployment {
+        Some(persist_redacted_revision(state, deployment, plan.actor, "active").await?)
     } else {
         None
     };
@@ -1037,6 +1263,7 @@ async fn execute_batch_mutations(
     Ok((saved_policy, saved_revision))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn compensate_batch_step4(
     state: &AppState,
     prior_profiles: &HashMap<String, StorageProfileRecord>,
@@ -1044,6 +1271,8 @@ async fn compensate_batch_step4(
     prune_targets: &[String],
     prior_default_target: &str,
     prior_runtime_policy: Option<&RuntimePolicySnapshot>,
+    prior_quotas: &[TenantQuotaPolicy],
+    reconciled_quota_ids: &[String],
 ) {
     let mut touched: HashSet<String> = HashSet::new();
     for id in reconciled_ids.iter().chain(prune_targets.iter()) {
@@ -1106,6 +1335,10 @@ async fn compensate_batch_step4(
                 version: prior_profiles.get(id).map_or(0, |p| p.version),
             })
             .await;
+    }
+
+    if !reconciled_quota_ids.is_empty() {
+        compensate_tenant_quotas(state, prior_quotas, reconciled_quota_ids).await;
     }
 
     if let Some(prev_policy) = prior_runtime_policy {
@@ -1303,12 +1536,30 @@ fn storage_profile_differs(
     false
 }
 
+fn tenant_quota_differs(
+    quota: &TenantQuotaSpec,
+    existing_by_tid: &HashMap<String, TenantQuotaPolicy>,
+) -> bool {
+    let Ok(tid) = validate_tenant_quota_id(&quota.tenant_id) else {
+        return true;
+    };
+    let Some(existing) = existing_by_tid.get(&tid) else {
+        return true;
+    };
+    existing.max_storage_bytes != quota.max_storage_bytes
+        || existing.max_concurrent_uploads != quota.max_concurrent_uploads
+        || existing.max_active_jobs != quota.max_active_jobs
+        || existing.max_video_duration_secs != quota.max_video_duration_secs
+        || existing.max_source_pixels != quota.max_source_pixels
+}
+
 fn compute_batch_diff_items(
     current: &RuntimePolicySnapshot,
     next: &RuntimePolicySnapshot,
     policy_changed: bool,
     changed_profile_ids: &[String],
     prune_targets: &[String],
+    changed_quota_ids: &[String],
 ) -> Vec<String> {
     let mut diffs = Vec::new();
     if !changed_profile_ids.is_empty() {
@@ -1321,6 +1572,12 @@ fn compute_batch_diff_items(
         diffs.push(format!(
             "storage_profiles pruned: {}",
             prune_targets.join(", ")
+        ));
+    }
+    if !changed_quota_ids.is_empty() {
+        diffs.push(format!(
+            "tenant_quotas changed: {}",
+            changed_quota_ids.join(", ")
         ));
     }
     if policy_changed {
@@ -1402,6 +1659,21 @@ fn compute_manifest_diff(current: &PlatformManifestV1, next: &PlatformManifestV1
     }
     if current.spec.media_defaults != next.spec.media_defaults {
         diffs.push("media_defaults updated".to_string());
+    }
+    if next.spec.distributed_transcode.is_some()
+        && current.spec.distributed_transcode != next.spec.distributed_transcode
+    {
+        diffs.push("distributed_transcode updated".to_string());
+    }
+    if next.spec.playback_plane.is_some()
+        && current.spec.playback_plane != next.spec.playback_plane
+    {
+        diffs.push("playback_plane updated".to_string());
+    }
+    if let Some(ref next_quotas) = next.spec.quotas {
+        if current.spec.quotas.as_ref() != Some(next_quotas) {
+            diffs.push(format!("quotas: {} tenant rule(s)", next_quotas.len()));
+        }
     }
     if diffs.is_empty() {
         diffs.push("no effective configuration changes".to_string());

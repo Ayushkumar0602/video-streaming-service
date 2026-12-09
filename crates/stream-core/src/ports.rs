@@ -140,7 +140,7 @@ pub struct TranscodeRequest {
     pub chunk_max_parallel: usize,
     #[serde(default)]
     pub remux_if_compatible: bool,
-    /// Optional encoder speed preset (`ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`).
+    /// Optional encoder speed preset (`ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`).
     #[serde(default)]
     pub encode_preset: Option<String>,
     /// Optional ffmpeg `-threads` cap (`0` = auto-balanced).

@@ -681,7 +681,7 @@ pub struct TranscoderConfig {
     /// Media encryption mode: `"none"`, `"aes128"`, or `"cenc_clear_key"`.
     #[serde(default = "default_encryption_mode")]
     pub encryption_mode: String,
-    /// Software/QSV encoder speed preset (`ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`).
+    /// Software/QSV encoder speed preset (`ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`).
     #[serde(default = "default_encode_preset")]
     pub encode_preset: String,
     /// Thread cap per ffmpeg transcode process (`0` = auto-balanced across parallel chunks).

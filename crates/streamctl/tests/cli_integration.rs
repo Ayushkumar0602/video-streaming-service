@@ -1428,3 +1428,104 @@ updated_at = "2026-12-01T00:00:00Z"
         "expected warning on context list --tls-insecure, got: {ctx_ok_err}"
     );
 }
+
+#[tokio::test]
+async fn three_plane_blueprints_and_v1alpha2_tenant_quota_apply_end_to_end() {
+    let h = spawn_harness(false).await;
+
+    // 1. Validate all 4 new 3-plane & custom-worker blueprint targets via streamctl CLI
+    for target in [
+        "three-plane-ecs",
+        "three-plane-eks",
+        "three-plane-compose",
+        "external-custom-worker",
+    ] {
+        let (code, out, err) = run_ctl(
+            &h.cfg_path,
+            &[
+                "--server",
+                &h.server_url,
+                "--token",
+                ADMIN_TOKEN,
+                "-o",
+                "json",
+                "blueprint",
+                target,
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "streamctl blueprint {target} failed: {err}");
+        let val: Value = serde_json::from_str(&out).expect("blueprint json");
+        assert_eq!(val["target"], target);
+        let content = val["content"].as_str().expect("blueprint content");
+        assert!(!content.contains(ADMIN_TOKEN));
+        if target == "three-plane-ecs" {
+            let _: Value = serde_json::from_str(content).expect("three-plane-ecs valid json");
+        } else {
+            let docs: Vec<serde_yaml::Value> = serde_yaml::Deserializer::from_str(content)
+                .map(|doc| serde::Deserialize::deserialize(doc).expect("valid blueprint YAML"))
+                .collect();
+            assert!(!docs.is_empty());
+        }
+    }
+
+    // 2. Apply v1alpha2 manifest containing TenantQuota + RuntimePolicy via streamctl apply
+    let v2_path = h._dir.path().join("v2-quotas.yaml");
+    fs::write(
+        &v2_path,
+        r#"---
+api_version: streamstudio.io/v1alpha2
+kind: TenantQuota
+metadata:
+  name: global-quota
+spec:
+  tenant_id: "*"
+  max_storage_bytes: 2147483648
+  max_concurrent_uploads: 5
+  max_active_jobs: 6
+---
+api_version: streamstudio.io/v1alpha2
+kind: RuntimePolicy
+metadata:
+  name: runtime-v2
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    max_fps: 30
+  distributed_transcode:
+    enabled: true
+    split_min_secs: 120
+"#,
+    )
+    .expect("write v2 manifest");
+
+    let (apply_code, apply_out, apply_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "--server",
+            &h.server_url,
+            "--token",
+            ADMIN_TOKEN,
+            "-o",
+            "json",
+            "apply",
+            "-f",
+            v2_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(apply_code, 0, "streamctl apply failed: {apply_err}");
+    let apply_json: Value = serde_json::from_str(&apply_out).expect("apply json");
+    assert_eq!(apply_json["tenant_quotas_reconciled"], serde_json::json!(["*"]));
+
+    let persisted_q = h
+        .metadata
+        .get_tenant_quota("*")
+        .await
+        .expect("get quota")
+        .expect("quota persisted");
+    assert_eq!(persisted_q.max_active_jobs, Some(6));
+    assert_eq!(persisted_q.max_concurrent_uploads, Some(5));
+}

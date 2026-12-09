@@ -3171,3 +3171,179 @@ async fn admin_overview_aggregates_staging_pressure_from_worker_heartbeats_in_ap
             .unwrap();
     assert!(ov_mixed.staging_pressure_active);
 }
+
+#[tokio::test]
+async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_targets() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.security.protect_admin_routes = true;
+    cfg.security.admin_bootstrap_token = Some("SUPER_SECRET_3P_BOOTSTRAP_TOKEN".into());
+    cfg.auth.mode = AuthMode::Jwt;
+    cfg.auth.jwt_hs256_secret = Some("SUPER_SECRET_3P_JWT_HS256_KEY_0123456789ABCDEF".into());
+    cfg.auth.playback_signing_secret =
+        Some("SUPER_SECRET_3P_PLAYBACK_SIGNING_KEY_0123456789".into());
+    cfg.storage.redirect_segments_to_public_url = true;
+    cfg.transcoder.profiles = vec!["360p".into(), "720p".into(), "1080p".into()];
+    cfg.transcoder.distributed_chunking = true;
+    cfg.transcoder.distributed_split_min_secs = 180;
+    cfg.transcoder.max_fps = Some(60);
+
+    let (_state, _metadata, app) = setup_ops_state(&dir, cfg).await;
+
+    let forbidden = [
+        "SUPER_SECRET_3P_BOOTSTRAP_TOKEN",
+        "SUPER_SECRET_3P_JWT_HS256_KEY_0123456789ABCDEF",
+        "SUPER_SECRET_3P_PLAYBACK_SIGNING_KEY_0123456789",
+    ];
+    let assert_no_secrets = |label: &str, text: &str| {
+        for s in forbidden {
+            assert!(!text.contains(s), "{label} leaked secret '{s}':\n{text}");
+        }
+    };
+
+    // 1. three-plane-ecs
+    let ecs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/three-plane-ecs?db=postgres&playback_image=ghcr.io/acme/playback:v2")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ecs_resp.status(), StatusCode::OK);
+    let ecs_raw = String::from_utf8(
+        ecs_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("three-plane-ecs", &ecs_raw);
+    let ecs_json: Value = serde_json::from_str(&ecs_raw).unwrap();
+    assert_eq!(ecs_json["target"], "three-plane-ecs");
+    let ecs_doc: Value = serde_json::from_str(ecs_json["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        ecs_doc["control_plane_task_definition"]["family"],
+        "stream-control-plane"
+    );
+    assert_eq!(
+        ecs_doc["playback_task_definition"]["containerDefinitions"][0]["image"],
+        "ghcr.io/acme/playback:v2"
+    );
+    assert_eq!(
+        ecs_doc["worker_task_definition"]["family"],
+        "stream-worker"
+    );
+    assert_eq!(
+        ecs_doc["manifest_v1alpha2_example"]["api_version"],
+        "streamstudio.io/v1alpha2"
+    );
+
+    // 2. three-plane-eks
+    let eks_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/three-plane-eks?db=postgres")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eks_resp.status(), StatusCode::OK);
+    let eks_raw = String::from_utf8(
+        eks_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("three-plane-eks", &eks_raw);
+    let eks_json: Value = serde_json::from_str(&eks_raw).unwrap();
+    let eks_content = eks_json["content"].as_str().unwrap();
+    let eks_docs: Vec<serde_yaml::Value> = serde_yaml::Deserializer::from_str(eks_content)
+        .map(|doc| serde::Deserialize::deserialize(doc).expect("valid three-plane-eks YAML"))
+        .collect();
+    assert!(eks_docs.len() >= 5);
+    assert!(eks_content.contains("stream-control-plane"));
+    assert!(eks_content.contains("stream-playback"));
+    assert!(eks_content.contains("stream-worker-scaledjob"));
+    assert!(eks_content.contains("readOnlyRootFilesystem"));
+
+    // 3. three-plane-compose
+    let comp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/three-plane-compose?db=postgres")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp_raw = String::from_utf8(
+        comp_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("three-plane-compose", &comp_raw);
+    let comp_json: Value = serde_json::from_str(&comp_raw).unwrap();
+    let comp_yaml: serde_yaml::Value =
+        serde_yaml::from_str(comp_json["content"].as_str().unwrap()).unwrap();
+    let svcs = comp_yaml["services"].as_mapping().unwrap();
+    assert!(svcs.contains_key("postgres"));
+    assert!(svcs.contains_key("control-plane"));
+    assert!(svcs.contains_key("playback"));
+    assert!(svcs.contains_key("worker"));
+    assert_eq!(svcs["control-plane"]["read_only"].as_bool(), Some(true));
+    assert_eq!(svcs["playback"]["build"]["target"].as_str(), Some("playback"));
+    assert_eq!(svcs["worker"]["build"]["target"].as_str(), Some("worker"));
+
+    // 4. external-custom-worker
+    let cw_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/external-custom-worker?format=raw")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cw_resp.status(), StatusCode::OK);
+    let cw_raw = String::from_utf8(
+        cw_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_no_secrets("external-custom-worker", &cw_raw);
+    assert!(cw_raw.contains("/v1/internal/workers/jobs/claim"));
+    assert!(cw_raw.contains("examples/custom-python-worker/worker.py"));
+    assert!(cw_raw.contains("${WORKER_HTTP_HOST}"));
+    let cw_expanded = cw_raw.replace("${WORKER_HTTP_HOST}", "worker.example.com");
+    let parsed_stream = stream_core::parse_manifest_stream(&cw_expanded).unwrap();
+    assert_eq!(parsed_stream.len(), 3);
+    assert!(stream_core::validate_manifest_stream(&parsed_stream, false).is_ok());
+}

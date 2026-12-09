@@ -527,12 +527,7 @@ fn find_doc_index_for_resource(expanded: &str, target_resource_idx: usize) -> Op
 }
 
 fn resource_apply_rank(resource: &ManifestResource) -> u8 {
-    match resource {
-        ManifestResource::StorageProfile(_) => 0,
-        ManifestResource::RuntimePolicy(_) => 1,
-        ManifestResource::DispatchPolicy(_) => 2,
-        ManifestResource::Deployment(_) => 3,
-    }
+    stream_core::resource_sort_rank(resource)
 }
 
 #[cfg(test)]
@@ -899,6 +894,14 @@ spec:
   auth_idp:
     mode: disabled
 ---
+api_version: streamstudio.io/v1alpha2
+kind: TenantQuota
+metadata:
+  name: quota-global
+spec:
+  tenant_id: "*"
+  max_active_jobs: 4
+---
 api_version: streamstudio.io/v1alpha1
 kind: StorageProfile
 metadata:
@@ -926,6 +929,7 @@ spec:
                 ("StorageProfile", "sp-second"),
                 ("RuntimePolicy", "rt-policy"),
                 ("DispatchPolicy", "dp-policy"),
+                ("TenantQuota", "quota-global"),
                 ("DeploymentManifest", "core-box"),
             ]
         );

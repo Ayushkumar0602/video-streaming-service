@@ -30,8 +30,5 @@ An open-source, self-hostable adaptive bitrate (ABR) video streaming engine engi
 5. **[05 — End-to-End Video Flow (Upload, Encoding & Network Serving)](./05-end-to-end-video-flow.md)**
    - Step-by-step walkthrough of how a video flows from resumable chunked upload through `ffprobe` + single-decode multi-format FFmpeg encoding + CMAF packaging to adaptive HLS/DASH playback and CDN offloading over the network.
 
-6. **[Design Specification (Formal Spec)](./superpowers/specs/2026-11-28-video-streaming-service-design.md)**
-   - Complete project specification covering goals, non-goals, anti-goals, MVP configuration, REST API surface, readiness states, and builder handoff boundaries.
-
-7. **[Staged Implementation Plans (`/docs/plan/mcp`)](./plan/mcp/README.md)**
-   - 6-stage TDD implementation plans covering Rust workspace, OpenDAL storage, SQLite metadata/queue, FFmpeg/Shaka media pipeline, `tus` v1.0.0 + Axum API, decoupled web player, Docker, and E2E tests.
+6. **[Canonical Operator & API Docs (`usage-docs/`)](../usage-docs/README.md)**
+   - Current production reference for 3-plane deployment, uploads, signed playback, RBAC, storage profiles, `v1alpha1`/`v1alpha2` manifests, and the custom worker HTTP protocol.

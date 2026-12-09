@@ -2,6 +2,29 @@ import { el, escapeHtml, fmtDate } from '../api.js';
 import { fmtBytes } from '../components/charts.mjs';
 import { openVideoTimelineDrawer } from '../components/drawer.js';
 
+export function renderLogScopeBannerHtml(payload = {}) {
+  const execLogs = Array.isArray(payload.execution_logs) ? payload.execution_logs : [];
+  const rawLogs = Array.isArray(payload.logs) ? payload.logs : [];
+  const execCount = execLogs.length;
+  const podRingCount = Math.max(0, rawLogs.length - execCount);
+
+  return `
+    <div class="alert alert-info scope-banner" role="note">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <strong>Cluster vs. Pod Log Scope (ALB Multi-Replica Note)</strong>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <span class="badge badge-ok mono">Cluster DB execution_logs: ${execCount}</span>
+          <span class="badge badge-warn mono">Pod-Local Ring Buffer: ${podRingCount}</span>
+        </div>
+      </div>
+      <div style="font-size:12px;line-height:1.5;">
+        <div><strong>Cluster-wide (PostgreSQL / DB <code>execution_logs</code> &amp; Audit):</strong> Pipeline stage transitions, transcode errors, worker lease events, and admin mutations across all <code>stream-control-plane</code> and worker pods.</div>
+        <div><strong>Single-pod in-memory HTTP trace ring buffer (ALB-routed):</strong> Unfiltered HTTP trace lines in <code>logs</code> originate only from the single <code>stream-control-plane</code> pod that handled this request — <em>not</em> sibling <code>stream-control-plane</code> or <code>stream-playback</code> replicas behind an ALB. Filter by <code>video_id</code> for deterministic cluster DB logs, or inspect your centralized log aggregator for cross-replica ALB HTTP traces.</div>
+      </div>
+    </div>
+  `;
+}
+
 export function bindDiagnosticsView(ctx) {
   el('diag-refresh-btn')?.addEventListener('click', () => refreshDiagnostics(ctx));
   el('diag-log-level')?.addEventListener('change', () => refreshDiagnostics(ctx));
@@ -64,6 +87,11 @@ export async function refreshDiagnostics(ctx) {
   const delStatus = el('diag-del-status')?.value || '';
   const outStatus = el('diag-outbox-status')?.value || '';
 
+  const banner = el('diag-log-scope-banner');
+  if (banner && !banner.innerHTML.trim()) {
+    banner.innerHTML = renderLogScopeBannerHtml({});
+  }
+
   const [logsRes, delRes, outRes] = await Promise.allSettled([
     ctx.api.getDiagnosticsLogs({ limit: 150, level, video_id: videoId }),
     ctx.api.listDeletions(delStatus, 100),
@@ -71,13 +99,24 @@ export async function refreshDiagnostics(ctx) {
   ]);
 
   if (logsRes.status === 'fulfilled') {
-    renderLogs(logsRes.value || {});
+    const payload = logsRes.value || {};
+    if (banner) banner.innerHTML = renderLogScopeBannerHtml(payload);
+    renderLogs(payload);
+  } else {
+    const list = el('diag-logs-list');
+    if (list) {
+      list.innerHTML = `<div class="alert alert-error mono">${escapeHtml(logsRes.reason?.message || 'Failed loading diagnostics logs')}</div>`;
+    }
   }
   if (delRes.status === 'fulfilled') {
     renderDeletions(delRes.value || [], ctx.state.whoami);
+  } else if (el('diag-deletions-tbody')) {
+    el('diag-deletions-tbody').innerHTML = `<tr><td colspan="6" class="muted center-cell">${escapeHtml(delRes.reason?.message || 'Unavailable')}</td></tr>`;
   }
   if (outRes.status === 'fulfilled') {
     renderOutbox(outRes.value || [], ctx.state.whoami);
+  } else if (el('diag-outbox-tbody')) {
+    el('diag-outbox-tbody').innerHTML = `<tr><td colspan="6" class="muted center-cell">${escapeHtml(outRes.reason?.message || 'Unavailable')}</td></tr>`;
   }
 }
 

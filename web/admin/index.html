@@ -187,6 +187,10 @@
                 </div>
                 <div id="ov-pipeline-funnel"></div>
                 <div id="ov-queue-summary-pills" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;"></div>
+                <div class="subpanel">
+                  <div class="muted" style="font-size:11px;margin-bottom:6px;text-transform:uppercase;letter-spacing:.05em;">Worker Staging Disk Capacity</div>
+                  <div id="ov-staging-meter"></div>
+                </div>
               </div>
               <div class="panel">
                 <div class="panel-head">
@@ -280,6 +284,13 @@
                 <div class="kpi-label">Tenant Scope</div>
                 <div class="kpi-sub mono" id="acl-whoami-tenant" style="font-size:14px;color:var(--text);">global</div>
               </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h3>Session Credential &amp; Playback Cookie Status</h3>
+              </div>
+              <div id="acl-session-auth-status"></div>
             </div>
 
             <div class="panel">
@@ -393,6 +404,72 @@
                 <code>operator</code> overview, jobs, retry/cancel ·
                 <code>uploader</code> upload &amp; delete within tenant ·
                 <code>viewer</code> read &amp; stream only.
+              </div>
+            </div>
+
+            <div id="acl-quotas-panel" class="panel">
+              <div class="panel-head">
+                <h3>Tenant Quotas &amp; Admission Limits (<code>/v1/admin/quotas</code>)</h3>
+                <div class="section-head-meta">
+                  <input id="acl-quota-lookup-input" type="text" class="input-sm" placeholder="Inspect tenant_id or *">
+                  <button id="acl-quota-lookup-btn" type="button" class="btn btn-secondary btn-sm">Inspect Usage</button>
+                  <button id="acl-quota-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh Quotas</button>
+                </div>
+              </div>
+              <div id="acl-quota-lookup-result" class="subpanel hidden" style="margin-top:0;margin-bottom:12px;padding-top:0;border-top:0;"></div>
+
+              <form id="acl-quota-form" class="ops-form" style="margin-bottom:16px;" novalidate>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Tenant ID (<code>*</code> = Global Default)</span>
+                    <div style="display:flex;gap:6px;">
+                      <input id="acl-quota-tenant-id" type="text" required placeholder="* or acme-corp">
+                      <button id="acl-quota-use-global-btn" type="button" class="btn btn-secondary btn-xs" title="Set tenant_id to * global default">*</button>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>Max Storage (bytes, blank = ∞)</span>
+                    <input id="acl-quota-max-storage" type="number" min="0" placeholder="e.g. 10737418240 (10 GiB)">
+                  </label>
+                  <label class="field">
+                    <span>Max Concurrent Uploads</span>
+                    <input id="acl-quota-max-uploads" type="number" min="0" max="2147483647" placeholder="e.g. 5">
+                  </label>
+                </div>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Max Active Transcode Jobs</span>
+                    <input id="acl-quota-max-jobs" type="number" min="0" max="2147483647" placeholder="e.g. 4">
+                  </label>
+                  <label class="field">
+                    <span>Max Video Duration (secs)</span>
+                    <input id="acl-quota-max-duration" type="number" min="0" placeholder="e.g. 3600 (1h)">
+                  </label>
+                  <label class="field">
+                    <span>Max Source Frame Pixels</span>
+                    <input id="acl-quota-max-pixels" type="number" min="0" placeholder="e.g. 8294400 (4K)">
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button id="acl-quota-save-btn" type="submit" class="btn btn-primary btn-sm">Save Tenant Quota</button>
+                  <button id="acl-quota-clear-btn" type="button" class="btn btn-secondary btn-sm">Clear Form</button>
+                </div>
+              </form>
+
+              <div class="table-wrap">
+                <table class="ops-table">
+                  <thead>
+                    <tr>
+                      <th>Tenant</th>
+                      <th>Storage Usage / Limit</th>
+                      <th>Uploads</th>
+                      <th>Active Jobs</th>
+                      <th>Max Duration · Pixels</th>
+                      <th class="right-cell">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="acl-quotas-tbody"></tbody>
+                </table>
               </div>
             </div>
           </section>
@@ -619,6 +696,9 @@
                       <option value="faster">faster</option>
                       <option value="fast">fast</option>
                       <option value="medium">medium (highest compression)</option>
+                      <option value="slow">slow</option>
+                      <option value="slower">slower</option>
+                      <option value="veryslow">veryslow</option>
                     </select>
                   </label>
                   <label class="field">
@@ -626,7 +706,7 @@
                     <input id="pol-ffmpeg-threads" type="number" min="0" max="64" value="0">
                   </label>
                 </div>
-                <div class="form-row-2" style="margin-top:10px;">
+                <div class="form-row-3" style="margin-top:10px;">
                   <label class="field">
                     <span>Segment Duration (secs)</span>
                     <input id="pol-segment-duration" type="number" min="2" max="15" value="4">
@@ -635,6 +715,20 @@
                     <span>GOP Size (frames)</span>
                     <input id="pol-gop-size" type="number" min="24" max="360" value="48">
                   </label>
+                  <label class="field">
+                    <span>Max Output FPS (1–240)</span>
+                    <input id="pol-max-fps" type="number" min="1" max="240" placeholder="Source FPS (auto)">
+                  </label>
+                </div>
+                <div class="form-row-2" style="margin-top:10px;">
+                  <label class="checkbox-row">
+                    <input id="pol-distributed-chunking" type="checkbox">
+                    <span>Enable Distributed GOP Chunking (<code>split &rarr; chunk &rarr; stitch</code>)</span>
+                  </label>
+                  <label class="field">
+                    <span>Distributed Split Threshold (secs)</span>
+                    <input id="pol-distributed-split-min-secs" type="number" min="1" value="300">
+                  </label>
                 </div>
               </div>
             </div>
@@ -642,9 +736,13 @@
             <div class="grid-2" style="margin-top:16px;">
               <div class="panel">
                 <div class="panel-head"><h3>Edge Delivery &amp; ABR Playback (<code>EdgeDelivery</code> / <code>AbrPlayer</code>)</h3></div>
-                <label class="checkbox-row" style="margin-bottom:10px;">
+                <label class="checkbox-row" style="margin-bottom:8px;">
                   <input id="pol-direct-segments" type="checkbox" checked>
                   <span>Direct Zero-Hop Segment URIs (embed signed CDN/S3 URLs in playlists; uncheck for strict per-chunk 307 gate)</span>
+                </label>
+                <label class="checkbox-row" style="margin-bottom:10px;">
+                  <input id="pol-cookie-enabled" type="checkbox" checked>
+                  <span>Enable <code>HttpOnly</code> Playback Cookie (<code>POST /v1/videos/{id}/playback-session</code> &rarr; <code>stream_pb</code>)</span>
                 </label>
                 <div class="form-row-2">
                   <label class="field">
@@ -829,6 +927,7 @@
                   </select>
                 </div>
               </div>
+              <div id="diag-log-scope-banner"></div>
               <div id="diag-logs-list" class="exec-logs-list"></div>
             </div>
 

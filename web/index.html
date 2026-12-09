@@ -9,6 +9,7 @@
   <script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.min.js" defer></script>
   <script src="abr-engine.js?v=20261203p1" defer></script>
   <script src="upload-manager.js?v=20261203p1" defer></script>
+  <script src="jwt-session.js?v=20261209p1" defer></script>
   <script src="app.js?v=20261203p1" defer></script>
 </head>
 <body>
@@ -36,6 +37,7 @@
       </nav>
 
       <div class="header-actions">
+        <div id="token-expiry-pill" class="status-pill status-neutral mono hidden" title="Bearer JWT time remaining">JWT: —</div>
         <div id="header-storage-pill" class="status-pill status-neutral" title="Server storage backend reported by /healthz">Storage: —</div>
         <div id="connection-pill" class="status-pill status-neutral">Connecting…</div>
         <button id="refresh-now-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
@@ -61,6 +63,16 @@
           <span>Auto 2s</span>
         </label>
         <div id="health-updated-at" class="mono muted">Last poll: —</div>
+      </div>
+    </div>
+
+    <div id="jwt-expiry-banner" class="jwt-expiry-banner hidden" role="status" aria-live="polite">
+      <div class="jwt-expiry-banner-inner">
+        <span id="jwt-expiry-banner-text" class="mono"></span>
+        <div class="btn-row">
+          <button id="jwt-banner-refresh-btn" class="btn btn-primary btn-sm" type="button">Update / Refresh Token</button>
+          <button id="jwt-banner-dismiss-btn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+        </div>
       </div>
     </div>
   </header>

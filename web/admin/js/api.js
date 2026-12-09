@@ -16,13 +16,45 @@ export function escapeHtml(raw) {
 
 export function normalizeBaseUrl(raw) {
   const trimmed = String(raw || '').trim();
-  if (!trimmed) return window.location.origin;
+  if (!trimmed) {
+    return typeof window !== 'undefined' && window.location ? window.location.origin : '';
+  }
   return trimmed.replace(/\/+$/, '');
 }
 
 export function looksLikeJwt(token) {
   const parts = String(token || '').trim().split('.');
   return parts.length === 3 && parts.every((p) => p.length > 0);
+}
+
+export function parseJwtClaims(token) {
+  const raw = String(token || '').trim();
+  if (!looksLikeJwt(raw)) return null;
+  try {
+    const seg = raw.split('.')[1];
+    const b64 = seg.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    let jsonStr;
+    if (typeof atob === 'function') {
+      const bin = atob(padded);
+      const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      jsonStr = new TextDecoder().decode(bytes);
+    } else if (typeof Buffer !== 'undefined') {
+      jsonStr = Buffer.from(padded, 'base64').toString('utf8');
+    } else {
+      return null;
+    }
+    const parsed = JSON.parse(jsonStr);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getAuthTokenKind(token) {
+  const raw = String(token || '').trim();
+  if (!raw) return 'none';
+  return parseJwtClaims(raw) ? 'jwt' : 'api_key_or_token';
 }
 
 export function buildAuthHeaders(token) {
@@ -264,5 +296,21 @@ export class AdminApiClient {
     if (upload_id) q.set('upload_id', upload_id);
     if (worker_id) q.set('worker_id', worker_id);
     return this.request('GET', `/v1/diagnostics/logs?${q.toString()}`);
+  }
+
+  listQuotas() {
+    return this.request('GET', '/v1/admin/quotas');
+  }
+  getQuota(tenantId) {
+    const encoded = String(tenantId || '').trim() === '*' ? '*' : encodeURIComponent(String(tenantId || '').trim());
+    return this.request('GET', `/v1/admin/quotas/${encoded}`);
+  }
+  upsertQuota(tenantId, payload) {
+    const encoded = String(tenantId || '').trim() === '*' ? '*' : encodeURIComponent(String(tenantId || '').trim());
+    return this.request('PUT', `/v1/admin/quotas/${encoded}`, payload);
+  }
+  deleteQuota(tenantId) {
+    const encoded = String(tenantId || '').trim() === '*' ? '*' : encodeURIComponent(String(tenantId || '').trim());
+    return this.request('DELETE', `/v1/admin/quotas/${encoded}`);
   }
 }

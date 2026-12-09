@@ -70,4 +70,4 @@ Authorization: Admins may patch any profile; non-admin callers with write role (
 | `POST /v1/storage/profiles/{id}/test` | Admin / Owner | Runs live Put/Get/Delete latency probe against an already-saved profile. |
 | `POST /v1/storage/profiles/{id}/verify-playback` | Admin / Owner | Uploads temporary test probe, resolves active delivery/signing mode, executes browser-like `OPTIONS` CORS preflight + `GET Range: bytes=0-15`, reports failures and generates ready-to-paste bucket CORS JSON (`{ "origin": "https://app.example.com" }` body optional). |
 | `POST /v1/storage/target` | Admin | Switches active global upload target (`{ "target": "local" | "<profile_id>" }`). |
-| `GET/PUT/DELETE /v1/storage/r2` & `POST /v1/storage/r2/test` | Admin | Legacy single-R2 endpoints (alias for profile ID `"r2"`). |
+| `PUT/DELETE /v1/storage/r2` & `POST /v1/storage/r2/test` | Admin | Legacy single-R2 endpoints (alias for profile ID `"r2"`). |

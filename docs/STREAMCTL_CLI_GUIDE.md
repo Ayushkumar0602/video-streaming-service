@@ -1,5 +1,7 @@
 # `streamctl` CLI Guide — Usage, Compute Topologies & Operations
 
+> **Note:** See [`usage-docs/06-declarative-manifests-and-streamctl.md`](../usage-docs/06-declarative-manifests-and-streamctl.md) for the canonical `streamctl` reference including `streamstudio.io/v1alpha2` (`TenantQuota`) and 3-plane blueprint targets (`three-plane-ecs`, `three-plane-eks`, `three-plane-compose`, `external-custom-worker`, `--playback-image`).
+
 `streamctl` is the declarative control-plane CLI for the Video Streaming Service (analogous to `kubectl` for your streaming cluster). You use it to configure storage backends, hot-reload runtime/dispatch policies, verify direct-to-object-storage playback, monitor/retry transcode jobs, and generate zero-secret deployment blueprints.
 
 ---

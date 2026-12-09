@@ -1,5 +1,7 @@
 # Plain-English System Guide, Tech Stack & 1,000-Viewer / 200-Uploader Infrastructure Sizing
 
+> **Status: HISTORICAL GUIDE — SUPERSEDED (2026-11-29).** This guide predates the 3-plane split (`stream-control-plane`, `stream-playback`, `stream-worker`), `[kms]` envelope encryption, per-tenant quotas, `streamstudio.io/v1alpha2`, and distributed GOP chunking. **All capacity, throughput, and cost figures below are illustrative estimates only** — not measured benchmarks. Run `python3 scripts/benchmark_transcode.py` against your target hardware and storage before sizing production clusters. For current architecture and configuration, see [`usage-docs/README.md`](../usage-docs/README.md).
+
 > **Audience:** Founders, platform engineers, and product owners integrating this video streaming engine into a web/mobile platform. Written in plain English with zero hype and explicit, verifiable math.
 
 ---
@@ -77,7 +79,9 @@ All components currently compiled and verified inside the workspace:
 
 ---
 
-## 4. Infrastructure Sizing Case Study: **1,000 Users Streaming + 200 Users Uploading Concurrently**
+## 4. Infrastructure Sizing Case Study (**Illustrative Estimates Only**): **1,000 Users Streaming + 200 Users Uploading Concurrently**
+
+> **Illustrative Estimates Notice:** The instance counts, encode speeds, and monthly cost ranges below are **illustrative back-of-the-envelope estimates only** derived from explicit bitrate assumptions — not verified production load-test output. Measure real transcode and API throughput on your own hardware with [`scripts/benchmark_transcode.py`](../scripts/benchmark_transcode.py) (`--mode local` or `--mode api`).
 
 To size infrastructure honestly, we must make explicit assumptions about video bitrates and upload durations (since 4K uploads behave very differently from 1080p H.264 uploads):
 

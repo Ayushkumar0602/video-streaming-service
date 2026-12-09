@@ -163,10 +163,17 @@ jobs:
       - name: Lint GitHub Actions workflows (Actionlint)
         run: actionlint
 
-      - name: Frontend JS syntax & ABR unit tests
+      - name: Frontend JS syntax & ABR / Admin UI unit tests
         run: |
           node --test web/abr-engine.test.mjs
-          node --check web/app.js web/abr-engine.js web/admin/js/*.js web/admin/js/views/*.js
+          node --test scripts/check_admin_ui.mjs
+          find web -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n1 node --check
+
+      - name: Verify documentation & route parity
+        run: |
+          python3 -m py_compile scripts/verify_docs_parity.py
+          python3 scripts/verify_docs_parity.py --self-test
+          python3 scripts/verify_docs_parity.py
 
       - name: Run Semgrep SAST (Rust, JS, Dockerfile, Secrets, OWASP, CI)
         run: |

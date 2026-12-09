@@ -13,11 +13,20 @@ This document explains how manifests, CMAF segments, thumbnails, AES-128 encrypt
 | `/streams/{id}/encryption.key` | `GET` | 16-byte raw AES-128 decryption key. **Always served by Control Plane.** | **`private, no-store, max-age=0`** (`Pragma: no-cache`) |
 | `/streams/{id}/{*path}` | `GET` | Variant playlists (`v_720p/prog_index.m3u8`), init/media segments (`init.mp4`, `seg_00001.m4s`), `poster.jpg`, `sprite.jpg`, `storyboard.vtt`. | Dynamic based on delivery & signing mode (see §3) |
 | `/v1/videos/{id}/abr-config` | `GET` | JSON ABR player tuning (`strategy`, `default_bandwidth_bps`, `min_buffer_secs`, `max_buffer_secs`, `direct_segment_uris`, sorted `renditions`). | `private, max-age=30` |
+| `/v1/videos/{id}/playback-session` | `POST` | Mints an `HttpOnly`, `SameSite=Lax` signed cookie (`stream_pb`, with `; Secure` on non-loopback HTTPS) scoped to `/streams/{id}` so browser players work without repeating `?token=` in query strings. | `no-store` |
 | `/watch/{id}` | `GET` | `307 Temporary Redirect` to `/?video={id}` (opens built-in HTML5/HLS player page). | `no-store` |
 
-### Optional Query Parameters on Stream Endpoints
-- `?token=<signed_token>`: Required on private streams (`auth.allow_public_streams = false`) when callers are browser `<video>`/HLS players without custom `Authorization` headers.
+### Private Playback Channels & Query Token Redaction
+When `auth.allow_public_streams = false`, `/streams/{id}/*` and `/v1/videos/{id}/abr-config` authorize callers via (in precedence order):
+1. `X-Playback-Token: <playback_token>` header
+2. `Cookie: __Secure-stream_pb=<tok>` or `stream_pb=<tok>` (issued by `POST /v1/videos/{id}/playback-session`)
+3. `?token=<playback_token>` query parameter (when used, relative child playlist/init/key/sprite URIs automatically propagate `?token=` post-cache, and HTTP request tracing redacts `token=...` including percent-encoded variants to `token=REDACTED`)
+4. Standard `Authorization: Bearer` or `X-API-Key` credentials
+
+### Optional Query Parameters & Delivery Rate Limiting on Stream Endpoints
+- `?token=<signed_token>`: Required on private streams when callers omit Cookie / `X-Playback-Token` / `Authorization` headers.
 - `?profiles=360p,720p` (on `master.m3u8` only): Filters multivariant variants and `#EXT-X-I-FRAME-STREAM-INF` entries to requested rungs (max 256 bytes / 16 profiles; returns `400 Validation` if 0 profiles match).
+- **Stream Delivery Burst Rate Limiter:** Configured via `[server].streams_rate_limit_rps` (default `0` disabled) and `streams_rate_limit_burst` (default `300`) — or `RuntimePolicy.playback_plane` — enforcing per-client-IP token-bucket protection across `/streams/{id}/*` (`429 Too Many Requests` with `Retry-After: 1`).
 
 ### Readiness & Status Codes
 - Ready: `200 OK` (or `206 Partial Content` on HTTP `Range` requests, `304 Not Modified` on matching `If-None-Match` `ETag`, `307 Temporary Redirect` when configured for edge redirect)

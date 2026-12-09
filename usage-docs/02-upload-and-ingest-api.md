@@ -1,6 +1,6 @@
 # 02 — Upload & Video Ingestion API Reference
 
-This document covers creating videos, uploading source media via **TUS resumable**, **direct presigned PUT**, or **multipart presigned** strategies, completing/listing/inspecting/deleting videos, and webhook delivery.
+This document covers creating videos, uploading source media via **Single `PUT`**, **TUS resumable**, **direct presigned PUT**, or **multipart presigned** strategies, client progress reporting, completing/listing/inspecting/deleting videos, per-tenant quota admission, and webhook delivery.
 
 > **Authentication Header:** Unless `[auth].mode = "disabled"`, pass either `Authorization: Bearer <token-or-key>` or `X-API-Key: <key>` on every control-plane request. Roles allowed to upload/delete: `admin`, `operator`, or `uploader` (`writer` alias is also accepted). `viewer` roles receive `403 Forbidden`.
 
@@ -51,7 +51,7 @@ Creates a `videos` metadata row, initializes an `upload_sessions` entry, and ret
 
 ---
 
-## 2. Three Supported Upload Flows
+## 2. Four Supported Upload Flows
 
 ### Option A: Single `PUT` Convenience Upload (Simplest for API / Scripts)
 After `POST /v1/videos` with `upload_strategy: "tus"` (or omitted on `"local"`):
@@ -121,6 +121,19 @@ Automatically finalizes the file and enqueues transcode job (`200 OK` `{ "video_
    }
    ```
 
+### Client-Side Progress Reporting (`POST /v1/uploads/{upload_id}/progress`)
+For direct-to-object-storage flows (`presigned` and `multipart_presigned`) where bytes bypass the Control Plane, clients can periodically report upload progress and refresh sliding upload retention so `/admin/` shows live progress bars:
+```json
+POST /v1/uploads/{upload_id}/progress
+{
+  "received_bytes": 52428800,
+  "progress_pct": 50,
+  "stage_detail": "uploading_parts"
+}
+```
+- Returns `200 OK` `{ upload_id, video_id, received_bytes, progress_pct }` (`received_bytes` clamped to `total_bytes` when known, `progress_pct` clamped to `0..=100`).
+- **Quota Enforcement:** `POST /v1/videos` and upload completion check per-tenant `TenantQuota` ceilings (`max_storage_bytes`, `max_concurrent_uploads`, `max_active_jobs`), while workers check `max_video_duration_secs` and `max_source_pixels` right after `ffprobe` inspection.
+
 ---
 
 ## 3. List, Inspect & Delete Videos (`/v1/videos`)
@@ -138,7 +151,7 @@ Returns full `VideoResponse`:
 - `status`: `uploading` | `queued` | `processing` | `deleting` | `ready` | `failed`
 - `progress_pct` (`0..=100`), `stage_detail`, `duration_secs`, `source_width`, `source_height`, `has_dash`, `storage_location`
 - `hls_url` (`/streams/{id}/master.m3u8`), `dash_url`, `poster_url`, `storyboard_vtt_url`, `watch_url` (`/watch/{id}`)
-- `direct_hls_url`, `direct_dash_url` (when storage has `public_base_url`)
+- `direct_hls_url`, `direct_dash_url` (only populated when `auth.allow_public_streams = true` and storage has `public_base_url`; automatically suppressed as `null` on private streams)
 - `playback_token` (signed `?token=...` automatically populated when `allow_public_streams = false` and HMAC signing secret is configured)
 - `renditions`: `[{ profile_name, width, height, bitrate_kbps, codec, playlist_key }]`
 

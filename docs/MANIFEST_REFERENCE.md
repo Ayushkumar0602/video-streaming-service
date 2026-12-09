@@ -1,6 +1,8 @@
-# Declarative Manifest Reference (`streamstudio.io/v1alpha1`)
+# Declarative Manifest Reference (`streamstudio.io/v1alpha1` & `v1alpha2`)
 
-Every setting outside the compiled container images is controlled via YAML/JSON manifests applied with `streamctl apply -f <path>` and previewed with `streamctl diff -f <path>`.
+> **Note:** For the latest canonical schema including `streamstudio.io/v1alpha2` (`TenantQuota`, `PlaybackPlane`, `DistributedTranscode`, `max_fps`), see [`usage-docs/06-declarative-manifests-and-streamctl.md`](../usage-docs/06-declarative-manifests-and-streamctl.md).
+
+Cluster policies, worker dispatch, storage profiles, and per-tenant quotas outside compiled container images can be controlled via YAML/JSON manifests applied with `streamctl apply -f <path>` and previewed with `streamctl diff -f <path>`.
 
 Manifests support `${ENV_VAR}` placeholder substitution at `streamctl` load time so plaintext credentials never need to live in Git.
 

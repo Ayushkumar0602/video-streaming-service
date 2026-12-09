@@ -1,6 +1,8 @@
 # Video Streaming Service — Research & Architecture Documentation
 
-An open-source, self-hostable, YouTube-grade adaptive bitrate (ABR) video streaming engine engineered with **strict Low-Level Design (LLD) boundaries** so it runs cheaply on a single local machine/VM today and scales out horizontally (S3/R2, distributed GPU workers, CDN Origin Shield, and Live streaming) without rewriting core code.
+> **Note:** This directory contains early design research, historical audits, and superseded operational guides. For the **canonical, parity-checked operator & API documentation** (3-plane deployment, `streamstudio.io/v1alpha1` & `v1alpha2`, `[kms]`, `[queue]`, quotas, and custom worker protocol), start at [**`usage-docs/README.md`**](../usage-docs/README.md).
+
+An open-source, self-hostable adaptive bitrate (ABR) video streaming engine engineered with **strict Low-Level Design (LLD) boundaries** so it runs cheaply on a single local machine/VM (`SQLite` + `LocalFS`) today and scales out horizontally (`PostgreSQL` + `S3`/`R2`/`GCS`/`AzBlob`, distributed GPU workers, CDN Origin Shield) without rewriting core code.
 
 ---
 

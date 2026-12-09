@@ -835,33 +835,71 @@ def _http_json(
         return json.loads(raw) if raw else {}
 
 
+def parse_presigned_headers(raw_headers: Any) -> list[tuple[str, str]]:
+    if raw_headers is None:
+        return []
+    if isinstance(raw_headers, dict):
+        return [(str(k), str(v)) for k, v in raw_headers.items()]
+    if isinstance(raw_headers, (list, tuple)):
+        pairs: list[tuple[str, str]] = []
+        for item in raw_headers:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError(f"invalid presigned header pair: {item!r}")
+            pairs.append((str(item[0]), str(item[1])))
+        return pairs
+    raise ValueError(f"unsupported presigned headers container: {type(raw_headers).__name__}")
+
+
+def resolve_api_url(base_url: str, target_url: str) -> str:
+    raw = target_url.strip()
+    if raw.startswith("//"):
+        raise ValueError(f"protocol-relative URL is not allowed: '{target_url}'")
+    resolved = urllib.parse.urljoin(f"{base_url.rstrip('/')}/", raw)
+    parsed = urllib.parse.urlsplit(resolved)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"resolved URL must be http(s), got '{resolved}'")
+    return resolved
+
+
 def build_upload_put_headers(
     upload_method: str,
     upload_url: str,
     base_url: str,
     token: str | None,
     content_length: int,
-    extra_headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | list[tuple[str, str]] | None = None,
 ) -> dict[str, str]:
     parsed_upload = urllib.parse.urlsplit(upload_url)
     parsed_base = urllib.parse.urlsplit(base_url)
     if parsed_upload.scheme not in {"http", "https"} or not parsed_upload.netloc:
         raise ValueError(f"upload_url must be an http(s) URL, got '{upload_url}'")
 
-    headers: dict[str, str] = {"Content-Length": str(content_length)}
-    if extra_headers:
-        for k, v in extra_headers.items():
-            headers[str(k)] = str(v)
+    headers: dict[str, str] = {}
+    lower_to_key: dict[str, str] = {}
+
+    def _set_header(name: str, value: str) -> None:
+        low = name.lower()
+        existing = lower_to_key.get(low)
+        if existing is not None:
+            del headers[existing]
+        headers[name] = value
+        lower_to_key[low] = name
+
+    for k, v in parse_presigned_headers(extra_headers):
+        _set_header(k, v)
+
+    if "content-length" not in lower_to_key:
+        _set_header("Content-Length", str(content_length))
 
     is_same_origin = (
-        parsed_upload.scheme == parsed_base.scheme
-        and parsed_upload.netloc == parsed_base.netloc
+        parsed_upload.scheme.lower() == parsed_base.scheme.lower()
+        and parsed_upload.netloc.lower() == parsed_base.netloc.lower()
     )
     if upload_method != "presigned":
-        if "Content-Type" not in headers and "content-type" not in {k.lower() for k in headers}:
-            headers["Content-Type"] = "video/mp4"
+        if "content-type" not in lower_to_key:
+            _set_header("Content-Type", "video/mp4")
         if token and is_same_origin:
-            headers["Authorization"] = f"Bearer {token}"
+            _set_header("Authorization", f"Bearer {token}")
     return headers
 
 
@@ -884,8 +922,9 @@ def _http_put_file(
     else:
         conn = http.client.HTTPConnection(parsed.netloc, timeout=timeout)
 
+    has_explicit_host = any(k.lower() == "host" for k in headers)
     try:
-        conn.putrequest("PUT", path_and_query)
+        conn.putrequest("PUT", path_and_query, skip_host=has_explicit_host)
         for k, v in headers.items():
             conn.putheader(k, v)
         conn.endheaders()
@@ -897,7 +936,7 @@ def _http_put_file(
                 conn.send(chunk)
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
-        if resp.status >= 400:
+        if not (200 <= resp.status < 300):
             raise RuntimeError(f"upload PUT failed with HTTP {resp.status}: {body[:300]}")
     finally:
         conn.close()
@@ -994,13 +1033,11 @@ def run_api_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path) 
             "supports single-PUT 'tus' and 'presigned' uploads (use a smaller test input or configure direct upload)"
         )
 
-    upload_url = str(created["upload_url"])
-    if upload_url.startswith("/"):
-        upload_url = f"{base_url}{upload_url}"
+    upload_url = resolve_api_url(base_url, str(created["upload_url"]))
     presigned_put = created.get("presigned_put")
     extra_headers = (
         presigned_put.get("headers")
-        if isinstance(presigned_put, dict) and isinstance(presigned_put.get("headers"), dict)
+        if isinstance(presigned_put, dict)
         else None
     )
     put_headers = build_upload_put_headers(
@@ -1015,9 +1052,12 @@ def run_api_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path) 
 
     complete_url = created.get("complete_url")
     if complete_url:
-        if str(complete_url).startswith("/"):
-            complete_url = f"{base_url}{complete_url}"
-        _http_json(str(complete_url), method="POST", payload={}, token=token)
+        _http_json(
+            resolve_api_url(base_url, str(complete_url)),
+            method="POST",
+            payload={},
+            token=token,
+        )
     client_upload_ms = round((time.perf_counter() - t_upload_start) * 1000.0, 2)
 
     deadline = time.monotonic() + args.timeout_secs
@@ -1196,8 +1236,29 @@ def run_self_test() -> None:
     assert "| Staging Disk (GiB) | `0.012500` |" in md
     assert "| `stitch_concat_ms` | `42.00` |" in md
 
-    # Verify presigned PUT headers omit Authorization and avoid cross-origin token leaks.
-    presigned_hdrs = build_upload_put_headers(
+    # Verify presigned PUT headers omit Authorization, support both list-of-pairs and dict forms,
+    # deduplicate case-insensitively, and avoid cross-origin token leaks.
+    presigned_pairs_hdrs = build_upload_put_headers(
+        upload_method="presigned",
+        upload_url="https://bucket.s3.amazonaws.com/key?X-Amz-Signature=abc",
+        base_url="https://api.example.com",
+        token="secret-bearer",
+        content_length=12,
+        extra_headers=[
+            ["content-type", "video/mp4"],
+            ["content-length", "12"],
+            ["x-amz-acl", "private"],
+            ["host", "bucket.s3.amazonaws.com"],
+        ],
+    )
+    assert "Authorization" not in presigned_pairs_hdrs
+    assert [k.lower() for k in presigned_pairs_hdrs].count("content-length") == 1
+    assert presigned_pairs_hdrs["content-length"] == "12"
+    assert presigned_pairs_hdrs["content-type"] == "video/mp4"
+    assert presigned_pairs_hdrs["x-amz-acl"] == "private"
+    assert presigned_pairs_hdrs["host"] == "bucket.s3.amazonaws.com"
+
+    presigned_dict_hdrs = build_upload_put_headers(
         upload_method="presigned",
         upload_url="https://bucket.s3.amazonaws.com/key?X-Amz-Signature=abc",
         base_url="https://api.example.com",
@@ -1205,9 +1266,24 @@ def run_self_test() -> None:
         content_length=1024,
         extra_headers={"Content-Type": "video/mp4"},
     )
-    assert "Authorization" not in presigned_hdrs
-    assert presigned_hdrs["Content-Length"] == "1024"
-    assert presigned_hdrs["Content-Type"] == "video/mp4"
+    assert "Authorization" not in presigned_dict_hdrs
+    assert presigned_dict_hdrs["Content-Length"] == "1024"
+    assert presigned_dict_hdrs["Content-Type"] == "video/mp4"
+
+    # Verify resolve_api_url root-relative resolution and protocol-relative rejection.
+    assert (
+        resolve_api_url("https://api.example.com/subpath", "/v1/uploads/up_1")
+        == "https://api.example.com/v1/uploads/up_1"
+    )
+    assert (
+        resolve_api_url("https://api.example.com", "https://s3.example.com/obj")
+        == "https://s3.example.com/obj"
+    )
+    try:
+        resolve_api_url("https://api.example.com", "//evil.example.com/steal")
+        raise AssertionError("expected protocol-relative URL rejection")
+    except ValueError:
+        pass
 
     tus_hdrs = build_upload_put_headers(
         upload_method="tus",

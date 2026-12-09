@@ -519,6 +519,7 @@ pub async fn batch_manifests(
                         next_media.distributed_split_min_secs = split_min_secs;
                     }
                 }
+                let prev_cookie_enabled = next_policy.abr_player.cookie_enabled;
                 next_policy.media = next_media;
                 next_policy.auth = rp.spec.auth_idp.clone();
                 next_policy.abr_player = rp.spec.abr_player.clone();
@@ -526,8 +527,7 @@ pub async fn batch_manifests(
                     && rp.spec.playback_plane.is_none()
                     && next_policy.abr_player.cookie_enabled
                 {
-                    next_policy.abr_player.cookie_enabled =
-                        current_policy.abr_player.cookie_enabled;
+                    next_policy.abr_player.cookie_enabled = prev_cookie_enabled;
                 }
                 next_policy.retention = rp.spec.retention.clone();
                 next_policy.security = rp.spec.security.clone();

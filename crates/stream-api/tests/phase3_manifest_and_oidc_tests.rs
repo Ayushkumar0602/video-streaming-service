@@ -2891,4 +2891,72 @@ spec:
         .unwrap();
     assert_eq!(legacy_resp.status(), StatusCode::OK);
     assert!(!state.runtime_policy.get().await.abr_player.cookie_enabled);
+
+    // 5. Reset cookie_enabled=true, then batch v1alpha2 Deployment(cookie_enabled=false)
+    //    followed by v1alpha1 RuntimePolicy(omitting playback_plane) -> rolling policy keeps false!
+    let reset_true_v2 = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: reset-cookie-true
+spec:
+  auth_idp:
+    mode: api_key
+  playback_plane:
+    cookie_enabled: true
+"#;
+    let reset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(reset_true_v2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::OK);
+    assert!(state.runtime_policy.get().await.abr_player.cookie_enabled);
+
+    let batch_rolling_yaml = r#"---
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: batch-disable-cookie
+spec:
+  auth_idp:
+    mode: api_key
+  playback_plane:
+    cookie_enabled: false
+---
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: batch-v1-rt-omit-playback-plane
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: none
+"#;
+    let batch_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(batch_rolling_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    assert!(
+        !state.runtime_policy.get().await.abr_player.cookie_enabled,
+        "v1alpha1 RuntimePolicy omitting playback_plane must preserve rolling v1alpha2 Deployment cookie_enabled=false in same batch"
+    );
 }

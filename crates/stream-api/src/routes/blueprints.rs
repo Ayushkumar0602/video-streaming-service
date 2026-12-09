@@ -1620,6 +1620,9 @@ fn three_plane_control_and_playback_env_pairs(
     ];
     if ctx.auth_mode == "disabled" {
         pairs.push(json!({ "name": "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_INGEST", "value": "true" }));
+        if !is_control_plane {
+            pairs.push(json!({ "name": "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_ADMIN", "value": "true" }));
+        }
     }
     if ctx.auth_mode == "oidc" {
         pairs.push(json!({ "name": "STREAM_AUTH__OIDC_JWKS_URI", "value": "${STREAM_OIDC_JWKS_URI}" }));
@@ -1868,6 +1871,9 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
     if ctx.auth_mode == "jwt" {
         cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__JWT_HS256_SECRET", "jwt-hs256-secret"));
     }
+    if ctx.kms_provider == "vault_transit" {
+        cp_env.push(three_plane_k8s_secret_env("stream-secrets", "VAULT_TOKEN", "vault-token"));
+    }
 
     let mut pb_env: Vec<Value> = three_plane_control_and_playback_env_pairs(ctx, false);
     pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_MASTER_KEY", "master-key"));
@@ -1875,6 +1881,9 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
     pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__PLAYBACK_SIGNING_SECRET", "playback-signing-secret"));
     if ctx.auth_mode == "jwt" {
         pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__JWT_HS256_SECRET", "jwt-hs256-secret"));
+    }
+    if ctx.kms_provider == "vault_transit" {
+        pb_env.push(three_plane_k8s_secret_env("stream-secrets", "VAULT_TOKEN", "vault-token"));
     }
 
     let worker_args: Vec<&str> = if ctx.worker_mode == "worker-once" {

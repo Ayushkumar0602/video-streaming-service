@@ -1097,10 +1097,11 @@ impl TranscodeEngine for FfmpegTranscoder {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
+            let profile_name = stream_core::StorageKeys::validate_profile_segment(&rung.profile_name)?;
             let list_content = build_concat_list_content(&rung.chunk_rel_paths)?;
             let list_file = req
                 .chunks_root_dir
-                .join(format!("concat_{}.txt", rung.profile_name));
+                .join(format!("concat_{profile_name}.txt"));
             tokio::fs::write(&list_file, list_content.as_bytes())
                 .await
                 .map_err(|err| {
@@ -1112,7 +1113,7 @@ impl TranscodeEngine for FfmpegTranscoder {
 
             let out_mp4 = req
                 .output_dir
-                .join(format!("video_{}.mp4", rung.profile_name));
+                .join(format!("video_{profile_name}.mp4"));
             let concat_args = build_concat_args(&list_file, &out_mp4);
             run_ffmpeg_subprocess(&concat_args, None, self.transcode_timeout, &cancel).await?;
 

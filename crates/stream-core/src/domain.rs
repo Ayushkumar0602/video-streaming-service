@@ -695,6 +695,25 @@ pub struct ChunkFanoutItem {
     pub chunk_meta_json: String,
 }
 
+/// Validates that `chunks` is non-empty and contains no duplicate `chunk_index` values.
+pub fn validate_unique_chunk_fanout_indices(chunks: &[ChunkFanoutItem]) -> CoreResult<()> {
+    if chunks.is_empty() {
+        return Err(CoreError::Validation(
+            "chunks fan-out list must not be empty".to_string(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(chunks.len());
+    for chunk in chunks {
+        if !seen.insert(chunk.chunk_index) {
+            return Err(CoreError::Validation(format!(
+                "duplicate chunk_index {} in fan-out batch",
+                chunk.chunk_index
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Request payload sent by a `'split'` worker to atomically enqueue `N` `'chunk'` sub-jobs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

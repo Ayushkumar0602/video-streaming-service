@@ -795,3 +795,340 @@ async fn distributed_chunk_tenant_quota_and_permanent_failure_cancels_siblings()
     .unwrap();
     assert_eq!(sib_statuses, vec!["dead", "cancelled", "cancelled"]);
 }
+
+#[tokio::test]
+async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_db_index_on_fanin() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("dup_idx.db").display());
+    let meta = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&db_url)
+            .await
+            .unwrap(),
+    );
+    let queue = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+    let storage = Arc::new(InMemoryStorage::default());
+
+    let root_job_id =
+        seed_video_and_job(&meta, &queue, &storage, "vid_dup_idx", b"raw".to_vec()).await;
+    let claimed_root = queue
+        .claim_job_by_id(&root_job_id, "split-w", 30)
+        .await
+        .unwrap()
+        .unwrap();
+    meta.transition_video_status("vid_dup_idx", VideoStatus::Processing, Some(10), None)
+        .await
+        .unwrap();
+
+    // Duplicate chunk_index in enqueue_chunk_fanout MUST fail with Validation before inserting any child jobs
+    let dup_chunks = vec![
+        stream_core::ChunkFanoutItem {
+            chunk_index: 0,
+            chunk_source_key: StorageKeys::chunk_intermediate("vid_dup_idx", "chunk_0000.mkv")
+                .unwrap(),
+            chunk_meta_json: "{}".into(),
+        },
+        stream_core::ChunkFanoutItem {
+            chunk_index: 0,
+            chunk_source_key: StorageKeys::chunk_intermediate("vid_dup_idx", "chunk_0001.mkv")
+                .unwrap(),
+            chunk_meta_json: "{}".into(),
+        },
+    ];
+    let dup_err = queue
+        .enqueue_chunk_fanout(&claimed_root.id, "split-w", claimed_root.attempts, None, &dup_chunks)
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_err, CoreError::Validation(_)));
+
+    // Valid fanout of chunks 0 and 1 succeeds
+    let valid_chunks = vec![
+        stream_core::ChunkFanoutItem {
+            chunk_index: 0,
+            chunk_source_key: StorageKeys::chunk_intermediate("vid_dup_idx", "chunk_0000.mkv")
+                .unwrap(),
+            chunk_meta_json: "{}".into(),
+        },
+        stream_core::ChunkFanoutItem {
+            chunk_index: 1,
+            chunk_source_key: StorageKeys::chunk_intermediate("vid_dup_idx", "chunk_0001.mkv")
+                .unwrap(),
+            chunk_meta_json: "{}".into(),
+        },
+    ];
+    let created = queue
+        .enqueue_chunk_fanout(
+            &claimed_root.id,
+            "split-w",
+            claimed_root.attempts,
+            None,
+            &valid_chunks,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.len(), 2);
+
+    // Partial unique index idx_jobs_unique_chunk_index_per_parent blocks duplicate chunk_index in SQL
+    let now_ts = Utc::now().to_rfc3339();
+    let idx_violation = sqlx::query(
+        "INSERT INTO jobs (id, video_id, source_key, status, attempts, max_attempts, next_run_at, parent_job_id, job_kind, chunk_index, created_at, updated_at)
+         VALUES ('dup_sql', 'vid_dup_idx', 'videos/vid_dup_idx/tmp_chunks/chunk_0000.mkv', 'pending', 0, 3, ?1, ?2, 'chunk', 0, ?1, ?1)",
+    )
+    .bind(&now_ts)
+    .bind(&root_job_id)
+    .execute(meta.pool())
+    .await;
+    assert!(idx_violation.is_err(), "partial unique index must reject duplicate (parent_job_id, chunk_index)");
+
+    // Even if chunk_meta_json contains a mismatched chunk_index, stitch assembly uses authoritative DB jobs.chunk_index
+    let c0 = queue.claim_job_by_id(&created[0].id, "w0", 30).await.unwrap().unwrap();
+    let c1 = queue.claim_job_by_id(&created[1].id, "w1", 30).await.unwrap().unwrap();
+
+    let forged_meta_0 = serde_json::to_string(&stream_core::DistributedChunkMeta {
+        chunk_index: Some(99),
+        chunk_output_keys: vec![stream_core::ChunkOutputTrack {
+            profile_name: "360p".into(),
+            object_key: StorageKeys::chunk_intermediate("vid_dup_idx", "out_0000/video_360p.mp4")
+                .unwrap(),
+            width: 640,
+            height: 360,
+            bitrate_kbps: 800,
+            fps: Some(24),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(queue
+        .try_complete_chunk_and_enqueue_stitch(&c0.id, "w0", c0.attempts, &forged_meta_0)
+        .await
+        .unwrap()
+        .is_none());
+
+    let forged_meta_1 = serde_json::to_string(&stream_core::DistributedChunkMeta {
+        chunk_index: Some(42),
+        chunk_output_keys: vec![stream_core::ChunkOutputTrack {
+            profile_name: "360p".into(),
+            object_key: StorageKeys::chunk_intermediate("vid_dup_idx", "out_0001/video_360p.mp4")
+                .unwrap(),
+            width: 640,
+            height: 360,
+            bitrate_kbps: 800,
+            fps: Some(24),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let stitch_job = queue
+        .try_complete_chunk_and_enqueue_stitch(&c1.id, "w1", c1.attempts, &forged_meta_1)
+        .await
+        .unwrap()
+        .expect("second chunk completion must enqueue stitch");
+    let stitch_meta: stream_core::DistributedChunkMeta =
+        serde_json::from_str(stitch_job.chunk_meta_json.as_deref().unwrap()).unwrap();
+    let indices: Vec<u32> = stitch_meta
+        .completed_chunks
+        .iter()
+        .map(|c| c.chunk_index)
+        .collect();
+    assert_eq!(indices, vec![0, 1], "stitch must use authoritative DB chunk_index");
+}
+
+#[tokio::test]
+async fn distributed_chunk_honors_split_target_fps_geometry_and_rejects_traversal_profile_names() {
+    struct CapturingChunkTranscoder {
+        captured_reqs: Mutex<Vec<TranscodeRequest>>,
+    }
+
+    #[async_trait]
+    impl TranscodeEngine for CapturingChunkTranscoder {
+        async fn transcode(
+            &self,
+            _req: TranscodeRequest,
+            _progress: ProgressSink,
+            _cancel: CancellationToken,
+        ) -> CoreResult<TranscodeArtifacts> {
+            unreachable!()
+        }
+
+        async fn transcode_chunk_video(
+            &self,
+            req: TranscodeRequest,
+            progress: ProgressSink,
+            _cancel: CancellationToken,
+        ) -> CoreResult<TranscodeArtifacts> {
+            tokio::fs::create_dir_all(&req.output_dir).await.unwrap();
+            let out = req.output_dir.join("video_720p.mp4");
+            tokio::fs::write(&out, b"encoded").await.unwrap();
+            self.captured_reqs.lock().unwrap().push(req);
+            progress(100);
+            Ok(TranscodeArtifacts {
+                tracks: vec![EncodedTrack {
+                    profile_name: "720p".into(),
+                    codec: stream_core::Codec::H264,
+                    audio_codec: None,
+                    width: 1280,
+                    height: 720,
+                    fps: Some(30.0),
+                    bitrate_kbps: 2800,
+                    audio_kbps: None,
+                    file_path: out,
+                    size_bytes: Some(7),
+                }],
+                poster_path: None,
+                storyboard_sprite_path: None,
+                storyboard_vtt_path: None,
+            })
+        }
+    }
+
+    struct VfrChunkInspector;
+    #[async_trait]
+    impl stream_core::MediaInspector for VfrChunkInspector {
+        async fn probe(&self, _input_path: &Path) -> CoreResult<stream_core::MediaProbe> {
+            // Simulate a VFR/short-tail chunk reporting different FPS & dimensions than the split plan!
+            Ok(stream_core::MediaProbe {
+                duration_secs: 1.5,
+                width: 640,
+                height: 480,
+                display_width: 640,
+                display_height: 480,
+                rotation_deg: 0,
+                fps: 24.0,
+                video_codec: "h264".into(),
+                audio_codec: None,
+                has_audio: false,
+                pix_fmt: Some("yuv420p".into()),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("geom.db").display());
+    let meta = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&db_url)
+            .await
+            .unwrap(),
+    );
+    let queue = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+    let storage = Arc::new(InMemoryStorage::default());
+
+    let root_job_id =
+        seed_video_and_job(&meta, &queue, &storage, "vid_geom", b"raw".to_vec()).await;
+    let claimed_root = queue
+        .claim_job_by_id(&root_job_id, "split-w", 30)
+        .await
+        .unwrap()
+        .unwrap();
+    meta.transition_video_status("vid_geom", VideoStatus::Processing, Some(10), None)
+        .await
+        .unwrap();
+
+    let chunk_key = StorageKeys::chunk_intermediate("vid_geom", "chunk_0000.mkv").unwrap();
+    storage.seed(&chunk_key, b"chunk-bytes".to_vec());
+
+    let child_meta = stream_core::DistributedChunkMeta {
+        chunk_index: Some(0),
+        total_chunks: Some(1),
+        chunk_source_key: Some(chunk_key.clone()),
+        source_width: Some(1280),
+        source_height: Some(720),
+        target_fps: Some(30),
+        profiles: stream_core::built_in_profiles()
+            .into_iter()
+            .filter(|p| p.name == "720p")
+            .collect(),
+        ..Default::default()
+    };
+    let created = queue
+        .enqueue_chunk_fanout(
+            &claimed_root.id,
+            "split-w",
+            claimed_root.attempts,
+            None,
+            &[stream_core::ChunkFanoutItem {
+                chunk_index: 0,
+                chunk_source_key: chunk_key,
+                chunk_meta_json: serde_json::to_string(&child_meta).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let capturer = Arc::new(CapturingChunkTranscoder {
+        captured_reqs: Mutex::new(Vec::new()),
+    });
+    let mut cfg = AppConfig::default();
+    cfg.transcoder.raw_staging_dir = dir.path().join("staging").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&cfg.transcoder.raw_staging_dir).unwrap();
+    cfg.transcoder.min_free_staging_bytes = 0;
+    cfg.transcoder.encryption_mode = "none".into();
+
+    let storage_dyn: Arc<dyn StorageBackend> = storage;
+    let resolver: Arc<dyn StorageResolver> =
+        Arc::new(DefaultStorageResolver::new(Arc::clone(&storage_dyn), "local"));
+    let deps = OrchestratorDeps {
+        storage: storage_dyn,
+        storage_resolver: resolver,
+        metadata: Arc::clone(&meta) as Arc<dyn MetadataStore>,
+        queue: Arc::clone(&queue) as Arc<dyn JobQueue>,
+        inspector: Arc::new(VfrChunkInspector),
+        transcoder: Arc::clone(&capturer) as Arc<dyn TranscodeEngine>,
+        packager: Arc::new(AutoPackager::with_shaka_available(false)),
+        webhook: Arc::new(NoopWebhookNotifier),
+        cancellation: Arc::new(CancellationRegistry::new()),
+        metrics: Arc::new(NoopMetricsRecorder),
+    };
+    let orch = PipelineOrchestrator::with_worker_config(
+        deps,
+        cfg,
+        WorkerConfig {
+            worker_id: "chunk-geom-w".into(),
+            lease_secs: 30,
+            heartbeat_interval: None,
+            poll_interval: Duration::from_millis(25),
+            retry_after_secs: 0,
+            progress_step_pct: 5,
+            shutdown_drain_timeout: None,
+        },
+    );
+
+    let claimed = orch.execute_next_job("chunk-geom-w").await.unwrap();
+    assert_eq!(claimed.as_deref(), Some(created[0].id.as_str()));
+
+    let reqs = capturer.captured_reqs.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].probe.fps, 30.0, "chunk must use split-planned target_fps");
+    assert_eq!(reqs[0].max_fps, Some(30), "chunk max_fps must lock to split target_fps");
+    assert_eq!(reqs[0].probe.display_width, 1280, "chunk must preserve split display_width");
+    assert_eq!(reqs[0].probe.display_height, 720, "chunk must preserve split display_height");
+
+    // Verify FfmpegTranscoder::concat_chunk_rungs rejects path-traversal profile_name before touching disk
+    let ffmpeg = FfmpegTranscoder::new();
+    for bad_profile in ["../escape", "sub/dir", "", ".."] {
+        let err = ffmpeg
+            .concat_chunk_rungs(
+                ConcatChunksRequest {
+                    video_id: "vid_geom".into(),
+                    chunks_root_dir: dir.path().to_path_buf(),
+                    output_dir: dir.path().join("concat_out"),
+                    include_audio: false,
+                    rungs: vec![stream_core::ConcatRungSpec {
+                        profile_name: bad_profile.into(),
+                        codec: stream_core::Codec::H264,
+                        width: 640,
+                        height: 360,
+                        bitrate_kbps: 800,
+                        audio_kbps: None,
+                        fps: Some(30),
+                        chunk_rel_paths: vec![std::path::PathBuf::from("out_0000/video_360p.mp4")],
+                    }],
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "expected Validation for bad profile_name '{bad_profile}', got {err:?}"
+        );
+    }
+}

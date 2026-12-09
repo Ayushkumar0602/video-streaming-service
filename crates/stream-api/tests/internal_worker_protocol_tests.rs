@@ -2585,3 +2585,295 @@ async fn distributed_chunk_http_worker_dag_e2e_with_dispatch_bridge_and_security
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_toggle() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let dir = TempDir::new().unwrap();
+    let (state, metadata, storage, app) = setup_control_plane_with_cfg(&dir, |cfg| {
+        cfg.transcoder.encryption_mode = "none".into();
+        cfg.transcoder.distributed_chunking = true;
+        cfg.transcoder.distributed_split_min_secs = 10;
+    })
+    .await;
+
+    // 1. RuntimePolicy disabling distributed_chunking MUST override static config = true
+    let mut policy = state.runtime_policy.get().await;
+    policy.media.distributed_chunking = false;
+    metadata.upsert_runtime_policy(&policy).await.unwrap();
+
+    let root_job_id =
+        seed_queued_job(&state, storage.as_ref(), "vid_http_guards", None, 3, b"raw-src").await;
+    let claim_root_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "guard-w".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_root_res.status(), StatusCode::OK);
+    let root_manifest: WorkerJobManifest = serde_json::from_slice(
+        &claim_root_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !root_manifest.transcode.distributed_chunking,
+        "RuntimePolicy.media.distributed_chunking = false must disable distributed_chunking even when static config is true"
+    );
+
+    // 2. Calling /chunk-complete on a 'full' job MUST fail with 400 Bad Request
+    let wrong_kind_cc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{root_job_id}/chunk-complete"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", root_manifest.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerChunkCompleteRequest {
+                        chunk_index: 0,
+                        tracks: vec![stream_core::ChunkOutputTrack {
+                            profile_name: "720p".into(),
+                            object_key: StorageKeys::chunk_intermediate(
+                                "vid_http_guards",
+                                "out_0000/video_720p.mp4",
+                            )
+                            .unwrap(),
+                            width: 1280,
+                            height: 720,
+                            bitrate_kbps: 2800,
+                            fps: Some(30),
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_kind_cc.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Duplicate chunk_index in /fanout MUST fail with 400 Bad Request
+    let dup_fanout_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{root_job_id}/fanout"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", root_manifest.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerChunkFanoutRequest {
+                        chunks: vec![
+                            stream_core::ChunkFanoutItem {
+                                chunk_index: 0,
+                                chunk_source_key: StorageKeys::chunk_intermediate(
+                                    "vid_http_guards",
+                                    "chunk_0000.mkv",
+                                )
+                                .unwrap(),
+                                chunk_meta_json: "{}".into(),
+                            },
+                            stream_core::ChunkFanoutItem {
+                                chunk_index: 0,
+                                chunk_source_key: StorageKeys::chunk_intermediate(
+                                    "vid_http_guards",
+                                    "chunk_0001.mkv",
+                                )
+                                .unwrap(),
+                                chunk_meta_json: "{}".into(),
+                            },
+                        ],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_fanout_res.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Valid /fanout creates chunk 0; then test chunk_index mismatch, empty tracks, and traversal profile_name
+    let valid_fanout_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{root_job_id}/fanout"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", root_manifest.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerChunkFanoutRequest {
+                        chunks: vec![stream_core::ChunkFanoutItem {
+                            chunk_index: 0,
+                            chunk_source_key: StorageKeys::chunk_intermediate(
+                                "vid_http_guards",
+                                "chunk_0000.mkv",
+                            )
+                            .unwrap(),
+                            chunk_meta_json: "{}".into(),
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_fanout_res.status(), StatusCode::OK);
+    let fanout_json: Value = serde_json::from_slice(
+        &valid_fanout_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let chunk0_id = fanout_json["chunk_job_ids"][0].as_str().unwrap().to_string();
+
+    let claim_c0_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "worker_id": "guard-c0",
+                        "job_id": chunk0_id,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_c0_res.status(), StatusCode::OK);
+    let c0_manifest: WorkerJobManifest = serde_json::from_slice(
+        &claim_c0_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+
+    // chunk_index mismatch (1 != Some(0)) -> 400 Bad Request
+    let mismatch_cc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", c0_manifest.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerChunkCompleteRequest {
+                        chunk_index: 1,
+                        tracks: vec![stream_core::ChunkOutputTrack {
+                            profile_name: "720p".into(),
+                            object_key: StorageKeys::chunk_intermediate(
+                                "vid_http_guards",
+                                "out_0000/video_720p.mp4",
+                            )
+                            .unwrap(),
+                            width: 1280,
+                            height: 720,
+                            bitrate_kbps: 2800,
+                            fps: Some(30),
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch_cc.status(), StatusCode::BAD_REQUEST);
+
+    // empty tracks -> 400 Bad Request
+    let empty_tracks_cc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", c0_manifest.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerChunkCompleteRequest {
+                        chunk_index: 0,
+                        tracks: vec![],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_tracks_cc.status(), StatusCode::BAD_REQUEST);
+
+    // invalid profile_name traversal -> 400 Bad Request
+    let bad_profile_cc = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{chunk0_id}/chunk-complete"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", c0_manifest.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerChunkCompleteRequest {
+                        chunk_index: 0,
+                        tracks: vec![stream_core::ChunkOutputTrack {
+                            profile_name: "../escape".into(),
+                            object_key: StorageKeys::chunk_intermediate(
+                                "vid_http_guards",
+                                "out_0000/video_720p.mp4",
+                            )
+                            .unwrap(),
+                            width: 1280,
+                            height: 720,
+                            bitrate_kbps: 2800,
+                            fps: Some(30),
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_profile_cc.status(), StatusCode::BAD_REQUEST);
+}

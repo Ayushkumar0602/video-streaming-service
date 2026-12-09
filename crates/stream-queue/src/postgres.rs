@@ -859,11 +859,7 @@ impl JobQueue for PostgresJobQueue {
                 "expected_attempt must be at least 1".to_string(),
             ));
         }
-        if chunks.is_empty() {
-            return Err(CoreError::Validation(
-                "chunks fan-out list must not be empty".to_string(),
-            ));
-        }
+        stream_core::validate_unique_chunk_fanout_indices(chunks)?;
         let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -1161,7 +1157,7 @@ impl JobQueue for PostgresJobQueue {
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
             completed_chunks.push(CompletedChunkOutputs {
-                chunk_index: sib_meta.chunk_index.unwrap_or(c_idx),
+                chunk_index: c_idx,
                 tracks: sib_meta.chunk_output_keys,
                 stage_timings_ms: sib_meta.stage_timings_ms,
             });

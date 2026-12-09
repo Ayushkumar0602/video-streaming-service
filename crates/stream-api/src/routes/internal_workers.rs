@@ -715,8 +715,7 @@ async fn resolve_transcode_and_encryption(
         if policy.media.segment_duration_secs > 0 {
             transcoder.segment_duration_secs = policy.media.segment_duration_secs;
         }
-        transcoder.distributed_chunking =
-            transcoder.distributed_chunking || policy.media.distributed_chunking;
+        transcoder.distributed_chunking = policy.media.distributed_chunking;
         if policy.media.distributed_split_min_secs > 0 {
             transcoder.distributed_split_min_secs = policy.media.distributed_split_min_secs;
         }
@@ -2050,11 +2049,7 @@ async fn complete_worker_split_fanout(
         false,
     )?;
 
-    if body.chunks.is_empty() {
-        return Err(ApiError(CoreError::Validation(
-            "chunks fan-out list must not be empty".into(),
-        )));
-    }
+    stream_core::validate_unique_chunk_fanout_indices(&body.chunks).map_err(ApiError)?;
 
     let video = state.metadata.get_video(&video_id).await?;
     if matches!(
@@ -2080,6 +2075,14 @@ async fn complete_worker_split_fanout(
                     chunk.chunk_index
                 )))
             })?;
+        if let Some(child_idx) = parsed_child.chunk_index {
+            if child_idx != chunk.chunk_index {
+                return Err(ApiError(CoreError::Validation(format!(
+                    "chunk {} chunk_meta.chunk_index ({child_idx}) mismatch",
+                    chunk.chunk_index
+                ))));
+            }
+        }
         if let Some(ref inner_src) = parsed_child.chunk_source_key {
             let (canonical_inner, _) = validate_chunk_intermediate_key(
                 &video_id,
@@ -2185,6 +2188,27 @@ async fn complete_worker_chunk(
         false,
     )?;
 
+    let job = job_record
+        .as_ref()
+        .ok_or_else(|| ApiError(CoreError::NotFound(format!("job '{job_id}'"))))?;
+    if job.job_kind != "chunk" {
+        return Err(ApiError(CoreError::Validation(format!(
+            "job '{job_id}' has kind '{}', expected 'chunk'",
+            job.job_kind
+        ))));
+    }
+    if job.chunk_index != Some(body.chunk_index) {
+        return Err(ApiError(CoreError::Validation(format!(
+            "chunk_index mismatch for job '{job_id}': payload={}, expected={:?}",
+            body.chunk_index, job.chunk_index
+        ))));
+    }
+    if body.tracks.is_empty() {
+        return Err(ApiError(CoreError::Validation(
+            "chunk completion requires at least one encoded track".into(),
+        )));
+    }
+
     let video = state.metadata.get_video(&video_id).await?;
     if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
         return Err(ApiError(CoreError::Conflict(format!(
@@ -2193,6 +2217,8 @@ async fn complete_worker_chunk(
     }
 
     for (idx, track) in body.tracks.iter().enumerate() {
+        stream_core::StorageKeys::validate_profile_segment(&track.profile_name)
+            .map_err(ApiError)?;
         let _ = validate_chunk_intermediate_key(
             &video_id,
             &track.object_key,

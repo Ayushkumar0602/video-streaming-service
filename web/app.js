@@ -20,6 +20,8 @@
     autoRefresh: true,
     pollTimer: null,
     telemetryTimer: null,
+    jwtCountdownTimer: null,
+    jwtWarningDismissedForToken: null,
     transcodePollTimer: null,
     serverLogsPollTimer: null,
     serverLogsAutoPoll: false,
@@ -670,7 +672,9 @@
       'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab',
       'toggle-settings-btn', 'connection-drawer',
       'api-base-input', 'auth-token-input', 'apply-config-btn', 'auto-refresh-toggle',
-      'refresh-now-btn', 'header-storage-pill', 'connection-pill', 'health-updated-at', 'health-mode',
+      'refresh-now-btn', 'token-expiry-pill', 'jwt-expiry-banner',
+      'jwt-expiry-banner-text', 'jwt-banner-refresh-btn', 'jwt-banner-dismiss-btn',
+      'header-storage-pill', 'connection-pill', 'health-updated-at', 'health-mode',
       'health-storage', 'health-encoder', 'health-concurrency', 'health-tools',
       'health-profiles', 'count-uploading', 'count-queued', 'count-processing',
       'count-ready', 'count-failed', 'probe-tus-options-btn',
@@ -3197,6 +3201,8 @@
       state.apiBase = normalizeBaseUrl(dom.apiBaseInput.value);
       dom.apiBaseInput.value = state.apiBase;
       state.authToken = dom.authTokenInput.value.trim();
+      state.jwtWarningDismissedForToken = null;
+      updateJwtExpiryIndicator();
       logEvent('info', `API Base set to ${state.apiBase}`, 'general');
       pollSystemState(true);
       if (state.serverLogsAutoPoll) {
@@ -3204,6 +3210,23 @@
       }
       toggleSettingsDrawer(false);
     });
+
+    if (dom.jwtBannerRefreshBtn) {
+      dom.jwtBannerRefreshBtn.addEventListener('click', () => {
+        toggleSettingsDrawer(true);
+        if (dom.authTokenInput) {
+          dom.authTokenInput.focus();
+          dom.authTokenInput.select();
+        }
+      });
+    }
+
+    if (dom.jwtBannerDismissBtn) {
+      dom.jwtBannerDismissBtn.addEventListener('click', () => {
+        state.jwtWarningDismissedForToken = state.authToken;
+        if (dom.jwtExpiryBanner) dom.jwtExpiryBanner.classList.add('hidden');
+      });
+    }
 
     dom.autoRefreshToggle.addEventListener('change', () => {
       state.autoRefresh = dom.autoRefreshToggle.checked;
@@ -3455,15 +3478,63 @@
     });
   }
 
+  function updateJwtExpiryIndicator() {
+    const helper = window.StreamJwtSession;
+    if (!helper || !dom.tokenExpiryPill || !dom.jwtExpiryBanner || !dom.jwtExpiryBannerText) {
+      return;
+    }
+    const info = helper.evaluateTokenExpiry(state.authToken, Date.now(), 300);
+    if (!info.isJwt || info.status === 'no_exp') {
+      dom.tokenExpiryPill.classList.add('hidden');
+      dom.jwtExpiryBanner.classList.add('hidden');
+      dom.jwtExpiryBanner.classList.remove('expired');
+      return;
+    }
+
+    const countdown = helper.formatCountdownSeconds(info.remainingSecs);
+    dom.tokenExpiryPill.classList.remove('hidden');
+
+    if (info.status === 'expired') {
+      dom.tokenExpiryPill.className = 'status-pill status-err mono';
+      dom.tokenExpiryPill.textContent = 'JWT Expired';
+      dom.jwtExpiryBanner.classList.remove('hidden');
+      dom.jwtExpiryBanner.classList.add('expired');
+      dom.jwtExpiryBannerText.textContent =
+        'Bearer JWT expired — API requests, uploads, and playback token calls may fail with 401 until you paste a refreshed token.';
+      if (dom.jwtBannerDismissBtn) dom.jwtBannerDismissBtn.classList.add('hidden');
+      if (dom.jwtBannerRefreshBtn) dom.jwtBannerRefreshBtn.textContent = 'Re-authenticate';
+      return;
+    }
+
+    if (info.status === 'expiring_soon') {
+      dom.tokenExpiryPill.className = 'status-pill status-warn mono';
+      dom.tokenExpiryPill.textContent = `JWT: ${countdown}`;
+      const dismissed = state.jwtWarningDismissedForToken === state.authToken;
+      dom.jwtExpiryBanner.classList.toggle('hidden', dismissed);
+      dom.jwtExpiryBanner.classList.remove('expired');
+      dom.jwtExpiryBannerText.textContent = `Bearer JWT expires in ${countdown} — refresh your token before starting or continuing long uploads/playback.`;
+      if (dom.jwtBannerDismissBtn) dom.jwtBannerDismissBtn.classList.remove('hidden');
+      if (dom.jwtBannerRefreshBtn) dom.jwtBannerRefreshBtn.textContent = 'Update / Refresh Token';
+      return;
+    }
+
+    dom.tokenExpiryPill.className = 'status-pill status-neutral mono';
+    dom.tokenExpiryPill.textContent = `JWT: ${countdown}`;
+    dom.jwtExpiryBanner.classList.add('hidden');
+    dom.jwtExpiryBanner.classList.remove('expired');
+  }
+
   async function init() {
     cacheDom();
     dom.apiBaseInput.value = state.apiBase;
     bindEvents();
     switchTab('watch');
     updateUploadButtons();
+    updateJwtExpiryIndicator();
     renderDiagnosticsLogs();
     startAutoPolling();
     state.telemetryTimer = setInterval(updateTelemetry, 500);
+    state.jwtCountdownTimer = setInterval(updateJwtExpiryIndicator, 1000);
 
     await pollSystemState(false);
 

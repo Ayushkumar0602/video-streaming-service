@@ -1,10 +1,102 @@
 import { el, escapeHtml, fmtDate } from '../api.js';
-import { fmtBytes, renderPipelineFunnelSvg } from '../components/charts.mjs';
+import { fmtBytes, renderPipelineFunnelSvg, renderStorageGaugeSvg } from '../components/charts.mjs';
 import { openVideoTimelineDrawer } from '../components/drawer.js';
 
-export function renderOverview(ctx, snapshot, jobs = [], uploads = []) {
+export function computeAggregatedStagingTelemetry(overview = {}, workers = []) {
+  const list = Array.isArray(workers) ? workers : [];
+  const withTelemetry = list.filter(
+    (w) => Number(w?.total_staging_bytes ?? w?.staging_total_bytes ?? 0) > 0
+  );
+  const activeWorkers = withTelemetry.filter((w) => !w.is_stale);
+  const sourceWorkers = activeWorkers.length ? activeWorkers : withTelemetry;
+
+  let totalBytes = 0;
+  let freeBytes = 0;
+  let usedBytes = 0;
+  let workerPressure = false;
+
+  for (const w of sourceWorkers) {
+    const t = Math.max(0, Number(w.total_staging_bytes ?? w.staging_total_bytes ?? 0));
+    const f = Math.max(
+      0,
+      Number(
+        w.free_staging_bytes ??
+          w.staging_free_bytes ??
+          (w.staging_used_bytes != null ? Math.max(0, t - Number(w.staging_used_bytes)) : 0)
+      )
+    );
+    const u =
+      w.staging_used_bytes != null
+        ? Math.max(0, Number(w.staging_used_bytes))
+        : Math.max(0, t - f);
+    totalBytes += t;
+    freeBytes += f;
+    usedBytes += u;
+    if (w.staging_under_pressure) workerPressure = true;
+  }
+
+  if (sourceWorkers.length === 0) {
+    totalBytes = Math.max(0, Number(overview.staging_total_bytes ?? 0));
+    freeBytes = Math.max(0, Number(overview.staging_free_bytes ?? 0));
+    usedBytes =
+      overview.staging_used_bytes != null
+        ? Math.max(0, Number(overview.staging_used_bytes))
+        : Math.max(0, totalBytes - freeBytes);
+    if (totalBytes === 0 && (usedBytes > 0 || freeBytes > 0)) {
+      totalBytes = usedBytes + freeBytes;
+    }
+  }
+
+  const underPressure = Boolean(
+    overview.staging_pressure_active || overview.staging_under_pressure || workerPressure
+  );
+
+  const usedPct = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
+  const isApiSplit = String(overview.server_mode || '').toLowerCase() === 'api';
+  const scopeNote =
+    sourceWorkers.length > 0
+      ? `Aggregated across ${sourceWorkers.length} worker node(s)${isApiSplit ? ' (API split mode)' : ''}`
+      : isApiSplit
+        ? 'API split mode — awaiting active worker heartbeat staging telemetry'
+        : 'No worker staging telemetry reported yet';
+
+  return {
+    workerCount: sourceWorkers.length,
+    totalBytes,
+    freeBytes,
+    usedBytes,
+    usedPct,
+    underPressure,
+    scopeNote,
+  };
+}
+
+export function renderStagingMeterHtml(overview = {}, workers = []) {
+  const agg = computeAggregatedStagingTelemetry(overview, workers);
+  const badgeClass = agg.underPressure ? 'badge-err' : agg.totalBytes > 0 ? 'badge-ok' : 'badge-neutral';
+  const badgeText = agg.underPressure ? 'PRESSURE' : agg.totalBytes > 0 ? 'Healthy' : 'No Telemetry';
+
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+      <span class="muted" style="font-size:12px;">${escapeHtml(agg.scopeNote)}</span>
+      <span class="badge ${badgeClass} mono">${badgeText}</span>
+    </div>
+    ${
+      agg.totalBytes > 0
+        ? `${renderStorageGaugeSvg(agg.freeBytes, agg.totalBytes)}
+           <div class="muted mono" style="font-size:11px;margin-top:6px;display:flex;gap:12px;flex-wrap:wrap;">
+             <span>Used: ${escapeHtml(fmtBytes(agg.usedBytes))}</span>
+             <span>Free: ${escapeHtml(fmtBytes(agg.freeBytes))}</span>
+             <span>Total: ${escapeHtml(fmtBytes(agg.totalBytes))}</span>
+           </div>`
+        : `<div class="muted mono" style="font-size:12px;">Used: ${escapeHtml(fmtBytes(agg.usedBytes))} · Free: ${escapeHtml(fmtBytes(agg.freeBytes))} (connect a worker or check Worker Fleet)</div>`
+    }
+  `;
+}
+
+export function renderOverview(ctx, snapshot, jobs = [], uploads = [], workers = []) {
   renderKpis(snapshot);
-  renderCharts(snapshot);
+  renderCharts(snapshot, workers);
   renderLiveActivity(uploads, jobs, ctx);
   renderCostHints(snapshot.cost_hints || []);
 }
@@ -44,7 +136,7 @@ function renderKpis(ov) {
   }
 }
 
-function renderCharts(ov) {
+function renderCharts(ov, workers = []) {
   const funnel = el('ov-pipeline-funnel');
   if (funnel) {
     funnel.innerHTML = renderPipelineFunnelSvg(ov);
@@ -59,6 +151,10 @@ function renderCharts(ov) {
       <span class="badge badge-neutral mono">Oldest Wait: ${q.oldest_queued_age_secs != null ? `${q.oldest_queued_age_secs}s` : '0s'}</span>
       <span class="badge ${ov.staging_pressure_active ? 'badge-err' : 'badge-ok'} mono">Staging: ${ov.staging_pressure_active ? 'PRESSURE' : 'Healthy'}</span>
     `;
+  }
+  const stagingMeter = el('ov-staging-meter');
+  if (stagingMeter) {
+    stagingMeter.innerHTML = renderStagingMeterHtml(ov, workers);
   }
 }
 

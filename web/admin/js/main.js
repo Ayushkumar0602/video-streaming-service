@@ -46,6 +46,8 @@ const state = {
   runtimePolicy: null,
   authPolicy: null,
   apiKeys: [],
+  workers: [],
+  tenantQuotas: [],
   confirmCallback: null,
 };
 
@@ -121,11 +123,12 @@ function updateLivePulseBar(overview) {
 }
 
 async function refreshCoreTelemetry() {
-  const [overview, jobs, storageStatus, uploadsRes] = await Promise.allSettled([
+  const [overview, jobs, storageStatus, uploadsRes, workersRes] = await Promise.allSettled([
     api.getOverview(),
     api.listJobs('', 40),
     api.getStorageStatus(),
     api.listUploads('active', 12),
+    api.listWorkers(100),
   ]);
   if (overview.status !== 'fulfilled') {
     throw overview.reason;
@@ -135,6 +138,7 @@ async function refreshCoreTelemetry() {
   if (jobs.status === 'fulfilled') state.jobs = jobs.value || [];
   if (storageStatus.status === 'fulfilled') state.storageStatus = storageStatus.value;
   if (uploadsRes.status === 'fulfilled') state.uploads = uploadsRes.value || [];
+  if (workersRes.status === 'fulfilled') state.workers = workersRes.value || [];
 
   el('hdr-server-mode').textContent = `mode: ${ov.server_mode || '-'}`;
   el('hdr-db-backend').textContent = `db: ${ov.database_backend || '-'}`;
@@ -142,7 +146,7 @@ async function refreshCoreTelemetry() {
   el('hdr-policy-version').textContent = `policy: ${ov.runtime_policy_version ? `v${ov.runtime_policy_version}` : 'default'}`;
 
   updateLivePulseBar(ov);
-  renderOverview(ctx, ov, state.jobs, state.uploads);
+  renderOverview(ctx, ov, state.jobs, state.uploads, state.workers);
 }
 
 async function refreshActiveSection() {

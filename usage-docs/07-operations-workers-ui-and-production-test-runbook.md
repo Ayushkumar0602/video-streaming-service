@@ -45,7 +45,7 @@ Both Control Plane and persistent Worker nodes run the leader-elected `Maintenan
 ## 3. Remote Worker Control API & `worker-http` (`stream-worker`)
 
 Both `stream-worker` (when `STREAM_CONTROL_PLANE_URL` is configured) and custom external workers coordinate over HTTPS `/v1/internal/workers/*` (`STREAM_WORKER_CONTROL_TOKEN` / `STREAM_DISPATCH_WEBHOOK_SECRET`, `>= 32` bytes, strictly isolated from `webhooks.secret` and `jwt_hs256_secret`):
-- **Job lifecycle:** `/v1/internal/workers/jobs/claim` -> `/heartbeat` (returns `{ status: "continue" | "cancel" }` and refreshes `worker_heartbeats`) -> `/presign-uploads` (or scoped `/source` & `/object/{*key}`) -> `/progress` -> `/complete` (fenced by `(worker_id, attempt)` `409 Conflict` check, completes `transcode_jobs`, fires `video.ready` webhook outbox, and resets `active_jobs = 0`) / `/fail` / `/release`.
+- **Job lifecycle:** `/v1/internal/workers/jobs/claim` -> `/heartbeat` (returns `{ status: "continue" | "cancel" }` and refreshes `worker_heartbeats`) -> `/presign-uploads` (or scoped `/source` & `/object/{*key}`) -> `/progress` -> `/complete` (fenced by `(worker_id, attempt)` `409 Conflict` check, completes `transcode_jobs`, fires `video.ready` webhook outbox, and decrements `active_jobs` via `saturating_sub(1)`) / `/fail` / `/release`.
 - **Serverless Push (`--mode worker-http`):** Exposes `POST /invoke` authenticated via HMAC-signed `SignedExecutionEnvelope`, plus `/healthz`, `/healthz/live`, `/healthz/ready`, and `/metrics`.
 - **`worker-once` Slots & Telemetry:** One-shot containers report `max_concurrent_jobs = 1` and refresh `worker_heartbeats.last_heartbeat_at` continuously on every lease heartbeat tick (`overview` aggregates active worker `free_staging_bytes` in `api` mode).
 

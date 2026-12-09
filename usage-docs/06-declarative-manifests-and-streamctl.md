@@ -73,7 +73,7 @@ spec:
     profiles: ["360p", "480p", "720p", "1080p", "1440p", "2160p"] # >= 1 valid profile
     remux_if_compatible: true           # Optional (default false)
     encryption_mode: aes128             # none | aes128
-    encode_preset: veryfast             # ultrafast | superfast | veryfast | faster | fast | medium | slow | slower | veryslow (or p1..p7 for nvenc)
+    encode_preset: veryfast             # ultrafast | superfast | veryfast | faster | fast | medium | slow | slower | veryslow (mapped internally to NVENC p1..p7; raw p1..p7 is rejected in TOML/YAML)
     ffmpeg_threads: 0                   # Optional (0 = auto)
     max_fps: null                       # Optional: 1..=240 fps cap (null preserves source clamped 15..=60)
     segment_duration_secs: 4            # Optional (default 4)
@@ -86,7 +86,7 @@ spec:
     min_payload_sample_bytes: 65536     # Optional (default 65536)
     min_buffer_secs: 8                  # <= max_buffer_secs (default 8)
     max_buffer_secs: 30                 # Optional (default 30)
-    direct_segment_uris: true           # true = zero-hop signed playlists; false = strict 307/proxy
+    direct_segment_uris: false          # true = zero-hop signed playlists; false = strict 307/proxy (overridden to !suppress when playback_plane.suppress_unsigned_direct_urls is set)
   edge_delivery:
     edge_signing_mode: cloudfront_prefix # Optional: auto|cloudfront_prefix|cloudfront_signed_url|cloudflare_hmac|presigned_get|none
     signed_url_ttl_secs: 300            # 15..=3600 (default 300)
@@ -109,11 +109,11 @@ spec:
     worker_metrics_listen_addr: null    # Optional
   # Optional streamstudio.io/v1alpha2 additive blocks:
   playback_plane:
-    auth_mode: jwt                      # Optional: disabled | api_key | jwt | oidc
+    auth_mode: jwt                      # Optional: overrides auth_idp.mode (disabled | api_key | jwt | oidc)
     cookie_enabled: true                # Optional: POST /v1/videos/{id}/playback-session signed cookie toggle
-    suppress_unsigned_direct_urls: true # Optional: suppress unsigned direct_*_url on private streams
-    streams_rate_limit_rps: 200         # Optional: /streams/{id}/* token-bucket RPS (0 disables)
-    streams_rate_limit_burst: 600       # Optional: > 0 when streams_rate_limit_rps > 0
+    suppress_unsigned_direct_urls: true # Optional: overrides abr_player.direct_segment_uris = !suppress (true sets direct_segment_uris: false)
+    streams_rate_limit_rps: 200         # Optional: startup [server] config on stream-playback drives live limiter; manifest edit validates bounds & warns restart required
+    streams_rate_limit_burst: 600       # Optional: > 0 when streams_rate_limit_rps > 0 (validated here; requires stream-playback restart to apply)
   distributed_transcode:
     enabled: true                       # Optional: enables split -> parallel chunk -> stitch DAG
     split_min_secs: 300                 # Optional: >= 1s threshold

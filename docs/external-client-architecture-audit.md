@@ -1,6 +1,6 @@
 # Architectural Audit & Pluggable "Core Box + Attachments" Blueprint
 
-> **Status: HISTORICAL AUDIT — SUPERSEDED (2026-11-29).** Most items flagged here (`NoopEdgeUrlSigner` default, plaintext `r2-runtime.json`, missing AzBlob/GCS/BYOS, missing audit events, single-node state) have since been implemented and refactored into the 3-plane architecture. See [`usage-docs/README.md`](../usage-docs/README.md) and [`docs/superpowers/specs/2026-12-06-three-plane-production-architecture-design.md`](./superpowers/specs/2026-12-06-three-plane-production-architecture-design.md) for current contracts.
+> **Status: HISTORICAL AUDIT — SUPERSEDED (2026-11-29).** Most items flagged here (`NoopEdgeUrlSigner` default, plaintext `r2-runtime.json`, missing AzBlob/GCS/BYOS, missing audit events, single-node state) have since been implemented and refactored into the 3-plane architecture. See [`usage-docs/README.md`](../usage-docs/README.md) and [`usage-docs/08-custom-worker-plane-and-three-plane-architecture.md`](../usage-docs/08-custom-worker-plane-and-three-plane-architecture.md) for current contracts.
 
 **Audience:** Platform engineering, infrastructure architects, and external developer integrators  
 **Scope:** Complete code-backed audit of hidden flaws, cloud egress/cost traps, multi-node deployment blockers, security gaps, and the target **"Core Box + External Attachments"** architecture supporting AWS, Cloudflare, Azure, GCP, and custom self-hosted stacks via **Manifest Files or Admin UI**.
@@ -64,7 +64,7 @@ TODAY (5 Network Hops through your Compute Server):
 ### High-Severity Architecture & Extensibility Gaps
 
 #### 4. Compute & Orchestration Is Locked to One Binary Model
-* `ServerMode` (`all | api | worker`) in [config.rs](file:///Users/ayushjaiswal/Desktop/video-streaming-service%20/crates/stream-core/src/config.rs) assumes long-lived containers polling SQL every `500 ms` (`DEFAULT_POLL_INTERVAL_MS`) and spawning local `ffmpeg` / `shaka-packager`.
+* `ServerMode` (`all | api | worker`) in [config.rs](../crates/stream-core/src/config.rs) assumes long-lived containers polling SQL every `500 ms` (`DEFAULT_POLL_INTERVAL_MS`) and spawning local `ffmpeg` / `shaka-packager`.
 * External developers cannot attach:
   * **Kubernetes (`EKS`):** Dispatching heavy jobs as ephemeral `batch/v1 Job` pods with dedicated CPU/GPU limits & spot tolerations, or auto-scaling workers via KEDA on queue depth.
   * **AWS `ECS` / Fargate:** Running API on Fargate and bursting heavy 4K transcodes onto EC2 GPU/Spot tasks (`nvenc`).

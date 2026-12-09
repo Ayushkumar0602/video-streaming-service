@@ -15,6 +15,7 @@ use crate::state::{authorize_admin_or_request, require_admin_access};
 use crate::AppState;
 
 const DEFAULT_API_IMAGE: &str = "stream-server:control-plane";
+const DEFAULT_PLAYBACK_IMAGE: &str = "stream-server:playback";
 const DEFAULT_WORKER_IMAGE: &str = "stream-server:worker";
 const MAX_IMAGE_REF_LEN: usize = 512;
 
@@ -26,6 +27,10 @@ pub enum BlueprintTarget {
     K8sScaledJob,
     EcsFargate,
     Systemd,
+    ThreePlaneEcs,
+    ThreePlaneEks,
+    ThreePlaneCompose,
+    ExternalCustomWorker,
 }
 
 impl BlueprintTarget {
@@ -36,8 +41,12 @@ impl BlueprintTarget {
             "k8s-scaledjob" => Ok(Self::K8sScaledJob),
             "ecs-fargate" => Ok(Self::EcsFargate),
             "systemd" => Ok(Self::Systemd),
+            "three-plane-ecs" => Ok(Self::ThreePlaneEcs),
+            "three-plane-eks" => Ok(Self::ThreePlaneEks),
+            "three-plane-compose" => Ok(Self::ThreePlaneCompose),
+            "external-custom-worker" => Ok(Self::ExternalCustomWorker),
             other => Err(CoreError::Validation(format!(
-                "unsupported blueprint target '{other}' (expected one of: env, docker-compose, k8s-scaledjob, ecs-fargate, systemd)"
+                "unsupported blueprint target '{other}' (expected one of: env, docker-compose, k8s-scaledjob, ecs-fargate, systemd, three-plane-ecs, three-plane-eks, three-plane-compose, external-custom-worker)"
             ))),
         }
     }
@@ -49,14 +58,22 @@ impl BlueprintTarget {
             Self::K8sScaledJob => "k8s-scaledjob",
             Self::EcsFargate => "ecs-fargate",
             Self::Systemd => "systemd",
+            Self::ThreePlaneEcs => "three-plane-ecs",
+            Self::ThreePlaneEks => "three-plane-eks",
+            Self::ThreePlaneCompose => "three-plane-compose",
+            Self::ExternalCustomWorker => "external-custom-worker",
         }
     }
 
     fn content_type(self) -> &'static str {
         match self {
             Self::Env | Self::Systemd => "text/plain; charset=utf-8",
-            Self::DockerCompose | Self::K8sScaledJob => "application/yaml; charset=utf-8",
-            Self::EcsFargate => "application/json; charset=utf-8",
+            Self::DockerCompose
+            | Self::K8sScaledJob
+            | Self::ThreePlaneEks
+            | Self::ThreePlaneCompose
+            | Self::ExternalCustomWorker => "application/yaml; charset=utf-8",
+            Self::EcsFargate | Self::ThreePlaneEcs => "application/json; charset=utf-8",
         }
     }
 
@@ -67,13 +84,21 @@ impl BlueprintTarget {
             Self::K8sScaledJob => "stream-k8s-scaledjob.yaml",
             Self::EcsFargate => "ecs-fargate-task-definitions.json",
             Self::Systemd => "stream-systemd.service",
+            Self::ThreePlaneEcs => "three-plane-ecs-task-definitions.json",
+            Self::ThreePlaneEks => "three-plane-eks.yaml",
+            Self::ThreePlaneCompose => "docker-compose.three-plane.yml",
+            Self::ExternalCustomWorker => "external-custom-worker.yaml",
         }
     }
 
     fn default_worker_mode(self) -> &'static str {
         match self {
-            Self::K8sScaledJob | Self::EcsFargate => "worker-once",
-            Self::Env | Self::DockerCompose | Self::Systemd => "worker",
+            Self::K8sScaledJob
+            | Self::EcsFargate
+            | Self::ThreePlaneEcs
+            | Self::ThreePlaneEks
+            | Self::ExternalCustomWorker => "worker-once",
+            Self::Env | Self::DockerCompose | Self::Systemd | Self::ThreePlaneCompose => "worker",
         }
     }
 }
@@ -85,6 +110,8 @@ pub struct BlueprintQuery {
     pub topology: Option<String>,
     pub worker_mode: Option<String>,
     pub api_image: Option<String>,
+    #[serde(default)]
+    pub playback_image: Option<String>,
     pub worker_image: Option<String>,
     pub format: Option<String>,
 }
@@ -110,6 +137,7 @@ struct BlueprintContext {
     topology: &'static str,
     worker_mode: &'static str,
     api_image: String,
+    playback_image: String,
     worker_image: String,
     active_storage_target: String,
     storage_profile_ids: Vec<String>,
@@ -119,13 +147,21 @@ struct BlueprintContext {
     media_profiles: Vec<String>,
     encryption_mode: String,
     remux_if_compatible: bool,
+    distributed_chunking: bool,
+    distributed_split_min_secs: u64,
+    max_fps: Option<u32>,
     auth_mode: String,
+    direct_segment_uris: bool,
     accel: String,
     max_concurrent_jobs: usize,
     server_port: u16,
+    streams_rate_limit_rps: u32,
+    streams_rate_limit_burst: u32,
     public_expose_admin: bool,
     admin_listen_addr: Option<String>,
     service_name: String,
+    queue_backend: String,
+    kms_provider: String,
 }
 
 impl BlueprintContext {
@@ -252,6 +288,10 @@ async fn build_blueprint_context(
         Some(raw) => validate_image_ref("api_image", raw)?,
         None => DEFAULT_API_IMAGE.to_string(),
     };
+    let playback_image = match query.playback_image.as_deref() {
+        Some(raw) => validate_image_ref("playback_image", raw)?,
+        None => DEFAULT_PLAYBACK_IMAGE.to_string(),
+    };
     let worker_image = match query.worker_image.as_deref() {
         Some(raw) => validate_image_ref("worker_image", raw)?,
         None => DEFAULT_WORKER_IMAGE.to_string(),
@@ -316,6 +356,7 @@ async fn build_blueprint_context(
         topology,
         worker_mode,
         api_image,
+        playback_image,
         worker_image,
         active_storage_target,
         storage_profile_ids,
@@ -325,13 +366,21 @@ async fn build_blueprint_context(
         media_profiles,
         encryption_mode: policy.media.encryption_mode,
         remux_if_compatible: policy.media.remux_if_compatible,
+        distributed_chunking: policy.media.distributed_chunking,
+        distributed_split_min_secs: policy.media.distributed_split_min_secs,
+        max_fps: policy.media.max_fps,
         auth_mode: policy.auth.mode,
+        direct_segment_uris: policy.abr_player.direct_segment_uris,
         accel: policy.dispatch.accel,
         max_concurrent_jobs: policy.dispatch.max_concurrent_jobs,
         server_port: state.config.server.port,
+        streams_rate_limit_rps: state.config.server.streams_rate_limit_rps,
+        streams_rate_limit_burst: state.config.server.streams_rate_limit_burst,
         public_expose_admin: state.config.security.public_expose_admin,
         admin_listen_addr: state.config.security.admin_listen_addr.clone(),
         service_name: state.config.observability.service_name.clone(),
+        queue_backend: state.config.queue.backend.as_str().to_string(),
+        kms_provider: state.config.kms.provider.as_str().to_string(),
     })
 }
 
@@ -409,6 +458,10 @@ fn render_blueprint(ctx: &BlueprintContext) -> Result<String, ApiError> {
         BlueprintTarget::K8sScaledJob => render_k8s_scaledjob(ctx),
         BlueprintTarget::EcsFargate => render_ecs_fargate(ctx),
         BlueprintTarget::Systemd => Ok(render_systemd(ctx)),
+        BlueprintTarget::ThreePlaneEcs => render_three_plane_ecs(ctx),
+        BlueprintTarget::ThreePlaneEks => render_three_plane_eks(ctx),
+        BlueprintTarget::ThreePlaneCompose => render_three_plane_compose(ctx),
+        BlueprintTarget::ExternalCustomWorker => render_external_custom_worker(ctx),
     }
 }
 
@@ -441,6 +494,18 @@ fn build_instructions(ctx: &BlueprintContext) -> Vec<String> {
         ),
         BlueprintTarget::Systemd => notes.push(
             "Install unit files into `/etc/systemd/system/`, write `/etc/stream/stream.env` with `chmod 0600`, then run `systemctl daemon-reload && systemctl enable --now stream-control-plane`.".to_string(),
+        ),
+        BlueprintTarget::ThreePlaneEcs => notes.push(
+            "Register `stream-control-plane`, `stream-playback`, and `stream-worker` ECS Fargate task definitions; pass matching KMS/master-key and playback-signing Secrets Manager ARNs to control-plane and playback, and only STREAM_WORKER_CONTROL_TOKEN_SECRET_ARN to workers.".to_string(),
+        ),
+        BlueprintTarget::ThreePlaneEks => notes.push(
+            "Create `stream-secrets` and `stream-worker-secrets` in your cluster, then apply with `kubectl apply -f three-plane-eks.yaml`. Workers talk exclusively to `stream-control-plane` over HTTPS/HTTP without DB or master-key access.".to_string(),
+        ),
+        BlueprintTarget::ThreePlaneCompose => notes.push(
+            "Start the hardened 3-plane stack (`stream-control-plane`, `stream-playback`, `stream-worker`) with `docker compose -f docker-compose.three-plane.yml --env-file .env up -d`.".to_string(),
+        ),
+        BlueprintTarget::ExternalCustomWorker => notes.push(
+            "Run your external worker (such as `examples/custom-python-worker/worker.py`) with `STREAM_CONTROL_PLANE_URL` and `STREAM_WORKER_CONTROL_TOKEN`, and apply the `streamstudio.io/v1alpha2` manifest via `streamctl apply -f external-custom-worker.yaml`.".to_string(),
         ),
     }
     notes
@@ -1429,4 +1494,875 @@ fn render_systemd(ctx: &BlueprintContext) -> String {
         out.push_str("STREAM_AUTH__JWT_HS256_SECRET=${STREAM_JWT_HS256_SECRET}\n");
     }
     out
+}
+
+fn three_plane_v1alpha2_manifest_value(ctx: &BlueprintContext, worker_executor: &str) -> Value {
+    let topology = match worker_executor {
+        "ecs_task" => "ecs",
+        "kubernetes_job" => "eks",
+        "external_webhook" => "remote_worker",
+        _ => "split",
+    };
+    let mut compute = json!({
+        "topology": topology,
+        "worker_executor": worker_executor,
+        "accel": ctx.accel,
+        "max_concurrent_jobs": ctx.max_concurrent_jobs,
+    });
+    if worker_executor == "ecs_task" {
+        let obj = compute.as_object_mut().unwrap();
+        obj.insert("ecs_cluster".into(), json!("${ECS_CLUSTER_NAME}"));
+        obj.insert("ecs_task_definition".into(), json!("stream-worker"));
+        obj.insert("ecs_launch_type".into(), json!("FARGATE"));
+        obj.insert("ecs_subnets".into(), json!(["${PRIVATE_SUBNET_A}", "${PRIVATE_SUBNET_B}"]));
+        obj.insert("ecs_security_groups".into(), json!(["${WORKER_SECURITY_GROUP}"]));
+        obj.insert("worker_image".into(), json!(ctx.worker_image));
+    } else if worker_executor == "kubernetes_job" {
+        let obj = compute.as_object_mut().unwrap();
+        obj.insert("k8s_namespace".into(), json!("stream"));
+        obj.insert("worker_image".into(), json!(ctx.worker_image));
+    } else if worker_executor == "external_webhook" {
+        let obj = compute.as_object_mut().unwrap();
+        obj.insert("webhook_url".into(), json!("https://${WORKER_HTTP_HOST}/invoke"));
+        obj.insert("webhook_envelope_mode".into(), json!("signed_job_token"));
+    }
+
+    let mut media_defaults = json!({
+        "profiles": ctx.media_profiles,
+        "remux_if_compatible": ctx.remux_if_compatible,
+        "encryption_mode": ctx.encryption_mode,
+        "distributed_chunking": ctx.distributed_chunking,
+        "distributed_split_min_secs": ctx.distributed_split_min_secs,
+    });
+    if let Some(fps) = ctx.max_fps {
+        media_defaults.as_object_mut().unwrap().insert("max_fps".into(), json!(fps));
+    }
+
+    json!({
+        "api_version": "streamstudio.io/v1alpha2",
+        "kind": "DeploymentManifest",
+        "metadata": {
+            "name": format!("{}-three-plane", ctx.service_name),
+            "environment": "production"
+        },
+        "spec": {
+            "compute": compute,
+            "metadata_store": {
+                "provider": ctx.db,
+                "max_connections": 32
+            },
+            "job_queue": {
+                "provider": if ctx.queue_backend == "redis_streams" { "redis_streams" } else if ctx.queue_backend == "sqs_http" { "sqs" } else { "sql_poll" }
+            },
+            "secrets_kms": {
+                "provider": if ctx.kms_provider == "local" { "local_aead" } else { ctx.kms_provider.as_str() },
+                "key_ref": "secret://kms/master"
+            },
+            "auth_idp": {
+                "mode": ctx.auth_mode
+            },
+            "media_defaults": media_defaults,
+            "playback_plane": {
+                "auth_mode": ctx.auth_mode,
+                "cookie_enabled": true,
+                "suppress_unsigned_direct_urls": !ctx.direct_segment_uris,
+                "streams_rate_limit_rps": ctx.streams_rate_limit_rps,
+                "streams_rate_limit_burst": ctx.streams_rate_limit_burst
+            },
+            "distributed_transcode": {
+                "enabled": ctx.distributed_chunking,
+                "split_min_secs": ctx.distributed_split_min_secs
+            }
+        }
+    })
+}
+
+fn three_plane_control_and_playback_env_pairs(
+    ctx: &BlueprintContext,
+    is_control_plane: bool,
+) -> Vec<Value> {
+    let mut pairs = vec![
+        json!({ "name": "STREAM_SERVER__HOST", "value": "0.0.0.0" }),
+        json!({ "name": "STREAM_SERVER__PORT", "value": ctx.server_port.to_string() }),
+        json!({ "name": "STREAM_STORAGE__BACKEND", "value": ctx.storage_backend }),
+        json!({
+            "name": "STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL",
+            "value": ctx.redirect_segments_to_public_url.to_string()
+        }),
+        json!({ "name": "STREAM_SECURITY__HARDENED", "value": "true" }),
+        json!({ "name": "STREAM_KMS__PROVIDER", "value": ctx.kms_provider }),
+        json!({ "name": "STREAM_KMS__ENDPOINT", "value": "${STREAM_KMS_ENDPOINT}" }),
+        json!({ "name": "STREAM_KMS__KEY_ID", "value": "${STREAM_KMS_KEY_ID}" }),
+        json!({ "name": "STREAM_AUTH__MODE", "value": ctx.auth_mode }),
+        json!({
+            "name": "STREAM_OBSERVABILITY__SERVICE_NAME",
+            "value": if is_control_plane {
+                format!("{}-control-plane", ctx.service_name)
+            } else {
+                format!("{}-playback", ctx.service_name)
+            }
+        }),
+    ];
+    if is_control_plane {
+        pairs.push(json!({ "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend }));
+        pairs.push(json!({ "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" }));
+        pairs.push(json!({ "name": "STREAM_SECURITY__ADMIN_LISTEN_ADDR", "value": "0.0.0.0:9090" }));
+        pairs.push(json!({
+            "name": "STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN",
+            "value": ctx.public_expose_admin.to_string()
+        }));
+        pairs.push(json!({ "name": "STREAM_TRANSCODER__PROFILES", "value": ctx.media_profiles_figment() }));
+        pairs.push(json!({ "name": "STREAM_TRANSCODER__ENCRYPTION_MODE", "value": ctx.encryption_mode }));
+        pairs.push(json!({
+            "name": "STREAM_TRANSCODER__REMUX_IF_COMPATIBLE",
+            "value": ctx.remux_if_compatible.to_string()
+        }));
+    } else {
+        pairs.push(json!({
+            "name": "STREAM_SERVER__STREAMS_RATE_LIMIT_RPS",
+            "value": ctx.streams_rate_limit_rps.to_string()
+        }));
+        pairs.push(json!({
+            "name": "STREAM_SERVER__STREAMS_RATE_LIMIT_BURST",
+            "value": ctx.streams_rate_limit_burst.to_string()
+        }));
+    }
+    pairs
+}
+
+fn three_plane_ecs_secrets(ctx: &BlueprintContext, is_control_plane: bool) -> Vec<Value> {
+    let mut secrets = vec![
+        json!({ "name": "STREAM_MASTER_KEY", "valueFrom": "${STREAM_MASTER_KEY_SECRET_ARN}" }),
+        json!({ "name": "STREAM_DATABASE__URL", "valueFrom": "${STREAM_DATABASE_URL_SECRET_ARN}" }),
+        json!({
+            "name": "STREAM_AUTH__PLAYBACK_SIGNING_SECRET",
+            "valueFrom": "${STREAM_PLAYBACK_SIGNING_SECRET_ARN}"
+        }),
+    ];
+    if ctx.auth_mode == "jwt" {
+        secrets.push(json!({
+            "name": "STREAM_AUTH__JWT_HS256_SECRET",
+            "valueFrom": "${STREAM_JWT_HS256_SECRET_ARN}"
+        }));
+    }
+    if is_control_plane {
+        secrets.push(json!({
+            "name": "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN",
+            "valueFrom": "${STREAM_ADMIN_BOOTSTRAP_TOKEN_SECRET_ARN}"
+        }));
+        secrets.push(json!({
+            "name": "STREAM_WORKER_CONTROL_TOKEN",
+            "valueFrom": "${STREAM_WORKER_CONTROL_TOKEN_SECRET_ARN}"
+        }));
+    }
+    secrets
+}
+
+fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
+    let worker_args: Vec<&str> = if ctx.worker_mode == "worker-once" {
+        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker-once", "--claim-next"]
+    } else {
+        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
+    };
+    let metadata = json!({
+        "target": "three-plane-ecs",
+        "planes": ["control-plane", "playback", "worker"],
+        "binaries": ["stream-control-plane", "stream-playback", "stream-worker"],
+        "dockerfile_targets": ["control-plane", "playback", "worker"],
+        "manifest_api_version": "streamstudio.io/v1alpha2",
+        "db": ctx.db,
+        "worker_mode": ctx.worker_mode,
+        "active_storage_target": ctx.active_storage_target,
+        "storage_profile_ids": ctx.storage_profile_ids,
+        "queue_backend": ctx.queue_backend,
+        "kms_provider": ctx.kms_provider,
+    });
+
+    let payload = json!({
+        "metadata": metadata,
+        "control_plane_task_definition": {
+            "family": "stream-control-plane",
+            "networkMode": "awsvpc",
+            "requiresCompatibilities": ["FARGATE"],
+            "cpu": "1024",
+            "memory": "2048",
+            "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
+            "taskRoleArn": "${ECS_CONTROL_PLANE_TASK_ROLE_ARN}",
+            "containerDefinitions": [{
+                "name": "stream-control-plane",
+                "image": ctx.api_image,
+                "essential": true,
+                "user": "10001:10001",
+                "readonlyRootFilesystem": true,
+                "command": ["--config", "/etc/stream/stream.toml"],
+                "portMappings": [
+                    { "containerPort": ctx.server_port, "protocol": "tcp" },
+                    { "containerPort": 9090, "protocol": "tcp" }
+                ],
+                "environment": three_plane_control_and_playback_env_pairs(ctx, true),
+                "secrets": three_plane_ecs_secrets(ctx, true),
+                "healthCheck": {
+                    "command": ["CMD", "stream-control-plane", "--healthcheck"],
+                    "interval": 15,
+                    "timeout": 5,
+                    "retries": 3
+                }
+            }]
+        },
+        "playback_task_definition": {
+            "family": "stream-playback",
+            "networkMode": "awsvpc",
+            "requiresCompatibilities": ["FARGATE"],
+            "cpu": "512",
+            "memory": "1024",
+            "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
+            "taskRoleArn": "${ECS_PLAYBACK_TASK_ROLE_ARN}",
+            "containerDefinitions": [{
+                "name": "stream-playback",
+                "image": ctx.playback_image,
+                "essential": true,
+                "user": "10001:10001",
+                "readonlyRootFilesystem": true,
+                "command": ["--config", "/etc/stream/stream.toml"],
+                "portMappings": [{ "containerPort": ctx.server_port, "protocol": "tcp" }],
+                "environment": three_plane_control_and_playback_env_pairs(ctx, false),
+                "secrets": three_plane_ecs_secrets(ctx, false),
+                "healthCheck": {
+                    "command": ["CMD", "stream-playback", "--healthcheck"],
+                    "interval": 15,
+                    "timeout": 5,
+                    "retries": 3
+                }
+            }]
+        },
+        "worker_task_definition": {
+            "family": "stream-worker",
+            "networkMode": "awsvpc",
+            "requiresCompatibilities": ["FARGATE"],
+            "cpu": "2048",
+            "memory": "4096",
+            "ephemeralStorage": { "sizeInGiB": 50 },
+            "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
+            "taskRoleArn": "${ECS_WORKER_TASK_ROLE_ARN}",
+            "containerDefinitions": [{
+                "name": "stream-worker",
+                "image": ctx.worker_image,
+                "essential": true,
+                "user": "10001:10001",
+                "readonlyRootFilesystem": true,
+                "command": worker_args,
+                "environment": [
+                    { "name": "STREAM_CONTROL_PLANE_URL", "value": "${STREAM_CONTROL_PLANE_URL}" },
+                    { "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend },
+                    { "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" },
+                    { "name": "STREAM_TRANSCODER__ACCEL", "value": ctx.accel },
+                    { "name": "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS", "value": ctx.max_concurrent_jobs.to_string() },
+                    { "name": "STREAM_TRANSCODER__RAW_STAGING_DIR", "value": "/data/tmp" },
+                    { "name": "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR", "value": "0.0.0.0:9091" }
+                ],
+                "secrets": [
+                    { "name": "STREAM_WORKER_CONTROL_TOKEN", "valueFrom": "${STREAM_WORKER_CONTROL_TOKEN_SECRET_ARN}" }
+                ]
+            }]
+        },
+        "manifest_v1alpha2_example": three_plane_v1alpha2_manifest_value(ctx, "ecs_task")
+    });
+
+    serde_json::to_string_pretty(&payload).map_err(|err| {
+        ApiError(CoreError::External(format!(
+            "json serialization error: {err}"
+        )))
+    })
+}
+
+fn three_plane_k8s_secret_env(secret_name: &str, env_name: &str, key: &str) -> Value {
+    json!({
+        "name": env_name,
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": secret_name,
+                "key": key
+            }
+        }
+    })
+}
+
+fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
+    let annotations = json!({
+        "streamstudio.io/active-storage-target": ctx.active_storage_target,
+        "streamstudio.io/storage-profiles": ctx.storage_profiles_csv(),
+        "streamstudio.io/manifest-api-version": "streamstudio.io/v1alpha2"
+    });
+    let hardened_pod_sec = json!({
+        "runAsNonRoot": true,
+        "runAsUser": 10001,
+        "runAsGroup": 10001,
+        "fsGroup": 10001
+    });
+    let hardened_container_sec = json!({
+        "allowPrivilegeEscalation": false,
+        "readOnlyRootFilesystem": true,
+        "capabilities": { "drop": ["ALL"] }
+    });
+
+    let mut cp_env: Vec<Value> = three_plane_control_and_playback_env_pairs(ctx, true);
+    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_MASTER_KEY", "master-key"));
+    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_DATABASE__URL", "database-url"));
+    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN", "admin-bootstrap-token"));
+    cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__PLAYBACK_SIGNING_SECRET", "playback-signing-secret"));
+    cp_env.push(three_plane_k8s_secret_env("stream-worker-secrets", "STREAM_WORKER_CONTROL_TOKEN", "worker-control-token"));
+    if ctx.auth_mode == "jwt" {
+        cp_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__JWT_HS256_SECRET", "jwt-hs256-secret"));
+    }
+
+    let mut pb_env: Vec<Value> = three_plane_control_and_playback_env_pairs(ctx, false);
+    pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_MASTER_KEY", "master-key"));
+    pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_DATABASE__URL", "database-url"));
+    pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__PLAYBACK_SIGNING_SECRET", "playback-signing-secret"));
+    if ctx.auth_mode == "jwt" {
+        pb_env.push(three_plane_k8s_secret_env("stream-secrets", "STREAM_AUTH__JWT_HS256_SECRET", "jwt-hs256-secret"));
+    }
+
+    let worker_args: Vec<&str> = if ctx.worker_mode == "worker-once" {
+        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker-once", "--claim-next"]
+    } else {
+        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
+    };
+    let worker_env = vec![
+        json!({ "name": "STREAM_CONTROL_PLANE_URL", "value": format!("http://stream-control-plane:{}", ctx.server_port) }),
+        three_plane_k8s_secret_env("stream-worker-secrets", "STREAM_WORKER_CONTROL_TOKEN", "worker-control-token"),
+        json!({ "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend }),
+        json!({ "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" }),
+        json!({ "name": "STREAM_TRANSCODER__ACCEL", "value": ctx.accel }),
+        json!({ "name": "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS", "value": ctx.max_concurrent_jobs.to_string() }),
+        json!({ "name": "STREAM_TRANSCODER__RAW_STAGING_DIR", "value": "/data/tmp" }),
+        json!({ "name": "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR", "value": "0.0.0.0:9091" }),
+    ];
+
+    let mut docs = vec![
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "stream-control-plane",
+                "labels": { "app": "stream-control-plane", "app.kubernetes.io/part-of": "stream-studio", "component": "control-plane" },
+                "annotations": annotations.clone()
+            },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "stream-control-plane" } },
+                "template": {
+                    "metadata": { "labels": { "app": "stream-control-plane", "app.kubernetes.io/part-of": "stream-studio" } },
+                    "spec": {
+                        "securityContext": hardened_pod_sec.clone(),
+                        "containers": [{
+                            "name": "stream-control-plane",
+                            "image": ctx.api_image,
+                            "args": ["--config", "/etc/stream/stream.toml"],
+                            "ports": [
+                                { "name": "http", "containerPort": ctx.server_port },
+                                { "name": "admin", "containerPort": 9090 }
+                            ],
+                            "env": cp_env,
+                            "securityContext": hardened_container_sec.clone(),
+                            "volumeMounts": [{ "name": "tmp", "mountPath": "/tmp" }],
+                            "readinessProbe": {
+                                "httpGet": { "path": "/healthz/ready", "port": "http" },
+                                "initialDelaySeconds": 5,
+                                "periodSeconds": 10
+                            },
+                            "livenessProbe": {
+                                "httpGet": { "path": "/healthz/live", "port": "http" },
+                                "initialDelaySeconds": 10,
+                                "periodSeconds": 15
+                            }
+                        }],
+                        "volumes": [{ "name": "tmp", "emptyDir": { "sizeLimit": "128Mi" } }]
+                    }
+                }
+            }
+        }),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "stream-control-plane", "labels": { "app": "stream-control-plane" } },
+            "spec": {
+                "selector": { "app": "stream-control-plane" },
+                "ports": [
+                    { "name": "http", "port": ctx.server_port, "targetPort": "http" },
+                    { "name": "admin", "port": 9090, "targetPort": "admin" }
+                ]
+            }
+        }),
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "stream-playback",
+                "labels": { "app": "stream-playback", "app.kubernetes.io/part-of": "stream-studio", "component": "playback" },
+                "annotations": annotations.clone()
+            },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "stream-playback" } },
+                "template": {
+                    "metadata": { "labels": { "app": "stream-playback", "app.kubernetes.io/part-of": "stream-studio" } },
+                    "spec": {
+                        "securityContext": hardened_pod_sec.clone(),
+                        "containers": [{
+                            "name": "stream-playback",
+                            "image": ctx.playback_image,
+                            "args": ["--config", "/etc/stream/stream.toml"],
+                            "ports": [{ "name": "http", "containerPort": ctx.server_port }],
+                            "env": pb_env,
+                            "securityContext": hardened_container_sec.clone(),
+                            "volumeMounts": [{ "name": "tmp", "mountPath": "/tmp" }],
+                            "readinessProbe": {
+                                "httpGet": { "path": "/healthz/ready", "port": "http" },
+                                "initialDelaySeconds": 5,
+                                "periodSeconds": 10
+                            },
+                            "livenessProbe": {
+                                "httpGet": { "path": "/healthz/live", "port": "http" },
+                                "initialDelaySeconds": 10,
+                                "periodSeconds": 15
+                            }
+                        }],
+                        "volumes": [{ "name": "tmp", "emptyDir": { "sizeLimit": "128Mi" } }]
+                    }
+                }
+            }
+        }),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "stream-playback", "labels": { "app": "stream-playback" } },
+            "spec": {
+                "selector": { "app": "stream-playback" },
+                "ports": [{ "name": "http", "port": ctx.server_port, "targetPort": "http" }]
+            }
+        }),
+    ];
+
+    let worker_pod_spec = json!({
+        "restartPolicy": if ctx.worker_mode == "worker-once" { "Never" } else { "Always" },
+        "securityContext": hardened_pod_sec,
+        "containers": [{
+            "name": "stream-worker",
+            "image": ctx.worker_image,
+            "args": worker_args,
+            "ports": [{ "name": "worker-metrics", "containerPort": 9091 }],
+            "env": worker_env,
+            "securityContext": hardened_container_sec,
+            "volumeMounts": [
+                { "name": "tmp", "mountPath": "/tmp" },
+                { "name": "staging", "mountPath": "/data/tmp" }
+            ]
+        }],
+        "volumes": [
+            { "name": "tmp", "emptyDir": { "sizeLimit": "256Mi" } },
+            { "name": "staging", "emptyDir": { "sizeLimit": "10Gi" } }
+        ]
+    });
+
+    if ctx.worker_mode == "worker-once" {
+        if ctx.db == "postgres" {
+            docs.push(json!({
+                "apiVersion": "keda.sh/v1alpha1",
+                "kind": "TriggerAuthentication",
+                "metadata": { "name": "stream-keda-pg-auth", "annotations": annotations.clone() },
+                "spec": {
+                    "secretTargetRef": [{
+                        "parameter": "connection",
+                        "name": "stream-secrets",
+                        "key": "database-url"
+                    }]
+                }
+            }));
+        }
+        let trigger = if ctx.db == "postgres" {
+            json!({
+                "type": "postgresql",
+                "metadata": {
+                    "query": "SELECT COUNT(*)::int FROM jobs WHERE status = 'pending';",
+                    "targetQueryValue": "1"
+                },
+                "authenticationRef": { "name": "stream-keda-pg-auth" }
+            })
+        } else {
+            json!({
+                "type": "prometheus",
+                "metadata": {
+                    "serverAddress": "http://prometheus-operated.monitoring.svc:9090",
+                    "query": "sum(stream_jobs_queued)",
+                    "threshold": "1"
+                }
+            })
+        };
+        docs.push(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledJob",
+            "metadata": { "name": "stream-worker-scaledjob", "annotations": annotations },
+            "spec": {
+                "pollingInterval": 10,
+                "maxReplicaCount": 16,
+                "scalingStrategy": { "strategy": "accurate" },
+                "jobTargetRef": {
+                    "backoffLimit": 2,
+                    "template": {
+                        "metadata": { "labels": { "app": "stream-worker", "app.kubernetes.io/part-of": "stream-studio" } },
+                        "spec": worker_pod_spec
+                    }
+                },
+                "triggers": [trigger]
+            }
+        }));
+    } else {
+        docs.push(json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "stream-worker", "annotations": annotations },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "app": "stream-worker" } },
+                "template": {
+                    "metadata": { "labels": { "app": "stream-worker", "app.kubernetes.io/part-of": "stream-studio" } },
+                    "spec": worker_pod_spec
+                }
+            }
+        }));
+    }
+
+    let manifest_yaml = serde_yaml::to_string(&three_plane_v1alpha2_manifest_value(ctx, "kubernetes_job"))
+        .map_err(|err| ApiError(CoreError::External(format!("yaml serialization error: {err}"))))?;
+    let commented_manifest = manifest_yaml
+        .lines()
+        .map(|l| format!("# {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut rendered = format!(
+        "# Stream Studio 3-Plane EKS Blueprint (db: {}, worker_mode: {}, queue: {}, kms: {})\n\
+         # Binaries: stream-control-plane, stream-playback, stream-worker (Dockerfile targets: control-plane, playback, worker)\n\
+         # Active storage target: {} | Profiles: {}\n\
+         # Secrets: `stream-secrets` (master-key, database-url, admin-bootstrap-token, playback-signing-secret)\n\
+         #          `stream-worker-secrets` (worker-control-token) -- workers receive ZERO DB/master-key secrets\n\
+         # Companion streamstudio.io/v1alpha2 manifest (`streamctl apply -f platform.yaml`):\n\
+         {commented_manifest}\n",
+        ctx.db,
+        ctx.worker_mode,
+        ctx.queue_backend,
+        ctx.kms_provider,
+        ctx.active_storage_target,
+        ctx.storage_profiles_csv(),
+    );
+    for (idx, doc) in docs.iter().enumerate() {
+        if idx > 0 {
+            rendered.push_str("---\n");
+        }
+        let yaml = serde_yaml::to_string(doc).map_err(|err| {
+            ApiError(CoreError::External(format!(
+                "yaml serialization error: {err}"
+            )))
+        })?;
+        rendered.push_str(&yaml);
+    }
+    Ok(rendered)
+}
+
+fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError> {
+    let mut services = serde_json::Map::new();
+    let cp_port = format!("{}:{}", ctx.server_port, ctx.server_port);
+    let pb_port = format!("{}:{}", ctx.server_port.saturating_add(1), ctx.server_port);
+    let labels = json!({
+        "io.streamstudio.active_storage_target": ctx.active_storage_target,
+        "io.streamstudio.storage_profiles": ctx.storage_profiles_csv(),
+        "io.streamstudio.manifest_api_version": "streamstudio.io/v1alpha2",
+    });
+
+    let db_url = if ctx.db == "postgres" {
+        "postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream"
+    } else {
+        "sqlite:///data/stream.db?mode=rwc"
+    };
+
+    if ctx.db == "postgres" {
+        services.insert(
+            "postgres".into(),
+            json!({
+                "image": "postgres:16-alpine",
+                "read_only": true,
+                "cap_drop": ["ALL"],
+                "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
+                "security_opt": ["no-new-privileges:true"],
+                "tmpfs": [
+                    "/tmp:rw,noexec,nosuid,nodev,size=64m",
+                    "/var/run/postgresql:rw,noexec,nosuid,nodev,size=16m"
+                ],
+                "environment": {
+                    "POSTGRES_USER": "stream",
+                    "POSTGRES_PASSWORD": "${STREAM_DB_PASSWORD}",
+                    "POSTGRES_DB": "stream"
+                },
+                "volumes": ["pg_data:/var/lib/postgresql/data"],
+                "healthcheck": {
+                    "test": ["CMD-SHELL", "pg_isready -U stream -d stream"],
+                    "interval": "10s",
+                    "timeout": "5s",
+                    "retries": 5
+                },
+                "networks": ["stream-net"],
+                "restart": "unless-stopped"
+            }),
+        );
+    }
+
+    let mut cp_env = serde_json::Map::new();
+    for pair in three_plane_control_and_playback_env_pairs(ctx, true) {
+        let name = pair["name"].as_str().unwrap().to_string();
+        let val = pair["value"].as_str().unwrap().to_string();
+        cp_env.insert(name, json!(val));
+    }
+    cp_env.insert("STREAM_MASTER_KEY".into(), json!("${STREAM_MASTER_KEY}"));
+    cp_env.insert("STREAM_DATABASE__URL".into(), json!(db_url));
+    cp_env.insert("STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN".into(), json!("${STREAM_ADMIN_BOOTSTRAP_TOKEN}"));
+    cp_env.insert("STREAM_AUTH__PLAYBACK_SIGNING_SECRET".into(), json!("${STREAM_PLAYBACK_SIGNING_SECRET}"));
+    cp_env.insert("STREAM_WORKER_CONTROL_TOKEN".into(), json!("${STREAM_WORKER_CONTROL_TOKEN}"));
+    if ctx.auth_mode == "jwt" {
+        cp_env.insert("STREAM_AUTH__JWT_HS256_SECRET".into(), json!("${STREAM_JWT_HS256_SECRET}"));
+    }
+
+    let mut cp_svc = json!({
+        "image": ctx.api_image,
+        "build": { "context": ".", "dockerfile": "Dockerfile", "target": "control-plane" },
+        "command": ["--config", "/etc/stream/stream.toml"],
+        "read_only": true,
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "tmpfs": ["/tmp:rw,noexec,nosuid,nodev,size=64m,mode=0700,uid=10001,gid=10001"],
+        "ports": [cp_port, "127.0.0.1:9090:9090"],
+        "environment": cp_env,
+        "labels": labels.clone(),
+        "healthcheck": {
+            "test": ["CMD", "stream-control-plane", "--healthcheck"],
+            "interval": "15s",
+            "timeout": "5s",
+            "retries": 5
+        },
+        "networks": ["stream-net"],
+        "restart": "unless-stopped"
+    });
+    if ctx.db == "postgres" {
+        cp_svc.as_object_mut().unwrap().insert(
+            "depends_on".into(),
+            json!({ "postgres": { "condition": "service_healthy" } }),
+        );
+    } else {
+        cp_svc.as_object_mut().unwrap().insert("volumes".into(), json!(["stream_data:/data"]));
+    }
+    services.insert("control-plane".into(), cp_svc);
+
+    let mut pb_env = serde_json::Map::new();
+    for pair in three_plane_control_and_playback_env_pairs(ctx, false) {
+        let name = pair["name"].as_str().unwrap().to_string();
+        let val = pair["value"].as_str().unwrap().to_string();
+        pb_env.insert(name, json!(val));
+    }
+    pb_env.insert("STREAM_MASTER_KEY".into(), json!("${STREAM_MASTER_KEY}"));
+    pb_env.insert("STREAM_DATABASE__URL".into(), json!(db_url));
+    pb_env.insert("STREAM_AUTH__PLAYBACK_SIGNING_SECRET".into(), json!("${STREAM_PLAYBACK_SIGNING_SECRET}"));
+    if ctx.auth_mode == "jwt" {
+        pb_env.insert("STREAM_AUTH__JWT_HS256_SECRET".into(), json!("${STREAM_JWT_HS256_SECRET}"));
+    }
+
+    let mut pb_svc = json!({
+        "image": ctx.playback_image,
+        "build": { "context": ".", "dockerfile": "Dockerfile", "target": "playback" },
+        "command": ["--config", "/etc/stream/stream.toml"],
+        "read_only": true,
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "tmpfs": ["/tmp:rw,noexec,nosuid,nodev,size=64m,mode=0700,uid=10001,gid=10001"],
+        "ports": [pb_port],
+        "environment": pb_env,
+        "labels": labels.clone(),
+        "depends_on": { "control-plane": { "condition": "service_healthy" } },
+        "healthcheck": {
+            "test": ["CMD", "stream-playback", "--healthcheck"],
+            "interval": "15s",
+            "timeout": "5s",
+            "retries": 5
+        },
+        "networks": ["stream-net"],
+        "restart": "unless-stopped"
+    });
+    if ctx.db == "sqlite" {
+        pb_svc.as_object_mut().unwrap().insert("volumes".into(), json!(["stream_data:/data"]));
+    }
+    services.insert("playback".into(), pb_svc);
+
+    let worker_cmd: Vec<&str> = if ctx.worker_mode == "worker-once" {
+        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker-once", "--claim-next"]
+    } else {
+        vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
+    };
+    services.insert(
+        "worker".into(),
+        json!({
+            "image": ctx.worker_image,
+            "build": { "context": ".", "dockerfile": "Dockerfile", "target": "worker" },
+            "command": worker_cmd,
+            "read_only": true,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "tmpfs": [
+                "/tmp:rw,noexec,nosuid,nodev,size=128m,mode=0700,uid=10001,gid=10001",
+                "/data/tmp:rw,noexec,nosuid,nodev,size=4g,mode=0700,uid=10001,gid=10001"
+            ],
+            "environment": {
+                "STREAM_CONTROL_PLANE_URL": format!("http://control-plane:{}", ctx.server_port),
+                "STREAM_WORKER_CONTROL_TOKEN": "${STREAM_WORKER_CONTROL_TOKEN}",
+                "STREAM_QUEUE__BACKEND": ctx.queue_backend,
+                "STREAM_QUEUE__REDIS_URL": "${STREAM_QUEUE_REDIS_URL}",
+                "STREAM_TRANSCODER__ACCEL": ctx.accel,
+                "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS": ctx.max_concurrent_jobs.to_string(),
+                "STREAM_TRANSCODER__RAW_STAGING_DIR": "/data/tmp",
+                "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR": "0.0.0.0:9091"
+            },
+            "labels": labels,
+            "depends_on": { "control-plane": { "condition": "service_healthy" } },
+            "networks": ["stream-net"],
+            "restart": if ctx.worker_mode == "worker-once" { "no" } else { "unless-stopped" }
+        }),
+    );
+
+    let mut volumes = serde_json::Map::new();
+    if ctx.db == "postgres" {
+        volumes.insert("pg_data".into(), json!({}));
+    } else {
+        volumes.insert("stream_data".into(), json!({}));
+    }
+
+    let doc = json!({
+        "services": services,
+        "networks": { "stream-net": { "driver": "bridge" } },
+        "volumes": volumes
+    });
+    let yaml = serde_yaml::to_string(&doc).map_err(|err| {
+        ApiError(CoreError::External(format!(
+            "yaml serialization error: {err}"
+        )))
+    })?;
+    let header = format!(
+        "# Stream Studio 3-Plane Docker Compose Blueprint (db: {}, worker_mode: {}, queue: {}, kms: {})\n\
+         # Services: control-plane (stream-control-plane), playback (stream-playback), worker (stream-worker)\n\
+         # Active storage target: {} | Profiles: {}\n\
+         # Declarative runtime/quota policy: streamctl apply -f platform.v1alpha2.yaml\n",
+        ctx.db,
+        ctx.worker_mode,
+        ctx.queue_backend,
+        ctx.kms_provider,
+        ctx.active_storage_target,
+        ctx.storage_profiles_csv()
+    );
+    Ok(format!("{header}{yaml}"))
+}
+
+fn render_external_custom_worker(ctx: &BlueprintContext) -> Result<String, ApiError> {
+    let docs = vec![
+        json!({
+            "api_version": "streamstudio.io/v1alpha2",
+            "kind": "RuntimePolicy",
+            "metadata": {
+                "name": "three-plane-runtime",
+                "environment": "production"
+            },
+            "spec": {
+                "auth_idp": {
+                    "mode": ctx.auth_mode
+                },
+                "media_defaults": {
+                    "profiles": ctx.media_profiles,
+                    "remux_if_compatible": ctx.remux_if_compatible,
+                    "encryption_mode": ctx.encryption_mode,
+                    "max_fps": ctx.max_fps,
+                    "distributed_chunking": ctx.distributed_chunking,
+                    "distributed_split_min_secs": ctx.distributed_split_min_secs
+                },
+                "playback_plane": {
+                    "auth_mode": ctx.auth_mode,
+                    "cookie_enabled": true,
+                    "suppress_unsigned_direct_urls": !ctx.direct_segment_uris,
+                    "streams_rate_limit_rps": ctx.streams_rate_limit_rps,
+                    "streams_rate_limit_burst": ctx.streams_rate_limit_burst
+                },
+                "distributed_transcode": {
+                    "enabled": ctx.distributed_chunking,
+                    "split_min_secs": ctx.distributed_split_min_secs
+                }
+            }
+        }),
+        json!({
+            "api_version": "streamstudio.io/v1alpha2",
+            "kind": "DispatchPolicy",
+            "metadata": {
+                "name": "external-custom-worker",
+                "environment": "production"
+            },
+            "spec": {
+                "topology": "remote_worker",
+                "worker_executor": "external_webhook",
+                "accel": ctx.accel,
+                "max_concurrent_jobs": ctx.max_concurrent_jobs,
+                "webhook_url": "https://${WORKER_HTTP_HOST}/invoke",
+                "webhook_envelope_mode": "signed_job_token",
+                "worker_image": ctx.worker_image
+            }
+        }),
+        json!({
+            "api_version": "streamstudio.io/v1alpha2",
+            "kind": "TenantQuota",
+            "metadata": {
+                "name": "default-tenant-quota",
+                "environment": "production"
+            },
+            "spec": {
+                "tenant_id": "*",
+                "max_storage_bytes": 107_374_182_400_u64,
+                "max_concurrent_uploads": 10,
+                "max_active_jobs": 20,
+                "max_video_duration_secs": 7200,
+                "max_source_pixels": 8_294_400
+            }
+        }),
+    ];
+
+    let mut rendered = format!(
+        "# Stream Studio External / Custom BYO Worker Blueprint (streamstudio.io/v1alpha2)\n\
+         # Reference implementation: examples/custom-python-worker/worker.py (zero DB, zero STREAM_MASTER_KEY, zero S3 keys)\n\
+         # Active storage target: {} | Profiles: {}\n\
+         # Required worker env:\n\
+         #   STREAM_CONTROL_PLANE_URL=https://${{CONTROL_PLANE_HOST}}\n\
+         #   STREAM_WORKER_CONTROL_TOKEN=${{STREAM_WORKER_CONTROL_TOKEN}}\n\
+         #   STREAM_WORKER_ID=custom-worker-1\n\
+         # Control Plane HTTP Worker Protocol (Authorization: Bearer ${{STREAM_WORKER_CONTROL_TOKEN}} -> job_token):\n\
+         #   1. POST /v1/internal/workers/jobs/claim\n\
+         #   2. POST /v1/internal/workers/jobs/{{job_id}}/heartbeat\n\
+         #   3. POST /v1/internal/workers/jobs/{{job_id}}/presign-downloads  (or GET .../source)\n\
+         #   4. POST /v1/internal/workers/jobs/{{job_id}}/presign-uploads    (or PUT .../object/{{key}})\n\
+         #   5. POST /v1/internal/workers/jobs/{{job_id}}/progress\n\
+         #   6. POST /v1/internal/workers/jobs/{{job_id}}/complete  (or /fail)\n",
+        ctx.active_storage_target,
+        ctx.storage_profiles_csv()
+    );
+    for doc in &docs {
+        rendered.push_str("---\n");
+        let yaml = serde_yaml::to_string(doc).map_err(|err| {
+            ApiError(CoreError::External(format!(
+                "yaml serialization error: {err}"
+            )))
+        })?;
+        rendered.push_str(&yaml);
+    }
+    Ok(rendered)
 }

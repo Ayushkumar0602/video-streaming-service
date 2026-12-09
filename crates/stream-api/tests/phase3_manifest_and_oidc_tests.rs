@@ -1690,6 +1690,24 @@ async fn batch_apply_step4_failure_compensates_profiles_untouched_default_and_ma
             }
             self.inner.upsert_runtime_policy(policy).await
         }
+        async fn get_tenant_quota(
+            &self,
+            tenant_id: &str,
+        ) -> CoreResult<Option<stream_core::TenantQuotaPolicy>> {
+            self.inner.get_tenant_quota(tenant_id).await
+        }
+        async fn list_tenant_quotas(&self) -> CoreResult<Vec<stream_core::TenantQuotaPolicy>> {
+            self.inner.list_tenant_quotas().await
+        }
+        async fn upsert_tenant_quota(
+            &self,
+            policy: &stream_core::TenantQuotaPolicy,
+        ) -> CoreResult<stream_core::TenantQuotaPolicy> {
+            self.inner.upsert_tenant_quota(policy).await
+        }
+        async fn delete_tenant_quota(&self, tenant_id: &str) -> CoreResult<bool> {
+            self.inner.delete_tenant_quota(tenant_id).await
+        }
     }
 
     let s3_ep = spawn_mock_s3_endpoint().await;
@@ -2258,4 +2276,318 @@ spec:
         .await
         .unwrap()
         .is_some());
+}
+
+#[tokio::test]
+async fn v1alpha2_batch_tenant_quota_playback_plane_and_v1alpha1_non_destructive_preserve() {
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (state, metadata) = setup_test_state(&dir, cfg).await;
+    let app = build_router(state.clone(), None);
+
+    // 1. Dry-run v1alpha2 batch with TenantQuota + RuntimePolicy (playback_plane + distributed_transcode)
+    let v2_batch = r#"---
+api_version: streamstudio.io/v1alpha2
+kind: TenantQuota
+metadata:
+  name: global-quota
+spec:
+  tenant_id: "*"
+  max_storage_bytes: 10737418240
+  max_concurrent_uploads: 4
+  max_active_jobs: 8
+  max_video_duration_secs: 3600
+  max_source_pixels: 8294400
+---
+api_version: streamstudio.io/v1alpha2
+kind: TenantQuota
+metadata:
+  name: tenant-a-quota
+spec:
+  tenant_id: tenant-a
+  max_storage_bytes: 5368709120
+  max_active_jobs: 3
+---
+api_version: streamstudio.io/v1alpha2
+kind: RuntimePolicy
+metadata:
+  name: v2-runtime
+spec:
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    max_fps: 60
+    encode_preset: slow
+  playback_plane:
+    auth_mode: api_key
+    cookie_enabled: true
+    suppress_unsigned_direct_urls: true
+    streams_rate_limit_rps: 150
+    streams_rate_limit_burst: 300
+  distributed_transcode:
+    enabled: true
+    split_min_secs: 180
+"#;
+    let dry_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?dry_run=true")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_batch))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_resp.status(), StatusCode::OK);
+    let dry_json: Value =
+        serde_json::from_slice(&dry_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(
+        dry_json["tenant_quotas_reconciled"],
+        json!(["*", "tenant-a"])
+    );
+    assert!(metadata.list_tenant_quotas().await.unwrap().is_empty());
+
+    // 2. Apply v1alpha2 batch
+    let apply_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_batch))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_resp.status(), StatusCode::OK);
+    let apply_json: Value =
+        serde_json::from_slice(&apply_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        apply_json["tenant_quotas_reconciled"],
+        json!(["*", "tenant-a"])
+    );
+
+    let quotas = metadata.list_tenant_quotas().await.unwrap();
+    assert_eq!(quotas.len(), 2);
+    let q_a = metadata
+        .get_tenant_quota("tenant-a")
+        .await
+        .unwrap()
+        .expect("tenant-a quota persisted");
+    assert_eq!(q_a.max_storage_bytes, Some(5_368_709_120));
+    assert_eq!(q_a.max_active_jobs, Some(3));
+
+    let rt = metadata
+        .get_runtime_policy()
+        .await
+        .unwrap()
+        .expect("runtime policy persisted");
+    assert!(rt.media.distributed_chunking);
+    assert_eq!(rt.media.distributed_split_min_secs, 180);
+    assert_eq!(rt.media.max_fps, Some(60));
+    assert_eq!(rt.media.encode_preset, "slow");
+    assert!(!rt.abr_player.direct_segment_uris);
+
+    // 3. Export GET /v1/admin/manifest?format=json includes persisted quotas
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/admin/manifest?format=json")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let export_json: Value = serde_json::from_slice(
+        &export_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(export_json["spec"]["quotas"].as_array().unwrap().len(), 2);
+
+    // 4. Applying an old v1alpha1 DeploymentManifest lacking quotas / playback_plane / distributed_transcode
+    //    MUST NOT wipe persisted TenantQuotas or clear distributed_chunking / max_fps!
+    let legacy_v1_yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: legacy-v1
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+    remux_if_compatible: true
+    encryption_mode: none
+"#;
+    let legacy_apply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(legacy_v1_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_apply.status(), StatusCode::OK);
+
+    assert_eq!(
+        metadata.list_tenant_quotas().await.unwrap().len(),
+        2,
+        "legacy v1alpha1 apply must not wipe existing tenant quotas"
+    );
+    let rt_after_v1 = metadata.get_runtime_policy().await.unwrap().unwrap();
+    assert!(
+        rt_after_v1.media.distributed_chunking,
+        "legacy v1alpha1 apply omitting distributed_transcode must preserve distributed_chunking"
+    );
+    assert_eq!(
+        rt_after_v1.media.distributed_split_min_secs, 180,
+        "legacy v1alpha1 apply omitting distributed_transcode must preserve distributed_split_min_secs"
+    );
+    assert_eq!(
+        rt_after_v1.media.max_fps,
+        Some(60),
+        "legacy v1alpha1 apply omitting max_fps must preserve max_fps"
+    );
+
+    // 5. Explicit v1alpha2 DeploymentManifest with quotas + rollback restores prior quota snapshot
+    let v2_with_quotas = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: explicit-v2-quotas
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+  auth_idp:
+    mode: api_key
+  media_defaults:
+    profiles: ["360p", "720p"]
+  distributed_transcode:
+    enabled: false
+    split_min_secs: 600
+  quotas:
+    - tenant_id: "*"
+      max_active_jobs: 25
+"#;
+    let apply_v2_quotas = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v2_with_quotas))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_v2_quotas.status(), StatusCode::OK);
+    let rt_v2 = metadata.get_runtime_policy().await.unwrap().unwrap();
+    assert!(!rt_v2.media.distributed_chunking);
+    assert_eq!(rt_v2.media.distributed_split_min_secs, 600);
+    assert_eq!(
+        metadata
+            .get_tenant_quota("*")
+            .await
+            .unwrap()
+            .unwrap()
+            .max_active_jobs,
+        Some(25)
+    );
+
+    // Now apply another revision changing "*" quota to 99 and adding tenant-b, then rollback to revision 2
+    let v3_with_quotas = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: explicit-v3-quotas
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+  auth_idp:
+    mode: api_key
+  quotas:
+    - tenant_id: "*"
+      max_active_jobs: 99
+    - tenant_id: tenant-b
+      max_active_jobs: 4
+"#;
+    let apply_v3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/apply")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(v3_with_quotas))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_v3.status(), StatusCode::OK);
+
+    let rb_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifest/rollback/2")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb_resp.status(), StatusCode::OK);
+    assert_eq!(
+        metadata
+            .get_tenant_quota("*")
+            .await
+            .unwrap()
+            .unwrap()
+            .max_active_jobs,
+        Some(25)
+    );
+    assert!(metadata
+        .get_tenant_quota("tenant-b")
+        .await
+        .unwrap()
+        .is_none());
 }

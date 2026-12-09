@@ -41,6 +41,8 @@ pub struct ManifestBatchResponse {
     pub applied_resources: usize,
     pub storage_profiles_reconciled: Vec<String>,
     pub storage_profiles_pruned: Vec<String>,
+    #[serde(default)]
+    pub tenant_quotas_reconciled: Vec<String>,
     pub runtime_policy: Option<RuntimePolicySnapshot>,
     pub revision: Option<ManifestRevisionSummary>,
     pub warnings: Vec<String>,
@@ -82,6 +84,7 @@ pub struct BlueprintOptions {
     pub topology: Option<String>,
     pub worker_mode: Option<String>,
     pub api_image: Option<String>,
+    pub playback_image: Option<String>,
     pub worker_image: Option<String>,
 }
 
@@ -644,6 +647,9 @@ impl ControlPlaneClient {
         }
         if let Some(ref img) = opts.api_image {
             params.push(("api_image", img.as_str()));
+        }
+        if let Some(ref img) = opts.playback_image {
+            params.push(("playback_image", img.as_str()));
         }
         if let Some(ref img) = opts.worker_image {
             params.push(("worker_image", img.as_str()));

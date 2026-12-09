@@ -323,6 +323,14 @@ pub enum BlueprintTargetArg {
     #[value(name = "ecs-fargate")]
     EcsFargate,
     Systemd,
+    #[value(name = "three-plane-ecs")]
+    ThreePlaneEcs,
+    #[value(name = "three-plane-eks")]
+    ThreePlaneEks,
+    #[value(name = "three-plane-compose")]
+    ThreePlaneCompose,
+    #[value(name = "external-custom-worker")]
+    ExternalCustomWorker,
     Observability,
     #[value(name = "storage-profile")]
     StorageProfile,
@@ -344,6 +352,10 @@ impl BlueprintTargetArg {
             Self::K8sScaledJob => "k8s-scaledjob",
             Self::EcsFargate => "ecs-fargate",
             Self::Systemd => "systemd",
+            Self::ThreePlaneEcs => "three-plane-ecs",
+            Self::ThreePlaneEks => "three-plane-eks",
+            Self::ThreePlaneCompose => "three-plane-compose",
+            Self::ExternalCustomWorker => "external-custom-worker",
             Self::Observability => "observability",
             Self::StorageProfile => "storage-profile",
             Self::Ec2Ecs => "ec2-ecs",
@@ -437,6 +449,10 @@ pub struct BlueprintArgs {
     /// Override control-plane container image reference.
     #[arg(long = "api-image")]
     pub api_image: Option<String>,
+
+    /// Override playback-plane container image reference.
+    #[arg(long = "playback-image")]
+    pub playback_image: Option<String>,
 
     /// Override worker container image reference.
     #[arg(long = "worker-image")]
@@ -1032,6 +1048,7 @@ pub(crate) async fn handle_blueprint(
         topology: args.topology.map(|t| t.as_str().to_string()),
         worker_mode: args.worker_mode.map(|w| w.as_str().to_string()),
         api_image: args.api_image.clone(),
+        playback_image: args.playback_image.clone(),
         worker_image: args.worker_image.clone(),
     };
     let resp = client.get_blueprint(args.target.as_str(), &opts).await?;
@@ -1572,6 +1589,13 @@ fn render_batch_response(
                     out,
                     "  storage_profiles_pruned: {}",
                     resp.storage_profiles_pruned.join(", ")
+                )?;
+            }
+            if !resp.tenant_quotas_reconciled.is_empty() {
+                writeln!(
+                    out,
+                    "  tenant_quotas_reconciled: {}",
+                    resp.tenant_quotas_reconciled.join(", ")
                 )?;
             }
             if !resp.warnings.is_empty() {

@@ -9,10 +9,15 @@ use sha2::{Digest, Sha256};
 use crate::{validate_webhook_target_url, CoreError, CoreResult};
 
 pub const MANIFEST_API_VERSION: &str = "streamstudio.io/v1alpha1";
+pub const MANIFEST_API_VERSION_V1ALPHA2: &str = "streamstudio.io/v1alpha2";
 pub const MANIFEST_KIND: &str = "DeploymentManifest";
 pub const STORAGE_PROFILE_KIND: &str = "StorageProfile";
 pub const RUNTIME_POLICY_KIND: &str = "RuntimePolicy";
 pub const DISPATCH_POLICY_KIND: &str = "DispatchPolicy";
+pub const TENANT_QUOTA_KIND: &str = "TenantQuota";
+
+/// Alias for declarative manifest resource metadata (`ManifestMetadata`).
+pub type ResourceMetadata = ManifestMetadata;
 
 /// Versioned declarative platform topology & attachment contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +68,12 @@ pub struct PlatformManifestSpec {
     pub observability: ObservabilitySpec,
     #[serde(default)]
     pub edge_delivery: EdgeDeliveryPolicySpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_plane: Option<PlaybackPlaneSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distributed_transcode: Option<DistributedTranscodeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotas: Option<Vec<TenantQuotaSpec>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,6 +549,143 @@ impl Default for StorageProfileResource {
     }
 }
 
+/// Optional playback-plane policy block (`streamstudio.io/v1alpha2` additive schema).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackPlaneSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<crate::AuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_unsigned_direct_urls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams_rate_limit_rps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams_rate_limit_burst: Option<u32>,
+}
+
+/// Optional distributed GOP-split transcode policy block (`streamstudio.io/v1alpha2` additive schema).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DistributedTranscodeSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_min_secs: Option<u64>,
+}
+
+/// Declarative per-tenant admission and media processing quota specification (`kind: "TenantQuota"`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TenantQuotaSpec {
+    pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_uploads: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_jobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_video_duration_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_source_pixels: Option<u64>,
+}
+
+impl From<&crate::TenantQuotaPolicy> for TenantQuotaSpec {
+    fn from(policy: &crate::TenantQuotaPolicy) -> Self {
+        Self {
+            tenant_id: policy.tenant_id.clone(),
+            max_storage_bytes: policy.max_storage_bytes,
+            max_concurrent_uploads: policy.max_concurrent_uploads,
+            max_active_jobs: policy.max_active_jobs,
+            max_video_duration_secs: policy.max_video_duration_secs,
+            max_source_pixels: policy.max_source_pixels,
+        }
+    }
+}
+
+impl TenantQuotaSpec {
+    /// Validates `tenant_id` and integer bounds compatible with metadata storage (`0..=i32::MAX` for counts).
+    pub fn validate(&self) -> CoreResult<()> {
+        crate::validate_tenant_quota_id(&self.tenant_id)?;
+        if let Some(v) = self.max_concurrent_uploads {
+            if i32::try_from(v).is_err() {
+                return Err(CoreError::Validation(format!(
+                    "spec.max_concurrent_uploads ({v}) must be between 0 and {}",
+                    i32::MAX
+                )));
+            }
+        }
+        if let Some(v) = self.max_active_jobs {
+            if i32::try_from(v).is_err() {
+                return Err(CoreError::Validation(format!(
+                    "spec.max_active_jobs ({v}) must be between 0 and {}",
+                    i32::MAX
+                )));
+            }
+        }
+        if let Some(v) = self.max_storage_bytes {
+            if i64::try_from(v).is_err() {
+                return Err(CoreError::Validation(format!(
+                    "spec.max_storage_bytes ({v}) exceeds maximum supported 64-bit signed integer"
+                )));
+            }
+        }
+        if let Some(v) = self.max_video_duration_secs {
+            if i64::try_from(v).is_err() {
+                return Err(CoreError::Validation(format!(
+                    "spec.max_video_duration_secs ({v}) exceeds maximum supported 64-bit signed integer"
+                )));
+            }
+        }
+        if let Some(v) = self.max_source_pixels {
+            if i64::try_from(v).is_err() {
+                return Err(CoreError::Validation(format!(
+                    "spec.max_source_pixels ({v}) exceeds maximum supported 64-bit signed integer"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates and converts this manifest spec into a [`crate::TenantQuotaPolicy`].
+    pub fn to_policy(&self) -> CoreResult<crate::TenantQuotaPolicy> {
+        self.validate()?;
+        let tenant_id = crate::validate_tenant_quota_id(&self.tenant_id)?;
+        Ok(crate::TenantQuotaPolicy {
+            tenant_id,
+            max_storage_bytes: self.max_storage_bytes,
+            max_concurrent_uploads: self.max_concurrent_uploads,
+            max_active_jobs: self.max_active_jobs,
+            max_video_duration_secs: self.max_video_duration_secs,
+            max_source_pixels: self.max_source_pixels,
+            updated_at: chrono::Utc::now(),
+        })
+    }
+}
+
+/// Independent declarative `TenantQuota` manifest resource (`kind: "TenantQuota"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TenantQuotaResource {
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: ResourceMetadata,
+    pub spec: TenantQuotaSpec,
+}
+
+impl Default for TenantQuotaResource {
+    fn default() -> Self {
+        Self {
+            api_version: MANIFEST_API_VERSION_V1ALPHA2.to_string(),
+            kind: TENANT_QUOTA_KIND.to_string(),
+            metadata: ResourceMetadata::default(),
+            spec: TenantQuotaSpec::default(),
+        }
+    }
+}
+
 /// Specification payload for an independent `RuntimePolicy` resource.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -550,6 +698,10 @@ pub struct RuntimePolicySpec {
     pub observability: ObservabilitySpec,
     #[serde(default)]
     pub edge_delivery: EdgeDeliveryPolicySpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_plane: Option<PlaybackPlaneSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distributed_transcode: Option<DistributedTranscodeSpec>,
 }
 
 /// Independent declarative `RuntimePolicy` manifest resource (`kind: "RuntimePolicy"`).
@@ -614,6 +766,7 @@ pub enum ManifestResource {
     StorageProfile(Box<StorageProfileResource>),
     RuntimePolicy(Box<RuntimePolicyResource>),
     DispatchPolicy(Box<DispatchPolicyResource>),
+    TenantQuota(Box<TenantQuotaResource>),
 }
 
 impl Serialize for ManifestResource {
@@ -623,6 +776,7 @@ impl Serialize for ManifestResource {
             Self::StorageProfile(resource) => resource.serialize(serializer),
             Self::RuntimePolicy(resource) => resource.serialize(serializer),
             Self::DispatchPolicy(resource) => resource.serialize(serializer),
+            Self::TenantQuota(resource) => resource.serialize(serializer),
         }
     }
 }
@@ -680,12 +834,12 @@ fn canonical_sha256_value<T: Serialize>(value: &T) -> CoreResult<String> {
     Ok(hex::encode(Sha256::digest(&canonical)))
 }
 
-/// Validates that `api_version` matches the supported manifest schema version.
+/// Validates that `api_version` matches a supported manifest schema version (`v1alpha1` or `v1alpha2`).
 pub fn validate_api_version(api_version: &str) -> CoreResult<()> {
-    if api_version.trim() != MANIFEST_API_VERSION {
+    let trimmed = api_version.trim();
+    if trimmed != MANIFEST_API_VERSION && trimmed != MANIFEST_API_VERSION_V1ALPHA2 {
         return Err(CoreError::Validation(format!(
-            "unsupported manifest api_version '{}' (expected '{MANIFEST_API_VERSION}')",
-            api_version
+            "unsupported manifest api_version '{api_version}' (expected '{MANIFEST_API_VERSION}' or '{MANIFEST_API_VERSION_V1ALPHA2}')"
         )));
     }
     Ok(())
@@ -937,6 +1091,46 @@ pub fn validate_abr_player_policy(abr: &AbrPlayerPolicySpec) -> CoreResult<()> {
     Ok(())
 }
 
+/// Validates optional `PlaybackPlaneSpec` bounds.
+pub fn validate_playback_plane(playback: &PlaybackPlaneSpec) -> CoreResult<()> {
+    if playback.streams_rate_limit_rps.is_some_and(|rps| rps > 0)
+        && playback.streams_rate_limit_burst == Some(0)
+    {
+        return Err(CoreError::Validation(
+            "spec.playback_plane.streams_rate_limit_burst must be greater than 0 when streams_rate_limit_rps > 0"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates optional `DistributedTranscodeSpec` bounds.
+pub fn validate_distributed_transcode(distributed: &DistributedTranscodeSpec) -> CoreResult<()> {
+    if distributed.split_min_secs == Some(0) {
+        return Err(CoreError::Validation(
+            "spec.distributed_transcode.split_min_secs must be at least 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a batch of `TenantQuotaSpec` declarations for field bounds and unique `tenant_id`s.
+pub fn validate_tenant_quotas_batch<'a>(
+    quotas: impl Iterator<Item = &'a TenantQuotaSpec>,
+) -> CoreResult<()> {
+    let mut seen_tenants = HashSet::new();
+    for quota in quotas {
+        quota.validate()?;
+        let tid = crate::validate_tenant_quota_id(&quota.tenant_id)?;
+        if !seen_tenants.insert(tid.clone()) {
+            return Err(CoreError::Validation(format!(
+                "duplicate tenant quota for tenant_id '{tid}' in manifest"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Normalizes and validates optional storage profile delivery/upload overrides (`upload_mode`,
 /// `edge_delivery`, and `signed_url_ttl_secs`). Empty strings normalize to `None`.
 pub fn normalize_profile_delivery_options(
@@ -1163,6 +1357,12 @@ impl RuntimePolicyResource {
         validate_media_defaults(&self.spec.media_defaults)?;
         validate_abr_player_policy(&self.spec.abr_player)?;
         validate_edge_delivery_policy(&self.spec.edge_delivery)?;
+        if let Some(ref playback) = self.spec.playback_plane {
+            validate_playback_plane(playback)?;
+        }
+        if let Some(ref distributed) = self.spec.distributed_transcode {
+            validate_distributed_transcode(distributed)?;
+        }
         Ok(Vec::new())
     }
 }
@@ -1190,6 +1390,38 @@ impl DispatchPolicyResource {
     }
 }
 
+impl TenantQuotaResource {
+    /// Returns a redacted copy of this resource.
+    pub fn redacted(&self) -> Self {
+        self.clone()
+    }
+
+    /// Serializes this resource cleanly as YAML.
+    pub fn to_yaml(&self) -> CoreResult<String> {
+        to_yaml_value(self, "tenant quota resource")
+    }
+
+    /// Validates schema version, kind, `metadata.name`, `tenant_id`, and quota numeric bounds.
+    pub fn validate(&self, _allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        validate_api_version(&self.api_version)?;
+        validate_expected_kind(&self.kind, TENANT_QUOTA_KIND)?;
+        validate_non_empty_metadata_name(&self.metadata, TENANT_QUOTA_KIND)?;
+        self.spec.validate()?;
+        Ok(Vec::new())
+    }
+}
+
+/// Deterministic topological apply order across polymorphic [`ManifestResource`] variants.
+pub fn resource_sort_rank(resource: &ManifestResource) -> u8 {
+    match resource {
+        ManifestResource::StorageProfile(_) => 0,
+        ManifestResource::RuntimePolicy(_) => 1,
+        ManifestResource::DispatchPolicy(_) => 2,
+        ManifestResource::TenantQuota(_) => 3,
+        ManifestResource::Deployment(_) => 4,
+    }
+}
+
 impl ManifestResource {
     /// Returns the `api_version` of this resource.
     pub fn api_version(&self) -> &str {
@@ -1198,6 +1430,7 @@ impl ManifestResource {
             Self::StorageProfile(r) => &r.api_version,
             Self::RuntimePolicy(r) => &r.api_version,
             Self::DispatchPolicy(r) => &r.api_version,
+            Self::TenantQuota(r) => &r.api_version,
         }
     }
 
@@ -1208,6 +1441,7 @@ impl ManifestResource {
             Self::StorageProfile(r) => &r.kind,
             Self::RuntimePolicy(r) => &r.kind,
             Self::DispatchPolicy(r) => &r.kind,
+            Self::TenantQuota(r) => &r.kind,
         }
     }
 
@@ -1218,6 +1452,7 @@ impl ManifestResource {
             Self::StorageProfile(r) => &r.metadata,
             Self::RuntimePolicy(r) => &r.metadata,
             Self::DispatchPolicy(r) => &r.metadata,
+            Self::TenantQuota(r) => &r.metadata,
         }
     }
 
@@ -1228,6 +1463,7 @@ impl ManifestResource {
             Self::StorageProfile(r) => Self::StorageProfile(Box::new(r.redacted())),
             Self::RuntimePolicy(r) => Self::RuntimePolicy(Box::new(r.redacted())),
             Self::DispatchPolicy(r) => Self::DispatchPolicy(Box::new(r.redacted())),
+            Self::TenantQuota(r) => Self::TenantQuota(Box::new(r.redacted())),
         }
     }
 
@@ -1248,6 +1484,7 @@ impl ManifestResource {
             Self::StorageProfile(r) => r.validate(allow_private_endpoints),
             Self::RuntimePolicy(r) => r.validate(allow_private_endpoints),
             Self::DispatchPolicy(r) => r.validate(allow_private_endpoints),
+            Self::TenantQuota(r) => r.validate(allow_private_endpoints),
         }
     }
 }
@@ -1308,6 +1545,14 @@ fn parse_manifest_resource_value(value: serde_yaml::Value) -> CoreResult<Manifes
                 ))
             })?;
             Ok(ManifestResource::DispatchPolicy(Box::new(doc)))
+        }
+        TENANT_QUOTA_KIND => {
+            let doc: TenantQuotaResource = serde_yaml::from_value(value).map_err(|err| {
+                CoreError::Validation(format!(
+                    "failed to parse {TENANT_QUOTA_KIND} manifest resource: {err}"
+                ))
+            })?;
+            Ok(ManifestResource::TenantQuota(Box::new(doc)))
         }
         other => Err(CoreError::Validation(format!(
             "unsupported manifest kind '{other}'"
@@ -1374,6 +1619,12 @@ pub fn validate_manifest_stream(
         allow_private_endpoints,
     )?);
 
+    let standalone_quotas = resources.iter().filter_map(|res| match res {
+        ManifestResource::TenantQuota(tq) => Some(&tq.spec),
+        _ => None,
+    });
+    validate_tenant_quotas_batch(standalone_quotas)?;
+
     Ok(warnings)
 }
 
@@ -1427,7 +1678,7 @@ impl PlatformManifestV1 {
             .to_ascii_lowercase()
             .as_str()
         {
-            "sql_poll" | "sqs" | "redis_streams" | "nats" => {}
+            "sql_poll" | "sqs" | "redis_streams" => {}
             other => {
                 return Err(CoreError::Validation(format!(
                     "unsupported spec.job_queue.provider '{other}'"
@@ -1439,6 +1690,15 @@ impl PlatformManifestV1 {
         validate_media_defaults(&self.spec.media_defaults)?;
         validate_abr_player_policy(&self.spec.abr_player)?;
         validate_edge_delivery_policy(&self.spec.edge_delivery)?;
+        if let Some(ref playback) = self.spec.playback_plane {
+            validate_playback_plane(playback)?;
+        }
+        if let Some(ref distributed) = self.spec.distributed_transcode {
+            validate_distributed_transcode(distributed)?;
+        }
+        if let Some(ref quotas) = self.spec.quotas {
+            validate_tenant_quotas_batch(quotas.iter())?;
+        }
 
         validate_storage_profiles_batch(self.spec.storage_profiles.iter(), allow_private_endpoints)
     }

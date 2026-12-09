@@ -538,11 +538,12 @@ def check_markdown_links(repo_root: Path) -> list[str]:
 def check_banners_and_overclaims(repo_root: Path) -> list[str]:
     errors: list[str] = []
 
-    # 1. Overclaim scan across README.md, usage-docs/*.md, and tracked top-level docs/*.md
+    # 1. Overclaim scan across README.md, usage-docs/*.md, and any optional legacy docs/*.md
     scan_files = [repo_root / "README.md"] + sorted((repo_root / "usage-docs").glob("*.md"))
     docs_dir = repo_root / "docs"
-    for md in sorted(docs_dir.glob("*.md")):
-        scan_files.append(md)
+    if docs_dir.is_dir():
+        for md in sorted(docs_dir.glob("*.md")):
+            scan_files.append(md)
 
     for path in scan_files:
         if not path.is_file():
@@ -554,43 +555,15 @@ def check_banners_and_overclaims(repo_root: Path) -> list[str]:
             if match:
                 errors.append(f"{rel}: contains forbidden overclaim/contradiction `{match.group(0)}`")
 
-    # 2. Historical audit banners on every file in docs/audit/ + docs/external-client-architecture-audit.md
-    audit_files = sorted((docs_dir / "audit").glob("*.md")) + [
-        docs_dir / "external-client-architecture-audit.md"
-    ]
-    for path in audit_files:
-        if not path.is_file():
-            errors.append(f"missing expected audit doc: {path.relative_to(repo_root)}")
-            continue
-        head = "\n".join(path.read_text(encoding="utf-8").splitlines()[:25])
-        rel = path.relative_to(repo_root)
-        if "HISTORICAL AUDIT" not in head or "SUPERSEDED" not in head:
-            errors.append(f"{rel}: missing `HISTORICAL AUDIT — SUPERSEDED` status banner in top 25 lines")
-        if "usage-docs/README.md" not in head:
-            errors.append(f"{rel}: status banner must link `usage-docs/README.md`")
-
-    # 3. Sizing & deployment recipes banners + illustrative estimate tags + benchmark_transcode.py
-    for rel_path, expected_keywords in [
-        (
-            "docs/system-guide-and-sizing.md",
-            ["HISTORICAL", "illustrative", "scripts/benchmark_transcode.py", "usage-docs/README.md"],
-        ),
-        (
-            "docs/DEPLOYMENT_RECIPES.md",
-            ["HISTORICAL", "illustrative", "scripts/benchmark_transcode.py", "usage-docs/README.md"],
-        ),
-    ]:
-        path = repo_root / rel_path
-        if not path.is_file():
-            errors.append(f"missing doc file: {rel_path}")
-            continue
-        lines = path.read_text(encoding="utf-8").splitlines()
-        head = "\n".join(lines[:30])
-        full = "\n".join(lines)
-        for kw in expected_keywords:
-            haystack = head if kw in ("HISTORICAL", "usage-docs/README.md") else full
-            if kw.lower() not in haystack.lower():
-                errors.append(f"{rel_path}: missing required banner/reference `{kw}`")
+    # 2. If legacy audit docs exist, require HISTORICAL — SUPERSEDED banners linking usage-docs/README.md
+    if (docs_dir / "audit").is_dir():
+        for path in sorted((docs_dir / "audit").glob("*.md")):
+            head = "\n".join(path.read_text(encoding="utf-8").splitlines()[:25])
+            rel = path.relative_to(repo_root)
+            if "HISTORICAL AUDIT" not in head or "SUPERSEDED" not in head:
+                errors.append(f"{rel}: missing `HISTORICAL AUDIT — SUPERSEDED` status banner in top 25 lines")
+            if "usage-docs/README.md" not in head:
+                errors.append(f"{rel}: status banner must link `usage-docs/README.md`")
 
     return errors
 

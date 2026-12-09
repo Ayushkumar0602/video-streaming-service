@@ -3244,6 +3244,27 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
         ecs_doc["manifest_v1alpha2_example"]["api_version"],
         "streamstudio.io/v1alpha2"
     );
+    // Default local KMS & sql queue must NOT emit STREAM_KMS__ENDPOINT / STREAM_QUEUE__REDIS_URL;
+    // hardened control-plane & playback must include CORS/rate-limit env vars and /tmp mountPoints.
+    assert!(
+        !ecs_raw.contains("STREAM_KMS__ENDPOINT") && !ecs_raw.contains("STREAM_QUEUE__REDIS_URL"),
+        "default local KMS and sql queue must omit STREAM_KMS__ENDPOINT and STREAM_QUEUE__REDIS_URL:\n{ecs_raw}"
+    );
+    assert!(ecs_raw.contains("STREAM_SERVER__CORS_ALLOWED_ORIGINS"));
+    assert!(ecs_raw.contains("STREAM_SERVER__RATE_LIMIT_RPS"));
+    let cp_mounts = ecs_doc["control_plane_task_definition"]["containerDefinitions"][0]["mountPoints"]
+        .as_array()
+        .unwrap();
+    assert!(cp_mounts.iter().any(|m| m["containerPath"] == "/tmp"));
+    let pb_mounts = ecs_doc["playback_task_definition"]["containerDefinitions"][0]["mountPoints"]
+        .as_array()
+        .unwrap();
+    assert!(pb_mounts.iter().any(|m| m["containerPath"] == "/tmp"));
+    let wk_mounts = ecs_doc["worker_task_definition"]["containerDefinitions"][0]["mountPoints"]
+        .as_array()
+        .unwrap();
+    assert!(wk_mounts.iter().any(|m| m["containerPath"] == "/tmp"));
+    assert!(wk_mounts.iter().any(|m| m["containerPath"] == "/data/tmp"));
 
     // 2. three-plane-eks
     let eks_resp = app
@@ -3279,6 +3300,37 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     assert!(eks_content.contains("stream-playback"));
     assert!(eks_content.contains("stream-worker-scaledjob"));
     assert!(eks_content.contains("readOnlyRootFilesystem"));
+    assert!(!eks_content.contains("STREAM_KMS__ENDPOINT"));
+    assert!(!eks_content.contains("STREAM_QUEUE__REDIS_URL"));
+    assert!(eks_content.contains("STREAM_SERVER__CORS_ALLOWED_ORIGINS"));
+    assert!(eks_content.contains("STREAM_SERVER__RATE_LIMIT_RPS"));
+
+    // three-plane-eks?db=sqlite mounts /data emptyDir cleanly
+    let eks_sqlite_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/three-plane-eks?db=sqlite")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eks_sqlite_resp.status(), StatusCode::OK);
+    let eks_sqlite_json: Value = serde_json::from_slice(
+        &eks_sqlite_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert!(eks_sqlite_json["content"]
+        .as_str()
+        .unwrap()
+        .contains("mountPath: /data"));
 
     // 3. three-plane-compose
     let comp_resp = app
@@ -3305,8 +3357,8 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     .unwrap();
     assert_no_secrets("three-plane-compose", &comp_raw);
     let comp_json: Value = serde_json::from_str(&comp_raw).unwrap();
-    let comp_yaml: serde_yaml::Value =
-        serde_yaml::from_str(comp_json["content"].as_str().unwrap()).unwrap();
+    let comp_content = comp_json["content"].as_str().unwrap();
+    let comp_yaml: serde_yaml::Value = serde_yaml::from_str(comp_content).unwrap();
     let svcs = comp_yaml["services"].as_mapping().unwrap();
     assert!(svcs.contains_key("postgres"));
     assert!(svcs.contains_key("control-plane"));
@@ -3315,6 +3367,55 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     assert_eq!(svcs["control-plane"]["read_only"].as_bool(), Some(true));
     assert_eq!(svcs["playback"]["build"]["target"].as_str(), Some("playback"));
     assert_eq!(svcs["worker"]["build"]["target"].as_str(), Some("worker"));
+    assert!(!comp_content.contains("STREAM_KMS__ENDPOINT"));
+    assert!(!comp_content.contains("STREAM_QUEUE__REDIS_URL"));
+    assert!(comp_content.contains("STREAM_SERVER__CORS_ALLOWED_ORIGINS"));
+    assert!(comp_content.contains("STREAM_SERVER__RATE_LIMIT_RPS"));
+
+    // Verify http_bridge + vault_transit + disabled auth_mode emit expected conditional env vars
+    let mut cfg2 = AppConfig::default();
+    cfg2.security.protect_admin_routes = true;
+    cfg2.security.admin_bootstrap_token = Some("SUPER_SECRET_3P_BOOTSTRAP_TOKEN".into());
+    cfg2.auth.mode = AuthMode::Disabled;
+    cfg2.queue.backend = stream_core::QueueBackendKind::HttpBridge;
+    cfg2.kms.provider = stream_core::KmsProviderKind::VaultTransit;
+    let dir2 = TempDir::new().unwrap();
+    let (_s2, _m2, app2) = setup_ops_state(&dir2, cfg2).await;
+    let ecs_vault_resp = app2
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/blueprints/three-plane-ecs?db=sqlite")
+                .header("x-admin-token", "SUPER_SECRET_3P_BOOTSTRAP_TOKEN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ecs_vault_resp.status(), StatusCode::OK);
+    let ecs_vault_json: Value = serde_json::from_slice(
+        &ecs_vault_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let ecs_vault_content = ecs_vault_json["content"].as_str().unwrap();
+    let ecs_vault_doc: Value = serde_json::from_str(ecs_vault_content).unwrap();
+    assert_eq!(
+        ecs_vault_doc["manifest_v1alpha2_example"]["spec"]["job_queue"]["provider"],
+        "sqs"
+    );
+    assert!(ecs_vault_content.contains("STREAM_KMS__ENDPOINT"));
+    assert!(ecs_vault_content.contains("VAULT_TOKEN"));
+    assert!(ecs_vault_content.contains("STREAM_QUEUE__BRIDGE_PUBLISH_URL"));
+    assert!(ecs_vault_content.contains("STREAM_SECURITY__ALLOW_UNAUTHENTICATED_INGEST"));
+    assert!(ecs_vault_doc["control_plane_task_definition"]["containerDefinitions"][0]["mountPoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["containerPath"] == "/data"));
 
     // 4. external-custom-worker
     let cw_resp = app

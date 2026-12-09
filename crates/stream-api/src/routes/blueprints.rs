@@ -1552,7 +1552,7 @@ fn three_plane_v1alpha2_manifest_value(ctx: &BlueprintContext, worker_executor: 
                 "max_connections": 32
             },
             "job_queue": {
-                "provider": if ctx.queue_backend == "redis_streams" { "redis_streams" } else if ctx.queue_backend == "sqs_http" { "sqs" } else { "sql_poll" }
+                "provider": if ctx.queue_backend == "redis_streams" { "redis_streams" } else if ctx.queue_backend == "http_bridge" { "sqs" } else { "sql_poll" }
             },
             "secrets_kms": {
                 "provider": if ctx.kms_provider == "local" { "local_aead" } else { ctx.kms_provider.as_str() },
@@ -1577,6 +1577,21 @@ fn three_plane_v1alpha2_manifest_value(ctx: &BlueprintContext, worker_executor: 
     })
 }
 
+fn three_plane_queue_env_pairs(ctx: &BlueprintContext) -> Vec<Value> {
+    let mut pairs = vec![json!({ "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend })];
+    match ctx.queue_backend.as_str() {
+        "redis_streams" => {
+            pairs.push(json!({ "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" }));
+        }
+        "http_bridge" => {
+            pairs.push(json!({ "name": "STREAM_QUEUE__BRIDGE_PUBLISH_URL", "value": "${STREAM_QUEUE_BRIDGE_PUBLISH_URL}" }));
+            pairs.push(json!({ "name": "STREAM_QUEUE__BRIDGE_RECEIVE_URL", "value": "${STREAM_QUEUE_BRIDGE_RECEIVE_URL}" }));
+        }
+        _ => {}
+    }
+    pairs
+}
+
 fn three_plane_control_and_playback_env_pairs(
     ctx: &BlueprintContext,
     is_control_plane: bool,
@@ -1584,6 +1599,8 @@ fn three_plane_control_and_playback_env_pairs(
     let mut pairs = vec![
         json!({ "name": "STREAM_SERVER__HOST", "value": "0.0.0.0" }),
         json!({ "name": "STREAM_SERVER__PORT", "value": ctx.server_port.to_string() }),
+        json!({ "name": "STREAM_SERVER__CORS_ALLOWED_ORIGINS", "value": "${STREAM_CORS_ALLOWED_ORIGINS}" }),
+        json!({ "name": "STREAM_SERVER__RATE_LIMIT_RPS", "value": "60" }),
         json!({ "name": "STREAM_STORAGE__BACKEND", "value": ctx.storage_backend }),
         json!({
             "name": "STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL",
@@ -1591,8 +1608,6 @@ fn three_plane_control_and_playback_env_pairs(
         }),
         json!({ "name": "STREAM_SECURITY__HARDENED", "value": "true" }),
         json!({ "name": "STREAM_KMS__PROVIDER", "value": ctx.kms_provider }),
-        json!({ "name": "STREAM_KMS__ENDPOINT", "value": "${STREAM_KMS_ENDPOINT}" }),
-        json!({ "name": "STREAM_KMS__KEY_ID", "value": "${STREAM_KMS_KEY_ID}" }),
         json!({ "name": "STREAM_AUTH__MODE", "value": ctx.auth_mode }),
         json!({
             "name": "STREAM_OBSERVABILITY__SERVICE_NAME",
@@ -1603,9 +1618,23 @@ fn three_plane_control_and_playback_env_pairs(
             }
         }),
     ];
+    if ctx.auth_mode == "disabled" {
+        pairs.push(json!({ "name": "STREAM_SECURITY__ALLOW_UNAUTHENTICATED_INGEST", "value": "true" }));
+    }
+    if ctx.auth_mode == "oidc" {
+        pairs.push(json!({ "name": "STREAM_AUTH__OIDC_JWKS_URI", "value": "${STREAM_OIDC_JWKS_URI}" }));
+    }
+    if ctx.kms_provider != "local" {
+        pairs.push(json!({ "name": "STREAM_KMS__ENDPOINT", "value": "${STREAM_KMS_ENDPOINT}" }));
+        pairs.push(json!({ "name": "STREAM_KMS__KEY_ID", "value": "${STREAM_KMS_KEY_ID}" }));
+        if ctx.kms_provider == "vault_transit" {
+            pairs.push(json!({ "name": "STREAM_KMS__VAULT_MOUNT", "value": "transit" }));
+        } else if ctx.kms_provider == "aws_kms_http" {
+            pairs.push(json!({ "name": "STREAM_KMS__AWS_REGION", "value": "${AWS_REGION}" }));
+        }
+    }
     if is_control_plane {
-        pairs.push(json!({ "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend }));
-        pairs.push(json!({ "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" }));
+        pairs.extend(three_plane_queue_env_pairs(ctx));
         pairs.push(json!({ "name": "STREAM_SECURITY__ADMIN_LISTEN_ADDR", "value": "0.0.0.0:9090" }));
         pairs.push(json!({
             "name": "STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN",
@@ -1624,7 +1653,7 @@ fn three_plane_control_and_playback_env_pairs(
         }));
         pairs.push(json!({
             "name": "STREAM_SERVER__STREAMS_RATE_LIMIT_BURST",
-            "value": ctx.streams_rate_limit_burst.to_string()
+            "value": ctx.streams_rate_limit_burst.max(1).to_string()
         }));
     }
     pairs
@@ -1643,6 +1672,12 @@ fn three_plane_ecs_secrets(ctx: &BlueprintContext, is_control_plane: bool) -> Ve
         secrets.push(json!({
             "name": "STREAM_AUTH__JWT_HS256_SECRET",
             "valueFrom": "${STREAM_JWT_HS256_SECRET_ARN}"
+        }));
+    }
+    if ctx.kms_provider == "vault_transit" {
+        secrets.push(json!({
+            "name": "VAULT_TOKEN",
+            "valueFrom": "${VAULT_TOKEN_SECRET_ARN}"
         }));
     }
     if is_control_plane {
@@ -1664,6 +1699,21 @@ fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
     } else {
         vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
     };
+    let mut cp_volumes = vec![json!({ "name": "tmp", "host": {} })];
+    let mut cp_mounts = vec![json!({ "sourceVolume": "tmp", "containerPath": "/tmp", "readOnly": false })];
+    if ctx.db == "sqlite" {
+        cp_volumes.push(json!({ "name": "data", "host": {} }));
+        cp_mounts.push(json!({ "sourceVolume": "data", "containerPath": "/data", "readOnly": false }));
+    }
+    let mut worker_env = vec![json!({ "name": "STREAM_CONTROL_PLANE_URL", "value": "${STREAM_CONTROL_PLANE_URL}" })];
+    worker_env.extend(three_plane_queue_env_pairs(ctx));
+    worker_env.extend([
+        json!({ "name": "STREAM_TRANSCODER__ACCEL", "value": ctx.accel }),
+        json!({ "name": "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS", "value": ctx.max_concurrent_jobs.to_string() }),
+        json!({ "name": "STREAM_TRANSCODER__RAW_STAGING_DIR", "value": "/data/tmp" }),
+        json!({ "name": "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR", "value": "0.0.0.0:9091" }),
+    ]);
+
     let metadata = json!({
         "target": "three-plane-ecs",
         "planes": ["control-plane", "playback", "worker"],
@@ -1688,6 +1738,7 @@ fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
             "memory": "2048",
             "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
             "taskRoleArn": "${ECS_CONTROL_PLANE_TASK_ROLE_ARN}",
+            "volumes": cp_volumes.clone(),
             "containerDefinitions": [{
                 "name": "stream-control-plane",
                 "image": ctx.api_image,
@@ -1699,6 +1750,7 @@ fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
                     { "containerPort": ctx.server_port, "protocol": "tcp" },
                     { "containerPort": 9090, "protocol": "tcp" }
                 ],
+                "mountPoints": cp_mounts.clone(),
                 "environment": three_plane_control_and_playback_env_pairs(ctx, true),
                 "secrets": three_plane_ecs_secrets(ctx, true),
                 "healthCheck": {
@@ -1717,6 +1769,7 @@ fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
             "memory": "1024",
             "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
             "taskRoleArn": "${ECS_PLAYBACK_TASK_ROLE_ARN}",
+            "volumes": cp_volumes,
             "containerDefinitions": [{
                 "name": "stream-playback",
                 "image": ctx.playback_image,
@@ -1725,6 +1778,7 @@ fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
                 "readonlyRootFilesystem": true,
                 "command": ["--config", "/etc/stream/stream.toml"],
                 "portMappings": [{ "containerPort": ctx.server_port, "protocol": "tcp" }],
+                "mountPoints": cp_mounts,
                 "environment": three_plane_control_and_playback_env_pairs(ctx, false),
                 "secrets": three_plane_ecs_secrets(ctx, false),
                 "healthCheck": {
@@ -1744,6 +1798,10 @@ fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
             "ephemeralStorage": { "sizeInGiB": 50 },
             "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
             "taskRoleArn": "${ECS_WORKER_TASK_ROLE_ARN}",
+            "volumes": [
+                { "name": "tmp", "host": {} },
+                { "name": "staging", "host": {} }
+            ],
             "containerDefinitions": [{
                 "name": "stream-worker",
                 "image": ctx.worker_image,
@@ -1751,15 +1809,11 @@ fn render_three_plane_ecs(ctx: &BlueprintContext) -> Result<String, ApiError> {
                 "user": "10001:10001",
                 "readonlyRootFilesystem": true,
                 "command": worker_args,
-                "environment": [
-                    { "name": "STREAM_CONTROL_PLANE_URL", "value": "${STREAM_CONTROL_PLANE_URL}" },
-                    { "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend },
-                    { "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" },
-                    { "name": "STREAM_TRANSCODER__ACCEL", "value": ctx.accel },
-                    { "name": "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS", "value": ctx.max_concurrent_jobs.to_string() },
-                    { "name": "STREAM_TRANSCODER__RAW_STAGING_DIR", "value": "/data/tmp" },
-                    { "name": "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR", "value": "0.0.0.0:9091" }
+                "mountPoints": [
+                    { "sourceVolume": "tmp", "containerPath": "/tmp", "readOnly": false },
+                    { "sourceVolume": "staging", "containerPath": "/data/tmp", "readOnly": false }
                 ],
+                "environment": worker_env,
                 "secrets": [
                     { "name": "STREAM_WORKER_CONTROL_TOKEN", "valueFrom": "${STREAM_WORKER_CONTROL_TOKEN_SECRET_ARN}" }
                 ]
@@ -1828,16 +1882,24 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
     } else {
         vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
     };
-    let worker_env = vec![
+    let mut worker_env = vec![
         json!({ "name": "STREAM_CONTROL_PLANE_URL", "value": format!("http://stream-control-plane:{}", ctx.server_port) }),
         three_plane_k8s_secret_env("stream-worker-secrets", "STREAM_WORKER_CONTROL_TOKEN", "worker-control-token"),
-        json!({ "name": "STREAM_QUEUE__BACKEND", "value": ctx.queue_backend }),
-        json!({ "name": "STREAM_QUEUE__REDIS_URL", "value": "${STREAM_QUEUE_REDIS_URL}" }),
+    ];
+    worker_env.extend(three_plane_queue_env_pairs(ctx));
+    worker_env.extend([
         json!({ "name": "STREAM_TRANSCODER__ACCEL", "value": ctx.accel }),
         json!({ "name": "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS", "value": ctx.max_concurrent_jobs.to_string() }),
         json!({ "name": "STREAM_TRANSCODER__RAW_STAGING_DIR", "value": "/data/tmp" }),
         json!({ "name": "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR", "value": "0.0.0.0:9091" }),
-    ];
+    ]);
+
+    let mut cp_pb_mounts = vec![json!({ "name": "tmp", "mountPath": "/tmp" })];
+    let mut cp_pb_volumes = vec![json!({ "name": "tmp", "emptyDir": { "sizeLimit": "128Mi" } })];
+    if ctx.db == "sqlite" {
+        cp_pb_mounts.push(json!({ "name": "data", "mountPath": "/data" }));
+        cp_pb_volumes.push(json!({ "name": "data", "emptyDir": { "sizeLimit": "1Gi" } }));
+    }
 
     let mut docs = vec![
         json!({
@@ -1865,7 +1927,7 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
                             ],
                             "env": cp_env,
                             "securityContext": hardened_container_sec.clone(),
-                            "volumeMounts": [{ "name": "tmp", "mountPath": "/tmp" }],
+                            "volumeMounts": cp_pb_mounts.clone(),
                             "readinessProbe": {
                                 "httpGet": { "path": "/healthz/ready", "port": "http" },
                                 "initialDelaySeconds": 5,
@@ -1877,7 +1939,7 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
                                 "periodSeconds": 15
                             }
                         }],
-                        "volumes": [{ "name": "tmp", "emptyDir": { "sizeLimit": "128Mi" } }]
+                        "volumes": cp_pb_volumes.clone()
                     }
                 }
             }
@@ -1916,7 +1978,7 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
                             "ports": [{ "name": "http", "containerPort": ctx.server_port }],
                             "env": pb_env,
                             "securityContext": hardened_container_sec.clone(),
-                            "volumeMounts": [{ "name": "tmp", "mountPath": "/tmp" }],
+                            "volumeMounts": cp_pb_mounts,
                             "readinessProbe": {
                                 "httpGet": { "path": "/healthz/ready", "port": "http" },
                                 "initialDelaySeconds": 5,
@@ -1928,7 +1990,7 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
                                 "periodSeconds": 15
                             }
                         }],
-                        "volumes": [{ "name": "tmp", "emptyDir": { "sizeLimit": "128Mi" } }]
+                        "volumes": cp_pb_volumes
                     }
                 }
             }
@@ -2041,12 +2103,19 @@ fn render_three_plane_eks(ctx: &BlueprintContext) -> Result<String, ApiError> {
         .collect::<Vec<_>>()
         .join("\n");
 
+    let sqlite_note = if ctx.db == "sqlite" {
+        "# NOTE: db=sqlite mounts a per-pod emptyDir at /data; use Postgres (or an RWX PVC with replicas=1) for multi-replica HA.\n"
+    } else {
+        ""
+    };
+
     let mut rendered = format!(
         "# Stream Studio 3-Plane EKS Blueprint (db: {}, worker_mode: {}, queue: {}, kms: {})\n\
          # Binaries: stream-control-plane, stream-playback, stream-worker (Dockerfile targets: control-plane, playback, worker)\n\
          # Active storage target: {} | Profiles: {}\n\
          # Secrets: `stream-secrets` (master-key, database-url, admin-bootstrap-token, playback-signing-secret)\n\
          #          `stream-worker-secrets` (worker-control-token) -- workers receive ZERO DB/master-key secrets\n\
+         {sqlite_note}\
          # Companion streamstudio.io/v1alpha2 manifest (`streamctl apply -f platform.yaml`):\n\
          {commented_manifest}\n",
         ctx.db,
@@ -2123,6 +2192,8 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
         let val = pair["value"].as_str().unwrap().to_string();
         cp_env.insert(name, json!(val));
     }
+    cp_env.insert("STREAM_SERVER__CORS_ALLOWED_ORIGINS".into(), json!("${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}"));
+    cp_env.insert("STREAM_SERVER__RATE_LIMIT_RPS".into(), json!("${STREAM_RATE_LIMIT_RPS:-60}"));
     cp_env.insert("STREAM_MASTER_KEY".into(), json!("${STREAM_MASTER_KEY}"));
     cp_env.insert("STREAM_DATABASE__URL".into(), json!(db_url));
     cp_env.insert("STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN".into(), json!("${STREAM_ADMIN_BOOTSTRAP_TOKEN}"));
@@ -2130,6 +2201,9 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
     cp_env.insert("STREAM_WORKER_CONTROL_TOKEN".into(), json!("${STREAM_WORKER_CONTROL_TOKEN}"));
     if ctx.auth_mode == "jwt" {
         cp_env.insert("STREAM_AUTH__JWT_HS256_SECRET".into(), json!("${STREAM_JWT_HS256_SECRET}"));
+    }
+    if ctx.kms_provider == "vault_transit" {
+        cp_env.insert("VAULT_TOKEN".into(), json!("${VAULT_TOKEN}"));
     }
 
     let mut cp_svc = json!({
@@ -2168,11 +2242,16 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
         let val = pair["value"].as_str().unwrap().to_string();
         pb_env.insert(name, json!(val));
     }
+    pb_env.insert("STREAM_SERVER__CORS_ALLOWED_ORIGINS".into(), json!("${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}"));
+    pb_env.insert("STREAM_SERVER__RATE_LIMIT_RPS".into(), json!("${STREAM_RATE_LIMIT_RPS:-60}"));
     pb_env.insert("STREAM_MASTER_KEY".into(), json!("${STREAM_MASTER_KEY}"));
     pb_env.insert("STREAM_DATABASE__URL".into(), json!(db_url));
     pb_env.insert("STREAM_AUTH__PLAYBACK_SIGNING_SECRET".into(), json!("${STREAM_PLAYBACK_SIGNING_SECRET}"));
     if ctx.auth_mode == "jwt" {
         pb_env.insert("STREAM_AUTH__JWT_HS256_SECRET".into(), json!("${STREAM_JWT_HS256_SECRET}"));
+    }
+    if ctx.kms_provider == "vault_transit" {
+        pb_env.insert("VAULT_TOKEN".into(), json!("${VAULT_TOKEN}"));
     }
 
     let mut pb_svc = json!({
@@ -2206,6 +2285,33 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
     } else {
         vec!["--config", "/etc/stream/stream.toml", "--mode", "worker"]
     };
+    let mut worker_env = serde_json::Map::new();
+    worker_env.insert(
+        "STREAM_CONTROL_PLANE_URL".into(),
+        json!(format!("http://control-plane:{}", ctx.server_port)),
+    );
+    worker_env.insert(
+        "STREAM_WORKER_CONTROL_TOKEN".into(),
+        json!("${STREAM_WORKER_CONTROL_TOKEN}"),
+    );
+    for pair in three_plane_queue_env_pairs(ctx) {
+        let name = pair["name"].as_str().unwrap().to_string();
+        let val = pair["value"].as_str().unwrap().to_string();
+        worker_env.insert(name, json!(val));
+    }
+    worker_env.insert("STREAM_TRANSCODER__ACCEL".into(), json!(ctx.accel));
+    worker_env.insert(
+        "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS".into(),
+        json!(ctx.max_concurrent_jobs.to_string()),
+    );
+    worker_env.insert(
+        "STREAM_TRANSCODER__RAW_STAGING_DIR".into(),
+        json!("/data/tmp"),
+    );
+    worker_env.insert(
+        "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR".into(),
+        json!("0.0.0.0:9091"),
+    );
     services.insert(
         "worker".into(),
         json!({
@@ -2219,16 +2325,7 @@ fn render_three_plane_compose(ctx: &BlueprintContext) -> Result<String, ApiError
                 "/tmp:rw,noexec,nosuid,nodev,size=128m,mode=0700,uid=10001,gid=10001",
                 "/data/tmp:rw,noexec,nosuid,nodev,size=4g,mode=0700,uid=10001,gid=10001"
             ],
-            "environment": {
-                "STREAM_CONTROL_PLANE_URL": format!("http://control-plane:{}", ctx.server_port),
-                "STREAM_WORKER_CONTROL_TOKEN": "${STREAM_WORKER_CONTROL_TOKEN}",
-                "STREAM_QUEUE__BACKEND": ctx.queue_backend,
-                "STREAM_QUEUE__REDIS_URL": "${STREAM_QUEUE_REDIS_URL}",
-                "STREAM_TRANSCODER__ACCEL": ctx.accel,
-                "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS": ctx.max_concurrent_jobs.to_string(),
-                "STREAM_TRANSCODER__RAW_STAGING_DIR": "/data/tmp",
-                "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR": "0.0.0.0:9091"
-            },
+            "environment": worker_env,
             "labels": labels,
             "depends_on": { "control-plane": { "condition": "service_healthy" } },
             "networks": ["stream-net"],

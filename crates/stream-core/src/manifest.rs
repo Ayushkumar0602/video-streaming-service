@@ -441,6 +441,8 @@ pub struct AbrPlayerPolicySpec {
     pub max_buffer_secs: u32,
     #[serde(default = "default_true")]
     pub direct_segment_uris: bool,
+    #[serde(default = "default_true")]
+    pub cookie_enabled: bool,
 }
 
 impl Default for AbrPlayerPolicySpec {
@@ -452,6 +454,7 @@ impl Default for AbrPlayerPolicySpec {
             min_buffer_secs: default_min_buffer_secs(),
             max_buffer_secs: default_max_buffer_secs(),
             direct_segment_uris: true,
+            cookie_enabled: true,
         }
     }
 }
@@ -1093,15 +1096,25 @@ pub fn validate_abr_player_policy(abr: &AbrPlayerPolicySpec) -> CoreResult<()> {
 
 /// Validates optional `PlaybackPlaneSpec` bounds.
 pub fn validate_playback_plane(playback: &PlaybackPlaneSpec) -> CoreResult<()> {
-    if playback.streams_rate_limit_rps.is_some_and(|rps| rps > 0)
-        && playback.streams_rate_limit_burst == Some(0)
-    {
+    if playback.streams_rate_limit_burst == Some(0) {
         return Err(CoreError::Validation(
-            "spec.playback_plane.streams_rate_limit_burst must be greater than 0 when streams_rate_limit_rps > 0"
-                .into(),
+            "spec.playback_plane.streams_rate_limit_burst must be greater than 0".into(),
         ));
     }
     Ok(())
+}
+
+fn effective_auth_idp<'a>(
+    auth_idp: &'a AuthIdpAttachmentSpec,
+    playback_plane: Option<&PlaybackPlaneSpec>,
+) -> std::borrow::Cow<'a, AuthIdpAttachmentSpec> {
+    if let Some(mode) = playback_plane.and_then(|pp| pp.auth_mode) {
+        let mut merged = auth_idp.clone();
+        merged.mode = mode.as_str().to_string();
+        std::borrow::Cow::Owned(merged)
+    } else {
+        std::borrow::Cow::Borrowed(auth_idp)
+    }
 }
 
 /// Validates optional `DistributedTranscodeSpec` bounds.
@@ -1353,13 +1366,16 @@ impl RuntimePolicyResource {
         validate_api_version(&self.api_version)?;
         validate_expected_kind(&self.kind, RUNTIME_POLICY_KIND)?;
         validate_non_empty_metadata_name(&self.metadata, RUNTIME_POLICY_KIND)?;
-        validate_auth_idp_attachment(&self.spec.auth_idp, allow_private_endpoints)?;
-        validate_media_defaults(&self.spec.media_defaults)?;
-        validate_abr_player_policy(&self.spec.abr_player)?;
-        validate_edge_delivery_policy(&self.spec.edge_delivery)?;
         if let Some(ref playback) = self.spec.playback_plane {
             validate_playback_plane(playback)?;
         }
+        validate_auth_idp_attachment(
+            effective_auth_idp(&self.spec.auth_idp, self.spec.playback_plane.as_ref()).as_ref(),
+            allow_private_endpoints,
+        )?;
+        validate_media_defaults(&self.spec.media_defaults)?;
+        validate_abr_player_policy(&self.spec.abr_player)?;
+        validate_edge_delivery_policy(&self.spec.edge_delivery)?;
         if let Some(ref distributed) = self.spec.distributed_transcode {
             validate_distributed_transcode(distributed)?;
         }
@@ -1686,13 +1702,16 @@ impl PlatformManifestV1 {
             }
         }
 
-        validate_auth_idp_attachment(&self.spec.auth_idp, allow_private_endpoints)?;
-        validate_media_defaults(&self.spec.media_defaults)?;
-        validate_abr_player_policy(&self.spec.abr_player)?;
-        validate_edge_delivery_policy(&self.spec.edge_delivery)?;
         if let Some(ref playback) = self.spec.playback_plane {
             validate_playback_plane(playback)?;
         }
+        validate_auth_idp_attachment(
+            effective_auth_idp(&self.spec.auth_idp, self.spec.playback_plane.as_ref()).as_ref(),
+            allow_private_endpoints,
+        )?;
+        validate_media_defaults(&self.spec.media_defaults)?;
+        validate_abr_player_policy(&self.spec.abr_player)?;
+        validate_edge_delivery_policy(&self.spec.edge_delivery)?;
         if let Some(ref distributed) = self.spec.distributed_transcode {
             validate_distributed_transcode(distributed)?;
         }

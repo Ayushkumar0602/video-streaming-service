@@ -18,8 +18,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{
-    harden_user_media_input_args, run_sandboxed_command, SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
-    DEFAULT_TRANSCODE_TIMEOUT,
+    harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
+    SubprocessLimits, DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT,
 };
 
 const DEFAULT_AUDIO_KBPS: u32 = 128;
@@ -164,7 +164,9 @@ impl Packager for FfmpegHlsFallbackPackager {
         let key_info_path = aes_key_guard.as_ref().map(|g| g.key_info_path.clone());
 
         let child_cancel = cancel.child_token();
-        let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_PACKAGER_TRACKS));
+        let semaphore = Arc::new(Semaphore::new(resolve_packager_concurrency(
+            req.tracks.len(),
+        )));
         let mut tasks = JoinSet::new();
         let timeout = self.timeout;
 
@@ -196,8 +198,20 @@ impl Packager for FfmpegHlsFallbackPackager {
         }
 
         let mut first_err: Option<CoreError> = None;
-        while let Some(res) = tasks.join_next().await {
-            match res {
+        while !tasks.is_empty() {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled(), if first_err.is_none() => {
+                    first_err = Some(CoreError::Cancelled);
+                    child_cancel.cancel();
+                    continue;
+                }
+                res = tasks.join_next() => res,
+            };
+            let Some(join_res) = next else {
+                break;
+            };
+            match join_res {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     if first_err.is_none() {
@@ -807,6 +821,14 @@ pub fn build_hls_master_playlist(tracks: &[EncodedTrack], has_audio: bool) -> St
     out
 }
 
+fn resolve_packager_concurrency(track_count: usize) -> usize {
+    let cpu_cap = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(MAX_PARALLEL_PACKAGER_TRACKS)
+        .clamp(1, MAX_PARALLEL_PACKAGER_TRACKS);
+    cpu_cap.min(track_count.max(1))
+}
+
 fn validate_package_request(req: &PackageRequest) -> CoreResult<()> {
     StorageKeys::cmaf_master_hls(&req.video_id)?;
     if req.tracks.is_empty() {
@@ -827,10 +849,14 @@ fn validate_package_request(req: &PackageRequest) -> CoreResult<()> {
                 track.profile_name
             )));
         }
+        validate_local_media_input_path(&track.file_path)?;
         StorageKeys::cmaf_file(
             &req.video_id,
             &format!("v_{}/playlist.m3u8", track.profile_name),
         )?;
+    }
+    if let Some(audio) = resolve_existing_audio_path(&req.tracks) {
+        validate_local_media_input_path(&audio)?;
     }
     Ok(())
 }

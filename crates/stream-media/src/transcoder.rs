@@ -26,8 +26,9 @@ use crate::process::{
     FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
 };
 use crate::splitter::{
-    build_audio_extract_args, build_chunk_video_args_with_hw_options, build_concat_args,
-    build_concat_list_content, build_gop_split_args, parse_chunk_index, should_split_transcode,
+    build_audio_extract_args, build_chunk_video_args_with_hw_options,
+    build_concat_list_content, build_direct_cmaf_concat_args, build_gop_split_args,
+    parse_chunk_index, should_split_transcode,
 };
 use crate::{
     can_remux_compatible_rung, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder,
@@ -39,6 +40,7 @@ const STORYBOARD_THUMB_HEIGHT: u32 = 90;
 const STORYBOARD_MAX_COLS: u32 = 10;
 const STORYBOARD_MAX_TILES: u32 = 100;
 const STORYBOARD_MIN_DURATION_SECS: f64 = 0.5;
+const MAX_PARALLEL_CONCAT_RUNGS: usize = 4;
 
 /// Grid and timing plan for generating a tiled JPEG storyboard sprite and WebVTT cue file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,11 +423,8 @@ impl FfmpegTranscoder {
             return Err(err);
         }
 
-        let rung_count = plan.rungs.len().max(1);
-        for (idx, rung) in plan.rungs.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
+        let mut rung_jobs = Vec::with_capacity(plan.rungs.len());
+        for rung in &plan.rungs {
             // Paths inside `concat_{profile}.txt` are resolved by `ffmpeg -f concat` relative to
             // `chunks_work_dir` (the list file's parent directory), keeping relative `output_dir`
             // and paths with spaces/symlinks portable.
@@ -438,29 +437,36 @@ impl FfmpegTranscoder {
 
             let list_content = build_concat_list_content(&rung_chunks)?;
             let list_file = chunks_work_dir.join(format!("concat_{}.txt", rung.profile.name));
-            tokio::fs::write(&list_file, list_content.as_bytes())
-                .await
-                .map_err(|err| {
-                    CoreError::Media(format!(
-                        "failed to write concat list '{}': {err}",
-                        list_file.display()
-                    ))
-                })?;
-
             let out_mp4 = req
                 .output_dir
                 .join(format!("video_{}.mp4", rung.profile.name));
-            let concat_args = build_concat_args(&list_file, &out_mp4);
-            run_ffmpeg_subprocess(&concat_args, None, self.transcode_timeout, cancel).await?;
-
-            let pct = (90.0 + (((idx + 1) as f64) / (rung_count as f64)) * 9.0)
-                .round()
-                .clamp(90.0, 99.0) as u8;
-            if pct > last_pct {
-                last_pct = pct;
-                progress(pct);
-            }
+            rung_jobs.push(RungConcatJob {
+                list_file,
+                list_content,
+                out_mp4,
+            });
         }
+
+        let transcode_timeout = self.transcode_timeout;
+        let concat_concurrency = resolve_concat_concurrency(rung_jobs.len());
+        concat_rungs_parallel_with_progress(
+            rung_jobs,
+            concat_concurrency,
+            cancel,
+            move |job, task_cancel| async move {
+                run_direct_cmaf_concat_job(job, transcode_timeout, &task_cancel).await
+            },
+            |completed, total| {
+                let pct = (90.0 + ((completed as f64) / (total.max(1) as f64)) * 9.0)
+                    .round()
+                    .clamp(90.0, 99.0) as u8;
+                if pct > last_pct {
+                    last_pct = pct;
+                    progress(pct);
+                }
+            },
+        )
+        .await?;
 
         Ok(true)
     }
@@ -484,6 +490,173 @@ impl Drop for ChunksDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+#[derive(Debug, Clone)]
+struct RungConcatJob {
+    list_file: PathBuf,
+    list_content: String,
+    out_mp4: PathBuf,
+}
+
+fn resolve_concat_concurrency(rung_count: usize) -> usize {
+    let cpu_cap = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(1, MAX_PARALLEL_CONCAT_RUNGS);
+    cpu_cap.min(rung_count.max(1))
+}
+
+async fn run_direct_cmaf_concat_job(
+    job: RungConcatJob,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<Option<u64>> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    validate_local_media_input_path(&job.list_file)?;
+    validate_local_media_input_path(&job.out_mp4)?;
+
+    tokio::fs::write(&job.list_file, job.list_content.as_bytes())
+        .await
+        .map_err(|err| {
+            CoreError::Media(format!(
+                "failed to write concat list '{}': {err}",
+                job.list_file.display()
+            ))
+        })?;
+
+    let concat_args = build_direct_cmaf_concat_args(&job.list_file, &job.out_mp4);
+    run_ffmpeg_subprocess(&concat_args, None, timeout, cancel).await?;
+
+    Ok(tokio::fs::metadata(&job.out_mp4)
+        .await
+        .ok()
+        .map(|m| m.len()))
+}
+
+/// Concatenates ABR rungs concurrently with bounded parallelism (`concurrency`), preserving the
+/// deterministic input rung order and cancelling siblings on cancellation or first failure.
+pub async fn concat_rungs_parallel_with<T, R, F, Fut>(
+    rungs: Vec<T>,
+    concurrency: usize,
+    cancel: &CancellationToken,
+    concat_fn: F,
+) -> CoreResult<Vec<R>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: FnMut(T, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = CoreResult<R>> + Send + 'static,
+{
+    concat_rungs_parallel_with_progress(rungs, concurrency, cancel, concat_fn, |_, _| {}).await
+}
+
+async fn concat_rungs_parallel_with_progress<T, R, F, Fut, P>(
+    rungs: Vec<T>,
+    concurrency: usize,
+    cancel: &CancellationToken,
+    mut concat_fn: F,
+    mut on_complete: P,
+) -> CoreResult<Vec<R>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: FnMut(T, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = CoreResult<R>> + Send + 'static,
+    P: FnMut(usize, usize),
+{
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let total = rungs.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    let max_in_flight = concurrency.max(1);
+    let mut result_slots: Vec<Option<R>> = (0..total).map(|_| None).collect();
+    let child_cancel = cancel.child_token();
+    let mut pending = rungs.into_iter().enumerate();
+    let mut tasks = JoinSet::new();
+    let mut completed = 0usize;
+    let mut first_err: Option<CoreError> = None;
+
+    for _ in 0..max_in_flight {
+        let Some((idx, rung)) = pending.next() else {
+            break;
+        };
+        let fut = concat_fn(rung, child_cancel.clone());
+        tasks.spawn(async move {
+            let output = fut.await?;
+            Ok::<(usize, R), CoreError>((idx, output))
+        });
+    }
+
+    while !tasks.is_empty() {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled(), if first_err.is_none() => {
+                first_err = Some(CoreError::Cancelled);
+                child_cancel.cancel();
+                continue;
+            }
+            res = tasks.join_next() => res,
+        };
+
+        let Some(join_res) = next else {
+            break;
+        };
+
+        match join_res {
+            Ok(Ok((idx, output))) => {
+                result_slots[idx] = Some(output);
+                completed += 1;
+                on_complete(completed, total);
+
+                if first_err.is_none() && !cancel.is_cancelled() {
+                    if let Some((next_idx, next_rung)) = pending.next() {
+                        let fut = concat_fn(next_rung, child_cancel.clone());
+                        tasks.spawn(async move {
+                            let output = fut.await?;
+                            Ok::<(usize, R), CoreError>((next_idx, output))
+                        });
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                child_cancel.cancel();
+            }
+            Err(join_err) => {
+                if first_err.is_none() {
+                    if join_err.is_cancelled() {
+                        first_err = Some(CoreError::Cancelled);
+                    } else {
+                        first_err = Some(CoreError::Media(format!(
+                            "rung concat task panicked: {join_err}"
+                        )));
+                    }
+                }
+                child_cancel.cancel();
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    Ok(result_slots
+        .into_iter()
+        .map(|slot| slot.expect("every completed rung slot must be populated"))
+        .collect())
 }
 
 fn resolve_chunk_probe_concurrency(chunk_max_parallel: usize) -> usize {
@@ -1083,6 +1256,30 @@ impl TranscodeEngine for FfmpegTranscoder {
                 "concat_chunk_rungs requires at least one rung".to_string(),
             ));
         }
+
+        // Validate all rung profile segments and concat inputs upfront before creating files or
+        // spawning FFmpeg processes.
+        let mut jobs = Vec::with_capacity(req.rungs.len());
+        let mut out_paths = Vec::with_capacity(req.rungs.len());
+        for rung in &req.rungs {
+            let profile_name = stream_core::StorageKeys::validate_profile_segment(&rung.profile_name)?;
+            let list_content = build_concat_list_content(&rung.chunk_rel_paths)?;
+            let list_file = req
+                .chunks_root_dir
+                .join(format!("concat_{profile_name}.txt"));
+            let out_mp4 = req
+                .output_dir
+                .join(format!("video_{profile_name}.mp4"));
+            validate_local_media_input_path(&list_file)?;
+            validate_local_media_input_path(&out_mp4)?;
+            out_paths.push(out_mp4.clone());
+            jobs.push(RungConcatJob {
+                list_file,
+                list_content,
+                out_mp4,
+            });
+        }
+
         tokio::fs::create_dir_all(&req.output_dir)
             .await
             .map_err(|err| {
@@ -1092,33 +1289,24 @@ impl TranscodeEngine for FfmpegTranscoder {
                 ))
             })?;
 
-        let mut tracks = Vec::with_capacity(req.rungs.len());
-        for rung in &req.rungs {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            let profile_name = stream_core::StorageKeys::validate_profile_segment(&rung.profile_name)?;
-            let list_content = build_concat_list_content(&rung.chunk_rel_paths)?;
-            let list_file = req
-                .chunks_root_dir
-                .join(format!("concat_{profile_name}.txt"));
-            tokio::fs::write(&list_file, list_content.as_bytes())
-                .await
-                .map_err(|err| {
-                    CoreError::Media(format!(
-                        "failed to write concat list '{}': {err}",
-                        list_file.display()
-                    ))
-                })?;
+        let transcode_timeout = self.transcode_timeout;
+        let concurrency = resolve_concat_concurrency(jobs.len());
+        let sizes = concat_rungs_parallel_with(
+            jobs,
+            concurrency,
+            &cancel,
+            move |job, task_cancel| async move {
+                run_direct_cmaf_concat_job(job, transcode_timeout, &task_cancel).await
+            },
+        )
+        .await?;
 
-            let out_mp4 = req
-                .output_dir
-                .join(format!("video_{profile_name}.mp4"));
-            let concat_args = build_concat_args(&list_file, &out_mp4);
-            run_ffmpeg_subprocess(&concat_args, None, self.transcode_timeout, &cancel).await?;
-
-            let size_bytes = tokio::fs::metadata(&out_mp4).await.ok().map(|m| m.len());
-            tracks.push(EncodedTrack {
+        let tracks = req
+            .rungs
+            .iter()
+            .zip(out_paths)
+            .zip(sizes)
+            .map(|((rung, out_mp4), size_bytes)| EncodedTrack {
                 profile_name: rung.profile_name.clone(),
                 codec: rung.codec,
                 audio_codec: req.include_audio.then_some(AudioCodec::Aac),
@@ -1129,8 +1317,8 @@ impl TranscodeEngine for FfmpegTranscoder {
                 audio_kbps: req.include_audio.then(|| rung.audio_kbps.unwrap_or(DEFAULT_AUDIO_KBPS)),
                 file_path: out_mp4,
                 size_bytes,
-            });
-        }
+            })
+            .collect();
 
         Ok(tracks)
     }
@@ -1475,13 +1663,18 @@ pub fn build_video_ladder_args_with_hw_options(
             "rotate=".to_string(),
             "-avoid_negative_ts".to_string(),
             "make_zero".to_string(),
-            "-movflags".to_string(),
-            "+faststart".to_string(),
+        ]);
+        // Video-only GOP chunk intermediates are concatenated and packaged into CMAF fMP4;
+        // skipping `+faststart` avoids rewriting every chunk MP4 on disk.
+        if !explicit_no_audio {
+            args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+        }
+        args.push(
             output_dir
                 .join(format!("video_{}.mp4", rung.profile.name))
                 .to_string_lossy()
                 .into_owned(),
-        ]);
+        );
     }
 
     if include_audio {

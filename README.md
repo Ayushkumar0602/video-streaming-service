@@ -1,6 +1,6 @@
 # Video Streaming Service
 
-[▶ Watch the project video](https://www.canva.com/design/DAHdXPXO1II/OCY7j3vusMJXgCQ0-4Kx9g/watch)
+<video src="./Untitled_design_under_25MB.mp4" controls width="100%"></video>
 
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

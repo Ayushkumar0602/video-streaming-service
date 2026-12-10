@@ -1,7 +1,6 @@
 # Video Streaming Service
 
-[![Publish Container Images](https://github.com/Ayushkumar0602/video-streaming-service/actions/workflows/publish-images.yml/badge.svg)](https://github.com/Ayushkumar0602/video-streaming-service/actions/workflows/publish-images.yml)
-[![Security and Quality Scans](https://github.com/Ayushkumar0602/video-streaming-service/actions/workflows/security-and-quality-scans.yml/badge.svg)](https://github.com/Ayushkumar0602/video-streaming-service/actions/workflows/security-and-quality-scans.yml)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
 [![GHCR Images](https://img.shields.io/badge/containers-GHCR-181717.svg)](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container)

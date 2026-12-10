@@ -1,11 +1,13 @@
 # Video Streaming Service
 
+[▶ Watch the project video](https://www.canva.com/design/DAHdXPXO1II/OCY7j3vusMJXgCQ0-4Kx9g/watch)
+
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
 [![GHCR Images](https://img.shields.io/badge/containers-GHCR-181717.svg)](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container)
 
-A production-oriented, self-hosted video platform for ingest, adaptive transcoding, secure playback, and scalable media delivery. Video Streaming Service separates infrastructure responsibilities across three independently deployable planes:
+A production-oriented, self-hosted video platform for ingest, adaptive transcoding, secure playback, and scalable media delivery. Video Streaming Service separates infrastructure responsibilities across three independent planes:
 
 - **Control Plane** — ingest APIs, authentication and RBAC, tenant quotas, storage profiles, worker coordination, declarative GitOps, administrative UI, and PostgreSQL migrations.
 - **Playback Plane** — HLS and MPEG-DASH delivery, playback authorization, manifest caching, AES-128 key delivery, ABR configuration, and direct CDN/object-storage delivery.
@@ -13,7 +15,7 @@ A production-oriented, self-hosted video platform for ingest, adaptive transcodi
 
 The service can run as a single all-in-one process for development or as distributed containers for ECS, Kubernetes, virtual machines, cloud-native storage, and GPU worker fleets.
 
-> [Live documentation](https://service-documentatio-2aj4.bolt.host/) · [GitHub Packages](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container) · [Repository documentation](usage-docs/README.md)
+> [Live documentation](https://service-documentatio-2aj4.bolt.host/) · [GitHub Packages](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container) · [Repository documentation](usage-docs/)
 
 ## Highlights
 
@@ -73,10 +75,10 @@ The official images support `linux/amd64` and `linux/arm64`:
 
 | Image | GHCR package | Use |
 | --- | --- | --- |
-| Control Plane | [`video-streaming-service-control-plane`](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container/video-streaming-service-control-plane) | APIs, Studio, Admin UI, migrations, worker coordination |
+| Control Plane | [`video-streaming-service-control-plane`](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container/video-streaming-service-control-plane) | APIs, Studio, Admin UI and cluster coordination |
 | Playback | [`video-streaming-service-playback`](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container/video-streaming-service-playback) | HLS/DASH manifests and segment delivery |
-| Worker | [`video-streaming-service-worker`](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container/video-streaming-service-worker) | FFmpeg, FFprobe, Shaka packaging, and GPU or CPU encoding |
-| All-in-one | [`video-streaming-service-all-in-one`](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container/video-streaming-service-all-in-one) | Single-node development and MVP deployments |
+| Worker | [`video-streaming-service-worker`](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container/video-streaming-service-worker) | FFmpeg, FFprobe, Shaka packaging, and GPU operations |
+| All-in-one | [`video-streaming-service-all-in-one`](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container/video-streaming-service-all-in-one) | Single-node development and MVP deployment |
 
 ```bash
 # Pull immutable multi-architecture images

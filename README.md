@@ -1,6 +1,8 @@
 # Video Streaming Service
 
-[▶ Watch the project video](./Untitled_design_under_4MB.mp4)
+[![Animated project video preview](./project-video-preview.gif)](./Untitled_design_under_4MB.mp4)
+
+[▶ Open the full video with sound](./Untitled_design_under_4MB.mp4)
 
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

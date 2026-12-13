@@ -201,3 +201,24 @@ spec:
 | `streamctl audit` | `--limit <1..=500>` (default `50`) | Fetches immutable control-plane security audit trail. |
 | `streamctl auth <action>` | `whoami`, `status`, `set-policy --mode ... [--allow-public-streams bool --playback-token-ttl-secs N --jwt-issuer ... --jwt-audience ... --oidc-jwks-uri ... --oidc-tenant-claim ... --jwt-hs256-secret ... --playback-signing-secret ...]`, `keys list`, `keys create --name N --role R [--tenant T --ttl-days D]`, `keys revoke <id>` | Full CLI auth & RBAC key lifecycle management. |
 | `streamctl blueprint <target>` | `env\|docker-compose\|k8s-scaledjob\|ecs-fargate\|systemd\|three-plane-ecs\|three-plane-eks\|three-plane-compose\|external-custom-worker` (API-generated) or `observability\|storage-profile\|ec2-ecs\|eks-multi-cluster\|ec2-lambda-http\|ec2-compose` (local bundle) `[--db postgres\|sqlite --topology split\|all --worker-mode worker-once\|worker --api-image ... --playback-image ... --worker-image ... -o file]` | Exports 3-plane or single-node deployment manifests & env templates directly from live cluster state or local client bundle generators. |
+
+### Concrete `streamctl` Workflow Examples
+```bash
+# 1. Authenticate using bootstrap token or admin API key
+printf '%s' "$ADMIN_BOOTSTRAP_TOKEN" | streamctl login prod https://api.example.com --token-stdin
+
+# 2. Diff and apply declarative policy + quota manifests in CI
+streamctl diff -f ./cluster.yaml --exit-code
+streamctl apply -f ./cluster.yaml
+
+# 3. Verify browser playback CORS on storage profile
+streamctl storage verify-playback prod-r2 --origin https://app.example.com
+
+# 4. Generate 3-plane ECS deployment blueprint with pinned images
+streamctl blueprint three-plane-ecs \
+  --db postgres \
+  --api-image ghcr.io/ayushkumar0602/video-streaming-service-control-plane:main \
+  --playback-image ghcr.io/ayushkumar0602/video-streaming-service-playback:main \
+  --worker-image ghcr.io/ayushkumar0602/video-streaming-service-worker:main \
+  -o ./ecs-3plane-blueprint.yaml
+```

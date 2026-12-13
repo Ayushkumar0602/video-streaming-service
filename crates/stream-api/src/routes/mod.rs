@@ -58,7 +58,7 @@ fn control_plane_base_router(state: AppState) -> Router {
     let expose_admin = state.config.security.public_expose_admin;
     let metrics = Arc::clone(&state.metrics);
 
-    let upload_routes = Router::new()
+    let upload_stream_route = Router::new()
         .route(
             "/v1/uploads/{upload_id}",
             options(uploads::tus_options)
@@ -66,6 +66,9 @@ fn control_plane_base_router(state: AppState) -> Router {
                 .patch(uploads::patch_upload)
                 .put(uploads::put_upload),
         )
+        .layer(DefaultBodyLimit::disable());
+
+    let mut control_plane_routes = Router::new()
         .route(
             "/v1/uploads/{upload_id}/parts",
             post(uploads::presign_upload_parts),
@@ -78,9 +81,7 @@ fn control_plane_base_router(state: AppState) -> Router {
             "/v1/uploads/{upload_id}/complete",
             post(uploads::complete_upload),
         )
-        .layer(DefaultBodyLimit::disable());
-
-    let mut control_plane_routes = Router::new()
+        .merge(upload_stream_route)
         .route(
             "/v1/videos",
             options(uploads::tus_options)
@@ -94,8 +95,7 @@ fn control_plane_base_router(state: AppState) -> Router {
         .route(
             "/v1/videos/{id}/playback-session",
             post(videos::issue_playback_cookie),
-        )
-        .merge(upload_routes);
+        );
 
     if expose_admin {
         control_plane_routes = control_plane_routes.merge(admin_control_plane_routes());
@@ -115,9 +115,15 @@ fn control_plane_base_router(state: AppState) -> Router {
         router = router.route("/v1/diagnostics/logs", get(health::diagnostics_logs));
     }
 
+    let worker_routes =
+        internal_workers::routes().layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ));
+
     router
         .merge(control_plane_routes)
-        .merge(internal_workers::routes())
+        .merge(worker_routes)
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,

@@ -112,6 +112,27 @@ impl TokenBucketRateLimiter {
         self.rps == 0
     }
 
+    /// Returns `true` when `key` already exists and has fewer than `1.0` tokens available.
+    /// Does not consume any tokens, allowing pre-auth IP throttling without penalizing shared NATs.
+    pub fn is_exhausted(&self, key: &str) -> bool {
+        if self.rps == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let burst_f = f64::from(self.burst);
+        let rps_f = f64::from(self.rps);
+        let Some(bucket) = guard.buckets.get_mut(key) else {
+            return false;
+        };
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rps_f).min(burst_f);
+        bucket.last_refill = now;
+        bucket.tokens < 1.0
+    }
+
     /// Checks and consumes 1 token for `key` at `now`, returning `false` when exhausted.
     pub fn check_at(&self, key: &str, now: Instant) -> bool {
         if self.rps == 0 {

@@ -93,6 +93,13 @@ impl OpenDalStorage {
             StorageBackendKind::Gcs => (factory::build_gcs_operator_from_config(cfg)?, None),
         };
 
+        let base_op = if cfg.backend == StorageBackendKind::Local {
+            base_op
+        } else {
+            let transport = build_ssrf_safe_http_transporter(None, false)?;
+            base_op.with_context(OperationContext::new().with_http_transport(transport))
+        };
+
         let op = base_op
             .layer(LoggingLayer::default())
             .layer(RetryLayer::default());
@@ -299,6 +306,9 @@ fn build_s3_multipart_from_config(cfg: &StorageConfig) -> Option<Arc<S3Multipart
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&default_endpoint);
+    let session_token = std::env::var("AWS_SESSION_TOKEN")
+        .or_else(|_| std::env::var("S3_SESSION_TOKEN"))
+        .ok();
     S3MultipartSigner::new(
         endpoint,
         bucket,
@@ -308,7 +318,7 @@ fn build_s3_multipart_from_config(cfg: &StorageConfig) -> Option<Arc<S3Multipart
         cfg.allow_private_endpoints,
     )
     .ok()
-    .map(Arc::new)
+    .map(|signer| Arc::new(signer.with_session_token(session_token)))
 }
 
 /// RAII guard that aborts an uncommitted `put_stream` writer and deletes any partial object

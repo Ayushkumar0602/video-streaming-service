@@ -33,6 +33,10 @@ pub const FILE_PIPE_LAVFI_PROTOCOL_WHITELIST: &str = "file,pipe,lavfi";
 /// Safe FFmpeg demuxer whitelist for user-supplied media files (excludes `hls`, `dash`, `concat`, `rtp`, `rtsp`, `sdp`, `tty`, `image2`).
 pub const USER_MEDIA_FORMAT_WHITELIST: &str =
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,avi,flv,ogg,wav,aac,mp3,flac";
+/// Conservative `ffprobe` / `ffmpeg` `-probesize` cap (`10 MB`) for untrusted containers.
+pub const USER_MEDIA_PROBE_SIZE_BYTES: &str = "10000000";
+/// Conservative `ffprobe` / `ffmpeg` `-analyzeduration` cap (`10s` in microseconds).
+pub const USER_MEDIA_ANALYZE_DURATION_US: &str = "10000000";
 /// Restricted FFmpeg demuxer whitelist for internal `concat` stitching of encoded MP4 rungs.
 pub const CONCAT_FORMAT_WHITELIST: &str = "concat,mov,mp4,m4a,3gp,3g2,mj2";
 
@@ -122,16 +126,57 @@ pub fn validate_local_media_input_path(path: &Path) -> CoreResult<()> {
         )));
     }
 
-    if let Ok(meta) = std::fs::metadata(path) {
-        if !meta.is_file() {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Validation(format!(
+                    "media input path must not be a symbolic link: '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CoreError::Validation(format!(
+                    "media input path is not a regular file: '{}'",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
             return Err(CoreError::Validation(format!(
-                "media input path is not a regular file: '{}'",
+                "cannot inspect media input path '{}': {err}",
                 path.display()
             )));
         }
     }
 
     Ok(())
+}
+
+/// Validates that `path` is a safe local path pointing to an **existing** non-symlink regular file.
+pub fn validate_existing_media_input_path(path: &Path) -> CoreResult<()> {
+    validate_local_media_input_path(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Validation(format!(
+                    "media input path must not be a symbolic link: '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CoreError::Validation(format!(
+                    "media input path is not a regular file: '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(CoreError::Media(format!(
+            "media input path is inaccessible '{}': {err}",
+            path.display()
+        ))),
+    }
 }
 
 pub(crate) fn has_uri_or_ffmpeg_protocol_scheme(raw: &str) -> bool {
@@ -212,6 +257,22 @@ pub fn harden_ffmpeg_input_args_with_whitelists(
                     args.insert(idx, "-format_whitelist".to_string());
                     idx += 2;
                 }
+                let has_probesize = args[segment_start..idx]
+                    .iter()
+                    .any(|arg| arg == "-probesize");
+                if !has_probesize {
+                    args.insert(idx, USER_MEDIA_PROBE_SIZE_BYTES.to_string());
+                    args.insert(idx, "-probesize".to_string());
+                    idx += 2;
+                }
+                let has_analyze = args[segment_start..idx]
+                    .iter()
+                    .any(|arg| arg == "-analyzeduration");
+                if !has_analyze {
+                    args.insert(idx, USER_MEDIA_ANALYZE_DURATION_US.to_string());
+                    args.insert(idx, "-analyzeduration".to_string());
+                    idx += 2;
+                }
             }
             // Advance past `-i` and its input operand so each input has independent options.
             idx = (idx + 2).min(args.len());
@@ -244,7 +305,20 @@ pub async fn run_sandboxed_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        cmd.process_group(0);
+        // SAFETY: `pre_exec` runs right before `exec` in the forked child; `getrlimit`/`setrlimit`
+        // are async-signal-safe and we clamp soft limits to `rlim_max` so unprivileged containers
+        // never fail with EPERM.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            cmd.pre_exec(|| {
+                apply_unix_rlimit(libc::RLIMIT_CORE, 0);
+                apply_unix_rlimit(libc::RLIMIT_NOFILE, 1024);
+                Ok(())
+            });
+        }
+    }
 
     let mut child = cmd
         .spawn()
@@ -337,6 +411,31 @@ pub async fn run_sandboxed_command(
                 stdout_truncated,
                 stderr_truncated,
             })
+        }
+    }
+}
+
+#[cfg(unix)]
+fn apply_unix_rlimit(resource: libc::c_int, desired_soft: libc::rlim_t) {
+    // SAFETY: zeroed `rlimit` is immediately populated by `libc::getrlimit`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut cur = unsafe { std::mem::zeroed::<libc::rlimit>() };
+    // SAFETY: `resource` is a valid POSIX/Unix RLIMIT constant and `cur` is a valid pointer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::getrlimit(resource, &mut cur) } == 0 {
+        let clamped_soft = if cur.rlim_max == libc::RLIM_INFINITY {
+            desired_soft
+        } else {
+            desired_soft.min(cur.rlim_max)
+        };
+        if cur.rlim_cur > clamped_soft || resource == libc::RLIMIT_CORE {
+            let next = libc::rlimit {
+                rlim_cur: clamped_soft,
+                rlim_max: cur.rlim_max,
+            };
+            // SAFETY: valid `resource` and `rlimit` struct with `rlim_cur <= rlim_max`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let _ = unsafe { libc::setrlimit(resource, &next) };
         }
     }
 }
@@ -720,10 +819,33 @@ mod tests {
                 "file,pipe",
                 "-format_whitelist",
                 USER_MEDIA_FORMAT_WHITELIST,
+                "-probesize",
+                USER_MEDIA_PROBE_SIZE_BYTES,
+                "-analyzeduration",
+                USER_MEDIA_ANALYZE_DURATION_US,
                 "-i",
                 "in.mp4",
                 "out.mp4",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_and_unreadable_input_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.mp4");
+        std::fs::write(&target, b"real").unwrap();
+        let link = dir.path().join("link.mp4");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = validate_local_media_input_path(&link).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "expected symlink rejection, got: {err:?}"
+        );
+
+        let broken_link = dir.path().join("broken_link.mp4");
+        std::os::unix::fs::symlink(dir.path().join("missing.mp4"), &broken_link).unwrap();
+        assert!(validate_local_media_input_path(&broken_link).is_err());
     }
 }

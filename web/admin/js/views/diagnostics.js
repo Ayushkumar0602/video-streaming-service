@@ -168,7 +168,7 @@ function renderLogs(payload) {
 function renderDeletions(items, whoami) {
   const tbody = el('diag-deletions-tbody');
   if (!tbody) return;
-  const canOperate = whoami?.permissions?.operate_jobs !== false;
+  const canOperate = whoami?.permissions?.manage_jobs === true;
   if (!items.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted center-cell">No deletion jobs recorded.</td></tr>`;
     return;
@@ -197,7 +197,7 @@ function renderDeletions(items, whoami) {
 function renderOutbox(items, whoami) {
   const tbody = el('diag-outbox-tbody');
   if (!tbody) return;
-  const canOperate = whoami?.permissions?.operate_jobs !== false;
+  const canOperate = whoami?.permissions?.manage_jobs === true;
   if (!items.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted center-cell">No webhook outbox entries recorded.</td></tr>`;
     return;

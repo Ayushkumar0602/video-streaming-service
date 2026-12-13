@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -121,6 +122,7 @@ pub struct ClusterStorageResolver {
     control_bus: Option<Arc<dyn ClusterControlBus>>,
     allow_private_endpoints: bool,
     allow_plaintext_dev_secrets: bool,
+    cache_initialized: AtomicBool,
     cache: RwLock<ClusterCache>,
 }
 
@@ -146,6 +148,7 @@ impl ClusterStorageResolver {
             control_bus,
             allow_private_endpoints,
             allow_plaintext_dev_secrets,
+            cache_initialized: AtomicBool::new(false),
             cache: RwLock::new(ClusterCache::default()),
         };
 
@@ -612,39 +615,61 @@ impl StorageResolver for ClusterStorageResolver {
 
     async fn sync_from_store(&self) -> CoreResult<()> {
         let rows = self.metadata.list_storage_profiles().await?;
+        let prev_profiles: BTreeMap<String, LoadedProfile> = {
+            let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            guard.profiles.clone()
+        };
         let mut next = ClusterCache::default();
 
         for record in rows {
-            let cfg: ProfileConfigJson =
-                serde_json::from_str(&record.config_json).map_err(|err| {
-                    CoreError::Validation(format!(
-                        "invalid config_json on storage profile '{}': {err}",
-                        record.id
-                    ))
-                })?;
-
-            let secret_str = match self.decrypt_profile_secret(&record).await {
-                Ok(s) => s,
+            let cfg: ProfileConfigJson = match serde_json::from_str(&record.config_json) {
+                Ok(parsed) => parsed,
                 Err(err) => {
-                    warn!(profile_id = %record.id, error = %err, "failed to load storage profile secret");
+                    warn!(profile_id = %record.id, error = %err, "ignoring corrupt config_json on storage profile");
                     continue;
                 }
             };
 
-            let storage = match StorageProviderFactory::build_profile_backend(
-                &record.provider,
-                &cfg.bucket,
-                &cfg.region,
-                &cfg.endpoint,
-                &cfg.access_key_id,
-                &secret_str,
-                cfg.public_base_url.as_deref(),
-                self.allow_private_endpoints,
-            ) {
-                Ok(s) => s,
-                Err(err) => {
-                    warn!(profile_id = %record.id, error = %err, "failed constructing storage backend for profile");
-                    continue;
+            let reused_backend = prev_profiles.get(&record.id).and_then(|prev| {
+                if prev.record.version == record.version
+                    && prev.record.updated_at == record.updated_at
+                    && prev.record.config_json == record.config_json
+                    && prev.record.encrypted_secrets_json == record.encrypted_secrets_json
+                {
+                    Some((Arc::clone(&prev.backend), prev.cfg.clone()))
+                } else {
+                    None
+                }
+            });
+
+            let (storage_backend, effective_cfg) = match reused_backend {
+                Some((backend, prev_cfg)) => (backend, prev_cfg),
+                None => {
+                    let secret_str = match self.decrypt_profile_secret(&record).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(profile_id = %record.id, error = %err, "failed to load storage profile secret");
+                            continue;
+                        }
+                    };
+
+                    let storage = match StorageProviderFactory::build_profile_backend(
+                        &record.provider,
+                        &cfg.bucket,
+                        &cfg.region,
+                        &cfg.endpoint,
+                        &cfg.access_key_id,
+                        &secret_str,
+                        cfg.public_base_url.as_deref(),
+                        self.allow_private_endpoints,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(profile_id = %record.id, error = %err, "failed constructing storage backend for profile");
+                            continue;
+                        }
+                    };
+                    (Arc::new(storage) as Arc<dyn StorageBackend>, cfg)
                 }
             };
 
@@ -652,15 +677,15 @@ impl StorageResolver for ClusterStorageResolver {
                 id: record.id.clone(),
                 tenant_id: record.tenant_id.clone(),
                 provider: record.provider.clone(),
-                bucket: Some(cfg.bucket.clone()),
-                endpoint: Some(cfg.endpoint.clone()),
-                region: Some(cfg.region.clone()),
-                public_base_url: cfg.public_base_url.clone(),
-                upload_mode: cfg.upload_mode.clone(),
-                edge_delivery: cfg.edge_delivery.clone(),
-                signed_url_ttl_secs: cfg.signed_url_ttl_secs,
-                delete_raw_after_ready: cfg.delete_raw_after_ready,
-                access_key_id_masked: Some(mask_secret(&cfg.access_key_id)),
+                bucket: Some(effective_cfg.bucket.clone()),
+                endpoint: Some(effective_cfg.endpoint.clone()),
+                region: Some(effective_cfg.region.clone()),
+                public_base_url: effective_cfg.public_base_url.clone(),
+                upload_mode: effective_cfg.upload_mode.clone(),
+                edge_delivery: effective_cfg.edge_delivery.clone(),
+                signed_url_ttl_secs: effective_cfg.signed_url_ttl_secs,
+                delete_raw_after_ready: effective_cfg.delete_raw_after_ready,
+                access_key_id_masked: Some(mask_secret(&effective_cfg.access_key_id)),
                 is_default_upload: record.is_default_upload,
                 enabled: record.enabled,
                 version: record.version,
@@ -681,8 +706,8 @@ impl StorageResolver for ClusterStorageResolver {
                 record.id.clone(),
                 LoadedProfile {
                     record,
-                    cfg,
-                    backend: Arc::new(storage),
+                    cfg: effective_cfg,
+                    backend: storage_backend,
                     summary,
                 },
             );
@@ -690,6 +715,7 @@ impl StorageResolver for ClusterStorageResolver {
 
         let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
         *guard = next;
+        self.cache_initialized.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -860,7 +886,9 @@ impl StorageProfileRegistry for ClusterStorageResolver {
         scope: &TenantScope,
         auth_enforced: bool,
     ) -> CoreResult<Vec<StorageProfileSummary>> {
-        self.sync_from_store().await?;
+        if !self.cache_initialized.load(Ordering::Acquire) {
+            self.sync_from_store().await?;
+        }
         let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
         let is_admin = !auth_enforced || scope.is_admin();
         let caller_tid = scope.tenant_id.as_deref();

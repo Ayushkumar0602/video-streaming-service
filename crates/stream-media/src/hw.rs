@@ -14,6 +14,19 @@ use crate::process::{
 
 /// Default Linux VAAPI render node device path.
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+/// Default CUDA GPU device index (`STREAM_CUDA_DEVICE_INDEX` override supported).
+pub const DEFAULT_CUDA_DEVICE_INDEX: u32 = 0;
+
+/// Returns the configured CUDA GPU device index (`STREAM_CUDA_DEVICE_INDEX`, default `0`).
+pub fn cuda_device_index() -> u32 {
+    std::env::var("STREAM_CUDA_DEVICE_INDEX")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&idx| idx <= 64)
+        .unwrap_or(DEFAULT_CUDA_DEVICE_INDEX)
+}
 
 /// Priority order of hardware H.264 encoders evaluated in [`AccelMode::Auto`].
 pub const AUTO_ENCODER_PRIORITY: [DetectedEncoder; 4] = [
@@ -247,7 +260,7 @@ pub fn build_hw_scale_probe_args(enc: DetectedEncoder) -> Option<Vec<String>> {
         DetectedEncoder::Nvenc => {
             args.extend([
                 "-init_hw_device".to_string(),
-                "cuda=cu:0".to_string(),
+                format!("cuda=cu:{}", cuda_device_index()),
                 "-filter_hw_device".to_string(),
                 "cu".to_string(),
             ]);
@@ -418,7 +431,17 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
         }
         select_encoder(&encoders_output, accel, Some(&usable))
     } else {
-        select_encoder(&encoders_output, accel, None)
+        let candidate = select_encoder(&encoders_output, accel, None);
+        if candidate != DetectedEncoder::Libx264 && !probe_encoder_usable(candidate).await {
+            tracing::warn!(
+                requested = ?accel,
+                encoder = candidate.as_str(),
+                "explicit hardware encoder probe failed; falling back to libx264"
+            );
+            DetectedEncoder::Libx264
+        } else {
+            candidate
+        }
     };
     let supports_hw_scale = if ffmpeg_available
         && supports_hw_scale_from_probes(&filters_output, &hwaccels_output, encoder)

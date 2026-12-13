@@ -101,6 +101,7 @@ pub struct ResolvedConnection {
     pub token: String,
     pub auth_header: AuthHeaderMode,
     pub tls_insecure: bool,
+    pub allow_insecure_http: bool,
     pub is_production: bool,
 }
 
@@ -108,10 +109,11 @@ impl fmt::Debug for ResolvedConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedConnection")
             .field("context_name", &self.context_name)
-            .field("server", &self.server)
+            .field("server", &redact_url_userinfo(&self.server))
             .field("token", &"[redacted]")
             .field("auth_header", &self.auth_header)
             .field("tls_insecure", &self.tls_insecure)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .field("is_production", &self.is_production)
             .finish()
     }
@@ -169,6 +171,18 @@ where
 pub fn load_config(path: &Path) -> CliResult<ClientConfig> {
     if !path.exists() {
         return Ok(ClientConfig::default());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        if (mode & 0o077) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing to load config '{}' with insecure permissions {:o} (run `chmod 600`)",
+                path.display(),
+                mode & 0o777
+            )));
+        }
     }
     let raw = fs::read_to_string(path)?;
     toml::from_str::<ClientConfig>(&raw)
@@ -321,6 +335,7 @@ where
             .map(|c| c.auth_header)
             .unwrap_or(AuthHeaderMode::Auto),
         tls_insecure: selected_context.is_some_and(|c| c.tls_insecure),
+        allow_insecure_http: false,
         is_production: selected_context.is_some_and(ContextEntry::is_production),
     })
 }
@@ -328,6 +343,18 @@ where
 /// Normalizes a server base URL by trimming whitespace and trailing slashes.
 pub fn normalize_server_url(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
+}
+
+/// Redacts embedded `user:pass@` credentials from HTTP(S) URLs for safe logging/errors.
+pub fn redact_url_userinfo(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw.trim()) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("[redacted]");
+            let _ = parsed.set_password(None);
+            return parsed.to_string().trim_end_matches('/').to_string();
+        }
+    }
+    raw.trim().to_string()
 }
 
 fn non_empty_opt(val: Option<&str>) -> Option<&str> {
@@ -568,6 +595,7 @@ mod tests {
             token: "another-secret-value-456".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            allow_insecure_http: false,
             is_production: true,
         };
         let debug_conn = format!("{conn:?}");
@@ -604,6 +632,17 @@ environment = "Production"
 updated_at = "2026-11-30T12:00:00Z"
 "#;
         fs::write(&cfg_path, legacy_toml).expect("write legacy config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let err = load_config(&cfg_path).unwrap_err();
+            assert!(
+                err.to_string().contains("insecure permissions"),
+                "expected insecure permissions error, got: {err}"
+            );
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 600 legacy config");
+        }
         let cfg = load_config(&cfg_path).expect("load legacy config");
         assert!(cfg.contexts["legacy"].tls_insecure);
         assert_eq!(cfg.contexts["legacy"].environment, None);

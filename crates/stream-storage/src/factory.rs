@@ -266,7 +266,8 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
         let sas_url = self.sign_sas(key, "cw", Utc::now(), 300)?;
         let commit_url = format!("{sas_url}&comp=blocklist");
         let allow_private = self.endpoint.starts_with("http://");
-        let client = build_ssrf_safe_http_client(None, allow_private)?;
+        let client =
+            build_ssrf_safe_http_client(Some(std::time::Duration::from_secs(30)), allow_private)?;
         let resp = client
             .put(commit_url)
             .header("Content-Type", "application/xml")

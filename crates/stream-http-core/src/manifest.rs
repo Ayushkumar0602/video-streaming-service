@@ -1,5 +1,7 @@
 //! HLS and MPEG-DASH manifest filtering and CDN base-URL rewriting.
 
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer};
 use stream_core::{CoreError, CoreResult};
 
 /// Filters an HLS multivariant master playlist by profile name and optionally rewrites relative
@@ -27,7 +29,9 @@ pub fn filter_and_rewrite_m3u8(
         }
 
         if trimmed.starts_with("#EXT-X-STREAM-INF:") {
-            // Pair #EXT-X-STREAM-INF with its following variant URI line.
+            // Pair #EXT-X-STREAM-INF with its following variant URI line, preserving
+            // any intermediate extension/comment lines cleanly.
+            let mut pending_tags: Vec<&str> = Vec::new();
             let mut variant_uri: Option<&str> = None;
             for next_line in lines.by_ref() {
                 let next_trimmed = next_line.trim();
@@ -38,6 +42,7 @@ pub fn filter_and_rewrite_m3u8(
                     variant_uri = Some(next_trimmed);
                     break;
                 }
+                pending_tags.push(next_trimmed);
             }
 
             let Some(uri) = variant_uri else {
@@ -60,6 +65,10 @@ pub fn filter_and_rewrite_m3u8(
                 kept_variants += 1;
                 out.push_str(trimmed);
                 out.push('\n');
+                for tag in pending_tags {
+                    out.push_str(tag);
+                    out.push('\n');
+                }
                 out.push_str(&rewrite_relative_uri(uri, base, video_id, None));
                 out.push('\n');
             }
@@ -182,50 +191,140 @@ pub fn collect_media_playlist_uris(raw: &str) -> Vec<String> {
     uris
 }
 
-/// Injects or replaces `<BaseURL>` inside a DASH MPD manifest when `public_base_url` is set.
+/// Injects or replaces `<BaseURL>` inside a DASH MPD manifest using an XML parser (`quick-xml`)
+/// when `public_base_url` is set, preserving namespaces, comments, and formatting cleanly.
 pub fn rewrite_mpd_base_url(raw: &str, public_base_url: Option<&str>, video_id: &str) -> String {
     let Some(base) = normalize_base_url(public_base_url) else {
         return raw.to_string();
     };
+    let target_url = format!("{base}/videos/{video_id}/cmaf/");
+    rewrite_mpd_base_url_exact(raw, &target_url).unwrap_or_else(|| raw.to_string())
+}
 
-    let Some((_mpd_start, mpd_end, self_closing)) = find_mpd_open_tag(raw) else {
+/// Appends edge-signing prefix query parameters onto a DASH `<BaseURL>` rewritten via [`rewrite_mpd_base_url`].
+pub fn rewrite_mpd_base_url_with_query(
+    raw: &str,
+    public_base_url: Option<&str>,
+    video_id: &str,
+    prefix_query: Option<&str>,
+) -> String {
+    let Some(base) = normalize_base_url(public_base_url) else {
         return raw.to_string();
     };
+    let mut target_url = format!("{base}/videos/{video_id}/cmaf/");
+    if let Some(q) = prefix_query.map(str::trim).filter(|q| !q.is_empty()) {
+        let sep = if target_url.contains('?') { '&' } else { '?' };
+        target_url.push(sep);
+        target_url.push_str(q);
+    }
+    rewrite_mpd_base_url_exact(raw, &target_url).unwrap_or_else(|| raw.to_string())
+}
 
-    let target_url = format!("{base}/videos/{video_id}/cmaf/");
-    let base_tag = format!("<BaseURL>{}</BaseURL>", escape_xml_text(&target_url));
+fn rewrite_mpd_base_url_exact(raw: &str, target_url: &str) -> Option<String> {
+    let mut reader = Reader::from_str(raw);
+    let mut writer = Writer::new(Vec::with_capacity(raw.len() + target_url.len() + 32));
+    let mut depth: usize = 0;
+    let mut saw_mpd = false;
+    let mut injected_or_replaced = false;
+    let mut skip_base_url_inner = false;
 
-    if self_closing {
-        let before_slash = raw[..mpd_end - 2].trim_end();
-        let after = &raw[mpd_end..];
-        return format!("{before_slash}>{base_tag}</MPD>{after}");
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                let is_mpd = name.as_ref() == "MPD";
+                let is_base_url = depth == 1 && name.as_ref() == "BaseURL";
+                if skip_base_url_inner {
+                    depth += 1;
+                    continue;
+                }
+                if depth == 1 && !injected_or_replaced && !is_base_url {
+                    write_base_url_element(&mut writer, target_url).ok()?;
+                    injected_or_replaced = true;
+                }
+                if is_base_url {
+                    if !injected_or_replaced {
+                        write_base_url_element(&mut writer, target_url).ok()?;
+                        injected_or_replaced = true;
+                    }
+                    skip_base_url_inner = true;
+                    depth += 1;
+                    continue;
+                }
+                if is_mpd {
+                    saw_mpd = true;
+                }
+                writer.write_event(Event::Start(e.into_owned())).ok()?;
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let name_owned = e.name().as_ref().to_string();
+                if name_owned == "MPD" && depth == 0 {
+                    saw_mpd = true;
+                    let owned = e.into_owned();
+                    writer.write_event(Event::Start(owned)).ok()?;
+                    write_base_url_element(&mut writer, target_url).ok()?;
+                    writer
+                        .write_event(Event::End(BytesEnd::new(name_owned)))
+                        .ok()?;
+                    injected_or_replaced = true;
+                } else {
+                    if depth == 1 && !injected_or_replaced && name_owned != "BaseURL" {
+                        write_base_url_element(&mut writer, target_url).ok()?;
+                        injected_or_replaced = true;
+                    }
+                    if !(depth == 1 && name_owned == "BaseURL") {
+                        writer.write_event(Event::Empty(e.into_owned())).ok()?;
+                    } else if !injected_or_replaced {
+                        write_base_url_element(&mut writer, target_url).ok()?;
+                        injected_or_replaced = true;
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
+                let end_is_base = e.name().as_ref() == "BaseURL";
+                let end_is_mpd = e.name().as_ref() == "MPD";
+                if skip_base_url_inner && depth == 1 && end_is_base {
+                    skip_base_url_inner = false;
+                    continue;
+                }
+                if skip_base_url_inner {
+                    continue;
+                }
+                if depth == 0 && end_is_mpd && !injected_or_replaced {
+                    write_base_url_element(&mut writer, target_url).ok()?;
+                    injected_or_replaced = true;
+                }
+                writer.write_event(Event::End(e.into_owned())).ok()?;
+            }
+            Ok(ev) => {
+                if skip_base_url_inner {
+                    continue;
+                }
+                // Delay whitespace/text right after <MPD> only until child/BaseURL is emitted?
+                // Wait: preserving original leading newline before injected <BaseURL> matches existing style!
+                writer.write_event(ev.into_owned()).ok()?;
+            }
+            Err(_) => return None,
+        }
     }
 
-    let after_open = mpd_end;
-    let header_end = raw[after_open..]
-        .find("<Period")
-        .or_else(|| raw[after_open..].find("</MPD>"))
-        .map_or(raw.len(), |rel| after_open + rel);
-    let header_slice = &raw[after_open..header_end];
-
-    if let Some((rel_start, rel_end)) = find_element_span(header_slice, "BaseURL") {
-        let abs_start = after_open + rel_start;
-        let abs_end = after_open + rel_end;
-        return format!("{}{}{}", &raw[..abs_start], base_tag, &raw[abs_end..]);
+    if !saw_mpd {
+        return None;
     }
+    String::from_utf8(writer.into_inner()).ok()
+}
 
-    let indent = if raw[after_open..].starts_with('\n') || raw[after_open..].starts_with("\r\n") {
-        "\n  "
-    } else {
-        ""
-    };
-    format!(
-        "{}{}{}{}",
-        &raw[..after_open],
-        indent,
-        base_tag,
-        &raw[after_open..]
-    )
+fn write_base_url_element(
+    writer: &mut Writer<Vec<u8>>,
+    target_url: &str,
+) -> std::io::Result<()> {
+    writer.write_event(Event::Start(BytesStart::new("BaseURL")))?;
+    writer.write_event(Event::Text(BytesText::new(target_url)))?;
+    writer.write_event(Event::End(BytesEnd::new("BaseURL")))?;
+    Ok(())
 }
 
 /// Rewrites relative storyboard sprite image references in a WebVTT cues file when
@@ -296,6 +395,89 @@ where
         out.push('\n');
     }
 
+    out
+}
+
+/// Appends `?token=<tok>` (or `&token=<tok>`) onto API-proxied relative template attributes
+/// (`media`, `initialization`, `sourceURL`) and relative `<BaseURL>` elements inside an MPD document.
+pub fn propagate_playback_token_to_mpd(raw: &str, token: &str) -> String {
+    let trimmed_token = token.trim();
+    if trimmed_token.is_empty() {
+        return raw.to_string();
+    }
+    let encoded_token = encode_query_component(trimmed_token);
+    let mut reader = Reader::from_str(raw);
+    let mut writer = Writer::new(Vec::with_capacity(raw.len() + 128));
+    let mut in_base_url = false;
+    let mut base_url_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                if e.name().as_ref() == "BaseURL" {
+                    in_base_url = true;
+                    base_url_buf.clear();
+                    writer
+                        .write_event(Event::Start(e.into_owned()))
+                        .ok();
+                } else {
+                    let rewritten = rewrite_mpd_tag_attrs(e, &encoded_token);
+                    writer.write_event(Event::Start(rewritten)).ok();
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let rewritten = rewrite_mpd_tag_attrs(e, &encoded_token);
+                writer.write_event(Event::Empty(rewritten)).ok();
+            }
+            Ok(Event::Text(t)) if in_base_url => {
+                base_url_buf.push_str(t.xml10_content().as_ref());
+            }
+            Ok(Event::End(e)) => {
+                if e.name().as_ref() == "BaseURL" && in_base_url {
+                    let trimmed = base_url_buf.trim();
+                    let out_txt = if !trimmed.is_empty() && is_api_proxied_relative_uri(trimmed) {
+                        append_query_token(trimmed, &encoded_token)
+                    } else {
+                        base_url_buf.clone()
+                    };
+                    writer
+                        .write_event(Event::Text(BytesText::new(&out_txt)))
+                        .ok();
+                    in_base_url = false;
+                    base_url_buf.clear();
+                }
+                writer.write_event(Event::End(e.into_owned())).ok();
+            }
+            Ok(ev) => {
+                writer.write_event(ev.into_owned()).ok();
+            }
+            Err(_) => return raw.to_string(),
+        }
+    }
+
+    String::from_utf8(writer.into_inner()).unwrap_or_else(|_| raw.to_string())
+}
+
+fn rewrite_mpd_tag_attrs(e: BytesStart<'_>, encoded_token: &str) -> BytesStart<'static> {
+    let owned = e.into_owned();
+    let tag_name = owned.name().as_ref().to_string();
+    let mut out = BytesStart::new(tag_name);
+    for attr_res in owned.attributes() {
+        let Ok(attr) = attr_res else {
+            continue;
+        };
+        let key_str = attr.key.as_ref();
+        let val_str = attr.value.as_ref();
+        if matches!(key_str, "media" | "initialization" | "sourceURL")
+            && is_api_proxied_relative_uri(val_str)
+        {
+            let updated = append_query_token(val_str, encoded_token);
+            out.push_attribute((key_str, updated.as_str()));
+        } else {
+            out.push_attribute(attr);
+        }
+    }
     out
 }
 
@@ -515,63 +697,4 @@ fn rewrite_uri_attr(
     } else {
         line.to_string()
     }
-}
-
-fn find_mpd_open_tag(xml: &str) -> Option<(usize, usize, bool)> {
-    let bytes = xml.as_bytes();
-    let mut pos = 0;
-    while let Some(rel) = xml[pos..].find("<MPD") {
-        let start = pos + rel;
-        let after = start + 4;
-        if after < bytes.len()
-            && (bytes[after].is_ascii_whitespace() || matches!(bytes[after], b'>' | b'/'))
-        {
-            let mut i = after;
-            let mut quote: Option<u8> = None;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if let Some(q) = quote {
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
-                    let self_closing = i > after && bytes[i - 1] == b'/';
-                    return Some((start, i + 1, self_closing));
-                }
-                i += 1;
-            }
-            return None;
-        }
-        pos = after;
-    }
-    None
-}
-
-fn find_element_span(slice: &str, tag_name: &str) -> Option<(usize, usize)> {
-    let open_prefix = format!("<{tag_name}");
-    let close_tag = format!("</{tag_name}>");
-    let start = slice.find(&open_prefix)?;
-    let after_name = start + open_prefix.len();
-    let next_byte = slice.as_bytes().get(after_name).copied()?;
-    if !next_byte.is_ascii_whitespace() && next_byte != b'>' {
-        return None;
-    }
-    let close_rel = slice[after_name..].find(&close_tag)?;
-    let end = after_name + close_rel + close_tag.len();
-    Some((start, end))
-}
-
-fn escape_xml_text(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
 }

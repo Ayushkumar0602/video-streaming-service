@@ -139,52 +139,53 @@ providers:
     );
 
     if clean_target == "compose" {
-        let compose_yaml = r#"services:
-  prometheus:
-    image: prom/prometheus:v2.55.1
-    container_name: stream-prometheus
-    command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.retention.time=15d"
-      - "--web.enable-lifecycle"
-    ports:
-      - "127.0.0.1:9095:9090"
-    volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus_data:/prometheus
-    networks:
-      - stream-net
-    restart: unless-stopped
-
-  grafana:
-    image: grafana/grafana:11.3.0
-    container_name: stream-grafana
-    environment:
-      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-in-prod}
-      GF_USERS_ALLOW_SIGN_UP: "false"
-      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/control-plane-abr-delivery.json
-    ports:
-      - "127.0.0.1:3000:3000"
-    volumes:
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
-      - grafana_data:/var/lib/grafana
-    depends_on:
-      - prometheus
-    networks:
-      - stream-net
-    restart: unless-stopped
-
-volumes:
-  prometheus_data: {}
-  grafana_data: {}
-
-networks:
-  stream-net:
-    external: true
-"#
-        .to_string();
+        let compose_doc = json!({
+            "services": {
+                "prometheus": {
+                    "image": "prom/prometheus:v2.55.1",
+                    "container_name": "stream-prometheus",
+                    "command": [
+                        "--config.file=/etc/prometheus/prometheus.yml",
+                        "--storage.tsdb.retention.time=15d"
+                    ],
+                    "ports": ["127.0.0.1:9095:9090"],
+                    "volumes": [
+                        "./prometheus.yml:/etc/prometheus/prometheus.yml:ro",
+                        "prometheus_data:/prometheus"
+                    ],
+                    "networks": ["stream-net"],
+                    "restart": "unless-stopped"
+                },
+                "grafana": {
+                    "image": "grafana/grafana:11.3.0",
+                    "container_name": "stream-grafana",
+                    "environment": {
+                        "GF_SECURITY_ADMIN_USER": "${GRAFANA_ADMIN_USER:-admin}",
+                        "GF_SECURITY_ADMIN_PASSWORD": "${GRAFANA_ADMIN_PASSWORD}",
+                        "GF_USERS_ALLOW_SIGN_UP": "false",
+                        "GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH": "/var/lib/grafana/dashboards/control-plane-abr-delivery.json"
+                    },
+                    "ports": ["127.0.0.1:3000:3000"],
+                    "volumes": [
+                        "./grafana/provisioning:/etc/grafana/provisioning:ro",
+                        "./grafana/dashboards:/var/lib/grafana/dashboards:ro",
+                        "grafana_data:/var/lib/grafana"
+                    ],
+                    "depends_on": ["prometheus"],
+                    "networks": ["stream-net"],
+                    "restart": "unless-stopped"
+                }
+            },
+            "volumes": {
+                "prometheus_data": {},
+                "grafana_data": {}
+            },
+            "networks": {
+                "stream-net": { "external": true }
+            }
+        });
+        let compose_yaml =
+            serde_yaml::to_string(&compose_doc).map_err(|e| CliError::Validation(e.to_string()))?;
         files.insert(
             "docker-compose.observability.yml".to_string(),
             compose_yaml.clone(),
@@ -224,13 +225,36 @@ networks:
     }
 }
 
-pub fn render_storage_profile_blueprint(params: &LocalBlueprintParams) -> GeneratedBlueprintBundle {
+pub fn validate_blueprint_storage_id(raw: &str) -> CliResult<String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || id == "."
+        || id == ".."
+        || id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CliError::Validation(format!(
+            "invalid blueprint storage --id '{raw}': must match ^[A-Za-z0-9._-]{{1,64}}$ without path traversal"
+        )));
+    }
+    Ok(id.to_string())
+}
+
+pub fn render_storage_profile_blueprint(
+    params: &LocalBlueprintParams,
+) -> CliResult<GeneratedBlueprintBundle> {
     let provider = params.storage_provider.trim().to_ascii_lowercase();
-    let id = if params.storage_id.trim().is_empty() {
+    let id_raw = if params.storage_id.trim().is_empty() {
         "prod-media"
     } else {
         params.storage_id.trim()
     };
+    let id = validate_blueprint_storage_id(id_raw)?;
     let (region_line, endpoint_line) = match provider.as_str() {
         "r2" => (
             "  region: auto",
@@ -286,7 +310,7 @@ spec:
 
     let mut files = BTreeMap::new();
     files.insert(format!("{id}-storage-profile.yaml"), content.clone());
-    GeneratedBlueprintBundle {
+    Ok(GeneratedBlueprintBundle {
         target: "storage-profile".to_string(),
         sub_target: normalized_provider.to_string(),
         primary_filename: format!("{id}-storage-profile.yaml"),
@@ -297,7 +321,7 @@ spec:
                 .to_string(),
             "Run `streamctl storage test <id>` and `streamctl storage verify-playback <id> --origin https://player.example.com` before going live.".to_string(),
         ],
-    }
+    })
 }
 
 pub fn render_multi_infra_blueprint(
@@ -358,79 +382,153 @@ spec:
             )
         }
         "eks-multi-cluster" => {
-            let text = format!(
-                r#"api_version: streamstudio.io/v1alpha1
-kind: DispatchPolicy
-metadata:
-  name: eks-multi-cluster
-  environment: production
-spec:
-  topology: eks
-  worker_executor: kubernetes_job
-  accel: cpu
-  max_concurrent_jobs: 16
-  k8s_namespace: stream
-  worker_image: "{worker_image}"
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: stream-control-plane
-  namespace: stream
-spec:
-  replicas: 2
-  selector:
-    matchLabels:
-      app: stream-control-plane
-  template:
-    metadata:
-      labels:
-        app: stream-control-plane
-    spec:
-      containers:
-        - name: control-plane
-          image: {api_image}
-          args: ["--config", "/etc/stream/stream.toml", "--mode", "api"]
-          ports:
-            - name: http
-              containerPort: 8080
-            - name: admin
-              containerPort: 9090
-          env:
-            - name: STREAM_SERVER__MODE
-              value: api
-            - name: STREAM_SECURITY__ADMIN_LISTEN_ADDR
-              value: 0.0.0.0:9090
-            - name: STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN
-              value: "false"
-            - name: STREAM_SECURITY__HARDENED
-              value: "true"
-            - name: STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL
-              value: "true"
-            - name: STREAM_MASTER_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: stream-secrets
-                  key: master-key
-            - name: STREAM_DATABASE__URL
-              valueFrom:
-                secretKeyRef:
-                  name: stream-secrets
-                  key: database-url
-            - name: STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: stream-secrets
-                  key: admin-bootstrap-token
-"#,
-                api_image = params.api_image,
-                worker_image = params.worker_image,
+            let dispatch_crd = json!({
+                "api_version": "streamstudio.io/v1alpha1",
+                "kind": "DispatchPolicy",
+                "metadata": {
+                    "name": "eks-multi-cluster",
+                    "environment": "production"
+                },
+                "spec": {
+                    "topology": "eks",
+                    "worker_executor": "kubernetes_job",
+                    "accel": "cpu",
+                    "max_concurrent_jobs": 16,
+                    "k8s_namespace": "stream",
+                    "worker_image": params.worker_image,
+                }
+            });
+            let dispatch_yaml = serde_yaml::to_string(&dispatch_crd)
+                .map_err(|e| CliError::Validation(e.to_string()))?;
+            files.insert(
+                "eks-multi-cluster-dispatch.yaml".to_string(),
+                dispatch_yaml,
             );
+
+            let pod_security = json!({
+                "runAsNonRoot": true,
+                "runAsUser": 10001,
+                "runAsGroup": 10001,
+                "fsGroup": 10001,
+                "seccompProfile": { "type": "RuntimeDefault" }
+            });
+            let container_security = json!({
+                "allowPrivilegeEscalation": false,
+                "capabilities": { "drop": ["ALL"] }
+            });
+            let k8s_docs = vec![
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": "stream-config",
+                        "namespace": "stream",
+                        "labels": { "app.kubernetes.io/part-of": "stream-studio" }
+                    },
+                    "data": {
+                        "stream.toml": "[server]\nhost = \"0.0.0.0\"\nport = 8080\n\n[security]\nhardened = true\npublic_expose_admin = false\nadmin_listen_addr = \"0.0.0.0:9090\"\n"
+                    }
+                }),
+                json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "metadata": {
+                        "name": "stream-control-plane",
+                        "namespace": "stream",
+                        "labels": {
+                            "app": "stream-control-plane",
+                            "app.kubernetes.io/part-of": "stream-studio"
+                        }
+                    },
+                    "spec": {
+                        "replicas": 2,
+                        "selector": { "matchLabels": { "app": "stream-control-plane" } },
+                        "template": {
+                            "metadata": {
+                                "labels": {
+                                    "app": "stream-control-plane",
+                                    "app.kubernetes.io/part-of": "stream-studio"
+                                }
+                            },
+                            "spec": {
+                                "securityContext": pod_security,
+                                "containers": [{
+                                    "name": "control-plane",
+                                    "image": params.api_image,
+                                    "args": ["--config", "/etc/stream/stream.toml", "--mode", "api"],
+                                    "ports": [
+                                        { "name": "http", "containerPort": 8080 },
+                                        { "name": "admin", "containerPort": 9090 }
+                                    ],
+                                    "securityContext": container_security,
+                                    "readinessProbe": {
+                                        "httpGet": { "path": "/healthz/ready", "port": "http" },
+                                        "initialDelaySeconds": 5,
+                                        "periodSeconds": 10
+                                    },
+                                    "livenessProbe": {
+                                        "httpGet": { "path": "/healthz/live", "port": "http" },
+                                        "initialDelaySeconds": 10,
+                                        "periodSeconds": 15
+                                    },
+                                    "volumeMounts": [{
+                                        "name": "config",
+                                        "mountPath": "/etc/stream",
+                                        "readOnly": true
+                                    }],
+                                    "env": [
+                                        { "name": "STREAM_SERVER__MODE", "value": "api" },
+                                        { "name": "STREAM_SECURITY__ADMIN_LISTEN_ADDR", "value": "0.0.0.0:9090" },
+                                        { "name": "STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN", "value": "false" },
+                                        { "name": "STREAM_SECURITY__HARDENED", "value": "true" },
+                                        { "name": "STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL", "value": "true" },
+                                        { "name": "STREAM_MASTER_KEY", "valueFrom": { "secretKeyRef": { "name": "stream-secrets", "key": "master-key" } } },
+                                        { "name": "STREAM_DATABASE__URL", "valueFrom": { "secretKeyRef": { "name": "stream-secrets", "key": "database-url" } } },
+                                        { "name": "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN", "valueFrom": { "secretKeyRef": { "name": "stream-secrets", "key": "admin-bootstrap-token" } } }
+                                    ]
+                                }],
+                                "volumes": [{
+                                    "name": "config",
+                                    "configMap": { "name": "stream-config" }
+                                }]
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {
+                        "name": "stream-control-plane",
+                        "namespace": "stream",
+                        "labels": {
+                            "app": "stream-control-plane",
+                            "app.kubernetes.io/part-of": "stream-studio"
+                        }
+                    },
+                    "spec": {
+                        "selector": { "app": "stream-control-plane" },
+                        "ports": [
+                            { "name": "http", "port": 8080, "targetPort": "http" },
+                            { "name": "admin", "port": 9090, "targetPort": "admin" }
+                        ]
+                    }
+                }),
+            ];
+            let mut k8s_yaml = String::new();
+            for (idx, doc) in k8s_docs.iter().enumerate() {
+                if idx > 0 {
+                    k8s_yaml.push_str("---\n");
+                }
+                let rendered = serde_yaml::to_string(doc)
+                    .map_err(|e| CliError::Validation(e.to_string()))?;
+                k8s_yaml.push_str(&rendered);
+            }
             (
                 "eks-multi-cluster.yaml".to_string(),
-                text,
+                k8s_yaml,
                 vec![
-                    "Deploy control-plane pods (`kubectl apply`) and apply the DispatchPolicy (`streamctl apply`).".to_string(),
+                    "Deploy control-plane pods (`kubectl apply -f eks-multi-cluster.yaml`) and separately apply the DispatchPolicy (`streamctl apply -f eks-multi-cluster-dispatch.yaml`).".to_string(),
                     "Pair with `streamctl blueprint observability --target k8s` for Prometheus + Grafana monitoring.".to_string(),
                 ],
             )
@@ -806,4 +904,57 @@ fn build_workers_pipeline_dashboard_json() -> String {
         ]
     });
     serde_json::to_string_pretty(&dashboard).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blueprints_emit_valid_applyable_k8s_yaml() {
+        let mut params = LocalBlueprintParams::default();
+        params.worker_image = "ghcr.io/example/worker:latest\n  malicious: true".to_string();
+        let bundle = render_multi_infra_blueprint("eks-multi-cluster", &params).unwrap();
+
+        // Separate CRD file from applyable Kubernetes manifests.
+        assert!(bundle.files.contains_key("eks-multi-cluster-dispatch.yaml"));
+        assert!(bundle.files.contains_key("eks-multi-cluster.yaml"));
+        assert!(!bundle.content.contains("kind: DispatchPolicy"));
+        assert!(bundle.content.contains("kind: ConfigMap"));
+        assert!(bundle.content.contains("kind: Deployment"));
+        assert!(bundle.content.contains("kind: Service"));
+        assert!(bundle.content.contains("mountPath: /etc/stream"));
+        assert!(bundle.content.contains("livenessProbe:"));
+        assert!(bundle.content.contains("readinessProbe:"));
+        assert!(bundle.content.contains("runAsUser: 10001"));
+        assert!(bundle.content.contains("app.kubernetes.io/part-of: stream-studio"));
+
+        let crd_yaml = bundle.files.get("eks-multi-cluster-dispatch.yaml").unwrap();
+        let crd_val: serde_yaml::Value = serde_yaml::from_str(crd_yaml).unwrap();
+        assert_eq!(crd_val["kind"], "DispatchPolicy");
+        assert_eq!(crd_val["spec"]["worker_image"], params.worker_image);
+
+        // Observability compose avoids --web.enable-lifecycle and requires ${GRAFANA_ADMIN_PASSWORD}.
+        let obs_compose = render_observability_bundle("compose", &LocalBlueprintParams::default()).unwrap();
+        assert!(!obs_compose.content.contains("--web.enable-lifecycle"));
+        assert!(obs_compose.content.contains("${GRAFANA_ADMIN_PASSWORD}"));
+        assert!(!obs_compose.content.contains("change-me-in-prod"));
+    }
+
+    #[test]
+    fn blueprint_id_rejects_path_traversal() {
+        let mut params = LocalBlueprintParams::default();
+        for bad in ["../../tmp/pwn", "../etc", "foo/bar", "a\\b", "bad id!", ""] {
+            if bad.is_empty() {
+                assert!(validate_blueprint_storage_id(bad).is_err());
+                continue;
+            }
+            params.storage_id = bad.to_string();
+            let err = render_storage_profile_blueprint(&params).unwrap_err();
+            assert!(matches!(err, CliError::Validation(_)));
+        }
+        params.storage_id = "r2_prod-01.eu".to_string();
+        let ok = render_storage_profile_blueprint(&params).unwrap();
+        assert_eq!(ok.primary_filename, "r2_prod-01.eu-storage-profile.yaml");
+    }
 }

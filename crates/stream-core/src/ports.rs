@@ -979,6 +979,14 @@ pub trait MetadataStore: Send + Sync {
         Ok(())
     }
 
+    /// Upserts multiple multipart part records in a single batch/transaction.
+    async fn upsert_multipart_parts_batch(&self, parts: &[UploadPartRecord]) -> CoreResult<()> {
+        for part in parts {
+            self.upsert_multipart_part(part).await?;
+        }
+        Ok(())
+    }
+
     /// Atomically tombstones the video as `deleting`, cancels active transcode jobs, and enqueues deletion outbox work.
     async fn enqueue_video_deletion(&self, job: &DeletionJobRecord) -> CoreResult<()> {
         self.transition_video_status(&job.video_id, VideoStatus::Deleting, None, None)
@@ -1247,6 +1255,11 @@ pub trait MetadataStore: Send + Sync {
                 Ok(None)
             }
         }
+    }
+
+    /// Recomputes `tenant_usage_counters.used_storage_bytes` from authoritative active rows.
+    async fn reconcile_tenant_usage_counters(&self, _now: DateTime<Utc>) -> CoreResult<()> {
+        Ok(())
     }
 }
 

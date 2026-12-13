@@ -199,8 +199,7 @@ pub async fn whoami(
 
     let is_admin = is_bootstrap || !state.auth.is_enforced() || scope.is_admin();
     let is_operator = is_admin || scope.is_operator();
-    let can_write =
-        is_admin || !state.auth.is_enforced() || scope.roles.is_empty() || scope.can_write();
+    let can_write = is_admin || !state.auth.is_enforced() || scope.can_write();
 
     let principal = if is_bootstrap {
         "bootstrap-admin".to_string()
@@ -413,11 +412,30 @@ pub async fn create_key(
     }
     let roles = normalize_and_validate_roles(&req.roles)?;
     let tenant_id = clean_opt(req.tenant_id.as_deref());
+    if tenant_id.is_some()
+        && roles
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("admin") || r.eq_ignore_ascii_case("operator"))
+    {
+        return Err(ApiError(CoreError::Validation(
+            "tenant-scoped API keys cannot carry cluster-global 'admin' or 'operator' roles"
+                .into(),
+        )));
+    }
     let now = Utc::now();
-    let expires_at = req
-        .ttl_days
-        .filter(|d| *d > 0)
-        .map(|days| now + Duration::days(i64::from(days)));
+    let expires_at = match req.ttl_days {
+        Some(0) => None,
+        Some(days) if days > 3650 => {
+            return Err(ApiError(CoreError::Validation(
+                "ttl_days must be between 1 and 3650".into(),
+            )));
+        }
+        Some(days) => Some(
+            now.checked_add_signed(Duration::days(i64::from(days)))
+                .ok_or_else(|| ApiError(CoreError::Validation("ttl_days overflow".into())))?,
+        ),
+        None => None,
+    };
 
     let (secret, prefix, hash_hex) = generate_api_key_material();
     let record = ApiKeyRecord {
@@ -526,7 +544,7 @@ pub async fn revoke_key(
     }))
 }
 
-async fn sync_dynamic_auth_if_present(state: &AppState) -> Result<(), ApiError> {
+pub(crate) async fn sync_dynamic_auth_if_present(state: &AppState) -> Result<(), ApiError> {
     if let Some(dyn_auth) = state.dynamic_auth() {
         dyn_auth.sync_from_store().await?;
     }

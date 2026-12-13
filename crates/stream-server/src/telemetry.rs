@@ -28,10 +28,19 @@ impl OtelGuard {
     }
 }
 
+fn shutdown_otel_provider_blocking(provider: SdkTracerProvider) {
+    let _ = std::thread::Builder::new()
+        .name("otel-shutdown".to_string())
+        .spawn(move || {
+            let _ = provider.shutdown();
+        })
+        .map(|h| h.join());
+}
+
 impl Drop for OtelGuard {
     fn drop(&mut self) {
         if let Some(provider) = self.provider.take() {
-            let _ = provider.shutdown();
+            shutdown_otel_provider_blocking(provider);
         }
     }
 }
@@ -59,7 +68,7 @@ pub fn init_tracing(
 
     if !installed {
         if let Some(provider) = otel_provider {
-            let _ = provider.shutdown();
+            shutdown_otel_provider_blocking(provider);
         }
         return OtelGuard::default();
     }

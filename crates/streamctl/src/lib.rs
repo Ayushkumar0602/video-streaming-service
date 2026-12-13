@@ -22,8 +22,8 @@ use crate::commands::{
     DiffArgs, GetArgs, JobsArgs, RollbackArgs, StorageArgs,
 };
 use crate::config::{
-    load_config, normalize_server_url, resolve_config_path, save_config, AuthHeaderMode,
-    ContextEntry, ResolvedConnection,
+    load_config, normalize_server_url, redact_url_userinfo, resolve_config_path, save_config,
+    AuthHeaderMode, ContextEntry, ResolvedConnection,
 };
 use crate::error::{CliError, CliResult};
 
@@ -61,6 +61,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TOKEN")]
     pub token: Option<String>,
 
+    /// Read the authentication token from a secret file (never exposed in process argv).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub token_file: Option<PathBuf>,
+
     /// Output format.
     #[arg(short = 'o', long, global = true, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
@@ -72,6 +76,10 @@ pub struct Cli {
     /// Allow self-signed or unverified TLS certificates for this command only.
     #[arg(long, global = true)]
     pub tls_insecure: bool,
+
+    /// Allow plain http:// transport against non-loopback servers (explicit opt-in).
+    #[arg(long, global = true)]
+    pub allow_insecure_http: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -233,7 +241,7 @@ async fn dispatch_command(
         Commands::Get(args) => handle_get(cli, args, stdout, stderr).await,
         Commands::Diff(args) => handle_diff(cli, args, stdin, stdout, stderr).await,
         Commands::Apply(args) => handle_apply(cli, args, stdin, stdout, stderr).await,
-        Commands::Rollback(args) => handle_rollback(cli, args, stdout, stderr).await,
+        Commands::Rollback(args) => handle_rollback(cli, args, stdin, stdout, stderr).await,
         Commands::Storage(args) => handle_storage(cli, args, stdin, stdout, stderr).await,
         Commands::Jobs(args) => handle_jobs(cli, args, stdout, stderr).await,
         Commands::Audit(args) => handle_audit(cli, args, stdout, stderr).await,
@@ -272,6 +280,48 @@ pub(crate) fn check_local_tls_insecure_guard(cli: &Cli, stderr: &mut dyn Write) 
     Ok(())
 }
 
+pub(crate) fn resolve_cli_token(cli: &Cli) -> CliResult<Option<String>> {
+    if cli.token.is_some() && cli.token_file.is_some() {
+        return Err(CliError::Validation(
+            "cannot pass both `--token` and `--token-file`".to_string(),
+        ));
+    }
+    if let Some(ref path) = cli.token_file {
+        let meta = std::fs::metadata(path).map_err(|err| {
+            CliError::Validation(format!(
+                "failed reading `--token-file` '{}': {err}",
+                path.display()
+            ))
+        })?;
+        if meta.len() > 1024 * 1024 {
+            return Err(CliError::Validation(format!(
+                "`--token-file` '{}' exceeds 1 MiB limit",
+                path.display()
+            )));
+        }
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            CliError::Validation(format!(
+                "failed reading `--token-file` '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CliError::Validation(format!(
+                "`--token-file` '{}' is empty",
+                path.display()
+            )));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(cli
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned))
+}
+
 async fn handle_login(
     cli: &Cli,
     args: &LoginArgs,
@@ -303,9 +353,10 @@ async fn handle_login(
         ));
     }
 
-    if args.token_stdin && cli.token.is_some() {
+    let flag_token = resolve_cli_token(cli)?;
+    if args.token_stdin && flag_token.is_some() {
         return Err(CliError::Validation(
-            "cannot pass both `--token` and `--token-stdin`".to_string(),
+            "cannot pass both `--token`/`--token-file` and `--token-stdin`".to_string(),
         ));
     }
 
@@ -320,11 +371,7 @@ async fn handle_login(
         }
         trimmed
     } else {
-        cli.token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+        flag_token
             .or_else(|| {
                 std::env::var("STREAMCTL_TOKEN")
                     .ok()
@@ -333,7 +380,7 @@ async fn handle_login(
             })
             .ok_or_else(|| {
                 CliError::Validation(
-                    "`--token`, `--token-stdin`, or STREAMCTL_TOKEN is required for `streamctl login`"
+                    "`--token`, `--token-file`, `--token-stdin`, or STREAMCTL_TOKEN is required for `streamctl login`"
                         .to_string(),
                 )
             })?
@@ -356,7 +403,8 @@ async fn handle_login(
         let _ = writeln!(
             stderr,
             "[streamctl] verifying login for context '{}' at {}",
-            ctx_name, server
+            ctx_name,
+            redact_url_userinfo(&server)
         );
     }
 
@@ -394,6 +442,7 @@ async fn handle_login(
         token: token.clone(),
         auth_header: args.auth_header,
         tls_insecure: runtime_tls_insecure,
+        allow_insecure_http: cli.allow_insecure_http,
         is_production,
     };
     let client = ControlPlaneClient::new(&conn)?;
@@ -408,7 +457,7 @@ async fn handle_login(
             auth_header: args.auth_header,
             tls_insecure: persisted_tls_insecure,
             environment: resolved_env,
-            production: existing_production,
+            production: is_production,
             updated_at: Utc::now(),
         },
     );

@@ -400,7 +400,12 @@ impl AwsCredentialChain {
                     "invalid AWS region '{r}' for STS regional endpoint"
                 )));
             }
-            Ok((format!("https://sts.{r}.amazonaws.com"), true))
+            let partition_suffix = if r.starts_with("cn-") {
+                "amazonaws.com.cn"
+            } else {
+                "amazonaws.com"
+            };
+            Ok((format!("https://sts.{r}.{partition_suffix}"), true))
         } else {
             Ok(("https://sts.amazonaws.com".to_string(), true))
         }
@@ -527,7 +532,8 @@ async fn resolve_container_auth_token() -> CoreResult<Option<String>> {
 }
 
 /// Validates `AWS_CONTAINER_CREDENTIALS_FULL_URI` without weakening SSRF protection:
-/// permits loopback / `169.254.170.2` (HTTP or HTTPS) or explicit public `https://` URLs.
+/// permits loopback, ECS task metadata (`169.254.170.2`), EKS Pod Identity (`169.254.170.23`,
+/// `[fd00:ec2::23]`), or explicit public `https://` URLs.
 pub(crate) fn validate_container_full_uri(raw: &str) -> CoreResult<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.bytes().any(|b| {
@@ -553,14 +559,19 @@ pub(crate) fn validate_container_full_uri(raw: &str) -> CoreResult<(String, bool
     let authority = &rest[..authority_end];
     let host = extract_authority_host(authority)?;
 
-    let is_ecs_link_local = host == "169.254.170.2";
+    let is_ecs_or_eks_pod_identity = host == "169.254.170.2"
+        || host == "169.254.170.23"
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x23))
+            .unwrap_or(false);
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false);
 
-    if is_ecs_link_local || is_loopback {
+    if is_ecs_or_eks_pod_identity || is_loopback {
         return Ok((trimmed.to_string(), false));
     }
 
@@ -774,5 +785,38 @@ fn truncate_for_error(raw: &str) -> String {
     } else {
         let prefix: String = trimmed.chars().take(256).collect();
         format!("{prefix}...")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eks_pod_identity_uri_and_govcloud_sts_supported() {
+        assert_eq!(
+            validate_container_full_uri("http://169.254.170.23/v1/credentials").unwrap(),
+            ("http://169.254.170.23/v1/credentials".to_string(), false)
+        );
+        assert_eq!(
+            validate_container_full_uri("http://[fd00:ec2::23]/v1/credentials").unwrap(),
+            ("http://[fd00:ec2::23]/v1/credentials".to_string(), false)
+        );
+        assert_eq!(
+            validate_container_full_uri("http://169.254.170.2/v2/credentials/abc").unwrap(),
+            ("http://169.254.170.2/v2/credentials/abc".to_string(), false)
+        );
+        assert!(validate_container_full_uri("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_container_full_uri("http://evil.com/creds").is_err());
+
+        let chain = AwsCredentialChain::new();
+        assert_eq!(
+            chain.resolve_sts_endpoint("us-gov-west-1").unwrap().0,
+            "https://sts.us-gov-west-1.amazonaws.com"
+        );
+        assert_eq!(
+            chain.resolve_sts_endpoint("cn-north-1").unwrap().0,
+            "https://sts.cn-north-1.amazonaws.com.cn"
+        );
     }
 }

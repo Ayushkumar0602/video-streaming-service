@@ -180,6 +180,40 @@ fn parse_ffprobe_rejects_missing_video_zero_dimensions_and_invalid_duration() {
 }
 
 #[test]
+fn parse_ffprobe_json_skips_attached_pic_cover_art() {
+    let json = r#"{
+      "format": { "duration": "12.5" },
+      "streams": [
+        {
+          "codec_type": "video",
+          "codec_name": "mjpeg",
+          "width": 600,
+          "height": 600,
+          "disposition": { "attached_pic": 1 }
+        },
+        {
+          "codec_type": "video",
+          "codec_name": "h264",
+          "pix_fmt": "yuv420p",
+          "width": 1920,
+          "height": 1080,
+          "avg_frame_rate": "30/1",
+          "disposition": { "attached_pic": 0 }
+        },
+        {
+          "codec_type": "audio",
+          "codec_name": "aac"
+        }
+      ]
+    }"#;
+    let probe = FfprobeInspector::parse_ffprobe_json(json).unwrap();
+    assert_eq!(probe.video_codec, "h264");
+    assert_eq!(probe.width, 1920);
+    assert_eq!(probe.height, 1080);
+    assert_eq!(probe.pix_fmt.as_deref(), Some("yuv420p"));
+}
+
+#[test]
 fn select_encoder_follows_priority_and_respects_accel_override() {
     let all_encoders = "\
  V..... libx264              libx264 H.264\n\

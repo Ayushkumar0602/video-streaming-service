@@ -2631,7 +2631,11 @@ async fn rate_limiter_tus_429_single_auth_call_ip_spoofing_ssrf_and_custom_polic
 
     // 3. Unauthenticated & failed-auth IP rate limiting + untrusted XFF spoofing resistance
     let untrusted_peer: SocketAddr = "203.0.113.50:1234".parse().unwrap();
+    let mut calls_before_throttled = 0usize;
     for (idx, spoof_xff) in ["1.1.1.1", "2.2.2.2", "3.3.3.3"].into_iter().enumerate() {
+        if idx == 2 {
+            calls_before_throttled = counting_auth.calls.load(Ordering::SeqCst);
+        }
         let mut req = Request::builder()
             .method(Method::GET)
             .uri("/v1/videos")
@@ -2644,8 +2648,13 @@ async fn rate_limiter_tus_429_single_auth_call_ip_spoofing_ssrf_and_custom_polic
         if idx < 2 {
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         } else {
-            // Untrusted peer could NOT evade IP rate limit by rotating X-Forwarded-For!
+            // Untrusted peer could NOT evade IP rate limit by rotating X-Forwarded-For,
+            // AND exhausted IPs are blocked BEFORE invoking state.auth.authorize().
             assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                counting_auth.calls.load(Ordering::SeqCst),
+                calls_before_throttled
+            );
         }
     }
 

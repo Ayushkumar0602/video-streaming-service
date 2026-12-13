@@ -1564,7 +1564,7 @@ fn three_plane_v1alpha2_manifest_value(ctx: &BlueprintContext, worker_executor: 
                 "max_connections": 32
             },
             "job_queue": {
-                "provider": if ctx.queue_backend == "redis_streams" { "redis_streams" } else if ctx.queue_backend == "http_bridge" { "sqs" } else { "sql_poll" }
+                "provider": if ctx.queue_backend == "redis_streams" { "redis_streams" } else if ctx.queue_backend == "http_bridge" { "http_bridge" } else { "sql_poll" }
             },
             "secrets_kms": {
                 "provider": if ctx.kms_provider == "local" { "local_aead" } else { ctx.kms_provider.as_str() },

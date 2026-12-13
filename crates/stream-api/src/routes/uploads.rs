@@ -748,6 +748,10 @@ pub async fn patch_upload(
         return Ok(resp);
     }
 
+    if let Err(err) = require_write_access(&state, &scope, "upload video chunk") {
+        return Ok(with_tus_resumable(ApiError(err).into_response()));
+    }
+
     match patch_upload_inner(&state, &scope, &upload_id, &headers, body).await {
         Ok(resp) => Ok(resp),
         Err(err) => Ok(with_tus_resumable(err.into_response())),
@@ -1057,6 +1061,7 @@ pub async fn put_upload(
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
     };
+    require_write_access(&state, &scope, "upload video body")?;
 
     let (session, video) = load_active_upload_session(&state, &scope, &upload_id, false).await?;
     let storage =
@@ -1409,6 +1414,7 @@ pub async fn complete_upload(
         Ok(scope) => scope,
         Err(resp) => return Ok(*resp),
     };
+    require_write_access(&state, &scope, "complete upload")?;
 
     let req_body: CompleteUploadRequestBody = if body.is_empty() {
         CompleteUploadRequestBody::default()
@@ -1481,6 +1487,13 @@ pub async fn complete_upload(
         )
         .await?;
     } else if let Some(mp_id) = multipart_id {
+        if req_body.parts.len() > 10_000 {
+            writer_lease.release().await;
+            return Err(ApiError(CoreError::Validation(format!(
+                "multipart upload parts count {} exceeds S3 maximum of 10000",
+                req_body.parts.len()
+            ))));
+        }
         let mut merged_parts: BTreeMap<u32, (String, u64)> = BTreeMap::new();
         for existing in state.metadata.list_upload_parts(&upload_id).await? {
             merged_parts.insert(
@@ -1488,6 +1501,7 @@ pub async fn complete_upload(
                 (existing.storage_key, existing.size_bytes),
             );
         }
+        let mut batch_records = Vec::with_capacity(req_body.parts.len());
         for item in &req_body.parts {
             if item.part_number == 0 || item.part_number > 10_000 {
                 writer_lease.release().await;
@@ -1499,15 +1513,18 @@ pub async fn complete_upload(
             let clean_etag = item.etag.trim().trim_matches('"').to_string();
             let size = item.size_bytes.unwrap_or(0);
             merged_parts.insert(item.part_number, (clean_etag.clone(), size));
+            batch_records.push(UploadPartRecord {
+                upload_id: upload_id.clone(),
+                part_number: item.part_number,
+                storage_key: clean_etag,
+                offset_start: 0,
+                size_bytes: size,
+            });
+        }
+        if !batch_records.is_empty() {
             state
                 .metadata
-                .upsert_multipart_part(&UploadPartRecord {
-                    upload_id: upload_id.clone(),
-                    part_number: item.part_number,
-                    storage_key: clean_etag,
-                    offset_start: 0,
-                    size_bytes: size,
-                })
+                .upsert_multipart_parts_batch(&batch_records)
                 .await?;
         }
 
@@ -2027,6 +2044,7 @@ async fn finalize_and_queue_upload_inner(
                 video_id: video.id,
                 storage_location: video.storage_location,
                 tenant_id: video.tenant_id,
+                attempt: Some(1),
             },
         );
     }

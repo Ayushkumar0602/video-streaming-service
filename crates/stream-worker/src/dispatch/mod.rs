@@ -17,8 +17,8 @@ use tokio::sync::Semaphore;
 pub use aws_creds::{AwsCredentialChain, ResolvedAwsCredentials};
 
 use crate::adapters::{
-    EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor, KubernetesJobExecutor,
-    KubernetesJobTemplate, KubernetesTokenSource,
+    build_compute_http_client, EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor,
+    KubernetesJobExecutor, KubernetesJobTemplate, KubernetesTokenSource,
 };
 use crate::compute::EmbeddedWorkerExecutor;
 
@@ -37,6 +37,7 @@ pub struct ComputeDispatchBridge {
     diagnostics_logs: Option<Arc<dyn DiagnosticsLogStore>>,
     aws_creds: Arc<AwsCredentialChain>,
     k8s_token_source: KubernetesTokenSource,
+    shared_http: Arc<reqwest::Client>,
 }
 
 impl fmt::Debug for ComputeDispatchBridge {
@@ -62,6 +63,8 @@ impl ComputeDispatchBridge {
     /// Creates a [`ComputeDispatchBridge`] enforcing `allow_private_endpoints` on all
     /// outbound executor endpoints and bounded to [`DEFAULT_MAX_CONCURRENT_DISPATCHES`].
     pub fn new(allow_private_endpoints: bool) -> Self {
+        let shared_http = build_compute_http_client(allow_private_endpoints, None)
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             allow_private_endpoints,
             webhook_signing_secret: env_non_empty("STREAM_DISPATCH_WEBHOOK_SECRET"),
@@ -70,7 +73,13 @@ impl ComputeDispatchBridge {
             diagnostics_logs: None,
             aws_creds: Arc::new(AwsCredentialChain::new()),
             k8s_token_source: KubernetesTokenSource::in_cluster_default(),
+            shared_http: Arc::new(shared_http),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_http_arc(&self) -> Arc<reqwest::Client> {
+        Arc::clone(&self.shared_http)
     }
 
     /// Overrides the AWS credential chain used by ECS dispatch executors.
@@ -132,7 +141,7 @@ impl ComputeDispatchBridge {
                         let host = env_non_empty("KUBERNETES_SERVICE_HOST")?;
                         let port = env_non_empty("KUBERNETES_SERVICE_PORT")
                             .unwrap_or_else(|| "443".to_string());
-                        Some(format!("https://{host}:{port}"))
+                        Some(format_k8s_service_endpoint(&host, &port))
                     })
                     .ok_or_else(|| {
                         CoreError::Validation(
@@ -162,11 +171,13 @@ impl ComputeDispatchBridge {
                     ephemeral_storage_request: spec.k8s_ephemeral_storage_request.clone(),
                     ephemeral_storage_limit: spec.k8s_ephemeral_storage_limit.clone(),
                     scratch_mount_path: None,
+                    scratch_dir_env: spec.k8s_scratch_dir_env.clone(),
                     scratch_size_limit: spec.k8s_scratch_size_limit.clone(),
                     node_selector: spec.k8s_node_selector.clone(),
                     run_as_non_root: true,
-                    run_as_user: None,
+                    run_as_user: spec.k8s_run_as_user,
                     ttl_seconds_after_finished: spec.k8s_ttl_seconds_after_finished.unwrap_or(3600),
+                    active_deadline_secs: spec.k8s_active_deadline_secs,
                     ca_cert_pem: non_empty_opt(spec.k8s_ca_cert_pem.as_deref())
                         .or_else(|| env_non_empty("STREAM_K8S_CA_CERT_PEM")),
                 };
@@ -197,6 +208,8 @@ impl ComputeDispatchBridge {
                             "ecs_task executor requires ecs_task_definition".into(),
                         )
                     })?;
+                let container_name = non_empty_opt(spec.ecs_container_name.as_deref())
+                    .unwrap_or_else(|| "worker".to_string());
                 let region = non_empty_opt(spec.ecs_region.as_deref())
                     .or_else(|| {
                         spec.autoscaling_hints
@@ -213,6 +226,7 @@ impl ComputeDispatchBridge {
 
                 let runtime = EcsTaskRuntimeConfig {
                     launch_type: spec.ecs_launch_type.clone(),
+                    spot_fallback: spec.ecs_spot_fallback,
                     subnets: if spec.ecs_subnets.is_empty() {
                         env_csv("STREAM_ECS_SUBNETS")
                     } else {
@@ -229,18 +243,19 @@ impl ComputeDispatchBridge {
                     ephemeral_storage_gib: spec.ecs_ephemeral_storage_gib,
                 };
 
-                Ok(Arc::new(
-                    EcsTaskExecutor::new(
-                        endpoint_url,
-                        cluster,
-                        task_definition,
-                        "worker",
-                        self.allow_private_endpoints,
-                    )?
-                    .with_region(region)
-                    .with_runtime_config(runtime)
-                    .with_credential_chain(Arc::clone(&self.aws_creds)),
-                ))
+                let exec = EcsTaskExecutor::new(
+                    endpoint_url,
+                    cluster,
+                    task_definition,
+                    container_name,
+                    self.allow_private_endpoints,
+                )?
+                .with_region(region)
+                .with_runtime_config(runtime)
+                .with_credential_chain(Arc::clone(&self.aws_creds))
+                .with_http_client(self.shared_http.as_ref().clone());
+                exec.validate_runtime()?;
+                Ok(Arc::new(exec))
             }
             "external_webhook" | "webhook" => {
                 let endpoint_url = non_empty_opt(spec.webhook_url.as_deref()).ok_or_else(|| {
@@ -261,6 +276,7 @@ impl ComputeDispatchBridge {
                     bearer_token,
                     self.allow_private_endpoints,
                 )?
+                .with_http_client(self.shared_http.as_ref().clone())
                 .with_hmac_secret(self.webhook_signing_secret.clone())
                 .with_signed_envelope_config(
                     spec.webhook_envelope_mode.clone(),
@@ -414,6 +430,16 @@ fn env_csv(var: &str) -> Vec<String> {
         .collect()
 }
 
+fn format_k8s_service_endpoint(host: &str, port: &str) -> String {
+    let trimmed_host = host.trim();
+    let trimmed_port = port.trim();
+    if trimmed_host.contains(':') && !trimmed_host.starts_with('[') {
+        format!("https://[{trimmed_host}]:{trimmed_port}")
+    } else {
+        format!("https://{trimmed_host}:{trimmed_port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -531,10 +557,20 @@ mod tests {
 
         let mut hints = BTreeMap::new();
         hints.insert("region".into(), "eu-west-1".into());
+        let ecs_missing_subnets = ComputeAttachmentSpec {
+            worker_executor: "ecs".into(),
+            ecs_cluster: Some("prod-cluster".into()),
+            ecs_task_definition: Some("stream-worker:3".into()),
+            autoscaling_hints: hints.clone(),
+            ..Default::default()
+        };
+        assert!(strict_bridge.build_executor(&ecs_missing_subnets).is_err());
+
         let ecs_spec = ComputeAttachmentSpec {
             worker_executor: "ecs".into(),
             ecs_cluster: Some("prod-cluster".into()),
             ecs_task_definition: Some("stream-worker:3".into()),
+            ecs_subnets: vec!["subnet-1".into()],
             autoscaling_hints: hints,
             ..Default::default()
         };
@@ -560,6 +596,7 @@ mod tests {
         let metrics = Arc::new(TestMetrics::default());
         let bridge = ComputeDispatchBridge::new(true)
             .with_metrics(metrics.clone())
+            .with_k8s_token_source(KubernetesTokenSource::static_token("k8s-bridge-tok"))
             .with_aws_credential_chain(Arc::new(AwsCredentialChain::from_static(
                 ResolvedAwsCredentials {
                     access_key_id: "AKIA_BRIDGE_TEST".into(),
@@ -582,6 +619,7 @@ mod tests {
                 video_id: "vid_k8s_1".into(),
                 storage_location: "r2".into(),
                 tenant_id: Some("tenant-1".into()),
+                attempt: Some(1),
             },
         );
 
@@ -590,6 +628,7 @@ mod tests {
                 worker_executor: "ecs_task".into(),
                 ecs_cluster: Some("vod-cluster".into()),
                 ecs_task_definition: Some("vod-worker:7".into()),
+                ecs_subnets: vec!["subnet-ecs-1".into()],
                 webhook_url: Some(ecs_url),
                 ..Default::default()
             },
@@ -598,6 +637,7 @@ mod tests {
                 video_id: "vid_ecs_1".into(),
                 storage_location: "s3".into(),
                 tenant_id: None,
+                attempt: Some(1),
             },
         );
 
@@ -646,6 +686,7 @@ mod tests {
                 video_id: "vid_signed_1".into(),
                 storage_location: "r2".into(),
                 tenant_id: Some("tenant-s".into()),
+                attempt: None,
             },
         );
 
@@ -720,6 +761,7 @@ mod tests {
                     video_id: format!("vid_{idx}"),
                     storage_location: "local".into(),
                     tenant_id: None,
+                    attempt: None,
                 },
             );
         }
@@ -737,5 +779,20 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dispatch_bridge_reuses_http_client() {
+        let bridge = ComputeDispatchBridge::new(false);
+        let cloned = bridge.clone();
+        assert!(Arc::ptr_eq(&bridge.shared_http_arc(), &cloned.shared_http_arc()));
+        assert_eq!(
+            format_k8s_service_endpoint("fd00::1", "6443"),
+            "https://[fd00::1]:6443"
+        );
+        assert_eq!(
+            format_k8s_service_endpoint("10.96.0.1", "443"),
+            "https://10.96.0.1:443"
+        );
     }
 }

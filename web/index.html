@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Stream Studio — Watch, Pipeline &amp; ABR Diagnostics</title>
   <link rel="stylesheet" href="styles.css?v=20261130p3">
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" defer></script>
-  <script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.min.js" defer></script>
+  <script src="vendor/hls.min.js?v=1" defer></script>
+  <script src="vendor/shaka-player.compiled.min.js?v=4" defer></script>
   <script src="abr-engine.js?v=20261203p1" defer></script>
   <script src="upload-manager.js?v=20261203p1" defer></script>
   <script src="jwt-session.js?v=20261209p1" defer></script>
@@ -53,11 +53,12 @@
           <span>API Base</span>
           <input id="api-base-input" type="url" spellcheck="false" placeholder="http://127.0.0.1:8080">
         </label>
-        <label class="field-inline drawer-token" title="Optional Bearer token when auth is enabled">
-          <span>Bearer</span>
-          <input id="auth-token-input" type="password" autocomplete="off" placeholder="optional">
+        <label class="field-inline drawer-token" title="API Key (sk_live_...) or Bearer JWT when auth is enabled">
+          <span>API Key / JWT</span>
+          <input id="auth-token-input" type="password" autocomplete="off" placeholder="sk_live_... or Bearer JWT">
         </label>
         <button id="apply-config-btn" class="btn btn-primary btn-sm" type="button">Connect</button>
+        <button id="clear-token-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
         <label class="toggle-pill" title="Poll /healthz and /v1/videos every 2 seconds">
           <input id="auto-refresh-toggle" type="checkbox" checked>
           <span>Auto 2s</span>
@@ -72,6 +73,15 @@
         <div class="btn-row">
           <button id="jwt-banner-refresh-btn" class="btn btn-primary btn-sm" type="button">Update / Refresh Token</button>
           <button id="jwt-banner-dismiss-btn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="studio-auth-banner" class="jwt-expiry-banner hidden" role="status" aria-live="polite">
+      <div class="jwt-expiry-banner-inner">
+        <span id="studio-auth-banner-text" class="mono">Authentication required: enter a tenant API key or Bearer JWT in Settings to load videos and upload media.</span>
+        <div class="btn-row">
+          <button id="auth-banner-open-btn" class="btn btn-primary btn-sm" type="button">Sign In / Set Credential</button>
         </div>
       </div>
     </div>

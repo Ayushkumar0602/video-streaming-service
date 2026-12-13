@@ -402,3 +402,288 @@ async fn dynamic_api_keys_and_rbac_hot_reload_without_restart() {
         .unwrap();
     assert_eq!(revoked_post.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn rbac_fail_closed_blocks_empty_roles_upload_mutations_and_cross_tenant_operator_idor() {
+    let dir = TempDir::new().unwrap();
+    let (public_app, admin_app, metadata) = setup_access_control_routers(&dir).await;
+
+    let bootstrap = "bootstrap-secret-token-for-tests-123";
+
+    // Create global admin policy (`api_key` mode).
+    let policy_res = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/admin/auth/policy")
+                .header("X-Admin-Token", bootstrap)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "api_key",
+                        "allow_public_streams": false,
+                        "playback_token_ttl_secs": 900,
+                        "playback_signing_secret": "super_secret_playback_signing_key_at_least_32_bytes_long"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy_res.status(), StatusCode::OK);
+
+    // Seed keys directly via metadata store so we test even empty roles & tenant-scoped operator keys.
+    let now = chrono::Utc::now();
+    let seed_key = |id: &str, raw: &str, tenant_id: Option<&str>, roles: Vec<&str>| {
+        use sha2::{Digest, Sha256};
+        let hash_hex = hex::encode(Sha256::digest(raw.as_bytes()));
+        stream_core::ApiKeyRecord {
+            id: id.into(),
+            name: id.into(),
+            key_prefix: raw.chars().take(8).collect(),
+            key_hash_hex: hash_hex,
+            roles: roles.into_iter().map(str::to_string).collect(),
+            tenant_id: tenant_id.map(str::to_string),
+            created_by: Some("test".into()),
+            created_at: now,
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+        }
+    };
+
+    let empty_roles_key = "sk_test_empty_roles_key_0001";
+    let viewer_a_key = "sk_test_viewer_a_key_0001";
+    let uploader_a_key = "sk_test_uploader_a_key_0001";
+    let scoped_ops_a_key = "sk_test_scoped_ops_a_0001";
+
+    metadata
+        .create_api_key(&seed_key("k-empty", empty_roles_key, Some("tenant-a"), vec![]))
+        .await
+        .unwrap();
+    metadata
+        .create_api_key(&seed_key(
+            "k-viewer-a",
+            viewer_a_key,
+            Some("tenant-a"),
+            vec!["viewer"],
+        ))
+        .await
+        .unwrap();
+    metadata
+        .create_api_key(&seed_key(
+            "k-uploader-a",
+            uploader_a_key,
+            Some("tenant-a"),
+            vec!["uploader"],
+        ))
+        .await
+        .unwrap();
+    metadata
+        .create_api_key(&seed_key(
+            "k-ops-a",
+            scoped_ops_a_key,
+            Some("tenant-a"),
+            vec!["operator"],
+        ))
+        .await
+        .unwrap();
+
+    // Reload dynamic auth keys via admin policy reload (GET/PUT or sync).
+    let _ = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/admin/auth/keys")
+                .header("X-Admin-Token", bootstrap)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "sync-trigger", "roles": ["viewer"], "tenant_id": "tenant-a" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // SEC-01: Empty roles must fail closed on write routes (403 Forbidden).
+    let empty_post = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/videos")
+                .header("X-API-Key", empty_roles_key)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({"title": "no-roles", "filename": "a.mp4"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_post.status(), StatusCode::FORBIDDEN);
+
+    // Create an upload session as uploader-a.
+    let create_up = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/videos")
+                .header("X-API-Key", uploader_a_key)
+                .header("Content-Type", "application/json")
+                .header("Upload-Length", "16")
+                .body(Body::from(
+                    json!({"title": "valid", "filename": "clip.mp4"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_up.status(), StatusCode::CREATED);
+    let upload_id = read_json(create_up).await["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // SEC-03: Same-tenant viewer must receive 403 on PATCH, PUT, and complete.
+    let viewer_patch = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/v1/uploads/{upload_id}"))
+                .header("X-API-Key", viewer_a_key)
+                .header("Tus-Resumable", "1.0.0")
+                .header("Upload-Offset", "0")
+                .header("Content-Type", "application/offset+octet-stream")
+                .body(Body::from(vec![1u8; 16]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_patch.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        viewer_patch
+            .headers()
+            .get("tus-resumable")
+            .and_then(|v| v.to_str().ok()),
+        Some("1.0.0")
+    );
+
+    let viewer_put = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/uploads/{upload_id}"))
+                .header("X-API-Key", viewer_a_key)
+                .body(Body::from(vec![1u8; 16]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_put.status(), StatusCode::FORBIDDEN);
+
+    let viewer_complete = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/uploads/{upload_id}/complete"))
+                .header("X-API-Key", viewer_a_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_complete.status(), StatusCode::FORBIDDEN);
+
+    // SEC-02: Tenant-scoped operator must NOT access cluster-wide /v1/admin/* endpoints.
+    for path in ["/v1/admin/overview", "/v1/admin/jobs", "/v1/admin/quotas"] {
+        let resp = admin_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("X-API-Key", scoped_ops_a_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "tenant-scoped operator must be blocked on {path}"
+        );
+    }
+
+    // SEC-04: Tenant uploader must NOT set default on a global storage profile (tenant_id = None).
+    metadata
+        .upsert_storage_profile(
+            &stream_core::StorageProfileRecord {
+                id: "global-s3-test".into(),
+                tenant_id: None,
+                provider: "s3".into(),
+                config_json: r#"{"bucket":"b","region":"us-east-1","endpoint":"https://s3.amazonaws.com","access_key_id":"AKIA"}"#.into(),
+                encrypted_secrets_json: None,
+                is_default_upload: false,
+                enabled: true,
+                version: 1,
+                created_at: now,
+                updated_at: now,
+                last_verified_at: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let non_admin_default = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/storage/profiles/global-s3-test/default")
+                .header("X-API-Key", uploader_a_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            non_admin_default.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "non-admin tenant caller must not alter global storage profile default, got {}",
+        non_admin_default.status()
+    );
+
+    // SEC-06: Huge ttl_days returns 400 Bad Request (no chrono overflow panic).
+    let huge_ttl_res = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/admin/auth/keys")
+                .header("X-Admin-Token", bootstrap)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "overflow-key",
+                        "roles": ["viewer"],
+                        "tenant_id": "tenant-a",
+                        "ttl_days": u32::MAX
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge_ttl_res.status(), StatusCode::BAD_REQUEST);
+}

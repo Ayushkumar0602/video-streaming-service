@@ -464,17 +464,33 @@ impl PipelineOrchestrator {
             }
             if now >= next_reap_at {
                 next_reap_at = now + sweep_interval;
-                if let Err(err) = self.cleanup_expired_uploads().await {
-                    warn!(worker_id = %worker_id, error = %err, "expired upload reaper sweep failed");
-                }
-                self.run_deletion_sweep(&worker_id).await;
-                if let Err(err) = self
+                if let Ok(Some(guard)) = self
                     .deps
                     .metadata
-                    .prune_expired_idempotency_keys(Utc::now(), 500)
+                    .try_acquire_maintenance_leader(crate::maintenance::MAINTENANCE_LEADER_LOCK_ID)
                     .await
                 {
-                    warn!(worker_id = %worker_id, error = %err, "idempotency key pruning failed");
+                    if let Err(err) = self.cleanup_expired_uploads().await {
+                        warn!(worker_id = %worker_id, error = %err, "expired upload reaper sweep failed");
+                    }
+                    self.run_deletion_sweep(&worker_id).await;
+                    if let Err(err) = self
+                        .deps
+                        .metadata
+                        .prune_expired_idempotency_keys(Utc::now(), 500)
+                        .await
+                    {
+                        warn!(worker_id = %worker_id, error = %err, "idempotency key pruning failed");
+                    }
+                    if let Err(err) = self
+                        .deps
+                        .metadata
+                        .reconcile_tenant_usage_counters(Utc::now())
+                        .await
+                    {
+                        warn!(worker_id = %worker_id, error = %err, "tenant usage counter reconciliation failed");
+                    }
+                    guard.release().await;
                 }
             }
 

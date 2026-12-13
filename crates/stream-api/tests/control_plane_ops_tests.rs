@@ -726,6 +726,7 @@ async fn verify_playback_cors_probe_detects_missing_cors_missing_expose_and_full
 
     let dir = TempDir::new().unwrap();
     let mut cfg = AppConfig::default();
+    cfg.storage.allow_private_endpoints = true;
     cfg.storage.redirect_segments_to_public_url = true;
     cfg.auth.mode = AuthMode::ApiKey;
     cfg.auth.api_keys = vec![
@@ -976,6 +977,7 @@ async fn verify_playback_rejects_non_admin_tenant_probing_runtime_global_r2_back
     cfg.storage.backend = StorageBackendKind::Local;
     cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
     cfg.storage.redirect_segments_to_public_url = true;
+    cfg.storage.allow_private_endpoints = true;
     cfg.webhooks.allow_private_urls = true;
     cfg.auth.mode = AuthMode::ApiKey;
     cfg.auth.api_keys = vec![
@@ -3407,7 +3409,7 @@ async fn blueprints_generate_valid_zero_secret_three_plane_and_custom_worker_tar
     let ecs_vault_doc: Value = serde_json::from_str(ecs_vault_content).unwrap();
     assert_eq!(
         ecs_vault_doc["manifest_v1alpha2_example"]["spec"]["job_queue"]["provider"],
-        "sqs"
+        "http_bridge"
     );
     assert!(ecs_vault_content.contains("STREAM_KMS__ENDPOINT"));
     assert!(ecs_vault_content.contains("VAULT_TOKEN"));

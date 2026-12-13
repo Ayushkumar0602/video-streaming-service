@@ -23,12 +23,14 @@ use crate::client::{
     ManifestRevisionSummary, RevokeApiKeyResponse, StorageTestResponse, UpdateAuthPolicyPayload,
     WhoAmIResponse,
 };
-use crate::config::resolve_effective_connection;
+use crate::config::{redact_url_userinfo, resolve_effective_connection};
 use crate::error::{CliError, CliResult};
-use crate::loader::{load_manifest_inputs, LoadedManifestBundle};
+use crate::loader::{
+    load_manifest_inputs_with_options, LoadedManifestBundle, ManifestLoadOptions,
+};
 use crate::{
-    check_local_tls_insecure_guard, emit_tls_insecure_warning, write_json, write_yaml, Cli,
-    OutputFormat,
+    check_local_tls_insecure_guard, emit_tls_insecure_warning, resolve_cli_token, write_json,
+    write_yaml, Cli, OutputFormat,
 };
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -91,6 +93,10 @@ pub struct DiffArgs {
     /// Allow private/loopback URLs during client-side manifest validation.
     #[arg(long)]
     pub allow_private_urls: bool,
+
+    /// Explicitly allow interpolating non-`STREAM_*` environment variable names.
+    #[arg(long = "allow-env", value_name = "VAR")]
+    pub allow_env: Vec<String>,
 }
 
 /// Arguments for `streamctl apply`.
@@ -119,6 +125,14 @@ pub struct ApplyArgs {
     /// Allow private/loopback URLs during client-side manifest validation.
     #[arg(long)]
     pub allow_private_urls: bool,
+
+    /// Explicitly allow interpolating non-`STREAM_*` environment variable names.
+    #[arg(long = "allow-env", value_name = "VAR")]
+    pub allow_env: Vec<String>,
+
+    /// Guard apply against concurrent edits by requiring this active manifest revision version.
+    #[arg(long, value_name = "VERSION")]
+    pub expected_revision: Option<i64>,
 }
 
 /// Arguments for `streamctl rollback`.
@@ -170,6 +184,10 @@ pub struct StorageTestArgs {
     /// Allow private/loopback URLs during client-side manifest validation.
     #[arg(long)]
     pub allow_private_urls: bool,
+
+    /// Explicitly allow interpolating non-`STREAM_*` environment variable names.
+    #[arg(long = "allow-env", value_name = "VAR")]
+    pub allow_env: Vec<String>,
 }
 
 /// Arguments for `streamctl storage verify-playback`.
@@ -278,8 +296,14 @@ pub struct SetAuthPolicyArgs {
     pub oidc_tenant_claim: Option<String>,
     #[arg(long)]
     pub jwt_hs256_secret: Option<String>,
+    /// Read JWT HS256 signing secret from file instead of CLI argv.
+    #[arg(long, value_name = "PATH")]
+    pub jwt_hs256_secret_file: Option<PathBuf>,
     #[arg(long)]
     pub playback_signing_secret: Option<String>,
+    /// Read playback signing secret from file instead of CLI argv.
+    #[arg(long, value_name = "PATH")]
+    pub playback_signing_secret_file: Option<PathBuf>,
 }
 
 /// Arguments for `streamctl auth keys`.
@@ -502,14 +526,18 @@ struct BlueprintWriteOutput {
 }
 
 fn build_client(cli: &Cli, stderr: &mut dyn Write) -> CliResult<ControlPlaneClient> {
+    let token_override = resolve_cli_token(cli)?;
     let mut conn = resolve_effective_connection(
         cli.config.as_deref(),
         cli.context.as_deref(),
         cli.server.as_deref(),
-        cli.token.as_deref(),
+        token_override.as_deref(),
     )?;
     if cli.tls_insecure {
         conn.tls_insecure = true;
+    }
+    if cli.allow_insecure_http {
+        conn.allow_insecure_http = true;
     }
     if conn.tls_insecure && conn.is_production {
         let ctx_label = conn.context_name.as_deref().unwrap_or("production");
@@ -525,7 +553,7 @@ fn build_client(cli: &Cli, stderr: &mut dyn Write) -> CliResult<ControlPlaneClie
         let _ = writeln!(
             stderr,
             "[streamctl] target={} context={} auth={}",
-            conn.server,
+            redact_url_userinfo(&conn.server),
             ctx_label,
             conn.auth_header.as_str()
         );
@@ -537,6 +565,7 @@ fn load_bundle_from_args(
     files: &[PathBuf],
     recursive: bool,
     allow_private_urls: bool,
+    allow_env: &[String],
     stdin: &mut dyn Read,
     verbose: bool,
     stderr: &mut dyn Write,
@@ -549,11 +578,15 @@ fn load_bundle_from_args(
         None
     };
 
-    let bundle = load_manifest_inputs(
+    let bundle = load_manifest_inputs_with_options(
         files,
-        recursive,
+        &ManifestLoadOptions {
+            recursive,
+            allow_private_urls,
+            env_allowlist: allow_env.to_vec(),
+        },
         stdin_content.as_deref(),
-        allow_private_urls,
+        |key| std::env::var(key).ok(),
     )?;
 
     if verbose {
@@ -629,6 +662,7 @@ pub(crate) async fn handle_diff(
         &args.files,
         args.recursive,
         args.allow_private_urls,
+        &args.allow_env,
         stdin,
         cli.verbose,
         stderr,
@@ -669,10 +703,24 @@ pub(crate) async fn handle_apply(
     }
 
     let client = build_client(cli, stderr)?;
+    if let Some(expected) = args.expected_revision {
+        let revisions = client.get_revisions().await?;
+        let current = revisions
+            .iter()
+            .find(|r| r.status == "active")
+            .or_else(|| revisions.first())
+            .map_or(0, |r| r.version);
+        if current != expected {
+            return Err(CliError::Validation(format!(
+                "manifest revision mismatch: expected revision {expected}, active cluster revision is {current}"
+            )));
+        }
+    }
     let bundle = load_bundle_from_args(
         &args.files,
         args.recursive,
         args.allow_private_urls,
+        &args.allow_env,
         stdin,
         cli.verbose,
         stderr,
@@ -717,9 +765,35 @@ pub(crate) async fn handle_apply(
 pub(crate) async fn handle_rollback(
     cli: &Cli,
     args: &RollbackArgs,
+    stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> CliResult<()> {
+    if !args.yes {
+        let _ = write!(
+            stderr,
+            "Confirm rollback to manifest revision {}? [y/N]: ",
+            args.version
+        );
+        let _ = stderr.flush();
+        let mut answer = String::new();
+        stdin.read_to_string(&mut answer)?;
+        let confirmed = matches!(
+            answer
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "y" | "yes"
+        );
+        if !confirmed {
+            return Err(CliError::Validation(
+                "rollback aborted: pass `--yes` or answer 'yes' to confirm".to_string(),
+            ));
+        }
+    }
     let client = build_client(cli, stderr)?;
     let resp = client.rollback_manifest(args.version).await?;
     render_apply_response(cli.output, &resp, stdout)
@@ -748,6 +822,7 @@ pub(crate) async fn handle_storage(
                     std::slice::from_ref(file_path),
                     false,
                     test_args.allow_private_urls,
+                    &test_args.allow_env,
                     stdin,
                     cli.verbose,
                     stderr,
@@ -978,7 +1053,7 @@ pub(crate) async fn handle_blueprint(
                 let sub = args.sub_target.as_deref().unwrap_or("compose");
                 render_observability_bundle(sub, &params)?
             }
-            BlueprintTargetArg::StorageProfile => render_storage_profile_blueprint(&params),
+            BlueprintTargetArg::StorageProfile => render_storage_profile_blueprint(&params)?,
             _ => render_multi_infra_blueprint(args.target.as_str(), &params)?,
         };
 
@@ -1054,7 +1129,9 @@ pub(crate) async fn handle_blueprint(
     let resp = client.get_blueprint(args.target.as_str(), &opts).await?;
 
     if let Some(ref out_path) = args.out_file {
-        write_file_atomic(out_path, resp.content.as_bytes())?;
+        let restrict_perms = matches!(args.target, BlueprintTargetArg::Env)
+            || is_sensitive_output_path(out_path);
+        write_file_atomic_with_mode(out_path, resp.content.as_bytes(), restrict_perms)?;
         let summary = BlueprintWriteOutput {
             target: resp.target,
             output_file: out_path.display().to_string(),
@@ -1090,7 +1167,17 @@ pub(crate) async fn handle_blueprint(
     }
 }
 
+fn is_sensitive_output_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == ".env" || name.starts_with(".env.") || name.ends_with(".env"))
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    write_file_atomic_with_mode(path, bytes, is_sensitive_output_path(path))
+}
+
+fn write_file_atomic_with_mode(path: &Path, bytes: &[u8], mode_0600: bool) -> CliResult<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1111,13 +1198,22 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> CliResult<()> {
     let tmp_path = parent.join(tmp_name);
 
     let res = (|| -> CliResult<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
@@ -1730,6 +1826,16 @@ pub async fn handle_auth(
             render_auth_policy(cli.output, &view, out)
         }
         AuthCommand::SetPolicy(p) => {
+            let jwt_hs256_secret = resolve_secret_arg_or_file(
+                "jwt-hs256-secret",
+                p.jwt_hs256_secret.as_deref(),
+                p.jwt_hs256_secret_file.as_deref(),
+            )?;
+            let playback_signing_secret = resolve_secret_arg_or_file(
+                "playback-signing-secret",
+                p.playback_signing_secret.as_deref(),
+                p.playback_signing_secret_file.as_deref(),
+            )?;
             let payload = UpdateAuthPolicyPayload {
                 mode: p.mode.clone(),
                 allow_public_streams: p.allow_public_streams,
@@ -1738,8 +1844,8 @@ pub async fn handle_auth(
                 jwt_audience: p.jwt_audience.clone(),
                 oidc_jwks_uri: p.oidc_jwks_uri.clone(),
                 oidc_tenant_claim: p.oidc_tenant_claim.clone(),
-                jwt_hs256_secret: p.jwt_hs256_secret.clone(),
-                playback_signing_secret: p.playback_signing_secret.clone(),
+                jwt_hs256_secret,
+                playback_signing_secret,
             };
             let view = client.update_auth_policy(&payload).await?;
             render_auth_policy(cli.output, &view, out)
@@ -1927,6 +2033,50 @@ fn render_created_api_key(
             Ok(())
         }
     }
+}
+
+fn resolve_secret_arg_or_file(
+    flag: &str,
+    inline: Option<&str>,
+    file: Option<&Path>,
+) -> CliResult<Option<String>> {
+    if inline.is_some() && file.is_some() {
+        return Err(CliError::Validation(format!(
+            "cannot pass both `--{flag}` and `--{flag}-file`"
+        )));
+    }
+    if let Some(path) = file {
+        let meta = fs::metadata(path).map_err(|err| {
+            CliError::Validation(format!(
+                "failed reading `--{flag}-file` '{}': {err}",
+                path.display()
+            ))
+        })?;
+        if meta.len() > 1024 * 1024 {
+            return Err(CliError::Validation(format!(
+                "`--{flag}-file` '{}' exceeds 1 MiB limit",
+                path.display()
+            )));
+        }
+        let raw = fs::read_to_string(path).map_err(|err| {
+            CliError::Validation(format!(
+                "failed reading `--{flag}-file` '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CliError::Validation(format!(
+                "`--{flag}-file` '{}' is empty",
+                path.display()
+            )));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(inline
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned))
 }
 
 fn render_revoked_api_key(

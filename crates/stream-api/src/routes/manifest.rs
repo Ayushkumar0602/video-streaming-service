@@ -12,14 +12,15 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    manifest::normalize_profile_delivery_options, parse_manifest_stream, validate_manifest_stream,
-    validate_storage_profiles, validate_tenant_quota_id, validate_tenant_quotas_batch, AuthMode,
-    ClusterEvent, CoreError, DeploymentManifestRecord, JobQueueAttachmentSpec,
-    ManifestDryRunReport, ManifestMetadata, ManifestResource, MetadataStoreAttachmentSpec,
-    PlatformManifestSpec, PlatformManifestV1, PlaybackPlaneSpec, RuntimePolicySnapshot,
-    SecretsKmsAttachmentSpec, StorageProfileInput, StorageProfileManifestSpec,
-    StorageProfileRecord, StorageProfileRegistry, StorageProfileSettingsPatch, TenantQuotaPolicy,
-    TenantQuotaSpec, TenantScope, MANIFEST_API_VERSION, MANIFEST_KIND,
+    manifest::normalize_profile_delivery_options, parse_manifest_stream,
+    validate_manifest_stream_with_options, validate_storage_profiles, validate_tenant_quota_id,
+    validate_tenant_quotas_batch, AuthMode, AuthPolicyState, ClusterEvent, CoreError,
+    DeploymentManifestRecord, JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata,
+    ManifestResource, MetadataStoreAttachmentSpec, PlatformManifestSpec, PlatformManifestV1,
+    PlaybackPlaneSpec, RuntimePolicySnapshot, SecretsKmsAttachmentSpec, StorageProfileInput,
+    StorageProfileManifestSpec, StorageProfileRecord, StorageProfileRegistry,
+    StorageProfileSettingsPatch, TenantQuotaPolicy, TenantQuotaSpec, TenantScope,
+    MANIFEST_API_VERSION, MANIFEST_KIND,
 };
 
 use crate::error::ApiError;
@@ -199,10 +200,18 @@ pub async fn dry_run_manifest(
         }
     };
 
-    let allow_priv = state.config.effective_allow_private_storage_endpoints();
+    let allow_priv_storage = state.config.effective_allow_private_storage_endpoints();
+    let allow_priv_webhooks = state.config.webhooks.allow_private_urls;
+    let custom_profiles: Vec<String> = state
+        .config
+        .transcoder
+        .custom_profiles
+        .keys()
+        .cloned()
+        .collect();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
-    match parsed.validate(allow_priv) {
+    match parsed.validate_with_options(allow_priv_storage, allow_priv_webhooks, &custom_profiles) {
         Ok(mut w) => warnings.append(&mut w),
         Err(err) => errors.push(err.to_string()),
     }
@@ -272,7 +281,18 @@ pub async fn apply_manifest(
 
     let current = build_effective_redacted_manifest(&state).await?;
     let parsed = parse_manifest_payload(&body)?;
-    let warnings = parsed.validate(state.config.webhooks.allow_private_urls)?;
+    let custom_profiles: Vec<String> = state
+        .config
+        .transcoder
+        .custom_profiles
+        .keys()
+        .cloned()
+        .collect();
+    let warnings = parsed.validate_with_options(
+        state.config.effective_allow_private_storage_endpoints(),
+        state.config.webhooks.allow_private_urls,
+        &custom_profiles,
+    )?;
     let profile_refs: Vec<&StorageProfileManifestSpec> =
         parsed.spec.storage_profiles.iter().collect();
     preflight_storage_profiles(&state, &profile_refs, true).await?;
@@ -286,6 +306,7 @@ pub async fn apply_manifest(
         .collect();
     let prior_default_target = state.storage_resolver.default_upload_location();
     let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
+    let prior_auth_policy_state = state.metadata.get_auth_policy_state().await?;
     let prior_quotas = state.metadata.list_tenant_quotas().await?;
     let reconciled_ids: Vec<String> = parsed
         .spec
@@ -330,6 +351,7 @@ pub async fn apply_manifest(
                 &[],
                 &prior_default_target,
                 prior_runtime_policy.as_ref(),
+                prior_auth_policy_state.as_ref(),
                 &prior_quotas,
                 &reconciled_quota_ids,
             )
@@ -386,8 +408,19 @@ pub async fn batch_manifests(
 
     // 1. Preflight-parse and validate ALL documents before any DB or resolver mutation.
     let resources = parse_manifest_stream(&body)?;
-    let mut warnings =
-        validate_manifest_stream(&resources, state.config.webhooks.allow_private_urls)?;
+    let custom_profiles: Vec<String> = state
+        .config
+        .transcoder
+        .custom_profiles
+        .keys()
+        .cloned()
+        .collect();
+    let mut warnings = validate_manifest_stream_with_options(
+        &resources,
+        state.config.effective_allow_private_storage_endpoints(),
+        state.config.webhooks.allow_private_urls,
+        &custom_profiles,
+    )?;
 
     let mut all_profiles: Vec<&StorageProfileManifestSpec> = Vec::new();
     let mut all_quotas: Vec<&TenantQuotaSpec> = Vec::new();
@@ -417,7 +450,7 @@ pub async fn batch_manifests(
     if !all_profiles.is_empty() {
         warnings.extend(validate_storage_profiles(
             &all_profiles,
-            state.config.webhooks.allow_private_urls,
+            state.config.effective_allow_private_storage_endpoints(),
         )?);
         preflight_storage_profiles(&state, &all_profiles, !query.dry_run).await?;
     }
@@ -623,6 +656,7 @@ pub async fn batch_manifests(
         .collect();
     let prior_default_target = state.storage_resolver.default_upload_location();
     let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
+    let prior_auth_policy_state = state.metadata.get_auth_policy_state().await?;
     let actor = scope
         .subject
         .clone()
@@ -653,6 +687,7 @@ pub async fn batch_manifests(
                 &prune_targets,
                 &prior_default_target,
                 prior_runtime_policy.as_ref(),
+                prior_auth_policy_state.as_ref(),
                 &existing_quotas,
                 &reconciled_quota_ids,
             )
@@ -741,6 +776,7 @@ pub async fn rollback_manifest(
         .collect();
     let prior_default_target = state.storage_resolver.default_upload_location();
     let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
+    let prior_auth_policy_state = state.metadata.get_auth_policy_state().await?;
     let prior_quotas = state.metadata.list_tenant_quotas().await?;
     let current_active_deployment = state.metadata.get_active_deployment_manifest().await?;
     let current_managed_tids: HashSet<String> = current_active_deployment
@@ -829,6 +865,7 @@ pub async fn rollback_manifest(
                 &[],
                 &prior_default_target,
                 prior_runtime_policy.as_ref(),
+                prior_auth_policy_state.as_ref(),
                 &prior_quotas,
                 &touched_quota_ids,
             )
@@ -1382,6 +1419,7 @@ async fn compensate_batch_step4(
     prune_targets: &[String],
     prior_default_target: &str,
     prior_runtime_policy: Option<&RuntimePolicySnapshot>,
+    prior_auth_policy_state: Option<&AuthPolicyState>,
     prior_quotas: &[TenantQuotaPolicy],
     reconciled_quota_ids: &[String],
 ) {
@@ -1475,6 +1513,58 @@ async fn compensate_batch_step4(
                 }
             }
         }
+    }
+
+    restore_auth_policy_state_if_changed(state, prior_auth_policy_state).await;
+}
+
+async fn restore_auth_policy_state_if_changed(
+    state: &AppState,
+    prior_auth_policy_state: Option<&AuthPolicyState>,
+) {
+    let Ok(Some(current_auth)) = state.metadata.get_auth_policy_state().await else {
+        return;
+    };
+    let target_state = match prior_auth_policy_state {
+        Some(prev) => {
+            let changed = current_auth.mode != prev.mode
+                || current_auth.allow_public_streams != prev.allow_public_streams
+                || current_auth.playback_token_ttl_secs != prev.playback_token_ttl_secs
+                || current_auth.jwt_issuer != prev.jwt_issuer
+                || current_auth.jwt_audience != prev.jwt_audience
+                || current_auth.oidc_jwks_uri != prev.oidc_jwks_uri
+                || current_auth.oidc_tenant_claim != prev.oidc_tenant_claim
+                || current_auth.encrypted_secrets_json != prev.encrypted_secrets_json;
+            if !changed {
+                return;
+            }
+            let mut restored = prev.clone();
+            restored.version = current_auth.version + 1;
+            restored.updated_at = chrono::Utc::now();
+            restored
+        }
+        None => AuthPolicyState {
+            version: current_auth.version + 1,
+            mode: state.config.auth.mode.as_str().to_string(),
+            allow_public_streams: state.config.auth.allow_public_streams,
+            playback_token_ttl_secs: state.config.auth.playback_token_ttl_secs.max(1),
+            jwt_issuer: state.config.auth.jwt_issuer.clone(),
+            jwt_audience: state.config.auth.jwt_audience.clone(),
+            oidc_jwks_uri: state.config.auth.oidc_jwks_uri.clone(),
+            oidc_tenant_claim: state.config.auth.oidc_tenant_claim.clone(),
+            encrypted_secrets_json: None,
+            updated_at: chrono::Utc::now(),
+        },
+    };
+    if let Ok(saved_auth) = state.metadata.upsert_auth_policy_state(&target_state).await {
+        let _ = super::auth_admin::sync_dynamic_auth_if_present(state).await;
+        state.manifest_cache.invalidate_all();
+        let _ = state
+            .control_bus
+            .publish(ClusterEvent::AuthPolicyChanged {
+                version: saved_auth.version,
+            })
+            .await;
     }
 }
 

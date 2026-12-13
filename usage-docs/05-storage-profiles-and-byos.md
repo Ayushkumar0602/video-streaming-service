@@ -2,7 +2,7 @@
 
 The service supports cluster-shared external storage backends across **Cloudflare R2 (`r2`)**, **AWS S3 / S3-compatible (`s3`)**, **Google Cloud Storage (`gcs`)**, and **Azure Blob Storage (`azblob`)**, both globally and per-tenant (BYOS).
 
-All credentials are **tested live** (Put/Get/Delete round-trip probe) and **AEAD-encrypted (`AES-256-GCM`)** before persistence in `storage_profiles`, then hot-synced across API and worker pods via `ClusterControlBus`.
+All credentials are **tested live** (Put/Get/Delete round-trip probe) and **AEAD-encrypted (`AES-256-GCM` via `STREAM_MASTER_KEY` or `[kms]`)** before persistence in `storage_profiles`, then hot-synced across API and playback pods via `ClusterControlBus`.
 
 ---
 
@@ -10,14 +10,14 @@ All credentials are **tested live** (Put/Get/Delete round-trip probe) and **AEAD
 
 | `provider` | Endpoint Handling | Default Region | Notes |
 | :--- | :--- | :--- | :--- |
-| `r2` | Uses `endpoint` if given, or derives `https://<account_id>.r2.cloudflarestorage.com`. | `"auto"` | Provide either `endpoint` or `account_id`. |
-| `s3` | Uses explicit `endpoint` (MinIO/Spaces) or standard AWS S3 regional endpoint. | Required / `"us-east-1"` | Supports AWS SigV4 presigned GET/PUT & multipart. |
-| `gcs` | Uses Google Cloud Storage JSON/XML APIs or custom endpoint. | Optional / `"auto"` | Presigns V4 GET/PUT URLs for zero-hop delivery (`multipart_presigned` gracefully falls back to `tus`). |
+| `r2` | Uses `endpoint` if given, or derives `https://<account_id>.r2.cloudflarestorage.com`. | `"auto"` | Provide either `endpoint` or `account_id`. Supports `multipart_presigned` + `presigned` + `presigned_get`. |
+| `s3` | Uses explicit `endpoint` (MinIO/Spaces) or standard AWS S3 regional endpoint (`https://s3.<region>.amazonaws.com`). | Required / `"us-east-1"` | Supports AWS SigV4 presigned `GET`/`PUT` and `multipart_presigned`. |
+| `gcs` | Uses Google Cloud Storage JSON/XML APIs or custom endpoint. | Optional / `"auto"` | Presigns V4 `GET`/`PUT` URLs for zero-hop delivery (`multipart_presigned` gracefully falls back to `tus`). |
 | `azblob` | Azure Blob service endpoint (`https://<account>.blob.core.windows.net`). | Optional | Uses SharedKey SAS signatures; test browser CORS cleanly with `verify-playback`. |
 
 ---
 
-## 2. Storage Profile Fields (`PUT /v1/storage/profiles/{id}`)
+## 2. Storage Profile Fields (`PUT /v1/storage/profiles/{id}`) & Complete Examples
 
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -39,6 +39,33 @@ All credentials are **tested live** (Put/Get/Delete round-trip probe) and **AEAD
 | `enabled` | `bool` | Optional | `true` | Disabled profiles fail new uploads/resolutions until re-enabled. |
 | `expected_version` | `Option<i64>` (body or `?expected_version=`) | Optional | `None` | Optimistic CAS lock to guard concurrent updates (`409 Conflict` on mismatch). |
 
+### Concrete Setup & Verification Workflow
+```bash
+# 1. Create / update tenant BYOS S3 profile (runs live Put/Get/Delete probe before saving)
+curl -fsS -X PUT "https://api.example.com/v1/storage/profiles/acme-s3" \
+  -H "Authorization: Bearer $ADMIN_OR_TENANT_WRITER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "tenant_id": "acme-prod",
+    "provider": "s3",
+    "bucket": "acme-media-us-east-1",
+    "region": "us-east-1",
+    "access_key_id": "AKIA...",
+    "secret_access_key": "SECRET...",
+    "upload_mode": "multipart_presigned",
+    "edge_delivery": "presigned",
+    "signed_url_ttl_secs": 300,
+    "delete_raw_after_ready": true,
+    "is_default_upload": true
+  }'
+
+# 2. Verify browser CORS OPTIONS + Range 206 playback (returns exact bucket CORS JSON if failing)
+curl -fsS -X POST "https://api.example.com/v1/storage/profiles/acme-s3/verify-playback" \
+  -H "Authorization: Bearer $ADMIN_OR_TENANT_WRITER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"origin": "https://app.example.com"}'
+```
+
 ---
 
 ## 3. Non-Secret Profile Settings Update (`PATCH`)
@@ -48,6 +75,13 @@ Update delivery, upload mode, TTL, `public_base_url`, raw deletion, or enabled s
 Endpoints (identical handler):
 - `PATCH /v1/storage/profiles/{id}`
 - `PATCH /v1/storage/profiles/{id}/settings`
+
+```bash
+curl -fsS -X PATCH "https://api.example.com/v1/storage/profiles/acme-s3/settings" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"signed_url_ttl_secs": 600, "delete_raw_after_ready": true}'
+```
 
 Accepted JSON fields (all optional — omitted fields preserve existing values; empty string clears `public_base_url`/`upload_mode`/`edge_delivery`):
 - `provider`, `account_id`, `endpoint`, `bucket`, `region`, `public_base_url`, `upload_mode`, `edge_delivery`, `signed_url_ttl_secs` (`15..=3600`), `delete_raw_after_ready`, `is_default_upload`, `enabled`.

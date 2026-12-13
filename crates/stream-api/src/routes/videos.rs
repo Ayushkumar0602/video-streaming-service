@@ -432,34 +432,8 @@ fn should_set_secure_playback_cookie(
         .and_then(|v| v.to_str().ok())
         .and_then(extract_host_without_port);
     let uri_host = uri.host().map(ToOwned::to_owned);
-    let origin_url = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| reqwest::Url::parse(raw.trim()).ok());
-    let origin_host = origin_url
-        .as_ref()
-        .and_then(|u| u.host_str().map(ToOwned::to_owned));
-
-    if let Some(ref origin) = origin_url {
-        if origin.scheme().eq_ignore_ascii_case("http") {
-            return false;
-        }
-    }
 
     if let Some(h) = header_host.as_deref().or(uri_host.as_deref()) {
-        if stream_core::is_loopback_host(h) {
-            return false;
-        }
-        if origin_host
-            .as_deref()
-            .is_some_and(stream_core::is_loopback_host)
-        {
-            return false;
-        }
-        return true;
-    }
-
-    if let Some(h) = origin_host.as_deref() {
         return !stream_core::is_loopback_host(h);
     }
 

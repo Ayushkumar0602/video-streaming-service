@@ -567,3 +567,220 @@ async fn aws_kms_http_signs_non_root_path_prefix_and_rejects_query_strings() {
     assert_eq!(opened, b"prefix-secret-payload");
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn cluster_list_profiles_does_not_decrypt_or_rebuild_operators() {
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stream_core::{
+        CoreResult, EncryptedSecret, MetadataStore, StorageBackendKind, StorageProfileRecord,
+        StorageProfileRegistry, StorageResolver, TenantScope, UploadPartRecord, UploadSession,
+        VideoAsset, VideoStatus,
+    };
+    use stream_storage::{ClusterStorageResolver, OpenDalStorage};
+
+    struct CountingCipher {
+        decrypt_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl SecretCipher for CountingCipher {
+        fn provider_name(&self) -> &'static str {
+            "counting"
+        }
+        async fn encrypt(&self, _ctx: &str, pt: &[u8]) -> CoreResult<EncryptedSecret> {
+            Ok(EncryptedSecret {
+                provider: "test".into(),
+                key_id: "k1".into(),
+                algorithm: "test".into(),
+                nonce_b64: String::new(),
+                ciphertext_b64: BASE64_STANDARD.encode(pt),
+                wrapped_dek_b64: None,
+            })
+        }
+        async fn decrypt(&self, _ctx: &str, blob: &EncryptedSecret) -> CoreResult<Vec<u8>> {
+            self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(BASE64_STANDARD.decode(&blob.ciphertext_b64).unwrap())
+        }
+    }
+
+    struct StubMeta(Mutex<Vec<StorageProfileRecord>>);
+    #[async_trait]
+    impl MetadataStore for StubMeta {
+        async fn list_storage_profiles(&self) -> CoreResult<Vec<StorageProfileRecord>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn create_video(&self, _: &VideoAsset, _: &UploadSession) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn get_video(&self, _: &str) -> CoreResult<VideoAsset> {
+            unimplemented!()
+        }
+        async fn list_videos(&self, _: u32, _: u32) -> CoreResult<Vec<VideoAsset>> {
+            unimplemented!()
+        }
+        async fn transition_video_status(
+            &self,
+            _: &str,
+            _: VideoStatus,
+            _: Option<u8>,
+            _: Option<&str>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn set_video_metadata(
+            &self,
+            _: &str,
+            _: f64,
+            _: u32,
+            _: u32,
+            _: bool,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn save_renditions(&self, _: &str, _: &[stream_core::Rendition]) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn get_renditions(&self, _: &str) -> CoreResult<Vec<stream_core::Rendition>> {
+            unimplemented!()
+        }
+        async fn get_upload_session(&self, _: &str) -> CoreResult<UploadSession> {
+            unimplemented!()
+        }
+        async fn get_upload_by_video(&self, _: &str) -> CoreResult<Option<UploadSession>> {
+            unimplemented!()
+        }
+        async fn update_upload_offset(
+            &self,
+            _: &str,
+            _: u64,
+            _: Option<chrono::DateTime<Utc>>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn acquire_upload_writer(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: i64,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn renew_upload_writer(&self, _: &str, _: &str, _: i64) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn record_upload_chunk(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: u64,
+            _: Option<&UploadPartRecord>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn commit_upload_chunk_and_release(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: u64,
+            _: Option<chrono::DateTime<Utc>>,
+            _: Option<&UploadPartRecord>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn release_upload_writer(&self, _: &str, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn mark_upload_expired(&self, _: &str, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn find_expired_uploads(
+            &self,
+            _: chrono::DateTime<Utc>,
+            _: u32,
+        ) -> CoreResult<Vec<UploadSession>> {
+            unimplemented!()
+        }
+        async fn list_upload_parts(&self, _: &str) -> CoreResult<Vec<UploadPartRecord>> {
+            unimplemented!()
+        }
+    }
+
+    let now = Utc::now();
+    let enc_blob = serde_json::to_string(&EncryptedSecret {
+        provider: "test".into(),
+        key_id: "k1".into(),
+        algorithm: "test".into(),
+        nonce_b64: String::new(),
+        ciphertext_b64: BASE64_STANDARD.encode(b"secret-key-val"),
+        wrapped_dek_b64: None,
+    })
+    .unwrap();
+    let mk_profile = |id: &str| StorageProfileRecord {
+        id: id.into(),
+        tenant_id: None,
+        provider: "s3".into(),
+        config_json: format!(
+            r#"{{"bucket":"b-{id}","region":"us-east-1","endpoint":"https://s3.us-east-1.amazonaws.com","access_key_id":"AKIA1234"}}"#
+        ),
+        encrypted_secrets_json: Some(enc_blob.clone()),
+        is_default_upload: id == "p1",
+        enabled: true,
+        version: 1,
+        last_verified_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let mut corrupt = mk_profile("bad");
+    corrupt.config_json = "{not valid json".into();
+
+    let primary = OpenDalStorage::from_s3_credentials(
+        "primary-b",
+        "us-east-1",
+        "https://s3.us-east-1.amazonaws.com",
+        "AKIAPRIMARY",
+        "SECRETPRIMARY",
+        None,
+    )
+    .unwrap();
+    let meta = Arc::new(StubMeta(Mutex::new(vec![
+        mk_profile("p1"),
+        mk_profile("p2"),
+        mk_profile("p3"),
+        corrupt,
+    ])));
+    let cipher = Arc::new(CountingCipher {
+        decrypt_calls: AtomicUsize::new(0),
+    });
+
+    let resolver = ClusterStorageResolver::new(
+        StorageBackendKind::S3,
+        Arc::new(primary),
+        meta,
+        cipher.clone(),
+        None,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Only the 3 healthy profiles decrypted on startup; corrupt row skipped without failing.
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 3);
+    for _ in 0..10 {
+        let listed = resolver
+            .list_profiles(&TenantScope::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+    }
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 3);
+
+    // Explicit sync_from_store on unchanged rows performs 0 decrypts!
+    resolver.sync_from_store().await.unwrap();
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 3);
+}

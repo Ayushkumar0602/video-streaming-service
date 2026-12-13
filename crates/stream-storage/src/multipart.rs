@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use stream_core::{
     validate_webhook_target_url, CompletedPartSpec, CoreError, CoreResult, SignedPartTarget,
 };
+use zeroize::Zeroizing;
 
 use crate::factory::pct_encode;
 use crate::ssrf::build_ssrf_safe_http_client;
@@ -144,7 +145,8 @@ pub struct S3MultipartSigner {
     bucket: String,
     region: String,
     access_key_id: String,
-    secret_access_key: String,
+    secret_access_key: Zeroizing<String>,
+    session_token: Option<Zeroizing<String>>,
     client: reqwest::Client,
 }
 
@@ -156,6 +158,7 @@ impl std::fmt::Debug for S3MultipartSigner {
             .field("region", &self.region)
             .field("access_key_id", &"[redacted]")
             .field("secret_access_key", &"[redacted]")
+            .field("has_session_token", &self.session_token.is_some())
             .finish()
     }
 }
@@ -178,7 +181,7 @@ impl S3MultipartSigner {
             region_raw.trim().to_string()
         };
         let access_key_id = access_key_id.into().trim().to_string();
-        let secret_access_key = secret_access_key.into().trim().to_string();
+        let secret_access_key = Zeroizing::new(secret_access_key.into().trim().to_string());
 
         if endpoint.is_empty()
             || bucket.is_empty()
@@ -197,8 +200,17 @@ impl S3MultipartSigner {
             region,
             access_key_id,
             secret_access_key,
+            session_token: None,
             client,
         })
+    }
+
+    pub fn with_session_token(mut self, session_token: Option<String>) -> Self {
+        self.session_token = session_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Zeroizing::new);
+        self
     }
 
     fn parse_host_and_uri(&self, clean_key: &str) -> CoreResult<(String, String, String)> {
@@ -231,7 +243,7 @@ impl S3MultipartSigner {
 
     fn signing_key(&self, datestamp: &str) -> CoreResult<Vec<u8>> {
         let k_date = hmac_sha256(
-            format!("AWS4{}", self.secret_access_key).as_bytes(),
+            format!("AWS4{}", self.secret_access_key.as_str()).as_bytes(),
             datestamp.as_bytes(),
         )?;
         let k_region = hmac_sha256(&k_date, self.region.as_bytes())?;
@@ -251,9 +263,21 @@ impl S3MultipartSigner {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let datestamp = now.format("%Y%m%d").to_string();
         let payload_hash = hex::encode(Sha256::digest(payload));
-        let canonical_headers =
-            format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
-        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+        let (canonical_headers, signed_headers) = match self.session_token.as_deref() {
+            Some(tok) => (
+                format!(
+                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{}\n",
+                    tok.as_str()
+                ),
+                "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
+            ),
+            None => (
+                format!(
+                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+                ),
+                "host;x-amz-content-sha256;x-amz-date",
+            ),
+        };
         let canonical_request = format!(
             "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
         );
@@ -292,13 +316,24 @@ impl S3MultipartSigner {
         let ttl_str = ttl.to_string();
         let part_str = part_number.to_string();
 
+        let (canonical_headers, signed_headers) = match content_length {
+            Some(len) => (
+                format!("content-length:{len}\nhost:{host}\n"),
+                "content-length;host",
+            ),
+            None => (format!("host:{host}\n"), "host"),
+        };
+
         // Alphabetical key sort (ASCII): X-Amz-* < partNumber < uploadId
         let mut params: BTreeMap<&str, &str> = BTreeMap::new();
         params.insert("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
         params.insert("X-Amz-Credential", &credential);
         params.insert("X-Amz-Date", &amz_date);
         params.insert("X-Amz-Expires", &ttl_str);
-        params.insert("X-Amz-SignedHeaders", "host");
+        if let Some(tok) = self.session_token.as_deref() {
+            params.insert("X-Amz-Security-Token", tok.as_str());
+        }
+        params.insert("X-Amz-SignedHeaders", signed_headers);
         params.insert("partNumber", &part_str);
         params.insert("uploadId", multipart_upload_id);
 
@@ -309,7 +344,7 @@ impl S3MultipartSigner {
             .join("&");
 
         let canonical_request = format!(
-            "PUT\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+            "PUT\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
         );
         let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
@@ -377,6 +412,9 @@ impl S3MultipartSigner {
         params.insert("X-Amz-Credential", &credential);
         params.insert("X-Amz-Date", &amz_date);
         params.insert("X-Amz-Expires", &ttl_str);
+        if let Some(tok) = self.session_token.as_deref() {
+            params.insert("X-Amz-Security-Token", tok.as_str());
+        }
         params.insert("X-Amz-SignedHeaders", "host");
 
         let canonical_query = params
@@ -419,6 +457,9 @@ impl S3MultipartSigner {
             .header("Authorization", auth)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash);
+        if let Some(tok) = self.session_token.as_deref() {
+            req = req.header("x-amz-security-token", tok.as_str());
+        }
         if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Content-Type", ct);
         }
@@ -456,13 +497,17 @@ impl S3MultipartSigner {
             Utc::now(),
         )?;
 
-        let resp = self
+        let mut req = self
             .client
             .post(format!("{full_base}?{canonical_query}"))
             .header("Authorization", auth)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash)
-            .header("Content-Type", "application/xml")
+            .header("Content-Type", "application/xml");
+        if let Some(tok) = self.session_token.as_deref() {
+            req = req.header("x-amz-security-token", tok.as_str());
+        }
+        let resp = req
             .body(xml_body)
             .send()
             .await
@@ -496,12 +541,16 @@ impl S3MultipartSigner {
             Utc::now(),
         )?;
 
-        let resp = self
+        let mut req = self
             .client
             .delete(format!("{full_base}?{canonical_query}"))
             .header("Authorization", auth)
             .header("x-amz-date", amz_date)
-            .header("x-amz-content-sha256", payload_hash)
+            .header("x-amz-content-sha256", payload_hash);
+        if let Some(tok) = self.session_token.as_deref() {
+            req = req.header("x-amz-security-token", tok.as_str());
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| CoreError::Storage(format!("S3 AbortMultipartUpload failed: {err}")))?;
@@ -735,5 +784,61 @@ mod tests {
             internal_signed.starts_with("http://minio:9000/media-bucket/videos/v1/cmaf/seg.m4s?")
         );
         assert_ne!(pub_signed, internal_signed);
+    }
+
+    #[test]
+    fn s3_multipart_signer_includes_security_token_and_content_length() {
+        let signer = S3MultipartSigner::new(
+            "https://s3.us-east-1.amazonaws.com",
+            "media-bucket",
+            "us-east-1",
+            "ASIAIOSFODNN7",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            false,
+        )
+        .unwrap()
+        .with_session_token(Some("sts-tok".to_string()));
+
+        let fixed_now = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let signed = signer
+            .presign_upload_part(
+                "uploads/up_1/raw",
+                "uid1",
+                2,
+                Some(5_242_880),
+                900,
+                fixed_now,
+            )
+            .unwrap();
+
+        assert!(signed.url.contains("X-Amz-Security-Token=sts-tok"));
+        assert!(signed
+            .url
+            .contains("X-Amz-SignedHeaders=content-length%3Bhost"));
+        assert_eq!(
+            signed.headers.get("Content-Length").map(String::as_str),
+            Some("5242880")
+        );
+
+        let get_url = signer
+            .presign_get_at(None, "videos/v1/master.m3u8", 300, fixed_now)
+            .unwrap();
+        assert!(get_url.contains("X-Amz-Security-Token=sts-tok"));
+
+        let signer_no_tok = S3MultipartSigner::new(
+            "https://s3.us-east-1.amazonaws.com",
+            "media-bucket",
+            "us-east-1",
+            "ASIAIOSFODNN7",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            false,
+        )
+        .unwrap();
+        let signed_no_tok = signer_no_tok
+            .presign_upload_part("uploads/up_1/raw", "uid1", 2, None, 900, fixed_now)
+            .unwrap();
+        assert!(!signed_no_tok.url.contains("X-Amz-Security-Token"));
+        assert!(signed_no_tok.url.contains("X-Amz-SignedHeaders=host&"));
+        assert_ne!(signed.url, signed_no_tok.url);
     }
 }

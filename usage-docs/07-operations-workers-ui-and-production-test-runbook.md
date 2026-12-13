@@ -23,7 +23,7 @@ This guide covers runtime observability, job/watchdog mechanics, remote serverle
 | :--- | :--- | :--- |
 | `/v1/admin/overview` | `GET` | Cluster queue depths (`queued`, `running`, `failed`, `completed`, `cancelled`, `active_leases`, `oldest_queued_age_secs`), active/expired upload counts, video counts, worker-aggregated staging telemetry (`staging_pressure_active`), `runtime_policy_version`, and `cost_hints` (`raw_source_retained`, `segment_proxy_egress`, `expired_upload_backlog`, `staging_disk_pressure`). |
 | `/v1/admin/jobs` | `GET` | Lists transcode jobs (`?status=queued\|running\|completed\|failed\|cancelled&limit=1..=200`, default `50`). |
-| `/v1/admin/jobs/{id}/retry` | `POST` | Retries **`failed` (`dead`), `cancelled`, or unclaimed `queued`/`pending`** jobs (`409 Conflict` if actively leased `running`); triggers `dispatch_bridge.notify_job_enqueued`. |
+| `/v1/admin/jobs/{id}/retry` | `POST` | Retries **`failed` (`dead`), `cancelled`, or unclaimed `queued`/`pending`** jobs (`409 Conflict` if actively leased `running`, or if a `split` job is already `completed`); triggers `dispatch_bridge.notify_job_enqueued`. *(Note: if a distributed `stitch` job dead-letters and `tmp_chunks/` has been purged, retrying the `stitch` job fails because intermediates are gone.)* |
 | `/v1/admin/jobs/{id}/cancel` | `POST` | Cancels `queued` or `running` jobs, fires `CancellationRegistry` + `ClusterEvent::VideoCancelled`, and aborts active worker heartbeats. |
 | `/v1/admin/uploads` | `GET` | Lists active, stalled, expired, or completed upload sessions (`?status=&limit=1..=200`). |
 | `/v1/admin/uploads/{id}/abort` | `POST` | Aborts an active/stalled upload, aborts multipart/staged parts in object storage, enqueues cleanup deletion, and tombstones the asset. |
@@ -37,8 +37,21 @@ This guide covers runtime observability, job/watchdog mechanics, remote serverle
 | `/v1/admin/quotas` | `GET` | Lists configured per-tenant and `"*"` wildcard quota policies with live usage summaries. |
 | `/v1/admin/quotas/{tenant_id}` | `GET` / `PUT` / `DELETE` | Inspects (`policy` + `effective_policy` + `usage`), upserts, or removes a tenant quota override. |
 
-### Split Maintenance & Dispatch Watchdog
+### Split Maintenance, DB Startup & Dispatch Watchdog
 Both Control Plane and persistent Worker nodes run the leader-elected `MaintenanceCoordinator` (`maintenance_leases`, `15s` deletion/outbox/zombie sweeps); whenever `run_zombie_lease_sweep` reclaims an expired lease back to `queued`, it immediately notifies any configured `JobDispatcherPort` (`ecs_task`, `kubernetes_job`, `external_webhook`) alongside `stream-control-plane`'s 30s unclaimed job watchdog.
+
+> **Startup Database Connectivity Warning (`stream-control-plane` & `stream-playback`):** Both binaries exit with an error if the initial PostgreSQL connection pool cannot be acquired across startup retries (`acquire_timeout_secs`, default `5s` + `connect_retry_max_wait_secs`). In multi-AZ or cross-region VPC peering deployments, ensure security groups and peering routes exist before launching tasks, or increase `STREAM_DATABASE__ACQUIRE_TIMEOUT_SECS` (e.g. `15`).
+
+### Concrete Operational `curl` Examples
+```bash
+# Cluster overview & live worker capacity
+curl -fsS -H "X-Admin-Token: $ADMIN_BOOTSTRAP_TOKEN" https://api.example.com/v1/admin/overview | jq
+curl -fsS -H "X-Admin-Token: $ADMIN_BOOTSTRAP_TOKEN" https://api.example.com/v1/admin/workers | jq
+
+# Inspect failed/queued jobs and retry a dead job
+curl -fsS -H "X-Admin-Token: $ADMIN_BOOTSTRAP_TOKEN" "https://api.example.com/v1/admin/jobs?status=failed&limit=20" | jq
+curl -fsS -X POST -H "X-Admin-Token: $ADMIN_BOOTSTRAP_TOKEN" "https://api.example.com/v1/admin/jobs/${JOB_ID}/retry" | jq
+```
 
 ---
 

@@ -301,57 +301,54 @@ impl SqliteMetadataStore {
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
-            if enforce_storage_quota {
-                let row = sqlx::query(
-                    "SELECT u.total_bytes, u.received_bytes, v.tenant_id
-                     FROM upload_sessions u
-                     INNER JOIN videos v ON v.id = u.video_id
-                     WHERE u.id = ?1",
-                )
-                .bind(upload_id)
-                .fetch_optional(tx.conn())
-                .await
-                .map_err(map_sqlx_err)?;
+            let mut tenant_for_counter: Option<String> = None;
+            let mut delta_storage_bytes: u64 = 0;
+            let row = sqlx::query(
+                "SELECT u.total_bytes, u.received_bytes, v.tenant_id
+                 FROM upload_sessions u
+                 INNER JOIN videos v ON v.id = u.video_id
+                 WHERE u.id = ?1",
+            )
+            .bind(upload_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
 
-                if let Some(r) = row {
-                    let prev_total = i64_to_u64(
-                        r.try_get("total_bytes").map_err(map_sqlx_err)?,
-                        "total_bytes",
-                    )?;
-                    let prev_recv = i64_to_u64(
-                        r.try_get("received_bytes").map_err(map_sqlx_err)?,
-                        "received_bytes",
-                    )?;
-                    let tenant_opt: Option<String> =
-                        r.try_get("tenant_id").map_err(map_sqlx_err)?;
-                    let prev_reserved = prev_total.max(prev_recv);
-                    let additional_bytes = new_offset.saturating_sub(prev_reserved);
-                    if additional_bytes > 0 {
-                        let scoped = tenant_opt
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        if let Some(policy) =
-                            resolve_effective_tenant_quota_sqlite_tx(tx.conn(), scoped).await?
-                        {
-                            if let Some(max_bytes) = policy.max_storage_bytes {
-                                let usage =
-                                    get_tenant_usage_sqlite_tx(tx.conn(), scoped, now).await?;
-                                let projected =
-                                    usage.used_storage_bytes.saturating_add(additional_bytes);
-                                if projected > max_bytes {
-                                    return Err(CoreError::QuotaExceeded(format!(
-                                        "tenant '{}' storage usage ({} + {} = {} bytes) exceeds max_storage_bytes ({max_bytes} bytes)",
-                                        usage.tenant_id,
-                                        usage.used_storage_bytes,
-                                        additional_bytes,
-                                        projected
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(r) = row {
+                let prev_total = i64_to_u64(
+                    r.try_get("total_bytes").map_err(map_sqlx_err)?,
+                    "total_bytes",
+                )?;
+                let prev_recv = i64_to_u64(
+                    r.try_get("received_bytes").map_err(map_sqlx_err)?,
+                    "received_bytes",
+                )?;
+                let tenant_opt: Option<String> = r.try_get("tenant_id").map_err(map_sqlx_err)?;
+                tenant_for_counter = tenant_opt;
+                let prev_reserved = prev_total.max(prev_recv);
+                delta_storage_bytes = new_offset.saturating_sub(prev_reserved);
+            }
+
+            if delta_storage_bytes > 0 {
+                let scoped = tenant_for_counter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let max_bytes = if enforce_storage_quota {
+                    resolve_effective_tenant_quota_sqlite_tx(tx.conn(), scoped)
+                        .await?
+                        .and_then(|p| p.max_storage_bytes)
+                } else {
+                    None
+                };
+                adjust_tenant_storage_sqlite_tx(
+                    tx.conn(),
+                    scoped,
+                    i64::try_from(delta_storage_bytes).unwrap_or(i64::MAX),
+                    max_bytes,
+                    &now_ts,
+                )
+                .await?;
             }
 
             let result = sqlx::query(
@@ -838,14 +835,43 @@ impl MetadataStore for SqliteMetadataStore {
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
-            let exists: Option<String> = sqlx::query_scalar("SELECT id FROM videos WHERE id = ?1")
+            let vrow = sqlx::query("SELECT tenant_id, status FROM videos WHERE id = ?1")
                 .bind(video_id)
                 .fetch_optional(tx.conn())
                 .await
-                .map_err(map_sqlx_err)?;
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
 
-            if exists.is_none() {
-                return Err(CoreError::NotFound(format!("video '{video_id}'")));
+            let tenant_id: Option<String> = vrow.try_get("tenant_id").map_err(map_sqlx_err)?;
+            let status: String = vrow.try_get("status").map_err(map_sqlx_err)?;
+            let old_rend_bytes: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0) FROM renditions WHERE video_id = ?1",
+            )
+            .bind(video_id)
+            .fetch_one(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            let new_rend_bytes: i64 = renditions
+                .iter()
+                .filter_map(|r| r.size_bytes)
+                .filter_map(|b| i64::try_from(b).ok())
+                .fold(0i64, i64::saturating_add);
+            if !matches!(status.as_str(), "deleting" | "deleted") {
+                let delta = new_rend_bytes.saturating_sub(old_rend_bytes);
+                if delta != 0 {
+                    let scoped = tenant_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    adjust_tenant_storage_sqlite_tx(
+                        tx.conn(),
+                        scoped,
+                        delta,
+                        None,
+                        &to_sqlite_ts(Utc::now()),
+                    )
+                    .await?;
+                }
             }
 
             sqlx::query("DELETE FROM renditions WHERE video_id = ?1")
@@ -2986,6 +3012,50 @@ impl MetadataStore for SqliteMetadataStore {
         Ok(())
     }
 
+    async fn upsert_multipart_parts_batch(&self, parts: &[UploadPartRecord]) -> CoreResult<()> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let now_ts = to_sqlite_ts(Utc::now());
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            for part in parts {
+                let part_num = i64::from(part.part_number);
+                let offset_i64 = u64_to_i64(part.offset_start, "offset_start")?;
+                let size_i64 = u64_to_i64(part.size_bytes, "size_bytes")?;
+                sqlx::query(
+                    "INSERT INTO upload_parts (upload_id, part_number, storage_key, offset_start, size_bytes, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(upload_id, part_number) DO UPDATE SET
+                         storage_key = excluded.storage_key,
+                         offset_start = excluded.offset_start,
+                         size_bytes = excluded.size_bytes",
+                )
+                .bind(&part.upload_id)
+                .bind(part_num)
+                .bind(&part.storage_key)
+                .bind(offset_i64)
+                .bind(size_i64)
+                .bind(&now_ts)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            Ok::<(), CoreError>(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
     async fn enqueue_video_deletion(&self, job: &DeletionJobRecord) -> CoreResult<()> {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
@@ -3010,11 +3080,73 @@ impl MetadataStore for SqliteMetadataStore {
             let reclaimed_i64 = u64_to_i64(job.reclaimed_bytes, "reclaimed_bytes")?;
             let attempts_i64 = i64::from(job.attempts);
 
+            let active_row = sqlx::query(
+                "SELECT status, tenant_id FROM videos WHERE id = ?1",
+            )
+            .bind(&job.video_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            if let Some(ar) = active_row {
+                let vstatus: String = ar.try_get("status").map_err(map_sqlx_err)?;
+                let vtenant: Option<String> = ar.try_get("tenant_id").map_err(map_sqlx_err)?;
+                if !matches!(vstatus.as_str(), "deleting" | "deleted") {
+                    let src_b: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE(
+                            (SELECT CASE WHEN COALESCE(total_bytes, 0) > COALESCE(received_bytes, 0)
+                                         THEN COALESCE(total_bytes, 0)
+                                         ELSE COALESCE(received_bytes, 0)
+                                    END
+                             FROM upload_sessions WHERE video_id = ?1 LIMIT 1), 0)",
+                    )
+                    .bind(&job.video_id)
+                    .fetch_one(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    let rend_b: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0) FROM renditions WHERE video_id = ?1",
+                    )
+                    .bind(&job.video_id)
+                    .fetch_one(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    let freed = src_b.saturating_add(rend_b);
+                    if freed > 0 {
+                        let scoped = vtenant
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        adjust_tenant_storage_sqlite_tx(
+                            tx.conn(),
+                            scoped,
+                            -freed,
+                            None,
+                            &updated_ts,
+                        )
+                        .await?;
+                    }
+                }
+            }
+
             sqlx::query(
                 "UPDATE videos
                  SET status = 'deleting',
                      updated_at = ?1
                  WHERE id = ?2 AND status NOT IN ('deleted', 'deleting')",
+            )
+            .bind(&updated_ts)
+            .bind(&job.video_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "UPDATE webhook_outbox
+                 SET status = 'dead_letter',
+                     lease_token = NULL,
+                     last_error = COALESCE(last_error, 'video deleted'),
+                     updated_at = ?1
+                 WHERE video_id = ?2 AND status = 'pending'",
             )
             .bind(&updated_ts)
             .bind(&job.video_id)
@@ -4043,11 +4175,26 @@ impl MetadataStore for SqliteMetadataStore {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if let Some(policy) =
-                resolve_effective_tenant_quota_sqlite_tx(tx.conn(), scoped_tenant).await?
-            {
-                let usage = get_tenant_usage_sqlite_tx(tx.conn(), scoped_tenant, now).await?;
-                let additional_bytes = upload.total_bytes.max(upload.received_bytes);
+            let additional_bytes = upload.total_bytes.max(upload.received_bytes);
+            let policy_opt =
+                resolve_effective_tenant_quota_sqlite_tx(tx.conn(), scoped_tenant).await?;
+            let max_storage_bytes = policy_opt.as_ref().and_then(|p| p.max_storage_bytes);
+            if additional_bytes > 0 {
+                adjust_tenant_storage_sqlite_tx(
+                    tx.conn(),
+                    scoped_tenant,
+                    i64::try_from(additional_bytes).unwrap_or(i64::MAX),
+                    max_storage_bytes,
+                    &now_ts,
+                )
+                .await?;
+            }
+            if let Some(policy) = policy_opt {
+                let mut usage = get_tenant_usage_sqlite_tx(tx.conn(), scoped_tenant, now).await?;
+                usage.used_storage_bytes =
+                    get_counter_storage_bytes_sqlite_tx(tx.conn(), scoped_tenant)
+                        .await?
+                        .saturating_sub(additional_bytes);
                 let additional_uploads =
                     u32::from(asset.status == VideoStatus::Uploading && !upload.completed);
                 check_tenant_quota_admission(
@@ -4080,6 +4227,191 @@ impl MetadataStore for SqliteMetadataStore {
             }
         }
     }
+
+    async fn reconcile_tenant_usage_counters(&self, now: DateTime<Utc>) -> CoreResult<()> {
+        let now_ts = to_sqlite_ts(now);
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 0, updated_at = ?1")
+                .bind(&now_ts)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            sqlx::query(
+                "INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+                 SELECT
+                    scoped_tenant,
+                    COALESCE(SUM(video_bytes), 0),
+                    ?1
+                 FROM (
+                    SELECT
+                        COALESCE(NULLIF(TRIM(v.tenant_id), ''), '*') AS scoped_tenant,
+                        (
+                            COALESCE(
+                                (SELECT CASE WHEN COALESCE(u.total_bytes, 0) > COALESCE(u.received_bytes, 0)
+                                             THEN COALESCE(u.total_bytes, 0)
+                                             ELSE COALESCE(u.received_bytes, 0)
+                                        END
+                                 FROM upload_sessions u
+                                 WHERE u.video_id = v.id
+                                 LIMIT 1),
+                                0
+                            )
+                            + COALESCE(
+                                (SELECT SUM(COALESCE(r.size_bytes, 0))
+                                 FROM renditions r
+                                 WHERE r.video_id = v.id),
+                                0
+                            )
+                        ) AS video_bytes
+                    FROM videos v
+                    WHERE v.status NOT IN ('deleting', 'deleted')
+                 )
+                 GROUP BY scoped_tenant
+                 ON CONFLICT(tenant_id) DO UPDATE SET
+                    used_storage_bytes = excluded.used_storage_bytes,
+                    updated_at = excluded.updated_at",
+            )
+            .bind(&now_ts)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            Ok::<(), CoreError>(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn ensure_tenant_counter_sqlite_tx(
+    conn: &mut SqliteConnection,
+    scoped: Option<&str>,
+    now_ts: &str,
+) -> CoreResult<String> {
+    let label = scoped
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .unwrap_or("*")
+        .to_string();
+    sqlx::query(
+        "INSERT OR IGNORE INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+         SELECT
+            ?1,
+            COALESCE(SUM(
+                COALESCE(
+                    (SELECT CASE WHEN COALESCE(u.total_bytes, 0) > COALESCE(u.received_bytes, 0)
+                                 THEN COALESCE(u.total_bytes, 0)
+                                 ELSE COALESCE(u.received_bytes, 0)
+                            END
+                     FROM upload_sessions u WHERE u.video_id = v.id LIMIT 1),
+                    0
+                ) + COALESCE(
+                    (SELECT SUM(COALESCE(r.size_bytes, 0)) FROM renditions r WHERE r.video_id = v.id),
+                    0
+                )
+            ), 0),
+            ?2
+         FROM videos v
+         WHERE COALESCE(NULLIF(TRIM(v.tenant_id), ''), '*') = ?1
+           AND v.status NOT IN ('deleting', 'deleted')",
+    )
+    .bind(&label)
+    .bind(now_ts)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(label)
+}
+
+async fn get_counter_storage_bytes_sqlite_tx(
+    conn: &mut SqliteConnection,
+    scoped: Option<&str>,
+) -> CoreResult<u64> {
+    let label = scoped
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .unwrap_or("*");
+    let v: Option<i64> = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = ?1",
+    )
+    .bind(label)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(v.unwrap_or(0).max(0) as u64)
+}
+
+async fn adjust_tenant_storage_sqlite_tx(
+    conn: &mut SqliteConnection,
+    scoped: Option<&str>,
+    delta_bytes: i64,
+    max_storage_bytes: Option<u64>,
+    now_ts: &str,
+) -> CoreResult<()> {
+    let label = ensure_tenant_counter_sqlite_tx(conn, scoped, now_ts).await?;
+    if delta_bytes > 0 {
+        if let Some(max_bytes) = max_storage_bytes {
+            let max_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+            let updated: Option<i64> = sqlx::query_scalar(
+                "UPDATE tenant_usage_counters
+                 SET used_storage_bytes = used_storage_bytes + ?1,
+                     updated_at = ?2
+                 WHERE tenant_id = ?3
+                   AND used_storage_bytes + ?1 <= ?4
+                 RETURNING used_storage_bytes",
+            )
+            .bind(delta_bytes)
+            .bind(now_ts)
+            .bind(&label)
+            .bind(max_i64)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+            if updated.is_none() {
+                let current = get_counter_storage_bytes_sqlite_tx(conn, scoped).await?;
+                let projected = current.saturating_add(delta_bytes as u64);
+                return Err(CoreError::QuotaExceeded(format!(
+                    "tenant '{label}' storage usage ({current} + {delta_bytes} = {projected} bytes) exceeds max_storage_bytes ({max_bytes} bytes)"
+                )));
+            }
+        } else {
+            sqlx::query(
+                "UPDATE tenant_usage_counters
+                 SET used_storage_bytes = used_storage_bytes + ?1,
+                     updated_at = ?2
+                 WHERE tenant_id = ?3",
+            )
+            .bind(delta_bytes)
+            .bind(now_ts)
+            .bind(&label)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+    } else if delta_bytes < 0 {
+        sqlx::query(
+            "UPDATE tenant_usage_counters
+             SET used_storage_bytes = MAX(0, used_storage_bytes + ?1),
+                 updated_at = ?2
+             WHERE tenant_id = ?3",
+        )
+        .bind(delta_bytes)
+        .bind(now_ts)
+        .bind(&label)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_tenant_quota_admission(

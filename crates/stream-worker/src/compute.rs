@@ -45,6 +45,7 @@ mod tests {
                 video_id: "vid_42".into(),
                 storage_location: "r2".into(),
                 tenant_id: None,
+                attempt: None,
             })
             .await
             .unwrap();

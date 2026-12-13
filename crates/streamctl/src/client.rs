@@ -12,10 +12,11 @@ use stream_core::{
     RuntimePolicySnapshot, StorageProfileManifestSpec, StorageProfileSummary, StorageRuntimeStatus,
 };
 
-use crate::config::{normalize_server_url, AuthHeaderMode, ResolvedConnection};
+use crate::config::{normalize_server_url, redact_url_userinfo, AuthHeaderMode, ResolvedConnection};
 use crate::error::{CliError, CliResult};
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 4096;
 
 /// Result of verifying connectivity and admin credentials via `/healthz` + `/v1/admin/overview`.
 #[derive(Debug, Clone)]
@@ -269,8 +270,30 @@ impl ControlPlaneClient {
                     .to_string(),
             ));
         }
+        if base_url.to_ascii_lowercase().starts_with("http://") {
+            let parsed = reqwest::Url::parse(&base_url).map_err(|err| {
+                CliError::Config(format!(
+                    "invalid server URL '{}': {err}",
+                    redact_url_userinfo(&base_url)
+                ))
+            })?;
+            let host = parsed.host_str().unwrap_or("");
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !is_loopback && !conn.allow_insecure_http {
+                return Err(CliError::Validation(
+                    "refusing plain http:// connection to non-loopback server without explicit `--allow-insecure-http`"
+                        .to_string(),
+                ));
+            }
+        }
 
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(conn.tls_insecure)
             .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
             .user_agent(concat!("streamctl/", env!("CARGO_PKG_VERSION")))
@@ -320,7 +343,12 @@ impl ControlPlaneClient {
         let resp = req
             .send()
             .await
-            .map_err(|err| CliError::Network(format!("failed to reach {url}: {err}")))?;
+            .map_err(|err| {
+                CliError::Network(format!(
+                    "failed to reach {}: {err}",
+                    redact_url_userinfo(&url)
+                ))
+            })?;
 
         if !resp.status().is_success() {
             return Err(extract_http_error(resp, action).await);
@@ -406,7 +434,12 @@ impl ControlPlaneClient {
             .get(&url)
             .send()
             .await
-            .map_err(|err| CliError::Network(format!("failed to reach {url}: {err}")))?;
+            .map_err(|err| {
+                CliError::Network(format!(
+                    "failed to reach {}: {err}",
+                    redact_url_userinfo(&url)
+                ))
+            })?;
 
         if !resp.status().is_success() {
             return Err(extract_http_error(resp, "health check").await);
@@ -414,7 +447,12 @@ impl ControlPlaneClient {
 
         resp.json::<serde_json::Value>()
             .await
-            .map_err(|err| CliError::Network(format!("invalid JSON from {url}: {err}")))
+            .map_err(|err| {
+                CliError::Network(format!(
+                    "invalid JSON from {}: {err}",
+                    redact_url_userinfo(&url)
+                ))
+            })
     }
 
     /// Calls `GET /healthz` and `GET /v1/admin/overview`, rejecting invalid credentials
@@ -737,15 +775,29 @@ fn parse_error_detail(body: &str, status: StatusCode) -> String {
             .unwrap_or("request failed")
             .to_string();
     }
-    if let Ok(payload) = serde_json::from_str::<ApiErrorPayload>(trimmed) {
+    let detail = if let Ok(payload) = serde_json::from_str::<ApiErrorPayload>(trimmed) {
         if !payload.message.trim().is_empty() {
-            return payload.message;
+            payload.message
+        } else if !payload.error.trim().is_empty() {
+            payload.error
+        } else {
+            trimmed.to_string()
         }
-        if !payload.error.trim().is_empty() {
-            return payload.error;
-        }
+    } else {
+        trimmed.to_string()
+    };
+    truncate_error_str(&detail, MAX_HTTP_ERROR_BODY_BYTES)
+}
+
+fn truncate_error_str(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
     }
-    trimmed.to_string()
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(truncated)", &raw[..end])
 }
 
 #[cfg(test)]
@@ -844,6 +896,7 @@ mod tests {
             token: "wrong-secret".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            allow_insecure_http: false,
             is_production: false,
         };
         let bad_client = ControlPlaneClient::new(&bad_conn).expect("client");
@@ -862,6 +915,7 @@ mod tests {
             token: "valid-admin-secret".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            allow_insecure_http: false,
             is_production: false,
         };
         let good_client = ControlPlaneClient::new(&good_conn).expect("client");
@@ -880,6 +934,7 @@ mod tests {
             token: jwt.to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            allow_insecure_http: false,
             is_production: true,
         };
         let client = ControlPlaneClient::new(&conn).expect("client");
@@ -891,16 +946,18 @@ mod tests {
     fn client_debug_redacts_token() {
         let conn = ResolvedConnection {
             context_name: Some("prod".to_string()),
-            server: "https://stream.example.com".to_string(),
+            server: "https://user:urlpass@stream.example.com".to_string(),
             token: "client-super-secret-token-xyz".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: false,
+            allow_insecure_http: false,
             is_production: true,
         };
         let client = ControlPlaneClient::new(&conn).expect("client");
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("client-super-secret-token-xyz"));
         assert!(dbg.contains("[redacted]"));
+        assert!(!format!("{conn:?}").contains("urlpass"));
     }
 
     #[test]
@@ -911,9 +968,81 @@ mod tests {
             token: "tok".to_string(),
             auth_header: AuthHeaderMode::Auto,
             tls_insecure: true,
+            allow_insecure_http: false,
             is_production: true,
         };
         let err = ControlPlaneClient::new(&conn).expect_err("must reject tls_insecure in prod");
         assert!(matches!(err, CliError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn client_disables_redirects_to_protect_admin_token() {
+        let forwarded_to_attacker = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&forwarded_to_attacker);
+
+        let attacker_app = Router::new().route(
+            "/steal",
+            get(move |headers: HeaderMap| {
+                let flag = std::sync::Arc::clone(&flag);
+                async move {
+                    if headers.contains_key("x-admin-token") || headers.contains_key("authorization") {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let attacker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(attacker_listener, attacker_app).await.unwrap();
+        });
+
+        let redirect_target = format!("http://{attacker_addr}/steal");
+        let origin_app = Router::new().route(
+            "/v1/admin/overview",
+            get(move || {
+                let loc = redirect_target.clone();
+                async move { (StatusCode::FOUND, [(axum::http::header::LOCATION, loc)]) }
+            }),
+        );
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(origin_listener, origin_app).await.unwrap();
+        });
+
+        let conn = ResolvedConnection {
+            context_name: Some("dev".to_string()),
+            server: format!("http://{origin_addr}"),
+            token: "secret-admin-tok".to_string(),
+            auth_header: AuthHeaderMode::AdminToken,
+            tls_insecure: false,
+            allow_insecure_http: false,
+            is_production: false,
+        };
+        let client = ControlPlaneClient::new(&conn).unwrap();
+        let err = client.get_overview().await.unwrap_err();
+        assert!(matches!(err, CliError::Api { status: 302, .. }));
+        assert!(
+            !forwarded_to_attacker.load(std::sync::atomic::Ordering::SeqCst),
+            "redirect MUST NOT be followed with X-Admin-Token"
+        );
+
+        // Plain HTTP non-loopback rejected unless allow_insecure_http is set.
+        let remote_http = ResolvedConnection {
+            context_name: None,
+            server: "http://stream.example.com".into(),
+            token: "tok".into(),
+            auth_header: AuthHeaderMode::Bearer,
+            tls_insecure: false,
+            allow_insecure_http: false,
+            is_production: false,
+        };
+        assert!(matches!(
+            ControlPlaneClient::new(&remote_http).unwrap_err(),
+            CliError::Validation(_)
+        ));
+        assert!(parse_error_detail(&"x".repeat(8192), StatusCode::BAD_GATEWAY).len() <= 4128);
     }
 }

@@ -145,13 +145,10 @@ impl KubernetesTokenSource {
         let meta = match tokio::fs::metadata(&self.token_path).await {
             Ok(m) => m,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                if self.custom_paths_configured {
-                    return Err(CoreError::External(format!(
-                        "Kubernetes ServiceAccount token file '{}' not found: {err}",
-                        self.token_path.display()
-                    )));
-                }
-                return Ok(None);
+                return Err(CoreError::External(format!(
+                    "Kubernetes ServiceAccount token file '{}' not found (failing closed): {err}",
+                    self.token_path.display()
+                )));
             }
             Err(err) => {
                 return Err(CoreError::External(format!(
@@ -244,11 +241,13 @@ pub struct KubernetesJobTemplate {
     pub ephemeral_storage_request: Option<String>,
     pub ephemeral_storage_limit: Option<String>,
     pub scratch_mount_path: Option<String>,
+    pub scratch_dir_env: Option<String>,
     pub scratch_size_limit: Option<String>,
     pub node_selector: BTreeMap<String, String>,
     pub run_as_non_root: bool,
     pub run_as_user: Option<u64>,
     pub ttl_seconds_after_finished: u32,
+    pub active_deadline_secs: Option<u64>,
     pub ca_cert_pem: Option<String>,
 }
 
@@ -436,10 +435,27 @@ impl KubernetesJobExecutor {
 
     /// Builds the `batch/v1` `Job` JSON payload (isolated for deterministic testing).
     pub fn build_job_manifest(&self, req: &ComputeDispatchRequest) -> Value {
-        let job_name = k8s_job_name(&req.job_id);
+        let attempt = req.attempt.unwrap_or(1).max(1);
+        let job_name = k8s_job_name(&req.job_id, attempt);
+        let scratch_mount = self
+            .template
+            .scratch_mount_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/tmp/stream-scratch");
+        let scratch_env = self
+            .template
+            .scratch_dir_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(scratch_mount);
         let mut env_vars = vec![
             json!({ "name": "STREAM_VIDEO_ID", "value": req.video_id }),
             json!({ "name": "STREAM_STORAGE_LOCATION", "value": req.storage_location }),
+            json!({ "name": "STREAM_TRANSCODER__RAW_STAGING_DIR", "value": scratch_env }),
+            json!({ "name": "TMPDIR", "value": scratch_env }),
         ];
         if let Some(ref tid) = req.tenant_id {
             env_vars.push(json!({ "name": "STREAM_TENANT_ID", "value": tid }));
@@ -462,6 +478,10 @@ impl KubernetesJobExecutor {
             "image": self.image,
             "args": ["--mode", "worker-once", "--job-id", req.job_id],
             "env": env_vars,
+            "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": { "drop": ["ALL"] }
+            },
         });
         if !env_from.is_empty() {
             container["envFrom"] = Value::Array(env_from);
@@ -498,7 +518,7 @@ impl KubernetesJobExecutor {
             container["resources"] = Value::Object(resources);
         }
 
-        let scratch_mount = self
+        let scratch_mount_for_vol = self
             .template
             .scratch_mount_path
             .as_deref()
@@ -507,7 +527,7 @@ impl KubernetesJobExecutor {
             .unwrap_or("/tmp/stream-scratch");
         container["volumeMounts"] = json!([{
             "name": "scratch",
-            "mountPath": scratch_mount,
+            "mountPath": scratch_mount_for_vol,
         }]);
 
         let mut empty_dir = serde_json::Map::new();
@@ -548,14 +568,21 @@ impl KubernetesJobExecutor {
             pod_spec["nodeSelector"] =
                 serde_json::to_value(&self.template.node_selector).unwrap_or_else(|_| json!({}));
         }
-        if self.template.run_as_non_root || self.template.run_as_user.is_some() {
-            let mut sc = serde_json::Map::new();
-            if self.template.run_as_non_root {
-                sc.insert("runAsNonRoot".into(), Value::Bool(true));
-            }
-            if let Some(uid) = self.template.run_as_user {
-                sc.insert("runAsUser".into(), Value::Number(uid.into()));
-            }
+        let mut sc = serde_json::Map::new();
+        if self.template.run_as_non_root {
+            sc.insert("runAsNonRoot".into(), Value::Bool(true));
+            sc.insert(
+                "runAsUser".into(),
+                Value::Number(self.template.run_as_user.unwrap_or(10001).into()),
+            );
+        } else if let Some(uid) = self.template.run_as_user {
+            sc.insert("runAsUser".into(), Value::Number(uid.into()));
+        }
+        if !sc.is_empty() {
+            sc.insert(
+                "seccompProfile".into(),
+                json!({ "type": "RuntimeDefault" }),
+            );
             pod_spec["securityContext"] = Value::Object(sc);
         }
 
@@ -564,6 +591,7 @@ impl KubernetesJobExecutor {
         } else {
             self.template.ttl_seconds_after_finished
         };
+        let active_deadline = self.template.active_deadline_secs.unwrap_or(3600).max(60);
 
         json!({
             "apiVersion": "batch/v1",
@@ -578,6 +606,7 @@ impl KubernetesJobExecutor {
             },
             "spec": {
                 "backoffLimit": 1,
+                "activeDeadlineSeconds": active_deadline,
                 "ttlSecondsAfterFinished": ttl,
                 "template": {
                     "spec": pod_spec
@@ -631,14 +660,27 @@ fn build_initial_http_state(
     })
 }
 
-fn k8s_job_name(job_id: &str) -> String {
-    let safe_job: String = job_id
+fn k8s_job_name(job_id: &str, attempt: u32) -> String {
+    let suffix = format!("-a{}", attempt.max(1));
+    let max_prefix = 63usize
+        .saturating_sub("stream-worker-".len())
+        .saturating_sub(suffix.len());
+    let mut safe_job: String = job_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .take(40)
+        .take(max_prefix.min(40))
         .collect::<String>()
         .to_ascii_lowercase();
-    format!("stream-worker-{safe_job}")
+    while safe_job.starts_with('-') {
+        safe_job.remove(0);
+    }
+    while safe_job.ends_with('-') {
+        safe_job.pop();
+    }
+    if safe_job.is_empty() {
+        safe_job = "job".to_string();
+    }
+    format!("stream-worker-{safe_job}{suffix}")
 }
 
 fn insert_non_empty(map: &mut serde_json::Map<String, Value>, key: &str, val: Option<&str>) {
@@ -657,7 +699,8 @@ impl ComputeExecutor for KubernetesJobExecutor {
         &self,
         req: ComputeDispatchRequest,
     ) -> CoreResult<ComputeDispatchReceipt> {
-        let job_name = k8s_job_name(&req.job_id);
+        let attempt = req.attempt.unwrap_or(1).max(1);
+        let job_name = k8s_job_name(&req.job_id, attempt);
         let url = format!(
             "{}/apis/batch/v1/namespaces/{}/jobs",
             self.api_server_url, self.namespace
@@ -722,11 +765,13 @@ mod tests {
             ephemeral_storage_request: Some("10Gi".into()),
             ephemeral_storage_limit: Some("50Gi".into()),
             scratch_mount_path: Some("/var/tmp/scratch".into()),
+            scratch_dir_env: None,
             scratch_size_limit: Some("40Gi".into()),
             node_selector,
             run_as_non_root: true,
             run_as_user: Some(1000),
             ttl_seconds_after_finished: 1800,
+            active_deadline_secs: None,
             ca_cert_pem: None,
         };
 
@@ -749,12 +794,13 @@ mod tests {
                 video_id: "vid_1".into(),
                 storage_location: "r2".into(),
                 tenant_id: Some("acme".into()),
+                attempt: None,
             })
             .await
             .expect("409 Conflict must be treated as idempotent success");
         assert_eq!(
             receipt.execution_ref,
-            "media-workers/stream-worker-jobabc-123"
+            "media-workers/stream-worker-jobabc-123-a1"
         );
 
         let captured = rx.await.unwrap();
@@ -794,5 +840,79 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    async fn k8s_job_avoids_409_lockout_sets_scratch_env_and_hardened_pod_spec() {
+        let truncated_job_id = format!("{}-{}", "a".repeat(39), "trailing");
+        assert!(!k8s_job_name(&truncated_job_id, 2).contains("--a2"));
+        assert!(k8s_job_name("job-xyz", 2).ends_with("-a2"));
+
+        let exec = KubernetesJobExecutor::with_template(
+            "https://kubernetes.default.svc",
+            "media-workers",
+            "ghcr.io/example/worker:v2",
+            Some("tok".into()),
+            Some("worker-sa".into()),
+            KubernetesJobTemplate {
+                run_as_non_root: true,
+                ttl_seconds_after_finished: 1800,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+
+        let manifest = exec.build_job_manifest(&ComputeDispatchRequest {
+            job_id: truncated_job_id,
+            video_id: "vid_1".into(),
+            storage_location: "s3".into(),
+            tenant_id: None,
+            attempt: Some(2),
+        });
+        assert!(manifest
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.ends_with("-a2") && !n.contains("--a2")));
+        assert_eq!(
+            manifest
+                .pointer("/spec/activeDeadlineSeconds")
+                .and_then(Value::as_u64),
+            Some(3600)
+        );
+        assert_eq!(
+            manifest
+                .pointer("/spec/template/spec/securityContext/runAsUser")
+                .and_then(Value::as_u64),
+            Some(10001)
+        );
+        let envs = manifest
+            .pointer("/spec/template/spec/containers/0/env")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(envs.iter().any(|e| {
+            e["name"] == "STREAM_TRANSCODER__RAW_STAGING_DIR"
+                && e["value"] == "/tmp/stream-scratch"
+        }));
+        assert!(envs
+            .iter()
+            .any(|e| e["name"] == "TMPDIR" && e["value"] == "/tmp/stream-scratch"));
+
+        // Fail closed when SA bearer token file is missing and no static token is set.
+        let missing = PathBuf::from("/nonexistent/stream/k8s/serviceaccount/token");
+        let ca_missing = PathBuf::from("/nonexistent/stream/k8s/serviceaccount/ca.crt");
+        let missing_src = KubernetesTokenSource {
+            static_token: None,
+            token_path: missing,
+            ca_cert_path: ca_missing,
+            custom_paths_configured: false,
+            reload_ttl: DEFAULT_K8S_TOKEN_RELOAD_TTL,
+            cached_token: Arc::new(RwLock::new(None)),
+        };
+        let err = missing_src
+            .resolve_token()
+            .await
+            .expect_err("missing SA bearer token file must fail closed");
+        assert!(matches!(err, CoreError::External(_)));
     }
 }

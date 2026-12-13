@@ -65,6 +65,12 @@ impl Packager for ShakaPackager {
             return Err(CoreError::Cancelled);
         }
         validate_package_request(&req)?;
+        if req.encryption.is_some() {
+            return Err(CoreError::Media(
+                "ShakaPackager does not support AES-128 key URI encryption; configure packager = 'auto' or 'ffmpeg'"
+                    .to_string(),
+            ));
+        }
 
         let audio_path = resolve_existing_audio_path(&req.tracks);
         prepare_output_dirs(&req.output_dir, &req.tracks, audio_path.is_some()).await?;
@@ -151,6 +157,12 @@ impl Packager for FfmpegHlsFallbackPackager {
             return Err(CoreError::Cancelled);
         }
         validate_package_request(&req)?;
+        if req.encryption.is_some() {
+            return Err(CoreError::Media(
+                "ShakaPackager does not support AES-128 key URI encryption; configure packager = 'auto' or 'ffmpeg'"
+                    .to_string(),
+            ));
+        }
 
         let audio_path = resolve_existing_audio_path(&req.tracks);
         let layout = resolve_effective_packaging_layout(req.manifest_mode, req.packaging_layout);
@@ -1042,5 +1054,54 @@ mod aes128_tests {
         drop(guard);
         assert!(!key_path.exists());
         assert!(!keyinfo_path.exists());
+    }
+
+    #[tokio::test]
+    async fn shaka_packager_rejects_unimplemented_encryption_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let track_path = dir.path().join("video_360p.mp4");
+        tokio::fs::write(&track_path, b"dummy").await.unwrap();
+        let out_dir = dir.path().join("out");
+        let req = PackageRequest {
+            video_id: "vid_enc".to_string(),
+            tracks: vec![EncodedTrack {
+                profile_name: "360p".into(),
+                codec: Codec::H264,
+                audio_codec: None,
+                width: 640,
+                height: 360,
+                fps: Some(30.0),
+                bitrate_kbps: 800,
+                audio_kbps: None,
+                file_path: track_path,
+                size_bytes: Some(5),
+            }],
+            output_dir: out_dir.clone(),
+            manifest_mode: ManifestMode::Vod,
+            packager: PackagerMode::Shaka,
+            packaging_layout: PackagingLayout::MultiSegment,
+            segment_duration_secs: 2,
+            encryption: Some(EncryptionSpec {
+                scheme: "aes-128".into(),
+                key_id: Some("k1".into()),
+                license_url: Some("/streams/vid_enc/encryption.key".into()),
+                key_hex: Some("00112233445566778899aabbccddeeff".into()),
+                iv_hex: Some("ffeeddccbbaa99887766554433221100".into()),
+            }),
+        };
+
+        let err = ShakaPackager::new()
+            .package(req, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Media(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("does not support"),
+            "unexpected message: {err}"
+        );
+        assert!(!out_dir.exists(), "packager must fail before creating output dir");
     }
 }

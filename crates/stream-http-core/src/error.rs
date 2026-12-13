@@ -40,7 +40,26 @@ impl IntoResponse for ApiError {
             | CoreError::Cancelled => StatusCode::INTERNAL_SERVER_ERROR,
         };
 
-        json_error_response(status, self.0.code(), self.0.to_string())
+        let public_msg = match &self.0 {
+            CoreError::Storage(_)
+            | CoreError::Database(_)
+            | CoreError::Media(_)
+            | CoreError::External(_)
+            | CoreError::Cancelled => {
+                tracing::error!(code = self.0.code(), error = %self.0, "internal API error");
+                match &self.0 {
+                    CoreError::Storage(_) => "internal storage error".to_string(),
+                    CoreError::Database(_) => "internal database error".to_string(),
+                    CoreError::Media(_) => "internal media processing error".to_string(),
+                    CoreError::External(_) => "internal upstream service error".to_string(),
+                    CoreError::Cancelled => "request cancelled".to_string(),
+                    _ => unreachable!(),
+                }
+            }
+            _ => self.0.to_string(),
+        };
+
+        json_error_response(status, self.0.code(), public_msg)
     }
 }
 

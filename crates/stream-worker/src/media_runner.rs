@@ -16,7 +16,10 @@ use stream_core::{
     WorkerChunkFanoutRequest, WorkerCompletionReport, WorkerHeartbeatRequest,
     WorkerHeartbeatStatus, WorkerJobManifest, WorkerPresignedDownloadTarget,
 };
-use stream_media::{can_remux_compatible_rung, max_fps_exceeds_cap, AbrLadderPlanner};
+use stream_media::{
+    can_remux_compatible_rung_with_constraints, max_fps_exceeds_cap, AbrLadderPlanner,
+    FfprobeInspector,
+};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -1045,27 +1048,12 @@ impl MediaPipelineRunner {
         }
 
         if let Some(source_bytes) = self.transfer.source_size(manifest).await {
-            if let Ok(false) = crate::disk::has_staging_headroom_for_job(
-                self.disk_probe.as_ref(),
-                &self.config.raw_staging_dir,
-                source_bytes,
-                self.config.min_free_staging_bytes,
-            ) {
-                self.metrics.record_worker_staging_pressure(true);
-                let defer_secs =
-                    u64::try_from(self.config.retry_after_secs.clamp(5, 60)).unwrap_or(15);
-                return Err(RunnerFailure {
-                    err: CoreError::Storage(format!(
-                        "insufficient staging disk space for {} byte source '{}'",
-                        source_bytes, manifest.source_key
-                    )),
-                    defer_lease_after: Some(Duration::from_secs(defer_secs)),
-                });
-            }
+            self.check_staging_headroom(source_bytes, &format!("source '{}'", manifest.source_key))?;
         }
 
         let input_ext = sanitize_extension(&manifest.source_ext);
         let input_path = staging_dir.join(format!("input.{input_ext}"));
+        let input_path_cleanup = input_path.clone();
         let mut stage_timings_ms = HashMap::new();
 
         // Stage 1: Download / hardlink source media
@@ -1145,10 +1133,22 @@ impl MediaPipelineRunner {
             plan.rungs.iter().map(|r| r.profile.clone()).collect();
 
         let max_fps_blocks_remux = max_fps_exceeds_cap(probe.fps, effective_transcoder.max_fps);
-        let remux_only = !max_fps_blocks_remux
+        let remux_candidate = !max_fps_blocks_remux
             && effective_transcoder.remux_if_compatible
-            && plan.rungs.len() == 1
-            && can_remux_compatible_rung(&probe, &plan.rungs[0]);
+            && plan.rungs.len() == 1;
+        let remux_only = if remux_candidate {
+            let constraints = FfprobeInspector::new()
+                .probe_remux_constraints(&input_path, cancel)
+                .await;
+            can_remux_compatible_rung_with_constraints(
+                &probe,
+                &plan.rungs[0],
+                constraints,
+                effective_transcoder.segment_duration_secs,
+            )
+        } else {
+            false
+        };
         let should_try_distributed = !remux_only
             && manifest.transcode.distributed_chunking
             && probe.duration_secs.is_finite()
@@ -1178,6 +1178,7 @@ impl MediaPipelineRunner {
             .report_progress(&manifest.job_id, 15, "transcoding")
             .await;
         let transcode_dir = staging_dir.join("transcoded");
+        let transcode_dir_cleanup = transcode_dir.clone();
         let transcode_started = std::time::Instant::now();
         let transcode_artifacts = self
             .run_transcode_with_progress(
@@ -1207,6 +1208,7 @@ impl MediaPipelineRunner {
             .map_err(RunnerFailure::plain)?;
         let tx_ms = u64::try_from(transcode_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("transcode".to_string(), tx_ms);
+        let _ = tokio::fs::remove_file(&input_path_cleanup).await;
         let _ = self
             .control
             .record_stage_timing(&manifest.job_id, "transcode", tx_ms)
@@ -1382,6 +1384,7 @@ impl MediaPipelineRunner {
         }
         let up_ms = u64::try_from(upload_started_inst.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("upload".to_string(), up_ms);
+        let _ = tokio::fs::remove_dir_all(&transcode_dir_cleanup).await;
         let _ = self
             .control
             .record_stage_timing(&manifest.job_id, "upload", up_ms)
@@ -1662,6 +1665,8 @@ impl MediaPipelineRunner {
         }
 
         let chunk_meta = manifest.chunk_meta.as_ref();
+        let est_chunk_bytes = self.transfer.source_size(manifest).await.unwrap_or(0);
+        self.check_staging_headroom(est_chunk_bytes, &format!("chunk '{}'", manifest.source_key))?;
         let chunk_idx = manifest
             .chunk_index
             .or_else(|| chunk_meta.and_then(|m| m.chunk_index))
@@ -1901,6 +1906,14 @@ impl MediaPipelineRunner {
         let mut completed_chunks = meta.completed_chunks.clone();
         completed_chunks.sort_by_key(|c| c.chunk_index);
 
+        let est_chunk_secs = u64::from(manifest.transcode.chunk_segment_secs.max(1));
+        let est_stitch_bytes: u64 = completed_chunks
+            .iter()
+            .flat_map(|c| c.tracks.iter())
+            .map(|t| (u64::from(t.bitrate_kbps).saturating_mul(125)).saturating_mul(est_chunk_secs))
+            .fold(0u64, u64::saturating_add);
+        self.check_staging_headroom(est_stitch_bytes, &format!("stitch '{}'", manifest.job_id))?;
+
         let mut download_plan: Vec<(String, PathBuf)> = Vec::new();
         for chunk in &completed_chunks {
             for track in &chunk.tracks {
@@ -2042,8 +2055,8 @@ impl MediaPipelineRunner {
             .concat_chunk_rungs(
                 ConcatChunksRequest {
                     video_id: manifest.video_id.clone(),
-                    chunks_root_dir: chunks_root,
-                    output_dir: transcoded_dir,
+                    chunks_root_dir: chunks_root.clone(),
+                    output_dir: transcoded_dir.clone(),
                     include_audio: meta.include_audio,
                     rungs: concat_rungs,
                 },
@@ -2051,6 +2064,7 @@ impl MediaPipelineRunner {
             )
             .await
             .map_err(RunnerFailure::plain)?;
+        let _ = tokio::fs::remove_dir_all(&chunks_root).await;
         let concat_ms = u64::try_from(concat_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("stitch_concat".to_string(), concat_ms);
         let _ = self
@@ -2106,6 +2120,7 @@ impl MediaPipelineRunner {
             .control
             .record_stage_timing(&manifest.job_id, "package", pkg_ms)
             .await;
+        let _ = tokio::fs::remove_dir_all(&transcoded_dir).await;
 
         if matches!(
             self.check_active_state(manifest, cancel, heartbeat).await?,
@@ -2842,6 +2857,57 @@ pub(crate) fn resolve_executor_kind(default_kind: &str) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| default_kind.to_string())
+}
+
+impl MediaPipelineRunner {
+    fn check_staging_headroom(
+        &self,
+        estimated_source_bytes: u64,
+        source_desc: &str,
+    ) -> Result<(), RunnerFailure> {
+        if let Ok(false) = crate::disk::has_staging_headroom_for_job(
+            self.disk_probe.as_ref(),
+            &self.config.raw_staging_dir,
+            estimated_source_bytes,
+            self.config.min_free_staging_bytes,
+        ) {
+            self.metrics.record_worker_staging_pressure(true);
+            let defer_secs =
+                u64::try_from(self.config.retry_after_secs.clamp(5, 60)).unwrap_or(15);
+            return Err(RunnerFailure {
+                err: CoreError::Storage(format!(
+                    "insufficient staging disk space for {estimated_source_bytes} byte {source_desc}"
+                )),
+                defer_lease_after: Some(Duration::from_secs(defer_secs)),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::*;
+    use stream_core::StagingDiskProbe;
+
+    struct LowDiskProbe(u64);
+    impl StagingDiskProbe for LowDiskProbe {
+        fn free_bytes(&self, _path: &Path) -> CoreResult<u64> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn check_staging_headroom_enforces_chunk_and_stitch_thresholds() {
+        let low = LowDiskProbe(128);
+        assert!(
+            !crate::disk::has_staging_headroom_for_job(&low, Path::new("/tmp"), 512, 1024).unwrap()
+        );
+        let ok = LowDiskProbe(8 * 1024);
+        assert!(
+            crate::disk::has_staging_headroom_for_job(&ok, Path::new("/tmp"), 512, 1024).unwrap()
+        );
+    }
 }
 
 fn backoff_with_jitter(base: Duration, worker_id: &str, attempt: u64) -> Duration {

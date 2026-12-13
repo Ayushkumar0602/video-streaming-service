@@ -364,7 +364,10 @@ pub struct HttpMiddlewareState {
 
 /// Applies shared no-cache, security-header, compression, tracing, and CORS layers to `router`.
 pub fn apply_http_layers(router: Router, state: HttpMiddlewareState) -> Router {
-    let cors = build_cors_layer(&state.config.server.cors_allowed_origins);
+    let cors = build_cors_layer_with_security(
+        &state.config.server.cors_allowed_origins,
+        state.config.security.hardened,
+    );
     router
         .layer(middleware::from_fn(web_no_cache_middleware))
         .layer(middleware::from_fn_with_state(
@@ -576,7 +579,7 @@ async fn security_headers_middleware(
             format!(" {}", origins.join(" "))
         };
         let csp = format!(
-            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{origin_suffix}; media-src 'self' blob:{origin_suffix}; connect-src 'self'{origin_suffix}; object-src 'none'; frame-ancestors {frame_ancestors_val}"
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{origin_suffix}; media-src 'self' blob:{origin_suffix}; connect-src 'self'{origin_suffix}; object-src 'none'; frame-ancestors {frame_ancestors_val}"
         );
         if let Ok(val) = HeaderValue::from_str(&csp) {
             headers.insert(header::CONTENT_SECURITY_POLICY, val);
@@ -661,10 +664,22 @@ pub async fn http_metrics_middleware(
 
 /// Builds the configured CORS layer for public API and playback routers.
 pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    build_cors_layer_with_security(allowed_origins, false)
+}
+
+/// Builds the configured CORS layer, failing closed on empty origin lists when `hardened` is `true`.
+pub fn build_cors_layer_with_security(allowed_origins: &[String], hardened: bool) -> CorsLayer {
     let mut has_explicit_origins = false;
-    let allow_origin = if allowed_origins.is_empty()
-        || allowed_origins.iter().any(|o| o.trim() == "*")
-    {
+    let allow_origin = if allowed_origins.is_empty() {
+        if hardened {
+            tracing::warn!(
+                "cors_allowed_origins is empty in hardened mode; denying cross-origin requests"
+            );
+            AllowOrigin::list(Vec::<HeaderValue>::new())
+        } else {
+            AllowOrigin::any()
+        }
+    } else if allowed_origins.iter().any(|o| o.trim() == "*") {
         AllowOrigin::any()
     } else {
         let mut origins = Vec::new();
@@ -705,7 +720,26 @@ pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers(AllowHeaders::mirror_request())
+        .allow_headers(AllowHeaders::list([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::ORIGIN,
+            header::CACHE_CONTROL,
+            header::PRAGMA,
+            header::RANGE,
+            header::IF_RANGE,
+            header::IF_NONE_MATCH,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("x-admin-token"),
+            HeaderName::from_static("x-requested-with"),
+            HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("tus-resumable"),
+            HeaderName::from_static("upload-length"),
+            HeaderName::from_static("upload-offset"),
+            HeaderName::from_static("upload-metadata"),
+            HeaderName::from_static("x-http-method-override"),
+        ]))
         .expose_headers([
             HeaderName::from_static("tus-resumable"),
             HeaderName::from_static("upload-offset"),

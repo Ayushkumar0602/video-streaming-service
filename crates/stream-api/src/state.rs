@@ -263,13 +263,13 @@ pub fn is_bootstrap_admin_request(state: &AppState, headers: &HeaderMap) -> bool
     bootstrap_token_matches(state, headers).unwrap_or(false)
 }
 
-/// Enforces write/upload RBAC when authentication is enforced and explicit roles are attached.
+/// Enforces write/upload RBAC when authentication is enforced.
 pub fn require_write_access(
     state: &AppState,
     scope: &TenantScope,
     action_desc: &str,
 ) -> CoreResult<()> {
-    if state.auth.is_enforced() && !scope.roles.is_empty() && !scope.can_write() {
+    if state.auth.is_enforced() && !scope.can_write() {
         return Err(CoreError::Forbidden(format!(
             "write role (admin, operator, uploader) is required to {action_desc}"
         )));

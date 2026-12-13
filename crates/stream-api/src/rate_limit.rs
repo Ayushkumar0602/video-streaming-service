@@ -23,6 +23,26 @@ pub async fn rate_limit_middleware(
     }
 
     let client_ip = extract_client_ip(&req, state.rate_limiter.trusted_proxies());
+    let ip_key = format!("ip:{client_ip}");
+    if state.rate_limiter.is_exhausted(&ip_key) {
+        state.metrics.record_rate_limit_rejected("ip");
+        let is_tus = req.headers().contains_key("tus-resumable");
+        let mut resp = json_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("rate limit exceeded for '{ip_key}'; retry later"),
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        if is_tus {
+            resp.headers_mut().insert(
+                axum::http::HeaderName::from_static("tus-resumable"),
+                HeaderValue::from_static("1.0.0"),
+            );
+        }
+        return resp;
+    }
+
     let auth_ctx = auth_context_from_headers(req.headers());
     let key = if auth_ctx.api_key.is_some() || auth_ctx.bearer_token.is_some() {
         match state.auth.authorize(auth_ctx).await {
@@ -32,15 +52,15 @@ pub async fn rate_limit_middleware(
                 } else if let Some(sub) = scope.subject.as_deref() {
                     format!("subject:{sub}")
                 } else {
-                    format!("ip:{client_ip}")
+                    ip_key.clone()
                 };
                 req.extensions_mut().insert(scope);
                 key
             }
-            Err(_) => format!("ip:{client_ip}"),
+            Err(_) => ip_key,
         }
     } else {
-        format!("ip:{client_ip}")
+        ip_key
     };
 
     if state.rate_limiter.check(&key) {

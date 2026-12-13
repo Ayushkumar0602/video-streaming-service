@@ -23,16 +23,47 @@ pub fn should_split_transcode(duration_secs: f64, min_duration_secs: u32, chunk_
     duration_secs > f64::from(min_duration_secs) && duration_secs > f64::from(chunk_secs)
 }
 
+/// Returns `true` when source `mean_gop_secs` is safe for splitting at `chunk_secs`.
+/// When mean keyframe interval exceeds `2 * chunk_secs`, distributed splitting produces
+/// oversized/uneven chunks or single-chunk fallbacks, so single-job transcode is preferred.
+pub fn should_split_for_gop_density(mean_gop_secs: f64, chunk_secs: u32) -> bool {
+    if !mean_gop_secs.is_finite() || mean_gop_secs <= 0.0 {
+        return true;
+    }
+    mean_gop_secs <= f64::from(chunk_secs.max(1)) * 2.0
+}
+
 /// Builds the single-pass `ffmpeg` argument list for extracting and encoding `audio.m4a` once.
 ///
 /// Uses `aresample=async=1:first_pts=0` alongside `-avoid_negative_ts make_zero` so non-zero
-/// start PTS and VFR sources remain aligned with `-reset_timestamps 1` GOP video chunks.
+/// start PTS and VFR sources remain aligned with GOP video chunks.
 pub fn build_audio_extract_args(
     input_path: &Path,
     audio_out: &Path,
     audio_kbps: u32,
 ) -> Vec<String> {
+    build_audio_extract_args_with_start_offset(input_path, audio_out, audio_kbps, 0.0)
+}
+
+/// Builds the `audio.m4a` extraction command while compensating initial `video_start_time - audio_start_time`
+/// (`av_start_offset_secs`) so multi-chunk A/V sync stays locked when source edit lists differ.
+pub fn build_audio_extract_args_with_start_offset(
+    input_path: &Path,
+    audio_out: &Path,
+    audio_kbps: u32,
+    av_start_offset_secs: f64,
+) -> Vec<String> {
     let kbps = audio_kbps.max(32);
+    let audio_filter = if av_start_offset_secs.is_finite() && av_start_offset_secs > 0.001 {
+        format!(
+            "atrim=start={av_start_offset_secs:.6},asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+        )
+    } else if av_start_offset_secs.is_finite() && av_start_offset_secs < -0.001 {
+        let delay_ms = ((-av_start_offset_secs) * 1000.0).round() as u64;
+        format!("adelay={delay_ms}:all=1,aresample=async=1:first_pts=0")
+    } else {
+        "aresample=async=1:first_pts=0".to_string()
+    };
     let mut args = vec![
         "-hide_banner".to_string(),
         "-fflags".to_string(),
@@ -45,7 +76,7 @@ pub fn build_audio_extract_args(
         "-map".to_string(),
         "0:a:0".to_string(),
         "-af".to_string(),
-        "aresample=async=1:first_pts=0".to_string(),
+        audio_filter,
         "-c:a".to_string(),
         "aac".to_string(),
         "-b:a".to_string(),
@@ -73,6 +104,17 @@ pub fn build_gop_split_args(
     chunk_pattern: &Path,
     chunk_secs: u32,
 ) -> Vec<String> {
+    build_gop_split_args_with_reset(input_path, chunk_pattern, chunk_secs, true)
+}
+
+/// Builds the GOP-aligned split command with explicit `-reset_timestamps` control.
+/// Passing `reset_timestamps = false` avoids rewriting per-chunk B-frame DTS/PTS offsets during split.
+pub fn build_gop_split_args_with_reset(
+    input_path: &Path,
+    chunk_pattern: &Path,
+    chunk_secs: u32,
+    reset_timestamps: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
@@ -89,7 +131,7 @@ pub fn build_gop_split_args(
         "-segment_time".to_string(),
         chunk_secs.max(1).to_string(),
         "-reset_timestamps".to_string(),
-        "1".to_string(),
+        if reset_timestamps { "1" } else { "0" }.to_string(),
         chunk_pattern.to_string_lossy().into_owned(),
     ];
     harden_user_media_input_args(&mut args);
@@ -415,5 +457,42 @@ mod tests {
                 PathBuf::from("/tmp/chunk_10000.mkv"),
             ]
         );
+    }
+
+    #[test]
+    fn audio_extract_and_gop_split_compensate_initial_av_offset_and_preserve_pts() {
+        let trim_audio = build_audio_extract_args_with_start_offset(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out/audio.m4a"),
+            128,
+            0.042,
+        )
+        .join(" ");
+        assert!(trim_audio.contains("atrim=start=0.042000,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"));
+
+        let delay_audio = build_audio_extract_args_with_start_offset(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out/audio.m4a"),
+            128,
+            -0.050,
+        )
+        .join(" ");
+        assert!(delay_audio.contains("adelay=50:all=1,aresample=async=1:first_pts=0"));
+
+        let split_preserve = build_gop_split_args_with_reset(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/chunks/chunk_%04d.mkv"),
+            20,
+            false,
+        )
+        .join(" ");
+        assert!(split_preserve.contains("-reset_timestamps 0"));
+    }
+
+    #[test]
+    fn keyframe_sparsity_falls_back_to_single_job() {
+        assert!(should_split_for_gop_density(4.0, 20));
+        assert!(should_split_for_gop_density(40.0, 20));
+        assert!(!should_split_for_gop_density(45.0, 20));
     }
 }

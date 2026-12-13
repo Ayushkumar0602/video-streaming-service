@@ -40,14 +40,14 @@ pub fn build_ssrf_safe_http_client(
     timeout: Option<Duration>,
     allow_private_endpoints: bool,
 ) -> CoreResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().redirect(redirect::Policy::none());
+    let mut builder = reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(ValidatedPublicDnsResolver {
+            allow_private_urls: allow_private_endpoints,
+        }));
     if let Some(t) = timeout {
         builder = builder.timeout(t);
-    }
-    if !allow_private_endpoints {
-        builder = builder.dns_resolver(Arc::new(ValidatedPublicDnsResolver {
-            allow_private_urls: false,
-        }));
     }
     builder
         .build()

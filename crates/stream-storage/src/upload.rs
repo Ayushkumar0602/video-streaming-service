@@ -15,7 +15,10 @@ use stream_core::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::{map_opendal_err, normalize_key, IO_CHUNK_SIZE, S3_MULTIPART_CHUNK_SIZE};
+use crate::{map_opendal_err, normalize_key, IO_CHUNK_SIZE};
+
+const OPENDAL_PART_CHUNK_SIZE: usize = 5 * 1024 * 1024;
+const OPENDAL_PART_CONCURRENT: usize = 2;
 
 /// Per-`upload_id` async mutex registry preventing concurrent chunk races within a process.
 #[derive(Clone, Debug, Default)]
@@ -604,8 +607,8 @@ async fn append_s3_chunk(
 
     let mut writer = op
         .writer_with(&part_key)
-        .chunk(S3_MULTIPART_CHUNK_SIZE)
-        .concurrent(4)
+        .chunk(OPENDAL_PART_CHUNK_SIZE)
+        .concurrent(OPENDAL_PART_CONCURRENT)
         .await
         .map_err(map_opendal_err)?;
 
@@ -778,7 +781,7 @@ async fn assemble_s3_parts(
                     let mut writer = op
                         .writer_with(target_key)
                         .chunk(copy_chunk_size)
-                        .concurrent(4)
+                        .concurrent(OPENDAL_PART_CONCURRENT)
                         .await
                         .map_err(map_opendal_err)?;
                     for (part_key, size_bytes) in many {
@@ -802,8 +805,8 @@ async fn assemble_s3_parts(
 
             let mut writer = op
                 .writer_with(target_key)
-                .chunk(S3_MULTIPART_CHUNK_SIZE)
-                .concurrent(4)
+                .chunk(OPENDAL_PART_CHUNK_SIZE)
+                .concurrent(OPENDAL_PART_CONCURRENT)
                 .await
                 .map_err(map_opendal_err)?;
 

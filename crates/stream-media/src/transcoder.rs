@@ -17,20 +17,23 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::hw::{
-    has_encoder, probe_encoder_usable_with_cancel, probe_hw_scale_support_with_cancel,
-    vaapi_device, AUTO_ENCODER_PRIORITY,
+    cuda_device_index, has_encoder, probe_encoder_usable_with_cancel,
+    probe_hw_scale_support_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY,
 };
 use crate::process::{
     harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
     StdoutLineCallback, SubprocessLimits, DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT,
-    FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
+    FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_ANALYZE_DURATION_US, USER_MEDIA_FORMAT_WHITELIST,
+    USER_MEDIA_PROBE_SIZE_BYTES,
 };
 use crate::splitter::{
-    build_audio_extract_args, build_chunk_video_args_with_hw_options, build_concat_list_content,
-    build_direct_cmaf_concat_args, build_gop_split_args, parse_chunk_index, should_split_transcode,
+    build_audio_extract_args_with_start_offset, build_chunk_video_args_with_hw_options,
+    build_concat_list_content, build_direct_cmaf_concat_args, build_gop_split_args_with_reset,
+    parse_chunk_index, should_split_for_gop_density, should_split_transcode,
 };
 use crate::{
-    can_remux_compatible_rung, select_encoder, AbrLadderPlanner, AbrPlan, DetectedEncoder,
+    can_remux_compatible_rung_with_constraints, select_encoder, AbrLadderPlanner, AbrPlan,
+    DetectedEncoder, FfprobeInspector,
 };
 
 const DEFAULT_AUDIO_KBPS: u32 = 128;
@@ -161,7 +164,18 @@ impl FfmpegTranscoder {
             return Ok(DetectedEncoder::Libx264);
         }
 
-        Ok(select_encoder(&stdout, accel, None))
+        let candidate = select_encoder(&stdout, accel, None);
+        if candidate != DetectedEncoder::Libx264
+            && !probe_encoder_usable_with_cancel(candidate, cancel).await?
+        {
+            tracing::warn!(
+                video_accel = ?accel,
+                encoder = candidate.as_str(),
+                "explicit hardware encoder probe failed; falling back to libx264"
+            );
+            return Ok(DetectedEncoder::Libx264);
+        }
+        Ok(candidate)
     }
 
     async fn resolve_hw_scale(
@@ -275,6 +289,19 @@ impl FfmpegTranscoder {
         progress: &ProgressSink,
         cancel: &CancellationToken,
     ) -> CoreResult<bool> {
+        let inspector = FfprobeInspector::new().with_timeout(self.probe_timeout);
+        if let Some(mean_gop_secs) = inspector.probe_mean_gop_secs(&req.input_path, cancel).await {
+            if !should_split_for_gop_density(mean_gop_secs, req.chunk_segment_secs) {
+                tracing::warn!(
+                    video_id = %req.video_id,
+                    mean_gop_secs,
+                    chunk_segment_secs = req.chunk_segment_secs,
+                    "source keyframes too sparse for chunked split; falling back to single-pass transcode"
+                );
+                return Ok(false);
+            }
+        }
+
         let src_chunks_dir = chunks_work_dir.join("src");
         tokio::fs::create_dir_all(&src_chunks_dir)
             .await
@@ -286,8 +313,12 @@ impl FfmpegTranscoder {
             })?;
 
         let chunk_pattern = src_chunks_dir.join("chunk_%04d.mkv");
-        let split_args =
-            build_gop_split_args(&req.input_path, &chunk_pattern, req.chunk_segment_secs);
+        let split_args = build_gop_split_args_with_reset(
+            &req.input_path,
+            &chunk_pattern,
+            req.chunk_segment_secs,
+            false,
+        );
         match run_ffmpeg_subprocess(&split_args, None, self.transcode_timeout, cancel).await {
             Ok(()) => {}
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
@@ -320,9 +351,18 @@ impl FfmpegTranscoder {
         }
 
         if plan.include_audio {
+            let av_offset_secs = inspector
+                .probe_stream_timings(&req.input_path, cancel)
+                .await
+                .map(|t| t.av_start_offset_secs)
+                .unwrap_or(0.0);
             let audio_out = req.output_dir.join("audio.m4a");
-            let audio_args =
-                build_audio_extract_args(&req.input_path, &audio_out, plan_audio_kbps(plan));
+            let audio_args = build_audio_extract_args_with_start_offset(
+                &req.input_path,
+                &audio_out,
+                plan_audio_kbps(plan),
+                av_offset_secs,
+            );
             run_ffmpeg_subprocess(&audio_args, None, self.transcode_timeout, cancel).await?;
             progress(5);
         }
@@ -965,11 +1005,24 @@ impl FfmpegTranscoder {
             })?;
 
         let max_fps_blocks_remux = max_fps_exceeds_cap(req.probe.fps, req.max_fps);
-        let remux_only = !video_only_chunk
+        let remux_candidate = !video_only_chunk
             && !max_fps_blocks_remux
             && req.remux_if_compatible
-            && plan.rungs.len() == 1
-            && can_remux_compatible_rung(&req.probe, &plan.rungs[0]);
+            && plan.rungs.len() == 1;
+        let remux_only = if remux_candidate {
+            let inspector = FfprobeInspector::new().with_timeout(self.probe_timeout);
+            let constraints = inspector
+                .probe_remux_constraints(&req.input_path, &cancel)
+                .await;
+            can_remux_compatible_rung_with_constraints(
+                &req.probe,
+                &plan.rungs[0],
+                constraints,
+                req.segment_duration_secs,
+            )
+        } else {
+            false
+        };
 
         if remux_only {
             tracing::info!(
@@ -991,38 +1044,41 @@ impl FfmpegTranscoder {
             )
             .await?;
         } else {
-            let use_hw_scale = supports_hw_scale && is_zero_copy_hw_compatible(&req.probe);
-            if let Err(err) = self
-                .run_video_transcode_pass(
-                    &req,
-                    &plan,
-                    encoder,
-                    use_hw_scale,
-                    video_only_chunk,
-                    &progress,
-                    &cancel,
-                )
-                .await
-            {
-                if use_hw_scale && matches!(err, CoreError::Media(_)) && !cancel.is_cancelled() {
-                    tracing::warn!(
-                        video_id = %req.video_id,
-                        encoder = encoder.as_str(),
-                        error = %err,
-                        "zero-copy GPU filtergraph failed; retrying with CPU scale fallback"
-                    );
-                    self.run_video_transcode_pass(
+            let mut cur_encoder = encoder;
+            let mut cur_hw_scale = supports_hw_scale && is_zero_copy_hw_compatible(&req.probe);
+            loop {
+                match self
+                    .run_video_transcode_pass(
                         &req,
                         &plan,
-                        encoder,
-                        false,
+                        cur_encoder,
+                        cur_hw_scale,
                         video_only_chunk,
                         &progress,
                         &cancel,
                     )
-                    .await?;
-                } else {
-                    return Err(err);
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(err) if matches!(err, CoreError::Media(_)) && !cancel.is_cancelled() => {
+                        let Some((next_enc, next_hw_scale)) =
+                            next_hw_fallback_tier(cur_encoder, cur_hw_scale)
+                        else {
+                            return Err(err);
+                        };
+                        tracing::warn!(
+                            video_id = %req.video_id,
+                            from_encoder = cur_encoder.as_str(),
+                            from_hw_scale = cur_hw_scale,
+                            to_encoder = next_enc.as_str(),
+                            to_hw_scale = next_hw_scale,
+                            error = %err,
+                            "hardware transcode pass failed; retrying with fallback tier"
+                        );
+                        cur_encoder = next_enc;
+                        cur_hw_scale = next_hw_scale;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -1133,6 +1189,28 @@ impl TranscodeEngine for FfmpegTranscoder {
         let planned_profiles: Vec<AbrProfile> =
             plan.rungs.iter().map(|r| r.profile.clone()).collect();
 
+        let inspector = FfprobeInspector::new().with_timeout(self.probe_timeout);
+        if let Some(mean_gop_secs) = inspector.probe_mean_gop_secs(&req.input_path, &cancel).await {
+            if !should_split_for_gop_density(mean_gop_secs, req.chunk_segment_secs) {
+                tracing::warn!(
+                    video_id = %req.video_id,
+                    mean_gop_secs,
+                    chunk_segment_secs = req.chunk_segment_secs,
+                    "source keyframes too sparse for distributed split; falling back to single-job transcode"
+                );
+                return Ok(SplitChunksArtifacts {
+                    chunk_paths: Vec::new(),
+                    audio_path: None,
+                    poster_path: None,
+                    storyboard_sprite_path: None,
+                    storyboard_vtt_path: None,
+                    planned_profiles,
+                    target_fps: plan.target_fps,
+                    include_audio: plan.include_audio,
+                });
+            }
+        }
+
         let src_chunks_dir = req.output_dir.join("src");
         tokio::fs::create_dir_all(&src_chunks_dir)
             .await
@@ -1144,10 +1222,11 @@ impl TranscodeEngine for FfmpegTranscoder {
             })?;
 
         let chunk_pattern = src_chunks_dir.join("chunk_%04d.mkv");
-        let split_args = build_gop_split_args(
+        let split_args = build_gop_split_args_with_reset(
             &req.input_path,
             &chunk_pattern,
             req.chunk_segment_secs.max(1),
+            false,
         );
         match run_ffmpeg_subprocess(&split_args, None, self.transcode_timeout, &cancel).await {
             Ok(()) => {}
@@ -1205,8 +1284,17 @@ impl TranscodeEngine for FfmpegTranscoder {
             build_thumbnail_args(&req.input_path, &poster_out, req.probe.duration_secs);
         let audio_fut = async {
             if plan.include_audio {
-                let audio_args =
-                    build_audio_extract_args(&req.input_path, &audio_out, plan_audio_kbps(&plan));
+                let av_offset_secs = inspector
+                    .probe_stream_timings(&req.input_path, &cancel)
+                    .await
+                    .map(|t| t.av_start_offset_secs)
+                    .unwrap_or(0.0);
+                let audio_args = build_audio_extract_args_with_start_offset(
+                    &req.input_path,
+                    &audio_out,
+                    plan_audio_kbps(&plan),
+                    av_offset_secs,
+                );
                 run_ffmpeg_subprocess(&audio_args, None, self.transcode_timeout, &cancel).await?;
                 Ok::<Option<PathBuf>, CoreError>(Some(audio_out))
             } else {
@@ -1581,6 +1669,10 @@ pub fn build_video_ladder_args_with_hw_options(
         FILE_PIPE_PROTOCOL_WHITELIST.to_string(),
         "-format_whitelist".to_string(),
         USER_MEDIA_FORMAT_WHITELIST.to_string(),
+        "-probesize".to_string(),
+        USER_MEDIA_PROBE_SIZE_BYTES.to_string(),
+        "-analyzeduration".to_string(),
+        USER_MEDIA_ANALYZE_DURATION_US.to_string(),
     ]);
     if options.threads > 0 {
         args.extend(["-threads".to_string(), options.threads.to_string()]);
@@ -1588,6 +1680,9 @@ pub fn build_video_ladder_args_with_hw_options(
 
     match (encoder, use_hw_scale) {
         (DetectedEncoder::Nvenc, true) => {
+            if std::env::var_os("STREAM_CUDA_DEVICE_INDEX").is_some() {
+                args.extend(["-hwaccel_device".to_string(), cuda_device_index().to_string()]);
+            }
             args.extend([
                 "-hwaccel".to_string(),
                 "cuda".to_string(),
@@ -2042,6 +2137,10 @@ fn append_encoder_rate_control(
                 "0".to_string(),
                 "-spatial-aq".to_string(),
                 "1".to_string(),
+                "-no-scenecut".to_string(),
+                "1".to_string(),
+                "-forced-idr".to_string(),
+                "1".to_string(),
             ]);
         }
         DetectedEncoder::Qsv => {
@@ -2057,9 +2156,12 @@ fn append_encoder_rate_control(
             ]);
         }
         DetectedEncoder::Vaapi => {
+            let target_kbps = ((profile.maxrate_kbps.saturating_mul(3)) / 4).max(1);
             args.extend([
-                "-qp".to_string(),
-                profile.crf.to_string(),
+                "-rc_mode".to_string(),
+                "VBR".to_string(),
+                "-b:v".to_string(),
+                format!("{target_kbps}k"),
                 "-maxrate".to_string(),
                 maxrate,
                 "-bufsize".to_string(),
@@ -2136,9 +2238,39 @@ async fn run_ffmpeg_subprocess(
     Ok(())
 }
 
+pub(crate) fn next_hw_fallback_tier(
+    encoder: DetectedEncoder,
+    use_hw_scale: bool,
+) -> Option<(DetectedEncoder, bool)> {
+    if use_hw_scale {
+        Some((encoder, false))
+    } else if encoder != DetectedEncoder::Libx264 {
+        Some((DetectedEncoder::Libx264, false))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hw_encode_failure_falls_back_to_libx264() {
+        assert_eq!(
+            next_hw_fallback_tier(DetectedEncoder::Nvenc, true),
+            Some((DetectedEncoder::Nvenc, false))
+        );
+        assert_eq!(
+            next_hw_fallback_tier(DetectedEncoder::Nvenc, false),
+            Some((DetectedEncoder::Libx264, false))
+        );
+        assert_eq!(
+            next_hw_fallback_tier(DetectedEncoder::Vaapi, false),
+            Some((DetectedEncoder::Libx264, false))
+        );
+        assert_eq!(next_hw_fallback_tier(DetectedEncoder::Libx264, false), None);
+    }
 
     #[tokio::test]
     async fn generate_storyboard_nonfatal_returns_none_on_ffmpeg_failure_and_propagates_cancel() {

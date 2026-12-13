@@ -51,11 +51,13 @@ This guide gives **12 complete, step-by-step infrastructure combinations** rangi
 **Architecture:** Single beefy VM (`c7i.2xlarge` or DigitalOcean/Hetzner host) running isolated non-root containers (`10001:10001`), read-only filesystems, shared PostgreSQL 16, MinIO/S3, and Nginx TLS termination.
 
 ### Step-by-Step Setup
-1. **Export shared 32-byte secrets (must match across `control-plane` and `playback`):**
+1. **Export shared 32-byte secrets and TLS Postgres DSN (must match across `control-plane` and `playback`):**
    ```bash
    export STREAM_MASTER_KEY="$(openssl rand -hex 32)"
    export STREAM_WORKER_CONTROL_TOKEN="$(openssl rand -hex 32)"
    export STREAM_AUTH__PLAYBACK_SIGNING_SECRET="$(openssl rand -hex 32)"
+   # Enforce TLS when connecting to managed/external PostgreSQL in hardened Compose deployments:
+   export STREAM_DATABASE__URL="postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require"
    ```
 2. **Launch the 3-plane hardened compose stack:**
    ```bash
@@ -194,7 +196,7 @@ flowchart TB
 **Architecture:** Idle transcoding cost is **$0/hour**. Whenever a video upload completes (or MaintenanceCoordinator reclaims a stale lease), `ComputeDispatchBridge` launches an ephemeral `stream-worker --mode worker-once --claim-next` container that encodes 1 job and exits `0`.
 
 ### Step-by-Step Setup
-1. **Run `stream-control-plane` (`--mode api`)** with IAM permissions for `ecs:RunTask` (or K8s `batch/v1` Job creation).
+1. **Run `stream-control-plane`** (or `stream-server --mode api`) with IAM permissions for `ecs:RunTask` (or K8s `batch/v1` Job creation).
 2. **Apply `DispatchPolicy` Manifest:**
    ```yaml
    api_version: streamstudio.io/v1alpha1

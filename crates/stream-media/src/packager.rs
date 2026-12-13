@@ -1,6 +1,7 @@
 //! CMAF HLS/DASH packagers (`ShakaPackager`, `FfmpegHlsFallbackPackager`, and `AutoPackager`).
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,6 +74,7 @@ impl Packager for ShakaPackager {
         }
 
         let audio_path = resolve_existing_audio_path(&req.tracks);
+        validate_shaka_paths(&req, audio_path.as_deref())?;
         prepare_output_dirs(&req.output_dir, &req.tracks, audio_path.is_some()).await?;
 
         let args = build_shaka_args_for_layout(&req, &req.output_dir, audio_path.as_deref());
@@ -157,12 +159,6 @@ impl Packager for FfmpegHlsFallbackPackager {
             return Err(CoreError::Cancelled);
         }
         validate_package_request(&req)?;
-        if req.encryption.is_some() {
-            return Err(CoreError::Media(
-                "ShakaPackager does not support AES-128 key URI encryption; configure packager = 'auto' or 'ffmpeg'"
-                    .to_string(),
-            ));
-        }
 
         let audio_path = resolve_existing_audio_path(&req.tracks);
         let layout = resolve_effective_packaging_layout(req.manifest_mode, req.packaging_layout);
@@ -254,7 +250,17 @@ impl Packager for FfmpegHlsFallbackPackager {
         }
         drop(aes_key_guard);
 
-        let master_playlist = build_hls_master_playlist(&req.tracks, audio_path.is_some());
+        let mut h264_profiles = Vec::with_capacity(req.tracks.len());
+        for track in &req.tracks {
+            let profile = probe_track_h264_profile(&track.file_path, self.timeout, &cancel).await?;
+            h264_profiles.push(profile);
+        }
+
+        let master_playlist = build_hls_master_playlist_with_profiles(
+            &req.tracks,
+            audio_path.is_some(),
+            &h264_profiles,
+        );
         let master_path = req.output_dir.join("master.m3u8");
         tokio::fs::write(&master_path, master_playlist.as_bytes())
             .await
@@ -689,9 +695,11 @@ pub fn build_ffmpeg_packager_args_with_encryption(
     args
 }
 
+#[derive(Debug)]
 struct AesKeyFilesGuard {
     key_path: PathBuf,
     key_info_path: PathBuf,
+    _temp_dir: tempfile::TempDir,
 }
 
 impl Drop for AesKeyFilesGuard {
@@ -720,20 +728,61 @@ async fn prepare_aes128_key_files(
             CoreError::Validation("aes-128 encryption requires 16-byte key_hex".to_string())
         })?;
     let key_bytes = decode_hex_16(key_hex, "encryption.key_hex")?;
-    let key_uri = enc
-        .license_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CoreError::Validation(
-                "aes-128 encryption requires non-empty license_url (key URI)".to_string(),
-            )
-        })?;
+    let raw_key_uri = enc.license_url.as_deref().ok_or_else(|| {
+        CoreError::Validation(
+            "aes-128 encryption requires non-empty license_url (key URI)".to_string(),
+        )
+    })?;
+    if raw_key_uri
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c == '"' || c.is_control())
+    {
+        return Err(CoreError::Validation(
+            "aes-128 license_url must not contain newlines, quotes, or control characters"
+                .to_string(),
+        ));
+    }
+    let key_uri = raw_key_uri.trim();
+    if key_uri.is_empty() {
+        return Err(CoreError::Validation(
+            "aes-128 encryption requires non-empty license_url (key URI)".to_string(),
+        ));
+    }
 
-    let key_path = output_dir.join("_aes128.key");
-    let key_info_path = output_dir.join("_aes128.keyinfo");
-    tokio::fs::write(&key_path, &key_bytes)
+    let parent_dir = output_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_dir = match tempfile::Builder::new()
+        .prefix(".stream_aes128_")
+        .tempdir_in(parent_dir)
+    {
+        Ok(dir) => dir,
+        Err(_) => tempfile::Builder::new()
+            .prefix(".stream_aes128_")
+            .tempdir()
+            .map_err(|err| {
+                CoreError::Media(format!(
+                    "failed creating temporary AES-128 key directory: {err}"
+                ))
+            })?,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
+            |err| {
+                CoreError::Media(format!(
+                    "failed setting 0700 permissions on temporary AES-128 key directory '{}': {err}",
+                    temp_dir.path().display()
+                ))
+            },
+        )?;
+    }
+
+    let key_path = temp_dir.path().join("_aes128.key");
+    let key_info_path = temp_dir.path().join("_aes128.keyinfo");
+    write_private_file(&key_path, &key_bytes)
         .await
         .map_err(|err| {
             CoreError::Media(format!(
@@ -741,6 +790,7 @@ async fn prepare_aes128_key_files(
                 key_path.display()
             ))
         })?;
+
     let mut info_txt = format!("{key_uri}\n{}\n", key_path.display());
     if let Some(iv) = enc
         .iv_hex
@@ -748,11 +798,13 @@ async fn prepare_aes128_key_files(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let _ = decode_hex_16(iv, "encryption.iv_hex")?;
-        info_txt.push_str(iv);
+        let iv_bytes = decode_hex_16(iv, "encryption.iv_hex")?;
+        for byte in iv_bytes {
+            let _ = write!(info_txt, "{byte:02x}");
+        }
         info_txt.push('\n');
     }
-    tokio::fs::write(&key_info_path, info_txt.as_bytes())
+    write_private_file(&key_info_path, info_txt.as_bytes())
         .await
         .map_err(|err| {
             let _ = std::fs::remove_file(&key_path);
@@ -765,11 +817,32 @@ async fn prepare_aes128_key_files(
     Ok(Some(AesKeyFilesGuard {
         key_path,
         key_info_path,
+        _temp_dir: temp_dir,
     }))
 }
 
+async fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    file.write_all(bytes).await?;
+    file.flush().await?;
+    Ok(())
+}
+
 fn decode_hex_16(raw: &str, field: &str) -> CoreResult<[u8; 16]> {
-    let trimmed = raw.strip_prefix("0x").unwrap_or(raw);
+    let trimmed = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
     if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(CoreError::Validation(format!(
             "{field} must be exactly 32 hex characters (16 bytes)"
@@ -783,12 +856,7 @@ fn decode_hex_16(raw: &str, field: &str) -> CoreResult<[u8; 16]> {
     Ok(out)
 }
 
-/// Computes the RFC 6381 H.264 High Profile `CODECS` attribute for a track resolution and frame rate.
-///
-/// Uses `width.max(height)`, macroblock frame size (`w.div_ceil(16) * h.div_ceil(16)`), and
-/// macroblocks-per-second (`mb * effective_fps`) so landscape, portrait, and high-frame-rate
-/// streams resolve to accurate H.264 levels.
-pub fn h264_codec_tag(width: u32, height: u32, fps: Option<f64>) -> &'static str {
+fn h264_level_hex(width: u32, height: u32, fps: Option<f64>) -> &'static str {
     let max_dim = width.max(height);
     let mb_w = u64::from(width).div_ceil(16);
     let mb_h = u64::from(height).div_ceil(16);
@@ -797,30 +865,86 @@ pub fn h264_codec_tag(width: u32, height: u32, fps: Option<f64>) -> &'static str
     let mbps = (macroblocks as f64) * effective_fps;
 
     if macroblocks <= 1620 && mbps <= 40_500.0 && max_dim <= 854 {
-        "avc1.64001e"
+        "1e"
     } else if macroblocks <= 3600 && mbps <= 108_000.0 && max_dim <= 1280 {
-        "avc1.64001f"
+        "1f"
     } else if macroblocks <= 8192 && mbps <= 245_760.0 && max_dim <= 2048 {
-        "avc1.640028"
+        "28"
     } else if macroblocks <= 8704 && mbps <= 522_240.0 {
-        "avc1.64002a"
+        "2a"
     } else if macroblocks <= 36_864 && mbps <= 983_040.0 {
-        "avc1.640033"
+        "33"
     } else {
-        "avc1.640034"
+        "34"
     }
+}
+
+fn h264_profile_idc_hex(h264_profile: Option<&str>) -> &'static str {
+    match h264_profile
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("constrained baseline") => "42e0",
+        Some("baseline") => "4200",
+        Some("extended") => "5800",
+        Some("main") => "4d40",
+        Some("high 10") => "6e00",
+        Some("high 4:2:2") => "7a00",
+        Some("high 4:4:4" | "high 4:4:4 predictive") => "f400",
+        _ => "6400",
+    }
+}
+
+/// Computes the RFC 6381 H.264 High Profile `CODECS` attribute for a track resolution and frame rate.
+///
+/// Uses `width.max(height)`, macroblock frame size (`w.div_ceil(16) * h.div_ceil(16)`), and
+/// macroblocks-per-second (`mb * effective_fps`) so landscape, portrait, and high-frame-rate
+/// streams resolve to accurate H.264 levels.
+pub fn h264_codec_tag(width: u32, height: u32, fps: Option<f64>) -> &'static str {
+    match h264_level_hex(width, height, fps) {
+        "1e" => "avc1.64001e",
+        "1f" => "avc1.64001f",
+        "28" => "avc1.640028",
+        "2a" => "avc1.64002a",
+        "33" => "avc1.640033",
+        _ => "avc1.640034",
+    }
+}
+
+/// Computes the RFC 6381 H.264 `CODECS` attribute preserving the track's actual H.264 profile
+/// (`Constrained Baseline`, `Baseline`, `Main`, `High`, etc.), defaulting to High (`6400`) if unknown.
+pub fn h264_codec_tag_for_profile(
+    width: u32,
+    height: u32,
+    fps: Option<f64>,
+    h264_profile: Option<&str>,
+) -> String {
+    let profile_hex = h264_profile_idc_hex(h264_profile);
+    let level_hex = h264_level_hex(width, height, fps);
+    format!("avc1.{profile_hex}{level_hex}")
 }
 
 /// Generates an HLS v7 multivariant `master.m3u8` referencing `v_{profile}/playlist.m3u8`.
 pub fn build_hls_master_playlist(tracks: &[EncodedTrack], has_audio: bool) -> String {
+    build_hls_master_playlist_with_profiles(tracks, has_audio, &[])
+}
+
+/// Generates an HLS v7 multivariant `master.m3u8` referencing `v_{profile}/playlist.m3u8`
+/// using per-track H.264 profiles when supplied.
+pub fn build_hls_master_playlist_with_profiles(
+    tracks: &[EncodedTrack],
+    has_audio: bool,
+    h264_profiles: &[Option<String>],
+) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
 
-    for track in tracks {
-        let v_codec = h264_codec_tag(track.width, track.height, track.fps);
+    for (idx, track) in tracks.iter().enumerate() {
+        let profile = h264_profiles.get(idx).and_then(|p| p.as_deref());
+        let v_codec = h264_codec_tag_for_profile(track.width, track.height, track.fps, profile);
         let codecs = if has_audio {
             format!("{v_codec},mp4a.40.2")
         } else {
-            v_codec.to_string()
+            v_codec
         };
         let audio_kbps = if has_audio {
             track.audio_kbps.unwrap_or(DEFAULT_AUDIO_KBPS)
@@ -835,6 +959,72 @@ pub fn build_hls_master_playlist(tracks: &[EncodedTrack], has_audio: bool) -> St
     }
 
     out
+}
+
+async fn probe_track_h264_profile(
+    track_path: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<Option<String>> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let mut args = vec![
+        "-v".to_string(),
+        "quiet".to_string(),
+        "-select_streams".to_string(),
+        "V:0".to_string(),
+        "-show_entries".to_string(),
+        "stream=profile".to_string(),
+        "-of".to_string(),
+        "default=noprint_wrappers=1:nokey=1".to_string(),
+        "-i".to_string(),
+        track_path.to_string_lossy().into_owned(),
+    ];
+    harden_user_media_input_args(&mut args);
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(&args);
+
+    match run_sandboxed_command(
+        cmd,
+        SubprocessLimits::for_probe(timeout.min(DEFAULT_PROBE_TIMEOUT)),
+        cancel,
+        None,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => {
+            let profile = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+                .map(ToOwned::to_owned);
+            Ok(profile)
+        }
+        Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+        _ => Ok(None),
+    }
+}
+
+fn validate_shaka_paths(req: &PackageRequest, audio_path: Option<&Path>) -> CoreResult<()> {
+    let check = |label: &str, value: &str| -> CoreResult<()> {
+        if value.contains(',') || value.contains('=') {
+            return Err(CoreError::Validation(format!(
+                "Shaka {label} must not contain ',' or '=' characters: '{value}'"
+            )));
+        }
+        Ok(())
+    };
+    check("output_dir", &req.output_dir.to_string_lossy())?;
+    for track in &req.tracks {
+        check("track.profile_name", &track.profile_name)?;
+        check("track.file_path", &track.file_path.to_string_lossy())?;
+    }
+    if let Some(audio) = audio_path {
+        check("audio_path", &audio.to_string_lossy())?;
+    }
+    Ok(())
 }
 
 fn resolve_packager_concurrency(track_count: usize) -> usize {
@@ -1102,6 +1292,269 @@ mod aes128_tests {
             err.to_string().contains("does not support"),
             "unexpected message: {err}"
         );
-        assert!(!out_dir.exists(), "packager must fail before creating output dir");
+        assert!(
+            !out_dir.exists(),
+            "packager must fail before creating output dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_and_auto_packagers_execute_aes128_key_prep_instead_of_shaka_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let track_path = dir.path().join("video_360p.mp4");
+        tokio::fs::write(&track_path, b"dummy").await.unwrap();
+
+        let base_req = |packager, out_dir: PathBuf, key_hex: &str| PackageRequest {
+            video_id: "vid_reg01".to_string(),
+            tracks: vec![EncodedTrack {
+                profile_name: "360p".into(),
+                codec: Codec::H264,
+                audio_codec: None,
+                width: 640,
+                height: 360,
+                fps: Some(30.0),
+                bitrate_kbps: 800,
+                audio_kbps: None,
+                file_path: track_path.clone(),
+                size_bytes: Some(5),
+            }],
+            output_dir: out_dir,
+            manifest_mode: ManifestMode::Vod,
+            packager,
+            packaging_layout: PackagingLayout::MultiSegment,
+            segment_duration_secs: 2,
+            encryption: Some(EncryptionSpec {
+                scheme: "aes-128".into(),
+                key_id: Some("k1".into()),
+                license_url: Some("/streams/vid_reg01/encryption.key".into()),
+                key_hex: Some(key_hex.into()),
+                iv_hex: Some("0xffeeddccbbaa99887766554433221100".into()),
+            }),
+        };
+
+        // Invalid key_hex proves prepare_aes128_key_files executes (returns Validation, not Shaka guard error).
+        let err_ffmpeg = FfmpegHlsFallbackPackager::new()
+            .package(
+                base_req(
+                    PackagerMode::Ffmpeg,
+                    dir.path().join("out_ffmpeg_bad_key"),
+                    "bad",
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_ffmpeg, CoreError::Validation(_)),
+            "expected Validation from prepare_aes128_key_files, got: {err_ffmpeg:?}"
+        );
+
+        let err_auto = AutoPackager::with_shaka_available(true)
+            .package(
+                base_req(
+                    PackagerMode::Auto,
+                    dir.path().join("out_auto_bad_key"),
+                    "bad",
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_auto, CoreError::Validation(_)),
+            "expected Validation from AutoPackager->Ffmpeg prepare_aes128_key_files, got: {err_auto:?}"
+        );
+
+        // Valid EncryptionSpec with dummy track bytes proceeds to ffmpeg invocation (not Shaka guard).
+        let out_valid = dir.path().join("out_auto_valid_key");
+        let err_valid = AutoPackager::with_shaka_available(true)
+            .package(
+                base_req(
+                    PackagerMode::Auto,
+                    out_valid.clone(),
+                    "00112233445566778899aabbccddeeff",
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err_valid.to_string().contains("does not support"),
+            "must not hit Shaka guard: {err_valid}"
+        );
+        // Output dir must never contain plaintext .key or .keyinfo files.
+        for entry in std::fs::read_dir(&out_valid).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".key") && !name.ends_with(".keyinfo"),
+                "found plaintext key artifact in publishable output_dir: {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_aes128_key_files_uses_sibling_private_dir_strips_0x_iv_and_rejects_bad_uri() {
+        let root = tempfile::tempdir().unwrap();
+        let out_dir = root.path().join("publish_out");
+        tokio::fs::create_dir_all(&out_dir).await.unwrap();
+
+        for bad_uri in [
+            "https://example.com/key\n#EXT-X-ENDLIST",
+            "https://example.com/key\r",
+            "https://example.com/\"key\"",
+            "\nhttps://example.com/key",
+        ] {
+            let enc = EncryptionSpec {
+                scheme: "aes-128".into(),
+                key_id: Some("k1".into()),
+                license_url: Some(bad_uri.into()),
+                key_hex: Some("00112233445566778899aabbccddeeff".into()),
+                iv_hex: None,
+            };
+            let err = prepare_aes128_key_files(&out_dir, &enc).await.unwrap_err();
+            assert!(
+                matches!(err, CoreError::Validation(_)),
+                "expected rejection for license_url {bad_uri:?}, got {err:?}"
+            );
+        }
+
+        for iv in [
+            "0xffeeddccbbaa99887766554433221100",
+            "0XFFEEDDCCBBAA99887766554433221100",
+        ] {
+            let enc = EncryptionSpec {
+                scheme: "aes-128".into(),
+                key_id: Some("k1".into()),
+                license_url: Some("/streams/vid1/encryption.key".into()),
+                key_hex: Some("0x00112233445566778899aabbccddeeff".into()),
+                iv_hex: Some(iv.into()),
+            };
+            let guard = prepare_aes128_key_files(&out_dir, &enc)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(
+                !guard.key_path.starts_with(&out_dir),
+                "key_path '{}' must not be inside output_dir '{}'",
+                guard.key_path.display(),
+                out_dir.display()
+            );
+            assert!(
+                !guard.key_info_path.starts_with(&out_dir),
+                "key_info_path '{}' must not be inside output_dir '{}'",
+                guard.key_info_path.display(),
+                out_dir.display()
+            );
+            assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = std::fs::metadata(guard.key_path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir_mode, 0o700);
+                let key_mode = std::fs::metadata(&guard.key_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(key_mode, 0o600);
+                let info_mode = std::fs::metadata(&guard.key_info_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(info_mode, 0o600);
+            }
+
+            let info_txt = tokio::fs::read_to_string(&guard.key_info_path)
+                .await
+                .unwrap();
+            assert!(
+                info_txt.ends_with("ffeeddccbbaa99887766554433221100\n"),
+                "expected stripped lowercase 32-hex IV without 0x, got: {info_txt:?}"
+            );
+            assert!(!info_txt.contains("0x") && !info_txt.contains("0X"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shaka_packager_rejects_comma_and_equals_in_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_name in ["video,360p.mp4", "video=360p.mp4"] {
+            let track_path = dir.path().join(bad_name);
+            tokio::fs::write(&track_path, b"dummy").await.unwrap();
+            let out_dir = dir.path().join("out");
+            let req = PackageRequest {
+                video_id: "vid_shaka_bad_path".to_string(),
+                tracks: vec![EncodedTrack {
+                    profile_name: "360p".into(),
+                    codec: Codec::H264,
+                    audio_codec: None,
+                    width: 640,
+                    height: 360,
+                    fps: Some(30.0),
+                    bitrate_kbps: 800,
+                    audio_kbps: None,
+                    file_path: track_path,
+                    size_bytes: Some(5),
+                }],
+                output_dir: out_dir.clone(),
+                manifest_mode: ManifestMode::Vod,
+                packager: PackagerMode::Shaka,
+                packaging_layout: PackagingLayout::MultiSegment,
+                segment_duration_secs: 2,
+                encryption: None,
+            };
+            let err = ShakaPackager::new()
+                .package(req, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Validation(_)),
+                "expected Validation for '{bad_name}', got {err:?}"
+            );
+            assert!(!out_dir.exists());
+        }
+
+        let good_track = dir.path().join("video_360p.mp4");
+        tokio::fs::write(&good_track, b"dummy").await.unwrap();
+        for bad_out in ["out,dir", "out=dir"] {
+            let out_dir = dir.path().join(bad_out);
+            let req = PackageRequest {
+                video_id: "vid_shaka_bad_out".to_string(),
+                tracks: vec![EncodedTrack {
+                    profile_name: "360p".into(),
+                    codec: Codec::H264,
+                    audio_codec: None,
+                    width: 640,
+                    height: 360,
+                    fps: Some(30.0),
+                    bitrate_kbps: 800,
+                    audio_kbps: None,
+                    file_path: good_track.clone(),
+                    size_bytes: Some(5),
+                }],
+                output_dir: out_dir.clone(),
+                manifest_mode: ManifestMode::Vod,
+                packager: PackagerMode::Shaka,
+                packaging_layout: PackagingLayout::MultiSegment,
+                segment_duration_secs: 2,
+                encryption: None,
+            };
+            let err = ShakaPackager::new()
+                .package(req, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Validation(_)),
+                "expected Validation for '{bad_out}', got {err:?}"
+            );
+            assert!(!out_dir.exists());
+        }
     }
 }

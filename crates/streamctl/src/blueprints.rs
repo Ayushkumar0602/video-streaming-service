@@ -66,29 +66,33 @@ pub fn render_observability_bundle(
         params.scrape_interval.trim()
     };
 
+    let prom_doc = json!({
+        "global": {
+            "scrape_interval": interval,
+            "evaluation_interval": interval
+        },
+        "scrape_configs": [
+            {
+                "job_name": "stream-control-plane",
+                "metrics_path": "/metrics",
+                "static_configs": [{
+                    "targets": [params.api_target.trim()],
+                    "labels": { "role": "control-plane" }
+                }]
+            },
+            {
+                "job_name": "stream-workers",
+                "metrics_path": "/metrics",
+                "static_configs": [{
+                    "targets": [params.worker_target.trim()],
+                    "labels": { "role": "worker" }
+                }]
+            }
+        ]
+    });
     let prometheus_yml = format!(
-        r#"global:
-  scrape_interval: {interval}
-  evaluation_interval: {interval}
-
-scrape_configs:
-  - job_name: stream-control-plane
-    metrics_path: /metrics
-    # Set authorization.credentials via secret mount if STREAM_OBSERVABILITY__METRICS_AUTH_TOKEN is enabled.
-    static_configs:
-      - targets: ["{api_target}"]
-        labels:
-          role: control-plane
-
-  - job_name: stream-workers
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["{worker_target}"]
-        labels:
-          role: worker
-"#,
-        api_target = params.api_target,
-        worker_target = params.worker_target,
+        "# Set authorization.credentials via secret mount if STREAM_OBSERVABILITY__METRICS_AUTH_TOKEN is enabled.\n{}",
+        serde_yaml::to_string(&prom_doc).map_err(|e| CliError::Validation(e.to_string()))?
     );
 
     let datasource_yaml = r#"apiVersion: 1
@@ -304,7 +308,7 @@ spec:
   enabled: true
   access_key_id: "${{STORAGE_ACCESS_KEY_ID}}"
   secret_access_key: "${{STORAGE_SECRET_ACCESS_KEY}}"
-  secret_ref: "env://STORAGE_SECRET_ACCESS_KEY"
+  secret_ref: "secret://profile/{id}"
 "#
     );
 
@@ -334,7 +338,7 @@ pub fn render_multi_infra_blueprint(
         "ec2-ecs" => {
             let text = format!(
                 r#"# EC2 Control Plane + AWS ECS Fargate Ephemeral Workers
-# 1) Run control-plane on EC2 with --mode api:
+# 1) Run stream-control-plane (or stream-server --mode api) on EC2:
 #    docker run -d --name stream-cp -p 8080:8080 -p 127.0.0.1:9090:9090 \
 #      -e STREAM_SERVER__MODE=api \
 #      -e STREAM_DATABASE__URL="${{STREAM_DATABASE_URL}}" \
@@ -400,10 +404,7 @@ spec:
             });
             let dispatch_yaml = serde_yaml::to_string(&dispatch_crd)
                 .map_err(|e| CliError::Validation(e.to_string()))?;
-            files.insert(
-                "eks-multi-cluster-dispatch.yaml".to_string(),
-                dispatch_yaml,
-            );
+            files.insert("eks-multi-cluster-dispatch.yaml".to_string(), dispatch_yaml);
 
             let pod_security = json!({
                 "runAsNonRoot": true,
@@ -455,7 +456,7 @@ spec:
                                 "containers": [{
                                     "name": "control-plane",
                                     "image": params.api_image,
-                                    "args": ["--config", "/etc/stream/stream.toml", "--mode", "api"],
+                                    "args": ["--config", "/etc/stream/stream.toml"],
                                     "ports": [
                                         { "name": "http", "containerPort": 8080 },
                                         { "name": "admin", "containerPort": 9090 }
@@ -520,8 +521,8 @@ spec:
                 if idx > 0 {
                     k8s_yaml.push_str("---\n");
                 }
-                let rendered = serde_yaml::to_string(doc)
-                    .map_err(|e| CliError::Validation(e.to_string()))?;
+                let rendered =
+                    serde_yaml::to_string(doc).map_err(|e| CliError::Validation(e.to_string()))?;
                 k8s_yaml.push_str(&rendered);
             }
             (
@@ -534,30 +535,31 @@ spec:
             )
         }
         "ec2-lambda-http" => {
+            let doc = json!({
+                "api_version": "streamstudio.io/v1alpha1",
+                "kind": "DispatchPolicy",
+                "metadata": {
+                    "name": "ec2-serverless-http",
+                    "environment": "production"
+                },
+                "spec": {
+                    "topology": "remote_worker",
+                    "worker_executor": "external_webhook",
+                    "accel": "cpu",
+                    "max_concurrent_jobs": 25,
+                    "webhook_url": "https://${WORKER_HTTP_HOST}/invoke",
+                    "webhook_envelope_mode": "signed_stateless",
+                    "worker_image": params.worker_image.trim()
+                }
+            });
+            let yaml =
+                serde_yaml::to_string(&doc).map_err(|e| CliError::Validation(e.to_string()))?;
             let text = format!(
-                r#"# Control Plane (--mode api) + Serverless HTTP Worker (--mode worker-http)
-# Works identically across AWS Lambda Web Adapter, GCP Cloud Run, Knative, or remote VM workers.
-# Worker entrypoint args: ["--config", "/etc/stream/stream.toml", "--mode", "worker-http"]
-# Required worker env:
-#   STREAM_SERVER__HOST=0.0.0.0
-#   STREAM_SERVER__PORT=8081
-#   STREAM_MASTER_KEY=${{STREAM_MASTER_KEY}}
-#   STREAM_DATABASE__URL=${{STREAM_DATABASE_URL}}
-api_version: streamstudio.io/v1alpha1
-kind: DispatchPolicy
-metadata:
-  name: ec2-serverless-http
-  environment: production
-spec:
-  topology: remote_worker
-  worker_executor: external_webhook
-  accel: cpu
-  max_concurrent_jobs: 25
-  webhook_url: "https://${{WORKER_HTTP_HOST}}/invoke"
-  webhook_envelope_mode: signed_job_token
-  worker_image: "{worker_image}"
-"#,
-                worker_image = params.worker_image,
+                "# Control Plane (stream-control-plane) + Serverless HTTP Worker (stream-server --mode worker-http)\n\
+                 # Works identically across AWS Lambda Web Adapter, GCP Cloud Run, Knative, or remote VM workers.\n\
+                 # Worker entrypoint args: [\"--config\", \"/etc/stream/stream.toml\", \"--mode\", \"worker-http\"]\n\
+                 # Required worker env: STREAM_SERVER__HOST=0.0.0.0, STREAM_SERVER__PORT=8081, STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, STREAM_DATABASE__URL\n\
+                 {yaml}"
             );
             (
                 "ec2-lambda-http.yaml".to_string(),
@@ -589,14 +591,14 @@ spec:
 
   control-plane:
     image: {api_image}
-    command: ["--config", "/etc/stream/stream.toml", "--mode", "api"]
+    command: ["--config", "/etc/stream/stream.toml"]
     ports:
       - "8080:8080"
       - "127.0.0.1:9090:9090"
     environment:
       STREAM_SERVER__MODE: api
       STREAM_SERVER__PORT: "8080"
-      STREAM_DATABASE__URL: postgres://stream:${{STREAM_DB_PASSWORD}}@postgres:5432/stream
+      STREAM_DATABASE__URL: "${{STREAM_DATABASE_URL:-postgres://stream:${{STREAM_DB_PASSWORD}}@postgres:5432/stream?sslmode=require}}"
       STREAM_MASTER_KEY: ${{STREAM_MASTER_KEY}}
       STREAM_SECURITY__ADMIN_LISTEN_ADDR: 0.0.0.0:9090
       STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN: "false"
@@ -927,7 +929,9 @@ mod tests {
         assert!(bundle.content.contains("livenessProbe:"));
         assert!(bundle.content.contains("readinessProbe:"));
         assert!(bundle.content.contains("runAsUser: 10001"));
-        assert!(bundle.content.contains("app.kubernetes.io/part-of: stream-studio"));
+        assert!(bundle
+            .content
+            .contains("app.kubernetes.io/part-of: stream-studio"));
 
         let crd_yaml = bundle.files.get("eks-multi-cluster-dispatch.yaml").unwrap();
         let crd_val: serde_yaml::Value = serde_yaml::from_str(crd_yaml).unwrap();
@@ -935,7 +939,8 @@ mod tests {
         assert_eq!(crd_val["spec"]["worker_image"], params.worker_image);
 
         // Observability compose avoids --web.enable-lifecycle and requires ${GRAFANA_ADMIN_PASSWORD}.
-        let obs_compose = render_observability_bundle("compose", &LocalBlueprintParams::default()).unwrap();
+        let obs_compose =
+            render_observability_bundle("compose", &LocalBlueprintParams::default()).unwrap();
         assert!(!obs_compose.content.contains("--web.enable-lifecycle"));
         assert!(obs_compose.content.contains("${GRAFANA_ADMIN_PASSWORD}"));
         assert!(!obs_compose.content.contains("change-me-in-prod"));

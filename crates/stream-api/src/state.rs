@@ -226,6 +226,16 @@ fn require_role_or_bootstrap(
     Ok(())
 }
 
+/// Returns `true` only for cluster-global admins (`admin` role with `tenant_id == None`).
+pub fn is_global_admin(scope: &TenantScope) -> bool {
+    scope.is_admin() && scope.tenant_id.is_none()
+}
+
+/// Returns `true` only for cluster-global operators/admins (`operator`/`admin` role with `tenant_id == None`).
+pub fn is_global_operator(scope: &TenantScope) -> bool {
+    scope.is_operator() && scope.tenant_id.is_none()
+}
+
 /// Validates admin privileges against either [`AuthPolicy`] or `[security].admin_bootstrap_token`.
 pub fn require_admin_access(
     state: &AppState,
@@ -236,8 +246,8 @@ pub fn require_admin_access(
     require_role_or_bootstrap(
         state,
         headers,
-        scope.is_admin(),
-        "admin role is required",
+        is_global_admin(scope),
+        "cluster-global admin role is required",
         action_desc,
     )
 }
@@ -252,8 +262,8 @@ pub fn require_operator_access(
     require_role_or_bootstrap(
         state,
         headers,
-        scope.is_operator(),
-        "operator or admin role is required",
+        is_global_operator(scope),
+        "cluster-global operator or admin role is required",
         action_desc,
     )
 }

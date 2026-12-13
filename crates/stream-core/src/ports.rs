@@ -86,7 +86,7 @@ pub struct CompletedPartSpec {
 }
 
 /// Encryption configuration passed into transcoding/packaging stages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptionSpec {
     pub scheme: String,
     pub key_id: Option<String>,
@@ -95,6 +95,18 @@ pub struct EncryptionSpec {
     pub key_hex: Option<String>,
     #[serde(default)]
     pub iv_hex: Option<String>,
+}
+
+impl std::fmt::Debug for EncryptionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptionSpec")
+            .field("scheme", &self.scheme)
+            .field("key_id", &self.key_id)
+            .field("license_url", &self.license_url)
+            .field("key_hex", &self.key_hex.as_ref().map(|_| "[redacted]"))
+            .field("iv_hex", &self.iv_hex.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 fn default_chunk_segment_secs() -> u32 {
@@ -284,11 +296,24 @@ impl WebhookEvent {
 }
 
 /// Request authentication context passed to [`AuthPolicy::authorize`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthContext {
     pub bearer_token: Option<String>,
     pub api_key: Option<String>,
     pub tenant_hint: Option<String>,
+}
+
+impl std::fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthContext")
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("tenant_hint", &self.tenant_hint)
+            .finish()
+    }
 }
 
 /// Resolved caller/tenant identity returned by [`AuthPolicy::authorize`].
@@ -1399,6 +1424,14 @@ pub trait JobQueue: Send + Sync {
 #[async_trait]
 pub trait MediaInspector: Send + Sync {
     async fn probe(&self, input_path: &Path) -> CoreResult<MediaProbe>;
+
+    async fn probe_with_cancel(
+        &self,
+        input_path: &Path,
+        _cancel: CancellationToken,
+    ) -> CoreResult<MediaProbe> {
+        self.probe(input_path).await
+    }
 }
 
 /// Port for transcoding source media into an ABR ladder and poster thumbnail.

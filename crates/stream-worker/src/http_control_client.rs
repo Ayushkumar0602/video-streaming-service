@@ -361,12 +361,11 @@ impl HttpWorkerControlClient {
 }
 
 /// Resolves the optional >=32-byte worker control bearer token from worker-control environment
-/// variables (`STREAM_WORKER_CONTROL_TOKEN`, `STREAM_DISPATCH_WEBHOOK_SECRET`, `STREAM_MASTER_KEY`).
+/// variables (`STREAM_WORKER_CONTROL_TOKEN`, `STREAM_DISPATCH_WEBHOOK_SECRET`).
 pub fn resolve_worker_control_token_from_env(_cfg: &AppConfig) -> Option<String> {
     for env_key in [
         "STREAM_WORKER_CONTROL_TOKEN",
         "STREAM_DISPATCH_WEBHOOK_SECRET",
-        "STREAM_MASTER_KEY",
     ] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();

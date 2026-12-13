@@ -1,6 +1,8 @@
 //! Vendor-neutral multipart presigned upload & ETag/XML sanitization helpers.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -10,6 +12,7 @@ use stream_core::{
 };
 use zeroize::Zeroizing;
 
+use crate::aws_creds::AwsCredentialChain;
 use crate::factory::pct_encode;
 use crate::ssrf::build_ssrf_safe_http_client;
 
@@ -138,6 +141,8 @@ pub fn build_azblob_block_list_xml(parts: &[CompletedPartSpec]) -> CoreResult<St
     Ok(xml)
 }
 
+const S3_MULTIPART_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Pure-Rust AWS SigV4 multipart signer & client for S3 / R2 / MinIO / GCS-interop.
 #[derive(Clone)]
 pub struct S3MultipartSigner {
@@ -147,6 +152,8 @@ pub struct S3MultipartSigner {
     access_key_id: String,
     secret_access_key: Zeroizing<String>,
     session_token: Option<Zeroizing<String>>,
+    cred_chain: Option<Arc<AwsCredentialChain>>,
+    virtual_host_style: bool,
     client: reqwest::Client,
 }
 
@@ -159,6 +166,8 @@ impl std::fmt::Debug for S3MultipartSigner {
             .field("access_key_id", &"[redacted]")
             .field("secret_access_key", &"[redacted]")
             .field("has_session_token", &self.session_token.is_some())
+            .field("uses_credential_chain", &self.cred_chain.is_some())
+            .field("virtual_host_style", &self.virtual_host_style)
             .finish()
     }
 }
@@ -193,7 +202,8 @@ impl S3MultipartSigner {
             ));
         }
         validate_webhook_target_url("s3.endpoint", &endpoint, allow_private_endpoints)?;
-        let client = build_ssrf_safe_http_client(None, allow_private_endpoints)?;
+        let client =
+            build_ssrf_safe_http_client(Some(S3_MULTIPART_HTTP_TIMEOUT), allow_private_endpoints)?;
         Ok(Self {
             endpoint,
             bucket,
@@ -201,6 +211,45 @@ impl S3MultipartSigner {
             access_key_id,
             secret_access_key,
             session_token: None,
+            cred_chain: None,
+            virtual_host_style: false,
+            client,
+        })
+    }
+
+    /// Builds an [`S3MultipartSigner`] backed by [`AwsCredentialChain`] (env -> ECS -> IRSA -> IMDSv2).
+    pub fn from_credential_chain(
+        endpoint: impl Into<String>,
+        bucket: impl Into<String>,
+        region: impl Into<String>,
+        chain: AwsCredentialChain,
+        allow_private_endpoints: bool,
+    ) -> CoreResult<Self> {
+        let endpoint = endpoint.into().trim().trim_end_matches('/').to_string();
+        let bucket = bucket.into().trim().trim_matches('/').to_string();
+        let region_raw = region.into();
+        let region = if region_raw.trim().is_empty() {
+            "us-east-1".to_string()
+        } else {
+            region_raw.trim().to_string()
+        };
+        if endpoint.is_empty() || bucket.is_empty() {
+            return Err(CoreError::Validation(
+                "S3 multipart signer requires non-empty endpoint and bucket".into(),
+            ));
+        }
+        validate_webhook_target_url("s3.endpoint", &endpoint, allow_private_endpoints)?;
+        let client =
+            build_ssrf_safe_http_client(Some(S3_MULTIPART_HTTP_TIMEOUT), allow_private_endpoints)?;
+        Ok(Self {
+            endpoint,
+            bucket,
+            region,
+            access_key_id: String::new(),
+            secret_access_key: Zeroizing::new(String::new()),
+            session_token: None,
+            cred_chain: Some(Arc::new(chain)),
+            virtual_host_style: false,
             client,
         })
     }
@@ -213,14 +262,57 @@ impl S3MultipartSigner {
         self
     }
 
+    /// Enables or disables S3 virtual-hosted-style URLs (`https://{bucket}.{endpoint}/{key}`).
+    pub fn with_virtual_host_style(mut self, enabled: bool) -> Self {
+        self.virtual_host_style = enabled;
+        self
+    }
+
+    async fn resolve_signing_creds(
+        &self,
+    ) -> CoreResult<(String, Zeroizing<String>, Option<Zeroizing<String>>)> {
+        if let Some(ref chain) = self.cred_chain {
+            let resolved = chain.resolve_for_region(&self.region).await?;
+            return Ok((
+                resolved.access_key_id.clone(),
+                Zeroizing::new(resolved.secret_access_key.clone()),
+                resolved.session_token.clone().map(Zeroizing::new),
+            ));
+        }
+        Ok((
+            self.access_key_id.clone(),
+            self.secret_access_key.clone(),
+            self.session_token.clone(),
+        ))
+    }
+
+    fn resolve_signing_creds_sync(
+        &self,
+    ) -> CoreResult<(String, Zeroizing<String>, Option<Zeroizing<String>>)> {
+        if let Some(ref chain) = self.cred_chain {
+            let resolved = chain.try_resolve_cached_sync().ok_or_else(|| {
+                CoreError::External(
+                    "dynamic AWS credentials are not cached yet; use async presign method".into(),
+                )
+            })?;
+            return Ok((
+                resolved.access_key_id.clone(),
+                Zeroizing::new(resolved.secret_access_key.clone()),
+                resolved.session_token.clone().map(Zeroizing::new),
+            ));
+        }
+        Ok((
+            self.access_key_id.clone(),
+            self.secret_access_key.clone(),
+            self.session_token.clone(),
+        ))
+    }
+
     fn parse_host_and_uri(&self, clean_key: &str) -> CoreResult<(String, String, String)> {
         let parsed = reqwest::Url::parse(&self.endpoint).map_err(|err| {
             CoreError::Validation(format!("invalid S3 endpoint '{}': {err}", self.endpoint))
         })?;
-        let host_header = match parsed.port() {
-            Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("s3.amazonaws.com")),
-            None => parsed.host_str().unwrap_or("s3.amazonaws.com").to_string(),
-        };
+        let base_host = parsed.host_str().unwrap_or("s3.amazonaws.com");
         let base_path = parsed.path().trim_end_matches('/');
         let encoded_key = clean_key
             .trim_start_matches('/')
@@ -228,31 +320,55 @@ impl S3MultipartSigner {
             .map(|seg| pct_encode(seg, false))
             .collect::<Vec<_>>()
             .join("/");
-        let canonical_uri = format!(
-            "{base_path}/{}/{encoded_key}",
-            pct_encode(&self.bucket, false)
-        );
-        let full_base = format!(
-            "{}/{}/{}",
-            self.endpoint,
-            pct_encode(&self.bucket, false),
-            encoded_key
-        );
-        Ok((host_header, canonical_uri, full_base))
+        if self.virtual_host_style {
+            let bucket_prefix = format!("{}.", self.bucket);
+            let vhost = if base_host.starts_with(&bucket_prefix) {
+                base_host.to_string()
+            } else {
+                format!("{}.{}", self.bucket, base_host)
+            };
+            let host_header = match parsed.port() {
+                Some(p) => format!("{vhost}:{p}"),
+                None => vhost,
+            };
+            let canonical_uri = format!("{base_path}/{encoded_key}");
+            let full_base = format!(
+                "{}://{host_header}{base_path}/{encoded_key}",
+                parsed.scheme()
+            );
+            Ok((host_header, canonical_uri, full_base))
+        } else {
+            let host_header = match parsed.port() {
+                Some(p) => format!("{base_host}:{p}"),
+                None => base_host.to_string(),
+            };
+            let canonical_uri = format!(
+                "{base_path}/{}/{encoded_key}",
+                pct_encode(&self.bucket, false)
+            );
+            let full_base = format!(
+                "{}/{}/{}",
+                self.endpoint,
+                pct_encode(&self.bucket, false),
+                encoded_key
+            );
+            Ok((host_header, canonical_uri, full_base))
+        }
     }
 
-    fn signing_key(&self, datestamp: &str) -> CoreResult<Vec<u8>> {
-        let k_date = hmac_sha256(
-            format!("AWS4{}", self.secret_access_key.as_str()).as_bytes(),
-            datestamp.as_bytes(),
-        )?;
+    fn signing_key_for_secret(&self, secret: &str, datestamp: &str) -> CoreResult<Vec<u8>> {
+        let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), datestamp.as_bytes())?;
         let k_region = hmac_sha256(&k_date, self.region.as_bytes())?;
         let k_service = hmac_sha256(&k_region, b"s3")?;
         hmac_sha256(&k_service, b"aws4_request")
     }
 
-    fn sign_header_request(
+    #[allow(clippy::too_many_arguments)]
+    fn sign_header_request_with_creds(
         &self,
+        access_key_id: &str,
+        secret_access_key: &str,
+        session_token: Option<&str>,
         method: &str,
         canonical_uri: &str,
         canonical_query: &str,
@@ -263,11 +379,10 @@ impl S3MultipartSigner {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let datestamp = now.format("%Y%m%d").to_string();
         let payload_hash = hex::encode(Sha256::digest(payload));
-        let (canonical_headers, signed_headers) = match self.session_token.as_deref() {
+        let (canonical_headers, signed_headers) = match session_token {
             Some(tok) => (
                 format!(
-                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{}\n",
-                    tok.as_str()
+                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{tok}\n",
                 ),
                 "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
             ),
@@ -284,17 +399,68 @@ impl S3MultipartSigner {
         let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
         let scope = format!("{datestamp}/{}/s3/aws4_request", self.region);
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
-        let k_signing = self.signing_key(&datestamp)?;
+        let k_signing = self.signing_key_for_secret(secret_access_key, &datestamp)?;
         let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
         let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
-            self.access_key_id
+            "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
         );
         Ok((auth, amz_date, payload_hash))
     }
 
     pub fn presign_upload_part(
         &self,
+        key: &str,
+        multipart_upload_id: &str,
+        part_number: u32,
+        content_length: Option<u64>,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> CoreResult<SignedPartTarget> {
+        let (access_key_id, secret_access_key, session_token) =
+            self.resolve_signing_creds_sync()?;
+        self.presign_upload_part_with_creds(
+            &access_key_id,
+            secret_access_key.as_str(),
+            session_token.as_deref().map(|s| s.as_str()),
+            key,
+            multipart_upload_id,
+            part_number,
+            content_length,
+            expires_in_secs,
+            now,
+        )
+    }
+
+    pub async fn presign_upload_part_async(
+        &self,
+        key: &str,
+        multipart_upload_id: &str,
+        part_number: u32,
+        content_length: Option<u64>,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> CoreResult<SignedPartTarget> {
+        let (access_key_id, secret_access_key, session_token) =
+            self.resolve_signing_creds().await?;
+        self.presign_upload_part_with_creds(
+            &access_key_id,
+            secret_access_key.as_str(),
+            session_token.as_deref().map(|s| s.as_str()),
+            key,
+            multipart_upload_id,
+            part_number,
+            content_length,
+            expires_in_secs,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn presign_upload_part_with_creds(
+        &self,
+        access_key_id: &str,
+        secret_access_key: &str,
+        session_token: Option<&str>,
         key: &str,
         multipart_upload_id: &str,
         part_number: u32,
@@ -312,7 +478,7 @@ impl S3MultipartSigner {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let datestamp = now.format("%Y%m%d").to_string();
         let scope = format!("{datestamp}/{}/s3/aws4_request", self.region);
-        let credential = format!("{}/{scope}", self.access_key_id);
+        let credential = format!("{access_key_id}/{scope}");
         let ttl_str = ttl.to_string();
         let part_str = part_number.to_string();
 
@@ -330,8 +496,8 @@ impl S3MultipartSigner {
         params.insert("X-Amz-Credential", &credential);
         params.insert("X-Amz-Date", &amz_date);
         params.insert("X-Amz-Expires", &ttl_str);
-        if let Some(tok) = self.session_token.as_deref() {
-            params.insert("X-Amz-Security-Token", tok.as_str());
+        if let Some(tok) = session_token {
+            params.insert("X-Amz-Security-Token", tok);
         }
         params.insert("X-Amz-SignedHeaders", signed_headers);
         params.insert("partNumber", &part_str);
@@ -348,7 +514,7 @@ impl S3MultipartSigner {
         );
         let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
-        let k_signing = self.signing_key(&datestamp)?;
+        let k_signing = self.signing_key_for_secret(secret_access_key, &datestamp)?;
         let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
         let url = format!("{full_base}?{canonical_query}&X-Amz-Signature={sig}");
 
@@ -370,6 +536,50 @@ impl S3MultipartSigner {
     /// so reverse-proxied object stores sign the browser-visible `Host` header.
     pub fn presign_get_at(
         &self,
+        endpoint_override: Option<&str>,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> CoreResult<String> {
+        let (access_key_id, secret_access_key, session_token) =
+            self.resolve_signing_creds_sync()?;
+        self.presign_get_at_with_creds(
+            &access_key_id,
+            secret_access_key.as_str(),
+            session_token.as_deref().map(|s| s.as_str()),
+            endpoint_override,
+            key,
+            expires_in_secs,
+            now,
+        )
+    }
+
+    pub async fn presign_get_at_async(
+        &self,
+        endpoint_override: Option<&str>,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> CoreResult<String> {
+        let (access_key_id, secret_access_key, session_token) =
+            self.resolve_signing_creds().await?;
+        self.presign_get_at_with_creds(
+            &access_key_id,
+            secret_access_key.as_str(),
+            session_token.as_deref().map(|s| s.as_str()),
+            endpoint_override,
+            key,
+            expires_in_secs,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn presign_get_at_with_creds(
+        &self,
+        access_key_id: &str,
+        secret_access_key: &str,
+        session_token: Option<&str>,
         endpoint_override: Option<&str>,
         key: &str,
         expires_in_secs: u64,
@@ -404,7 +614,7 @@ impl S3MultipartSigner {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let datestamp = now.format("%Y%m%d").to_string();
         let scope = format!("{datestamp}/{}/s3/aws4_request", self.region);
-        let credential = format!("{}/{scope}", self.access_key_id);
+        let credential = format!("{access_key_id}/{scope}");
         let ttl_str = ttl.to_string();
 
         let mut params: BTreeMap<&str, &str> = BTreeMap::new();
@@ -412,8 +622,8 @@ impl S3MultipartSigner {
         params.insert("X-Amz-Credential", &credential);
         params.insert("X-Amz-Date", &amz_date);
         params.insert("X-Amz-Expires", &ttl_str);
-        if let Some(tok) = self.session_token.as_deref() {
-            params.insert("X-Amz-Security-Token", tok.as_str());
+        if let Some(tok) = session_token {
+            params.insert("X-Amz-Security-Token", tok);
         }
         params.insert("X-Amz-SignedHeaders", "host");
 
@@ -428,7 +638,7 @@ impl S3MultipartSigner {
         );
         let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
-        let k_signing = self.signing_key(&datestamp)?;
+        let k_signing = self.signing_key_for_secret(secret_access_key, &datestamp)?;
         let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
         Ok(format!(
             "{full_base}?{canonical_query}&X-Amz-Signature={sig}"
@@ -440,9 +650,14 @@ impl S3MultipartSigner {
         key: &str,
         content_type: Option<&str>,
     ) -> CoreResult<String> {
+        let (access_key_id, secret_access_key, session_token) =
+            self.resolve_signing_creds().await?;
         let (host, canonical_uri, full_base) = self.parse_host_and_uri(key)?;
         let canonical_query = "uploads=";
-        let (auth, amz_date, payload_hash) = self.sign_header_request(
+        let (auth, amz_date, payload_hash) = self.sign_header_request_with_creds(
+            &access_key_id,
+            secret_access_key.as_str(),
+            session_token.as_deref().map(|s| s.as_str()),
             "POST",
             &canonical_uri,
             canonical_query,
@@ -457,7 +672,7 @@ impl S3MultipartSigner {
             .header("Authorization", auth)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash);
-        if let Some(tok) = self.session_token.as_deref() {
+        if let Some(tok) = session_token.as_deref() {
             req = req.header("x-amz-security-token", tok.as_str());
         }
         if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
@@ -486,9 +701,14 @@ impl S3MultipartSigner {
         parts: &[CompletedPartSpec],
     ) -> CoreResult<()> {
         let xml_body = build_complete_multipart_xml(parts)?;
+        let (access_key_id, secret_access_key, session_token) =
+            self.resolve_signing_creds().await?;
         let (host, canonical_uri, full_base) = self.parse_host_and_uri(key)?;
         let canonical_query = format!("uploadId={}", pct_encode(multipart_upload_id, true));
-        let (auth, amz_date, payload_hash) = self.sign_header_request(
+        let (auth, amz_date, payload_hash) = self.sign_header_request_with_creds(
+            &access_key_id,
+            secret_access_key.as_str(),
+            session_token.as_deref().map(|s| s.as_str()),
             "POST",
             &canonical_uri,
             &canonical_query,
@@ -504,16 +724,12 @@ impl S3MultipartSigner {
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash)
             .header("Content-Type", "application/xml");
-        if let Some(tok) = self.session_token.as_deref() {
+        if let Some(tok) = session_token.as_deref() {
             req = req.header("x-amz-security-token", tok.as_str());
         }
-        let resp = req
-            .body(xml_body)
-            .send()
-            .await
-            .map_err(|err| {
-                CoreError::Storage(format!("S3 CompleteMultipartUpload failed: {err}"))
-            })?;
+        let resp = req.body(xml_body).send().await.map_err(|err| {
+            CoreError::Storage(format!("S3 CompleteMultipartUpload failed: {err}"))
+        })?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() || body.contains("<Error>") {
@@ -530,9 +746,14 @@ impl S3MultipartSigner {
         key: &str,
         multipart_upload_id: &str,
     ) -> CoreResult<()> {
+        let (access_key_id, secret_access_key, session_token) =
+            self.resolve_signing_creds().await?;
         let (host, canonical_uri, full_base) = self.parse_host_and_uri(key)?;
         let canonical_query = format!("uploadId={}", pct_encode(multipart_upload_id, true));
-        let (auth, amz_date, payload_hash) = self.sign_header_request(
+        let (auth, amz_date, payload_hash) = self.sign_header_request_with_creds(
+            &access_key_id,
+            secret_access_key.as_str(),
+            session_token.as_deref().map(|s| s.as_str()),
             "DELETE",
             &canonical_uri,
             &canonical_query,
@@ -547,7 +768,7 @@ impl S3MultipartSigner {
             .header("Authorization", auth)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash);
-        if let Some(tok) = self.session_token.as_deref() {
+        if let Some(tok) = session_token.as_deref() {
             req = req.header("x-amz-security-token", tok.as_str());
         }
         let resp = req
@@ -840,5 +1061,45 @@ mod tests {
         assert!(!signed_no_tok.url.contains("X-Amz-Security-Token"));
         assert!(signed_no_tok.url.contains("X-Amz-SignedHeaders=host&"));
         assert_ne!(signed.url, signed_no_tok.url);
+    }
+
+    #[tokio::test]
+    async fn s3_multipart_signer_supports_virtual_host_style_and_credential_chain() {
+        use crate::aws_creds::ResolvedAwsCredentials;
+
+        let chain = AwsCredentialChain::from_static(ResolvedAwsCredentials {
+            access_key_id: "ASIACHAIN123".into(),
+            secret_access_key: "chain-secret-key".into(),
+            session_token: Some("chain-sts-tok".into()),
+            expires_at: None,
+        });
+        let signer = S3MultipartSigner::from_credential_chain(
+            "https://s3.us-east-1.amazonaws.com",
+            "media-bucket",
+            "us-east-1",
+            chain,
+            false,
+        )
+        .unwrap()
+        .with_virtual_host_style(true);
+
+        let fixed_now = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let part = signer
+            .presign_upload_part_async("uploads/u1/raw", "uid1", 1, Some(5_242_880), 300, fixed_now)
+            .await
+            .unwrap();
+        assert!(part
+            .url
+            .starts_with("https://media-bucket.s3.us-east-1.amazonaws.com/uploads/u1/raw?"));
+        assert!(part.url.contains("X-Amz-Credential=ASIACHAIN123%2F"));
+        assert!(part.url.contains("X-Amz-Security-Token=chain-sts-tok"));
+
+        let get_url = signer
+            .presign_get_at_async(None, "videos/v1/master.m3u8", 300, fixed_now)
+            .await
+            .unwrap();
+        assert!(get_url
+            .starts_with("https://media-bucket.s3.us-east-1.amazonaws.com/videos/v1/master.m3u8?"));
+        assert!(get_url.contains("X-Amz-Security-Token=chain-sts-tok"));
     }
 }

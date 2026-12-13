@@ -33,6 +33,20 @@ pub fn should_split_for_gop_density(mean_gop_secs: f64, chunk_secs: u32) -> bool
     mean_gop_secs <= f64::from(chunk_secs.max(1)) * 2.0
 }
 
+/// Returns `true` when probed GOP density (`mean_gop_secs`) is safe for splitting at `chunk_secs`.
+/// When `mean_gop_secs` is `None` on a video longer than `2 * chunk_secs`, fewer than 2 keyframes
+/// were found in the probed window, so it is treated as sparse-GOP and falls back to single-pass.
+pub fn should_split_for_probed_gop(
+    mean_gop_secs: Option<f64>,
+    duration_secs: f64,
+    chunk_secs: u32,
+) -> bool {
+    match mean_gop_secs {
+        Some(gop) => should_split_for_gop_density(gop, chunk_secs),
+        None => duration_secs.is_finite() && duration_secs <= f64::from(chunk_secs.max(1)) * 2.0,
+    }
+}
+
 /// Builds the single-pass `ffmpeg` argument list for extracting and encoding `audio.m4a` once.
 ///
 /// Uses `aresample=async=1:first_pts=0` alongside `-avoid_negative_ts make_zero` so non-zero
@@ -56,7 +70,7 @@ pub fn build_audio_extract_args_with_start_offset(
     let kbps = audio_kbps.max(32);
     let audio_filter = if av_start_offset_secs.is_finite() && av_start_offset_secs > 0.001 {
         format!(
-            "atrim=start={av_start_offset_secs:.6},asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+            "asetpts=PTS-STARTPTS,atrim=start={av_start_offset_secs:.6},asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
         )
     } else if av_start_offset_secs.is_finite() && av_start_offset_secs < -0.001 {
         let delay_ms = ((-av_start_offset_secs) * 1000.0).round() as u64;
@@ -122,7 +136,7 @@ pub fn build_gop_split_args_with_reset(
         "-i".to_string(),
         input_path.to_string_lossy().into_owned(),
         "-map".to_string(),
-        "0:v:0".to_string(),
+        "0:V:0".to_string(),
         "-an".to_string(),
         "-c:v".to_string(),
         "copy".to_string(),
@@ -166,6 +180,7 @@ pub fn build_chunk_video_args_with_options(
             preset,
             threads,
             supports_hw_scale: false,
+            tonemap_hdr: false,
         },
     )
 }
@@ -223,6 +238,32 @@ pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> 
                 path.display()
             )));
         }
+        if path.is_absolute()
+            || raw.starts_with('/')
+            || raw.starts_with('\\')
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+            || raw.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(CoreError::Validation(format!(
+                "concat chunk path must be a relative path without '..' traversal: '{}'",
+                path.display()
+            )));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Validation(format!(
+                    "concat chunk path must not be a symbolic link: '{}'",
+                    path.display()
+                )));
+            }
+        }
         let escaped = raw.replace('\'', "'\\''");
         out.push_str(&format!("file '{escaped}'\n"));
     }
@@ -264,7 +305,7 @@ fn build_concat_args_inner(
         "-f".to_string(),
         "concat".to_string(),
         "-safe".to_string(),
-        "0".to_string(),
+        "1".to_string(),
         "-i".to_string(),
         list_file.to_string_lossy().into_owned(),
         "-c".to_string(),
@@ -314,6 +355,7 @@ mod tests {
                 },
             ],
             target_fps: 30,
+            target_fps_rational: None,
             max_fps: None,
             include_audio: true,
             segment_duration_secs: 2,
@@ -352,6 +394,9 @@ mod tests {
             "/tmp/bad\nchunk.mp4",
             "/tmp/bad\rchunk.mp4",
             "/tmp/bad\0chunk.mp4",
+            "/abs/chunk.mp4",
+            "../escape.mp4",
+            "out_0000/../escape.mp4",
         ] {
             let bad_paths = vec![PathBuf::from(bad)];
             assert!(
@@ -361,6 +406,19 @@ mod tests {
                 ),
                 "expected rejection for path {bad:?}"
             );
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real_file = dir.path().join("real.mp4");
+            std::fs::write(&real_file, b"ok").unwrap();
+            let link_file = dir.path().join("link.mp4");
+            std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+            assert!(matches!(
+                build_concat_list_content(&[link_file]),
+                Err(CoreError::Validation(_))
+            ));
         }
 
         let files = vec![
@@ -404,7 +462,8 @@ mod tests {
             20,
         )
         .join(" ");
-        assert!(split.contains("-an -c:v copy -f segment -segment_time 20 -reset_timestamps 1"));
+        assert!(split
+            .contains("-map 0:V:0 -an -c:v copy -f segment -segment_time 20 -reset_timestamps 1"));
         assert!(split.contains("/tmp/chunks/chunk_%04d.mkv"));
 
         let split_clamped = build_gop_split_args(
@@ -436,7 +495,7 @@ mod tests {
             Path::new("/tmp/out/video_720p.mp4"),
         )
         .join(" ");
-        assert!(concat.contains("-f concat -safe 0 -i /tmp/chunks/concat_720p.txt -c copy -movflags +faststart /tmp/out/video_720p.mp4"));
+        assert!(concat.contains("-f concat -safe 1 -i /tmp/chunks/concat_720p.txt -c copy -movflags +faststart /tmp/out/video_720p.mp4"));
     }
 
     #[test]
@@ -468,7 +527,7 @@ mod tests {
             0.042,
         )
         .join(" ");
-        assert!(trim_audio.contains("atrim=start=0.042000,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"));
+        assert!(trim_audio.contains("asetpts=PTS-STARTPTS,atrim=start=0.042000,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"));
 
         let delay_audio = build_audio_extract_args_with_start_offset(
             Path::new("/tmp/in.mp4"),
@@ -494,5 +553,9 @@ mod tests {
         assert!(should_split_for_gop_density(4.0, 20));
         assert!(should_split_for_gop_density(40.0, 20));
         assert!(!should_split_for_gop_density(45.0, 20));
+        assert!(!should_split_for_probed_gop(None, 120.0, 20));
+        assert!(should_split_for_probed_gop(None, 30.0, 20));
+        assert!(!should_split_for_probed_gop(Some(45.0), 120.0, 20));
+        assert!(should_split_for_probed_gop(Some(4.0), 120.0, 20));
     }
 }

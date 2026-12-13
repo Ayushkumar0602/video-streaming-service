@@ -1,5 +1,6 @@
 //! OpenDAL-backed [`StorageBackend`] implementation for LocalFS and S3-compatible object stores.
 
+pub mod aws_creds;
 pub mod cipher;
 pub mod cluster;
 pub mod edge;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+pub use aws_creds::{AwsCredentialChain, ResolvedAwsCredentials};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 pub use cipher::{
@@ -53,9 +55,10 @@ use crate::upload::UploadCoordinator;
 /// Bounded buffer size (64 KiB) used for streaming reads and writes.
 pub(crate) const IO_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Uniform multipart upload part size (8 MiB) required by S3-compatible stores such as Cloudflare R2,
-/// which enforce identical byte lengths across all non-trailing multipart parts.
-pub(crate) const S3_MULTIPART_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+/// Uniform multipart upload part size (5 MiB) matching `upload.rs` (`5 MiB x 2` bounded buffers),
+/// satisfying S3/R2 minimum 5 MiB part size while keeping per-stream memory bounded at 10 MiB.
+pub(crate) const S3_MULTIPART_CHUNK_SIZE: usize = 5 * 1024 * 1024;
+pub(crate) const S3_MULTIPART_CONCURRENT: usize = 2;
 
 /// Object/filesystem storage adapter implementing [`StorageBackend`] via Apache OpenDAL.
 #[derive(Clone, Debug)]
@@ -96,7 +99,7 @@ impl OpenDalStorage {
         let base_op = if cfg.backend == StorageBackendKind::Local {
             base_op
         } else {
-            let transport = build_ssrf_safe_http_transporter(None, false)?;
+            let transport = build_ssrf_safe_http_transporter(None, cfg.allow_private_endpoints)?;
             base_op.with_context(OperationContext::new().with_http_transport(transport))
         };
 
@@ -105,6 +108,7 @@ impl OpenDalStorage {
             .layer(RetryLayer::default());
 
         let upload = UploadCoordinator::new(cfg.backend, op.clone(), local_root.clone())?;
+        let custom_presigner = factory::build_custom_presigner_from_config(cfg)?;
         let s3_multipart = build_s3_multipart_from_config(cfg);
 
         Ok(Self {
@@ -113,7 +117,7 @@ impl OpenDalStorage {
             backend: cfg.backend,
             public_base_url,
             upload,
-            custom_presigner: None,
+            custom_presigner,
             s3_multipart,
         })
     }
@@ -287,12 +291,6 @@ fn build_s3_multipart_from_config(cfg: &StorageConfig) -> Option<Arc<S3Multipart
     if bucket.is_empty() {
         return None;
     }
-    let access_key = std::env::var("AWS_ACCESS_KEY_ID")
-        .or_else(|_| std::env::var("S3_ACCESS_KEY_ID"))
-        .ok()?;
-    let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-        .or_else(|_| std::env::var("S3_SECRET_ACCESS_KEY"))
-        .ok()?;
     let region = cfg
         .s3_region
         .as_deref()
@@ -306,19 +304,33 @@ fn build_s3_multipart_from_config(cfg: &StorageConfig) -> Option<Arc<S3Multipart
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&default_endpoint);
-    let session_token = std::env::var("AWS_SESSION_TOKEN")
-        .or_else(|_| std::env::var("S3_SESSION_TOKEN"))
-        .ok();
-    S3MultipartSigner::new(
+    if let (Ok(access_key), Ok(secret_key)) = (
+        std::env::var("AWS_ACCESS_KEY_ID").or_else(|_| std::env::var("S3_ACCESS_KEY_ID")),
+        std::env::var("AWS_SECRET_ACCESS_KEY").or_else(|_| std::env::var("S3_SECRET_ACCESS_KEY")),
+    ) {
+        let session_token = std::env::var("AWS_SESSION_TOKEN")
+            .or_else(|_| std::env::var("S3_SESSION_TOKEN"))
+            .ok();
+        return S3MultipartSigner::new(
+            endpoint,
+            bucket,
+            region,
+            access_key,
+            secret_key,
+            cfg.allow_private_endpoints,
+        )
+        .ok()
+        .map(|signer| Arc::new(signer.with_session_token(session_token)));
+    }
+    S3MultipartSigner::from_credential_chain(
         endpoint,
         bucket,
         region,
-        access_key,
-        secret_key,
+        AwsCredentialChain::new().with_default_region(region),
         cfg.allow_private_endpoints,
     )
     .ok()
-    .map(|signer| Arc::new(signer.with_session_token(session_token)))
+    .map(Arc::new)
 }
 
 /// RAII guard that aborts an uncommitted `put_stream` writer and deletes any partial object
@@ -366,7 +378,7 @@ impl StorageBackend for OpenDalStorage {
             self.op
                 .writer_with(key)
                 .chunk(S3_MULTIPART_CHUNK_SIZE)
-                .concurrent(4)
+                .concurrent(S3_MULTIPART_CONCURRENT)
                 .await
         } else {
             self.op.writer(key).await
@@ -669,7 +681,8 @@ impl StorageBackend for OpenDalStorage {
                 (&self.s3_multipart, &self.public_base_url)
             {
                 return signer
-                    .presign_get_at(Some(pub_base), clean, expires_in_secs, Utc::now())
+                    .presign_get_at_async(Some(pub_base), clean, expires_in_secs, Utc::now())
+                    .await
                     .map(Some);
             }
         }
@@ -749,7 +762,7 @@ impl StorageBackend for OpenDalStorage {
         }
         if let Some(ref signer) = self.s3_multipart {
             return signer
-                .presign_upload_part(
+                .presign_upload_part_async(
                     key,
                     multipart_upload_id,
                     part_number,
@@ -757,6 +770,7 @@ impl StorageBackend for OpenDalStorage {
                     expires_in_secs,
                     Utc::now(),
                 )
+                .await
                 .map(Some);
         }
         Ok(None)
@@ -1051,5 +1065,90 @@ mod tests {
             storage.stat("uploads/orphan_up/staging").await,
             Err(CoreError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn from_config_honors_allow_private_endpoints_for_s3_transport() {
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<hyper::body::Incoming>| async {
+                        Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = StorageConfig {
+            backend: StorageBackendKind::S3,
+            s3_bucket: Some("private-bucket".into()),
+            s3_region: Some("us-east-1".into()),
+            s3_endpoint: Some(format!("http://{addr}")),
+            allow_private_endpoints: false,
+            ..StorageConfig::default()
+        };
+        let blocked = OpenDalStorage::from_config(&cfg).await.unwrap();
+        let blocked_err = blocked
+            .put_bytes("videos/v1/test.txt", Bytes::from_static(b"hi"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blocked_err, CoreError::Unauthorized(_)),
+            "got {blocked_err:?}"
+        );
+
+        cfg.allow_private_endpoints = true;
+        let allowed = OpenDalStorage::from_config(&cfg).await.unwrap();
+        // With allow_private_endpoints = true, request reaches mock S3 (does not fail with SSRF PermissionDenied).
+        let res = allowed
+            .put_bytes("videos/v1/test.txt", Bytes::from_static(b"hi"))
+            .await;
+        assert!(
+            !matches!(res, Err(CoreError::Unauthorized(_))),
+            "private endpoint should not be SSRF-blocked when allow_private_endpoints=true: {res:?}"
+        );
+    }
+
+    #[cfg(feature = "azblob")]
+    #[tokio::test]
+    async fn from_config_wires_azblob_credentials_and_sas_presigner() {
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine as _;
+
+        let key_b64 = BASE64_STANDARD.encode(b"0123456789abcdef0123456789abcdef");
+        std::env::set_var("AZURE_STORAGE_ACCOUNT_NAME", "acctcfg");
+        std::env::set_var("AZURE_STORAGE_ACCOUNT_KEY", &key_b64);
+        let cfg = StorageConfig {
+            backend: StorageBackendKind::Azblob,
+            s3_bucket: Some("media-container".into()),
+            s3_endpoint: Some("http://127.0.0.1:10000/acctcfg".into()),
+            allow_private_endpoints: true,
+            ..StorageConfig::default()
+        };
+        let storage = OpenDalStorage::from_config(&cfg).await.unwrap();
+        std::env::remove_var("AZURE_STORAGE_ACCOUNT_NAME");
+        std::env::remove_var("AZURE_STORAGE_ACCOUNT_KEY");
+
+        let presigned = storage
+            .presign_get("videos/v1/master.m3u8", 300)
+            .await
+            .unwrap()
+            .expect("from_config azblob should wire AzureBlobSasSigner");
+        assert!(presigned.contains("sv=2022-11-02"));
+        assert!(presigned.contains("sig="));
     }
 }

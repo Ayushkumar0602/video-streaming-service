@@ -20,9 +20,31 @@ pub struct AbrPlan {
     pub rungs: Vec<PlannedRung>,
     pub target_fps: u32,
     #[serde(default)]
+    pub target_fps_rational: Option<(u32, u32)>,
+    #[serde(default)]
     pub max_fps: Option<u32>,
     pub include_audio: bool,
     pub segment_duration_secs: u32,
+}
+
+impl AbrPlan {
+    /// Returns the exact planned output frame rate as `f64`, preserving rational NTSC rates
+    /// (`24000/1001`, `30000/1001`, `60000/1001`) when available.
+    pub fn effective_fps(&self) -> f64 {
+        match self.target_fps_rational {
+            Some((num, den)) if num > 0 && den > 0 => f64::from(num) / f64::from(den),
+            _ => f64::from(self.target_fps),
+        }
+    }
+
+    /// Formats the planned output frame rate as an FFmpeg `-r` / `fps=` rational or integer string.
+    pub fn ffmpeg_fps_arg(&self) -> String {
+        match self.target_fps_rational {
+            Some((num, 1)) if num > 0 => num.to_string(),
+            Some((num, den)) if num > 0 && den > 1 => format!("{num}/{den}"),
+            _ => self.target_fps.to_string(),
+        }
+    }
 }
 
 /// Pure domain service computing a no-upscale ABR ladder from probed media geometry.
@@ -70,30 +92,45 @@ pub fn can_remux_compatible_rung(probe: &MediaProbe, rung: &PlannedRung) -> bool
 }
 
 /// Enforces `can_remux_compatible_rung` plus deep H.264 level (`<= 42`), source bitrate
-/// (`<= rung.profile.maxrate_kbps`), and GOP duration (`<= segment_duration_secs`) checks.
+/// (`<= rung.profile.maxrate_kbps`), and GOP duration (`<= segment_duration_secs`) checks,
+/// failing closed when `constraints` or required probe metrics are missing.
 pub fn can_remux_compatible_rung_with_constraints(
     probe: &MediaProbe,
     rung: &PlannedRung,
     constraints: Option<RemuxConstraints>,
     segment_duration_secs: u32,
 ) -> bool {
-    if !can_remux_compatible_rung(probe, rung) {
+    if !can_remux_compatible_rung(probe, rung) || segment_duration_secs == 0 {
         return false;
     }
-    if let Some(c) = constraints {
-        if c.h264_level.is_some_and(|lvl| lvl > 42) {
-            return false;
+    let Some(c) = constraints else {
+        return false;
+    };
+    let Some(lvl) = c.h264_level else {
+        return false;
+    };
+    if lvl == 0 || lvl > 42 {
+        return false;
+    }
+    let Some(kbps) = c.video_bitrate_kbps else {
+        return false;
+    };
+    if kbps == 0 || kbps > rung.profile.maxrate_kbps {
+        return false;
+    }
+    let seg_secs = f64::from(segment_duration_secs);
+    match c.avg_gop_secs {
+        Some(gop) if gop.is_finite() && gop > 0.0 => {
+            if gop > seg_secs {
+                return false;
+            }
         }
-        if c.video_bitrate_kbps
-            .is_some_and(|kbps| kbps > rung.profile.maxrate_kbps)
-        {
-            return false;
-        }
-        if segment_duration_secs > 0
-            && c.avg_gop_secs
-                .is_some_and(|gop| gop.is_finite() && gop > f64::from(segment_duration_secs))
-        {
-            return false;
+        Some(_) => return false,
+        None => {
+            // Fail closed when video duration is unknown or long enough to span multiple segments.
+            if !probe.duration_secs.is_finite() || probe.duration_secs > seg_secs {
+                return false;
+            }
         }
     }
     true
@@ -147,22 +184,25 @@ impl AbrLadderPlanner {
             max_fps,
         )?;
 
-        let base_fps = if probe.fps.is_finite() {
-            probe.fps.round().clamp(15.0, 60.0) as u32
+        let base_fps = if probe.fps.is_finite() && probe.fps > 0.0 {
+            probe.fps.clamp(15.0, 60.0)
         } else {
-            30
+            30.0
         };
-        let target_fps = match max_fps {
-            Some(cap) => base_fps.min(cap),
+        let effective_fps = match max_fps {
+            Some(cap) => base_fps.min(f64::from(cap)),
             None => base_fps,
         };
-        let gop_frames = target_fps
-            .checked_mul(keyframe_interval_secs)
-            .ok_or_else(|| {
-                CoreError::Validation(
-                    "gop_frames overflows u32 for keyframe_interval_secs".to_string(),
-                )
-            })?;
+        let target_fps_rational = resolve_rational_fps(effective_fps);
+        let exact_fps = f64::from(target_fps_rational.0) / f64::from(target_fps_rational.1);
+        let target_fps = exact_fps.round().max(1.0) as u32;
+        let raw_gop = (exact_fps * f64::from(keyframe_interval_secs)).round();
+        if !raw_gop.is_finite() || raw_gop < 1.0 || raw_gop > f64::from(u32::MAX) {
+            return Err(CoreError::Validation(
+                "gop_frames overflows u32 for keyframe_interval_secs".to_string(),
+            ));
+        }
+        let gop_frames = raw_gop as u32;
 
         let short_edge = probe.display_width.min(probe.display_height);
         let mut matched: Vec<&AbrProfile> = profiles
@@ -217,6 +257,7 @@ impl AbrLadderPlanner {
         Ok(AbrPlan {
             rungs,
             target_fps,
+            target_fps_rational: Some(target_fps_rational),
             max_fps,
             include_audio: probe.has_audio,
             segment_duration_secs,
@@ -237,10 +278,13 @@ fn validate_inputs(
             "at least one ABR profile is required".to_string(),
         ));
     }
-    if profiles.iter().any(|p| p.max_height == 0) {
-        return Err(CoreError::Validation(
-            "ABR profile max_height must be greater than 0".to_string(),
-        ));
+    for profile in profiles {
+        stream_core::StorageKeys::validate_profile_segment(&profile.name)?;
+        if profile.max_height == 0 {
+            return Err(CoreError::Validation(
+                "ABR profile max_height must be greater than 0".to_string(),
+            ));
+        }
     }
     if probe.display_width == 0 || probe.display_height == 0 {
         return Err(CoreError::Validation(
@@ -285,6 +329,31 @@ fn make_even(value: u32) -> u32 {
     // Round down to an even pixel count (clamped to >= 2) so encoders never receive odd dimensions
     // and tiny odd sources are never upscaled past their source resolution.
     (value & !1).max(2)
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn resolve_rational_fps(fps: f64) -> (u32, u32) {
+    for ntsc_num in 15u32..=60 {
+        let exact = (f64::from(ntsc_num) * 1000.0) / 1001.0;
+        if (fps - exact).abs() <= 0.002 {
+            return (ntsc_num * 1000, 1001);
+        }
+    }
+    let rounded = fps.round();
+    if (fps - rounded).abs() <= 1e-4 && rounded >= 1.0 {
+        return (rounded as u32, 1);
+    }
+    let scaled = (fps * 1000.0).round().max(1000.0) as u32;
+    let g = gcd_u32(scaled, 1000);
+    (scaled / g, 1000 / g)
 }
 
 #[cfg(test)]
@@ -351,7 +420,8 @@ mod remux_tests {
             top,
             Some(RemuxConstraints {
                 h264_level: Some(51),
-                ..Default::default()
+                video_bitrate_kbps: Some(top.profile.maxrate_kbps),
+                avg_gop_secs: Some(4.0),
             }),
             4,
         ));
@@ -359,8 +429,9 @@ mod remux_tests {
             &probe,
             top,
             Some(RemuxConstraints {
+                h264_level: Some(41),
                 video_bitrate_kbps: Some(top.profile.maxrate_kbps + 1),
-                ..Default::default()
+                avg_gop_secs: Some(4.0),
             }),
             4,
         ));
@@ -368,8 +439,99 @@ mod remux_tests {
             &probe,
             top,
             Some(RemuxConstraints {
+                h264_level: Some(41),
+                video_bitrate_kbps: Some(top.profile.maxrate_kbps),
                 avg_gop_secs: Some(8.5),
-                ..Default::default()
+            }),
+            4,
+        ));
+    }
+
+    #[test]
+    fn planner_rejects_traversal_profile_names_and_remux_fails_closed_on_missing_constraints() {
+        let profiles = built_in_profiles();
+        let probe_1080 = MediaProbe {
+            width: 1920,
+            height: 1080,
+            rotation_deg: 0,
+            display_width: 1920,
+            display_height: 1080,
+            fps: 29.97,
+            duration_secs: 30.0,
+            has_audio: true,
+            video_codec: "h264".into(),
+            audio_codec: Some("aac".into()),
+            pix_fmt: Some("yuv420p".into()),
+        };
+
+        let mut bad_prof = profiles[0].clone();
+        bad_prof.name = "../escape".into();
+        let err = AbrLadderPlanner::plan_from_params(&probe_1080, &[bad_prof], 4, 2).unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)));
+
+        let plan_1080 = AbrLadderPlanner::plan_from_params(&probe_1080, &profiles, 4, 2).unwrap();
+        let top_1080 = plan_1080.rungs.first().unwrap();
+
+        // Missing constraints or missing required metrics on >segment_duration video must fail closed.
+        assert!(!can_remux_compatible_rung_with_constraints(
+            &probe_1080,
+            top_1080,
+            None,
+            4,
+        ));
+        assert!(!can_remux_compatible_rung_with_constraints(
+            &probe_1080,
+            top_1080,
+            Some(RemuxConstraints {
+                h264_level: None,
+                video_bitrate_kbps: Some(4500),
+                avg_gop_secs: Some(2.0),
+            }),
+            4,
+        ));
+        assert!(!can_remux_compatible_rung_with_constraints(
+            &probe_1080,
+            top_1080,
+            Some(RemuxConstraints {
+                h264_level: Some(40),
+                video_bitrate_kbps: None,
+                avg_gop_secs: Some(2.0),
+            }),
+            4,
+        ));
+        assert!(!can_remux_compatible_rung_with_constraints(
+            &probe_1080,
+            top_1080,
+            Some(RemuxConstraints {
+                h264_level: Some(40),
+                video_bitrate_kbps: Some(4500),
+                avg_gop_secs: None,
+            }),
+            4,
+        ));
+
+        // Short single-segment video (duration <= segment_duration_secs) with avg_gop_secs: None is safe.
+        let mut short_1080 = probe_1080.clone();
+        short_1080.duration_secs = 3.0;
+        assert!(can_remux_compatible_rung_with_constraints(
+            &short_1080,
+            top_1080,
+            Some(RemuxConstraints {
+                h264_level: Some(40),
+                video_bitrate_kbps: Some(4500),
+                avg_gop_secs: None,
+            }),
+            4,
+        ));
+
+        // Compliant constrained 1080p input still remuxes.
+        assert!(can_remux_compatible_rung_with_constraints(
+            &probe_1080,
+            top_1080,
+            Some(RemuxConstraints {
+                h264_level: Some(42),
+                video_bitrate_kbps: Some(top_1080.profile.maxrate_kbps),
+                avg_gop_secs: Some(4.0),
             }),
             4,
         ));

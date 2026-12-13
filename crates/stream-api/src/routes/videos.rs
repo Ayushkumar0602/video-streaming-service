@@ -181,16 +181,17 @@ pub async fn list_videos(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let tenant_filter: Option<&str> = if !state.auth.is_enforced() || scope.is_admin() {
-        requested_tenant.or(scope.tenant_id.as_deref())
-    } else {
-        let Some(tid) = scope.tenant_id.as_deref() else {
-            return Err(ApiError(CoreError::Forbidden(
-                "caller lacks tenant_id or admin role".into(),
-            )));
+    let tenant_filter: Option<&str> =
+        if !state.auth.is_enforced() || crate::state::is_global_admin(&scope) {
+            requested_tenant.or(scope.tenant_id.as_deref())
+        } else {
+            let Some(tid) = scope.tenant_id.as_deref() else {
+                return Err(ApiError(CoreError::Forbidden(
+                    "caller lacks tenant_id or admin role".into(),
+                )));
+            };
+            Some(tid)
         };
-        Some(tid)
-    };
 
     let limit = query
         .limit

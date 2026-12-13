@@ -228,15 +228,23 @@ pub async fn get_manifest_mpd(
         &key,
         "application/dash+xml",
         |raw| {
+            // Cache only the unsigned base-rewritten MPD template so quantized
+            // prefix signatures are never frozen across bucket rollovers.
             Ok(rewrite_mpd_base_url_with_query(
                 raw,
                 rewrite_base.as_deref(),
                 &id,
-                prefix_query.as_deref(),
+                None,
             ))
         },
     )
     .await?;
+    let template = apply_mpd_prefix_query_post_cache(
+        template,
+        rewrite_base.as_deref(),
+        &id,
+        prefix_query.as_deref(),
+    );
     let final_cached =
         apply_query_token_post_cache(template, &stream_auth, propagate_playback_token_to_mpd);
     let (resp, status, bytes_served) =
@@ -1558,6 +1566,29 @@ async fn sign_storyboard_vtt_template(
     ))
 }
 
+fn rewrite_cached_manifest(cached: CachedManifest, rewritten: String) -> CachedManifest {
+    let etag = fnv1a_64_etag(rewritten.as_bytes());
+    CachedManifest {
+        body: Arc::from(rewritten),
+        etag,
+        content_type: cached.content_type,
+        manifest_mode: cached.manifest_mode,
+    }
+}
+
+fn apply_mpd_prefix_query_post_cache(
+    cached: CachedManifest,
+    rewrite_base: Option<&str>,
+    video_id: &str,
+    prefix_query: Option<&str>,
+) -> CachedManifest {
+    let Some(q) = prefix_query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return cached;
+    };
+    let rewritten = rewrite_mpd_base_url_with_query(&cached.body, rewrite_base, video_id, Some(q));
+    rewrite_cached_manifest(cached, rewritten)
+}
+
 fn apply_query_token_post_cache<F>(
     cached: CachedManifest,
     stream_auth: &StreamAuth,
@@ -1570,13 +1601,7 @@ where
         return cached;
     };
     let rewritten = transform(&cached.body, token);
-    let etag = fnv1a_64_etag(rewritten.as_bytes());
-    CachedManifest {
-        body: Arc::from(rewritten),
-        etag,
-        content_type: cached.content_type,
-        manifest_mode: cached.manifest_mode,
-    }
+    rewrite_cached_manifest(cached, rewritten)
 }
 
 fn fnv1a_64_etag(bytes: &[u8]) -> String {
@@ -1664,35 +1689,6 @@ impl AsRef<[u8]> for ArcStrBytes {
     fn as_ref(&self) -> &[u8] {
         self.0.as_bytes()
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_cached_or_render_manifest<F>(
-    state: &PlaybackState,
-    storage: &Arc<dyn stream_core::StorageBackend>,
-    req_headers: &HeaderMap,
-    manifest_mode: ManifestMode,
-    policy: &StreamCachePolicy,
-    cache_key: ManifestCacheKey,
-    storage_key: &str,
-    content_type: &'static str,
-    render: F,
-) -> Result<(Response, StatusCode, u64, bool), ApiError>
-where
-    F: FnOnce(&str) -> Result<String, ApiError>,
-{
-    let (cached, cache_hit) = fetch_or_render_manifest_template(
-        state,
-        storage,
-        manifest_mode,
-        cache_key,
-        storage_key,
-        content_type,
-        render,
-    )
-    .await?;
-    let (resp, status, bytes_served) = cached_manifest_response(req_headers, &cached, policy)?;
-    Ok((resp, status, bytes_served, cache_hit))
 }
 
 async fn fetch_or_render_manifest_template<F>(
@@ -2175,4 +2171,52 @@ pub fn build_playback_router(state: PlaybackState) -> Router {
 
     let router = health_router.merge(playback_routes(state));
     apply_http_layers(router, middleware_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_cache_mpd_prefix_query_updates_signature_and_etag_across_bucket_rollovers() {
+        let raw_mpd = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><AdaptationSet><Representation><SegmentTemplate media="seg_$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
+        let base = Some("https://cdn.example.com");
+        let video_id = "vid_mpd_bucket";
+
+        let base_body = rewrite_mpd_base_url_with_query(raw_mpd, base, video_id, None);
+        assert!(!base_body.contains("Policy="));
+
+        let cached_template = CachedManifest {
+            body: Arc::from(base_body),
+            etag: fnv1a_64_etag(b"base"),
+            content_type: "application/dash+xml",
+            manifest_mode: ManifestMode::Vod,
+        };
+
+        let bucket1 = apply_mpd_prefix_query_post_cache(
+            cached_template.clone(),
+            base,
+            video_id,
+            Some("Policy=b1&Signature=sig1&Key-Pair-Id=KP1"),
+        );
+        let bucket2 = apply_mpd_prefix_query_post_cache(
+            cached_template,
+            base,
+            video_id,
+            Some("Policy=b2&Signature=sig2&Key-Pair-Id=KP1"),
+        );
+
+        assert!(bucket1.body.contains(
+            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b1&amp;Signature=sig1&amp;Key-Pair-Id=KP1"
+        ) || bucket1.body.contains(
+            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b1&Signature=sig1&Key-Pair-Id=KP1"
+        ));
+        assert!(bucket2.body.contains(
+            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b2&amp;Signature=sig2&amp;Key-Pair-Id=KP1"
+        ) || bucket2.body.contains(
+            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b2&Signature=sig2&Key-Pair-Id=KP1"
+        ));
+        assert!(!bucket2.body.contains("sig1"));
+        assert_ne!(bucket1.etag, bucket2.etag);
+    }
 }

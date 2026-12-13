@@ -4,6 +4,8 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use stream_core::{CoreError, CoreResult};
@@ -119,6 +121,12 @@ pub fn validate_local_media_input_path(path: &Path) -> CoreResult<()> {
             "media input path contains unsupported control character".to_string(),
         ));
     }
+    if raw.trim_start().starts_with('-') {
+        return Err(CoreError::Validation(format!(
+            "media input path must not start with '-' flag prefix: '{}'",
+            path.display()
+        )));
+    }
     if has_uri_or_ffmpeg_protocol_scheme(&raw) {
         return Err(CoreError::Validation(format!(
             "media input path must be a local filesystem path without a URI or protocol scheme: '{}'",
@@ -139,6 +147,16 @@ pub fn validate_local_media_input_path(path: &Path) -> CoreResult<()> {
                     "media input path is not a regular file: '{}'",
                     path.display()
                 )));
+            }
+            match std::fs::File::open(path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(CoreError::Validation(format!(
+                        "media input path is unreadable '{}': {err}",
+                        path.display()
+                    )));
+                }
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -170,6 +188,12 @@ pub fn validate_existing_media_input_path(path: &Path) -> CoreResult<()> {
                     path.display()
                 )));
             }
+            std::fs::File::open(path).map_err(|err| {
+                CoreError::Media(format!(
+                    "media input path is unreadable '{}': {err}",
+                    path.display()
+                ))
+            })?;
             Ok(())
         }
         Err(err) => Err(CoreError::Media(format!(
@@ -325,6 +349,7 @@ pub async fn run_sandboxed_command(
         .map_err(|err| CoreError::Media(format!("failed to spawn subprocess: {err}")))?;
     let child_pid = child.id();
     let mut pg_guard = KillProcessGroupOnDrop::new(child_pid);
+    let pg_handle = pg_guard.handle();
 
     let stdout_stream = child.stdout.take();
     let stderr_stream = child.stderr.take();
@@ -361,6 +386,9 @@ pub async fn run_sandboxed_command(
     let outcome = {
         let wait_and_drain = async {
             let status_res = child.wait().await;
+            // Disarm immediately after reaping `child` so subsequent task joins or drops
+            // cannot send `killpg` to a recycled PID.
+            pg_handle.disarm();
             let stdout_res = stdout_task.join().await.unwrap_or_default();
             let stderr_res = stderr_task.join().await.unwrap_or_default();
             (status_res, stdout_res, stderr_res)
@@ -382,15 +410,19 @@ pub async fn run_sandboxed_command(
         WaitOutcome::Cancelled => {
             drop(stdout_task);
             drop(stderr_task);
-            kill_process_group_and_reap(child_pid, &mut child).await;
-            pg_guard.disarm();
+            if pg_guard.is_armed() {
+                kill_process_group_and_reap(child_pid, &mut child).await;
+                pg_guard.disarm();
+            }
             Err(CoreError::Cancelled)
         }
         WaitOutcome::TimedOut => {
             drop(stdout_task);
             drop(stderr_task);
-            kill_process_group_and_reap(child_pid, &mut child).await;
-            pg_guard.disarm();
+            if pg_guard.is_armed() {
+                kill_process_group_and_reap(child_pid, &mut child).await;
+                pg_guard.disarm();
+            }
             Err(CoreError::Timeout(format!(
                 "subprocess exceeded timeout of {}ms",
                 timeout_duration.as_millis()
@@ -466,23 +498,48 @@ fn kill_process_group(child_pid: Option<u32>) {
     let _ = child_pid;
 }
 
+struct PgDisarmHandle {
+    armed: Arc<AtomicBool>,
+}
+
+impl PgDisarmHandle {
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Release);
+    }
+}
+
 struct KillProcessGroupOnDrop {
     child_pid: Option<u32>,
+    armed: Arc<AtomicBool>,
 }
 
 impl KillProcessGroupOnDrop {
     fn new(child_pid: Option<u32>) -> Self {
-        Self { child_pid }
+        Self {
+            child_pid,
+            armed: Arc::new(AtomicBool::new(child_pid.is_some())),
+        }
+    }
+
+    fn handle(&self) -> PgDisarmHandle {
+        PgDisarmHandle {
+            armed: Arc::clone(&self.armed),
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
     }
 
     fn disarm(&mut self) {
+        self.armed.store(false, Ordering::Release);
         self.child_pid = None;
     }
 }
 
 impl Drop for KillProcessGroupOnDrop {
     fn drop(&mut self) {
-        if self.child_pid.is_some() {
+        if self.armed.swap(false, Ordering::AcqRel) {
             kill_process_group(self.child_pid.take());
         }
     }
@@ -580,10 +637,11 @@ async fn read_bounded_stdout<R: AsyncRead + Unpin>(
                 Ok(0) => break,
                 Ok(n) => {
                     let slice = &chunk[..n];
-                    out.extend_from_slice(slice);
                     if let (Some(lb), Some(cb)) = (line_buf.as_mut(), on_stdout_line.as_deref_mut())
                     {
                         lb.feed(slice, cb);
+                    } else {
+                        out.extend_from_slice(slice);
                     }
                 }
                 Err(_) => break,
@@ -782,6 +840,9 @@ mod tests {
         for bad in [
             "",
             "   ",
+            "-i",
+            " -evil.mp4",
+            "--version.mp4",
             "file:///etc/passwd",
             "file:/etc/passwd",
             "http://127.0.0.1/test.mp4",
@@ -847,5 +908,18 @@ mod tests {
         let broken_link = dir.path().join("broken_link.mp4");
         std::os::unix::fs::symlink(dir.path().join("missing.mp4"), &broken_link).unwrap();
         assert!(validate_local_media_input_path(&broken_link).is_err());
+
+        // Non-root processes cannot open mode-000 files; both validators must reject cleanly.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let secret = dir.path().join("unreadable.mp4");
+            std::fs::write(&secret, b"secret").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err_local = validate_local_media_input_path(&secret).unwrap_err();
+            assert!(matches!(err_local, CoreError::Validation(_)));
+            let err_existing = validate_existing_media_input_path(&secret).unwrap_err();
+            assert!(matches!(err_existing, CoreError::Validation(_)));
+            let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600));
+        }
     }
 }

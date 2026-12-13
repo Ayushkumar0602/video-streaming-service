@@ -495,8 +495,7 @@ mod tests {
             .expect("prefix query expected");
         assert_eq!(q1, q2);
 
-        let hmac_signer =
-            CloudflareHmacSigner::new(b"0123456789abcdef0123456789abcdef").unwrap();
+        let hmac_signer = CloudflareHmacSigner::new(b"0123456789abcdef0123456789abcdef").unwrap();
         let hq1 = hmac_signer
             .sign_prefix_query("https://cdn.example.com/videos/v1/cmaf/*", 60, 900)
             .await

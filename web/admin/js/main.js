@@ -51,7 +51,17 @@ const state = {
   confirmCallback: null,
 };
 
-const api = new AdminApiClient(() => ({ apiBase: state.apiBase, token: state.token }));
+const api = new AdminApiClient(() => ({ apiBase: state.apiBase, token: state.token }), {
+  onUnauthorized: (err) => {
+    if (state.authenticated) {
+      handleSessionUnauthorized(
+        err?.message
+          ? `Session expired or unauthorized (401): ${err.message}. Please sign in again.`
+          : 'Session expired or unauthorized (401). Please sign in again.'
+      );
+    }
+  },
+});
 
 const ctx = {
   api,
@@ -231,6 +241,11 @@ function signOut() {
   state.authenticated = false;
   state.token = '';
   state.whoami = null;
+  const errBox = el('login-error');
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.classList.add('hidden');
+  }
   if (el('hdr-poll-status')) {
     el('hdr-poll-status').textContent = state.pollEnabled ? 'Live 5s' : 'Paused';
   }

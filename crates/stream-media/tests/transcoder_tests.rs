@@ -30,6 +30,7 @@ fn test_plan_two_rungs_no_audio() -> AbrPlan {
             },
         ],
         target_fps: 30,
+        target_fps_rational: None,
         max_fps: None,
         include_audio: false,
         segment_duration_secs: 6,
@@ -46,6 +47,7 @@ fn test_plan_single_rung_with_audio() -> AbrPlan {
             gop_frames: 48,
         }],
         target_fps: 24,
+        target_fps_rational: None,
         max_fps: None,
         include_audio: true,
         segment_duration_secs: 6,
@@ -63,7 +65,7 @@ fn ffmpeg_args_enforce_single_decode_cfr_gop_and_omit_audio_when_absent() {
     );
     let joined = args.join(" ");
     assert!(joined.contains("-filter_complex"));
-    assert!(joined.contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,split=2[v0_in][v1_in]"));
+    assert!(joined.contains("[0:V:0]setpts=PTS-STARTPTS,format=yuv420p,split=2[v0_in][v1_in]"));
     assert!(joined.contains("[v0_in]scale=1280:720:flags=lanczos[v0]"));
     assert!(joined.contains("[v1_in]scale=640:360:flags=lanczos[v1]"));
     assert!(joined.contains("-sc_threshold 0"));
@@ -96,9 +98,8 @@ fn ffmpeg_args_handle_single_rung_without_split_and_emit_audio_when_present() {
     );
     let joined = args.join(" ");
     assert!(!joined.contains("split="));
-    assert!(
-        joined.contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,scale=640:360:flags=lanczos[v0]")
-    );
+    assert!(joined
+        .contains("[0:V:0]setpts=PTS-STARTPTS,format=yuv420p,scale=640:360:flags=lanczos[v0]"));
     assert!(joined.contains("-map [v0]"));
     assert!(joined.contains("-map 0:a:0 -c:a aac -b:a 128k -ac 2 -ar 48000"));
     assert!(joined.contains("/tmp/work/audio.m4a"));
@@ -147,8 +148,9 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
     .join(" ");
     assert!(vaapi_single.contains("-vaapi_device /dev/dri/renderD128 -i /tmp/in.mp4"));
     assert!(vaapi_single
-        .contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,scale=640:360:flags=lanczos,format=nv12,hwupload[v0]"));
-    assert!(vaapi_single.contains("-c:v h264_vaapi -rc_mode VBR -b:v 600k -maxrate 800k -bufsize 1600k"));
+        .contains("[0:V:0]setpts=PTS-STARTPTS,format=yuv420p,scale=640:360:flags=lanczos,format=nv12,hwupload[v0]"));
+    assert!(vaapi_single
+        .contains("-c:v h264_vaapi -rc_mode VBR -b:v 600k -maxrate 800k -bufsize 1600k"));
     assert!(!vaapi_single.contains("-qp "));
     assert!(!vaapi_single.contains("-pix_fmt yuv420p"));
 
@@ -993,4 +995,40 @@ fn build_ffmpeg_args_with_options_honors_custom_preset_and_threads() {
 
     assert_eq!(stream_media::resolve_per_chunk_threads(3, 4), 3);
     assert!(stream_media::resolve_per_chunk_threads(0, 2) >= 1);
+}
+
+#[test]
+fn ffmpeg_args_preserve_rational_ntsc_fps_without_rounding() {
+    let profiles = built_in_profiles();
+    for (fps, expected_r) in [
+        (23.976, "24000/1001"),
+        (29.97, "30000/1001"),
+        (59.94, "60000/1001"),
+    ] {
+        let probe = MediaProbe {
+            width: 1280,
+            height: 720,
+            rotation_deg: 0,
+            display_width: 1280,
+            display_height: 720,
+            fps,
+            duration_secs: 10.0,
+            has_audio: false,
+            video_codec: "h264".into(),
+            audio_codec: None,
+            pix_fmt: Some("yuv420p".into()),
+        };
+        let plan =
+            stream_media::AbrLadderPlanner::plan_from_params(&probe, &profiles, 4, 2).unwrap();
+        let args = build_ffmpeg_args(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/work"),
+            &plan,
+            DetectedEncoder::Libx264,
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-r", expected_r]),
+            "expected -r {expected_r} for {fps}, got: {args:?}"
+        );
+    }
 }

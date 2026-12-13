@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -20,8 +21,8 @@ use rsa::{BigUint, RsaPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use stream_core::{
-    resolve_validated_socket_addrs, validate_webhook_target_url, AllowAllAuthPolicy, ApiKeyEntry,
-    ApiKeyRecord, AuthConfig, AuthContext, AuthMode, AuthPolicy, AuthPolicySecrets,
+    resolve_validated_socket_addrs, validate_https_or_loopback_url, AllowAllAuthPolicy,
+    ApiKeyEntry, ApiKeyRecord, AuthConfig, AuthContext, AuthMode, AuthPolicy, AuthPolicySecrets,
     AuthPolicyState, CoreError, CoreResult, MetadataStore, SecretCipher, TenantScope,
     MIN_HMAC_SECRET_BYTES,
 };
@@ -150,11 +151,21 @@ struct JwtClaims {
 }
 
 /// [`AuthPolicy`] validating HS256-signed JWT bearer tokens.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JwtAuthPolicy {
     secret: Vec<u8>,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
+}
+
+impl std::fmt::Debug for JwtAuthPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwtAuthPolicy")
+            .field("secret", &"[redacted]")
+            .field("expected_issuer", &self.expected_issuer)
+            .field("expected_audience", &self.expected_audience)
+            .finish()
+    }
 }
 
 impl JwtAuthPolicy {
@@ -328,15 +339,18 @@ const JWKS_MISS_REFRESH_COOLDOWN_SECS: u64 = 10;
 const MAX_CONSECUTIVE_MISS_REFRESHES: u32 = 2;
 const JWKS_DEFAULT_KEY_ID: &str = "_default_";
 
-/// DNS resolver rejecting private, loopback, link-local, and metadata IPs at JWKS connect time.
+/// DNS resolver enforcing SSRF IP rules at JWKS connect time (blocking IMDS unconditionally).
 #[derive(Debug)]
-struct OidcSsrfSafeDnsResolver;
+struct OidcSsrfSafeDnsResolver {
+    allow_private_urls: bool,
+}
 
 impl Resolve for OidcSsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let allow_private = self.allow_private_urls;
         Box::pin(async move {
-            let addrs = resolve_validated_socket_addrs(&host, false)
+            let addrs = resolve_validated_socket_addrs(&host, allow_private)
                 .await
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
             let iter: Addrs = Box::new(addrs.into_iter());
@@ -380,7 +394,7 @@ pub struct OidcJwksAuthPolicy {
     expected_audience: Option<String>,
     tenant_claim: String,
     http: reqwest::Client,
-    cache: StdRwLock<Arc<JwksCache>>,
+    cache: ArcSwap<JwksCache>,
     refresh_lock: Mutex<()>,
 }
 
@@ -409,7 +423,7 @@ impl OidcJwksAuthPolicy {
                 "oidc_jwks_uri must not be empty when auth.mode is 'oidc'".into(),
             ));
         }
-        validate_webhook_target_url("auth.oidc_jwks_uri", &jwks_uri, allow_private_endpoints)?;
+        validate_https_or_loopback_url("auth.oidc_jwks_uri", &jwks_uri, allow_private_endpoints)?;
         let claim = tenant_claim.into().trim().to_string();
         Ok(Self {
             jwks_uri,
@@ -428,18 +442,18 @@ impl OidcJwksAuthPolicy {
             } else {
                 claim
             },
-            http: {
-                let mut builder = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .redirect(redirect::Policy::none());
-                if !allow_private_endpoints {
-                    builder = builder.dns_resolver(Arc::new(OidcSsrfSafeDnsResolver));
-                }
-                builder.build().map_err(|err| {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(Arc::new(OidcSsrfSafeDnsResolver {
+                    allow_private_urls: allow_private_endpoints,
+                }))
+                .build()
+                .map_err(|err| {
                     CoreError::External(format!("failed building OIDC client: {err}"))
-                })?
-            },
-            cache: StdRwLock::new(Arc::new(JwksCache::default())),
+                })?,
+            cache: ArcSwap::from_pointee(JwksCache::default()),
             refresh_lock: Mutex::new(()),
         })
     }
@@ -447,7 +461,7 @@ impl OidcJwksAuthPolicy {
     async fn resolve_public_key(&self, kid: Option<&str>) -> CoreResult<RsaPublicKey> {
         let target_kid = kid.unwrap_or(JWKS_DEFAULT_KEY_ID);
         {
-            let snap = Arc::clone(&*self.cache.read().unwrap_or_else(|p| p.into_inner()));
+            let snap = self.cache.load_full();
             let fresh = snap
                 .fetched_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(JWKS_CACHE_TTL_SECS));
@@ -460,21 +474,21 @@ impl OidcJwksAuthPolicy {
                         return Ok(only.clone());
                     }
                 }
-                if snap.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
-                    && snap.last_miss_fetch_at.is_some_and(|t| {
-                        t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
-                    })
-                {
-                    return Err(CoreError::Unauthorized(format!(
-                        "unknown OIDC key id '{target_kid}' (JWKS refresh throttled)"
-                    )));
-                }
+            }
+            if snap.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
+                && snap.last_miss_fetch_at.is_some_and(|t| {
+                    t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
+                })
+            {
+                return Err(CoreError::Unauthorized(
+                    "unknown OIDC key id (JWKS refresh throttled)".to_string(),
+                ));
             }
         }
 
         let _refresh_guard = self.refresh_lock.lock().await;
         {
-            let snap = Arc::clone(&*self.cache.read().unwrap_or_else(|p| p.into_inner()));
+            let snap = self.cache.load_full();
             if snap
                 .fetched_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(JWKS_CACHE_TTL_SECS))
@@ -482,25 +496,31 @@ impl OidcJwksAuthPolicy {
                 if let Some(key) = snap.keys.get(target_kid) {
                     return Ok(key.clone());
                 }
-                if snap.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
-                    && snap.last_miss_fetch_at.is_some_and(|t| {
-                        t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
-                    })
-                {
-                    return Err(CoreError::Unauthorized(format!(
-                        "unknown OIDC key id '{target_kid}' (JWKS refresh throttled)"
-                    )));
+                if kid.is_none() && snap.keys.len() == 1 {
+                    if let Some(only) = snap.keys.values().next() {
+                        return Ok(only.clone());
+                    }
                 }
+            }
+            if snap.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
+                && snap.last_miss_fetch_at.is_some_and(|t| {
+                    t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
+                })
+            {
+                return Err(CoreError::Unauthorized(
+                    "unknown OIDC key id (JWKS refresh throttled)".to_string(),
+                ));
             }
         }
 
         let record_miss = || {
-            let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
-            let mut next = (**guard).clone();
-            next.last_miss_fetch_at = Some(Instant::now());
-            next.consecutive_misses_without_hit =
-                next.consecutive_misses_without_hit.saturating_add(1);
-            *guard = Arc::new(next);
+            self.cache.rcu(|prev| {
+                let mut next = (**prev).clone();
+                next.last_miss_fetch_at = Some(Instant::now());
+                next.consecutive_misses_without_hit =
+                    next.consecutive_misses_without_hit.saturating_add(1);
+                next
+            });
         };
 
         let resp = match self.http.get(&self.jwks_uri).send().await {
@@ -522,6 +542,7 @@ impl OidcJwksAuthPolicy {
         const MAX_JWKS_BODY_BYTES: usize = 262_144;
         if let Some(len) = resp.content_length() {
             if len > MAX_JWKS_BODY_BYTES as u64 {
+                record_miss();
                 return Err(CoreError::Unauthorized(format!(
                     "JWKS document exceeds {MAX_JWKS_BODY_BYTES} bytes limit"
                 )));
@@ -529,20 +550,33 @@ impl OidcJwksAuthPolicy {
         }
         let mut resp = resp;
         let mut raw_body = Vec::with_capacity(16 * 1024);
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| CoreError::Unauthorized(format!("failed reading JWKS body: {err}")))?
-        {
-            if raw_body.len().saturating_add(chunk.len()) > MAX_JWKS_BODY_BYTES {
-                return Err(CoreError::Unauthorized(format!(
-                    "JWKS document exceeds {MAX_JWKS_BODY_BYTES} bytes limit"
-                )));
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if raw_body.len().saturating_add(chunk.len()) > MAX_JWKS_BODY_BYTES {
+                        record_miss();
+                        return Err(CoreError::Unauthorized(format!(
+                            "JWKS document exceeds {MAX_JWKS_BODY_BYTES} bytes limit"
+                        )));
+                    }
+                    raw_body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    record_miss();
+                    return Err(CoreError::Unauthorized(format!(
+                        "failed reading JWKS body: {err}"
+                    )));
+                }
             }
-            raw_body.extend_from_slice(&chunk);
         }
-        let doc: JwkSetDoc = serde_json::from_slice(&raw_body)
-            .map_err(|err| CoreError::Unauthorized(format!("invalid JWKS JSON: {err}")))?;
+        let doc: JwkSetDoc = match serde_json::from_slice(&raw_body) {
+            Ok(doc) => doc,
+            Err(err) => {
+                record_miss();
+                return Err(CoreError::Unauthorized(format!("invalid JWKS JSON: {err}")));
+            }
+        };
 
         let mut parsed_keys = HashMap::new();
         for entry in doc.keys {
@@ -585,29 +619,28 @@ impl OidcJwksAuthPolicy {
             }
         }
 
-        let mut next = (*Arc::clone(&*self.cache.read().unwrap_or_else(|p| p.into_inner()))).clone();
+        let mut next = (*self.cache.load_full()).clone();
         next.keys = parsed_keys;
         next.fetched_at = Some(Instant::now());
         if let Some(key) = next.keys.get(target_kid).cloned() {
             next.consecutive_misses_without_hit = 0;
-            *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+            self.cache.store(Arc::new(next));
             return Ok(key);
         }
         if kid.is_none() && next.keys.len() == 1 {
             if let Some(only) = next.keys.values().next().cloned() {
                 next.consecutive_misses_without_hit = 0;
-                *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+                self.cache.store(Arc::new(next));
                 return Ok(only);
             }
         }
         next.last_miss_fetch_at = Some(Instant::now());
-        next.consecutive_misses_without_hit =
-            next.consecutive_misses_without_hit.saturating_add(1);
-        *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+        next.consecutive_misses_without_hit = next.consecutive_misses_without_hit.saturating_add(1);
+        self.cache.store(Arc::new(next));
 
-        Err(CoreError::Unauthorized(format!(
-            "unknown OIDC key id '{target_kid}' in JWKS"
-        )))
+        Err(CoreError::Unauthorized(
+            "unknown OIDC key id in JWKS".to_string(),
+        ))
     }
 }
 
@@ -649,11 +682,12 @@ impl AuthPolicy for OidcJwksAuthPolicy {
         verifying_key
             .verify(signing_input.as_bytes(), &sig)
             .map_err(|_| CoreError::Unauthorized("invalid OIDC JWT signature".to_string()))?;
-        if self.cache.read().unwrap_or_else(|p| p.into_inner()).consecutive_misses_without_hit > 0 {
-            let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
-            let mut next = (**guard).clone();
-            next.consecutive_misses_without_hit = 0;
-            *guard = Arc::new(next);
+        if self.cache.load().consecutive_misses_without_hit > 0 {
+            self.cache.rcu(|prev| {
+                let mut next = (**prev).clone();
+                next.consecutive_misses_without_hit = 0;
+                next
+            });
         }
 
         let payload_bytes = decode_b64_url(payload_b64)
@@ -715,10 +749,19 @@ impl AuthPolicy for OidcJwksAuthPolicy {
 }
 
 /// Signer/verifier for short-lived HMAC-SHA256 playback query tokens (`?token={exp}.{hex_hmac}`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PlaybackTokenSigner {
     secret: String,
     default_ttl_secs: u64,
+}
+
+impl std::fmt::Debug for PlaybackTokenSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaybackTokenSigner")
+            .field("secret", &"[redacted]")
+            .field("default_ttl_secs", &self.default_ttl_secs)
+            .finish()
+    }
 }
 
 impl PlaybackTokenSigner {
@@ -974,7 +1017,9 @@ impl AuthPolicy for CombinedApiKeyAuthPolicy {
                 let now = Instant::now();
                 let mut guard = self.last_touched.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.len() > 4096 {
-                    guard.retain(|_, ts| now.saturating_duration_since(*ts) < API_KEY_TOUCH_DEBOUNCE);
+                    guard.retain(|_, ts| {
+                        now.saturating_duration_since(*ts) < API_KEY_TOUCH_DEBOUNCE
+                    });
                 }
                 let due = guard
                     .get(&key_id)
@@ -1884,5 +1929,195 @@ mod tests {
                 .code(),
             "unauthorized"
         );
+    }
+
+    #[test]
+    fn jwt_and_playback_signer_debug_redacts_secrets() {
+        let jwt_secret = "jwt-debug-secret-at-least-32-bytes-long!";
+        let jwt_policy = JwtAuthPolicy::with_claims(
+            jwt_secret,
+            Some("https://issuer.test".to_string()),
+            Some("stream-api".to_string()),
+        )
+        .unwrap();
+        let jwt_dbg = format!("{jwt_policy:?}");
+        assert!(!jwt_dbg.contains(jwt_secret));
+        assert!(jwt_dbg.contains("[redacted]"));
+
+        let play_secret = "playback-debug-secret-at-least-32-bytes!";
+        let signer = PlaybackTokenSigner::new(play_secret, 300).unwrap();
+        let signer_dbg = format!("{signer:?}");
+        assert!(!signer_dbg.contains(play_secret));
+        assert!(signer_dbg.contains("[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn oidc_jwks_auth_policy_enforces_https_or_loopback_and_blocks_imds() {
+        // Non-loopback http:// must be rejected even when allow_private_endpoints = true.
+        assert!(OidcJwksAuthPolicy::new(
+            "http://idp.example.com/jwks.json",
+            None,
+            None,
+            "tenant_id",
+            false,
+        )
+        .is_err());
+        assert!(OidcJwksAuthPolicy::new(
+            "http://10.0.0.5/jwks.json",
+            None,
+            None,
+            "tenant_id",
+            true,
+        )
+        .is_err());
+        // Loopback http:// requires allow_private_endpoints = true.
+        assert!(OidcJwksAuthPolicy::new(
+            "http://127.0.0.1:8080/jwks.json",
+            None,
+            None,
+            "tenant_id",
+            false,
+        )
+        .is_err());
+        assert!(OidcJwksAuthPolicy::new(
+            "http://127.0.0.1:8080/jwks.json",
+            None,
+            None,
+            "tenant_id",
+            true,
+        )
+        .is_ok());
+        // Cloud IMDS is blocked even over https:// and allow_private_endpoints = true.
+        assert!(OidcJwksAuthPolicy::new(
+            "https://169.254.169.254/jwks.json",
+            None,
+            None,
+            "tenant_id",
+            true,
+        )
+        .is_err());
+        // Unconditional DNS resolver blocks IMDS even when allow_private_urls = true.
+        let resolver = OidcSsrfSafeDnsResolver {
+            allow_private_urls: true,
+        };
+        let err = resolve_validated_socket_addrs("169.254.169.254", resolver.allow_private_urls)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn oidc_jwks_miss_throttle_records_error_paths_and_does_not_reflect_kid() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hit = hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = match hit {
+                    // 1st hit: malformed JSON
+                    0 => {
+                        let body = b"{not-valid-jwks-json";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            std::str::from_utf8(body).unwrap()
+                        )
+                    }
+                    // 2nd hit: oversized body (> 256 KiB)
+                    1 => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 300000\r\nConnection: close\r\n\r\n{}"
+                            .to_string()
+                    }
+                    // Any further hit (e.g., after test checks)
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"keys\":[]}"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let policy = OidcJwksAuthPolicy::new(
+            format!("http://127.0.0.1:{}/jwks.json", addr.port()),
+            None,
+            None,
+            "tenant_id",
+            true,
+        )
+        .unwrap();
+
+        let make_rs256_token = |kid: &str| {
+            let h = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({ "alg": "RS256", "kid": kid })).unwrap(),
+            );
+            let p = URL_SAFE_NO_PAD.encode(br#"{"sub":"u1","exp":9999999999}"#);
+            let s = URL_SAFE_NO_PAD.encode([0u8; 256]);
+            format!("{h}.{p}.{s}")
+        };
+
+        // 1st miss: malformed JSON -> record_miss() -> count = 1
+        let err1 = policy
+            .authorize(AuthContext {
+                bearer_token: Some(make_rs256_token("untrusted-kid-alpha")),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code(), "unauthorized");
+        assert!(!err1.to_string().contains("untrusted-kid-alpha"));
+
+        // 2nd miss: oversized body -> record_miss() -> count = 2
+        let err2 = policy
+            .authorize(AuthContext {
+                bearer_token: Some(make_rs256_token("untrusted-kid-beta")),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code(), "unauthorized");
+        assert!(!err2.to_string().contains("untrusted-kid-beta"));
+
+        // 3rd request within cooldown must be throttled WITHOUT hitting JWKS endpoint again.
+        let err3 = policy
+            .authorize(AuthContext {
+                bearer_token: Some(make_rs256_token("evil<script>kid")),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err3.code(), "unauthorized");
+        assert!(err3.to_string().contains("throttled"));
+        assert!(!err3.to_string().contains("evil<script>kid"));
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+
+        // Reset cooldown via ArcSwap and verify valid JSON with missing kid also does not reflect kid.
+        policy.cache.store(Arc::new(JwksCache::default()));
+        let err4 = policy
+            .authorize(AuthContext {
+                bearer_token: Some(make_rs256_token("secret-probed-kid-999")),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err4.code(), "unauthorized");
+        assert_eq!(
+            err4.to_string(),
+            "unauthorized: unknown OIDC key id in JWKS"
+        );
+        assert!(!err4.to_string().contains("secret-probed-kid-999"));
+
+        srv.abort();
     }
 }

@@ -135,19 +135,20 @@ impl ComputeDispatchBridge {
         match kind.as_str() {
             "embedded" => Ok(Arc::new(EmbeddedWorkerExecutor)),
             "kubernetes_job" | "eks" => {
-                let api_server_url = non_empty_opt(spec.k8s_api_endpoint.as_deref())
-                    .or_else(|| env_non_empty("STREAM_K8S_API_ENDPOINT"))
-                    .or_else(|| {
-                        let host = env_non_empty("KUBERNETES_SERVICE_HOST")?;
-                        let port = env_non_empty("KUBERNETES_SERVICE_PORT")
-                            .unwrap_or_else(|| "443".to_string());
-                        Some(format_k8s_service_endpoint(&host, &port))
-                    })
-                    .ok_or_else(|| {
-                        CoreError::Validation(
-                            "kubernetes_job executor requires k8s_api_endpoint or STREAM_K8S_API_ENDPOINT".into(),
-                        )
-                    })?;
+                let (api_server_url, trusted_incluster) = if let Some(explicit) =
+                    non_empty_opt(spec.k8s_api_endpoint.as_deref())
+                        .or_else(|| env_non_empty("STREAM_K8S_API_ENDPOINT"))
+                {
+                    (explicit, false)
+                } else if let Some(host) = env_non_empty("KUBERNETES_SERVICE_HOST") {
+                    let port = env_non_empty("KUBERNETES_SERVICE_PORT")
+                        .unwrap_or_else(|| "443".to_string());
+                    (format_k8s_service_endpoint(&host, &port), true)
+                } else {
+                    return Err(CoreError::Validation(
+                        "kubernetes_job executor requires k8s_api_endpoint or STREAM_K8S_API_ENDPOINT".into(),
+                    ));
+                };
                 let namespace = non_empty_opt(spec.k8s_namespace.as_deref())
                     .unwrap_or_else(|| "default".to_string());
                 let image = non_empty_opt(spec.worker_image.as_deref()).ok_or_else(|| {
@@ -182,7 +183,12 @@ impl ComputeDispatchBridge {
                         .or_else(|| env_non_empty("STREAM_K8S_CA_CERT_PEM")),
                 };
 
-                let exec = KubernetesJobExecutor::with_template(
+                let reused_http = if trusted_incluster && !self.allow_private_endpoints {
+                    build_compute_http_client(true, None).ok()
+                } else {
+                    Some(self.shared_http.as_ref().clone())
+                };
+                let exec = KubernetesJobExecutor::with_template_options(
                     api_server_url,
                     namespace,
                     image,
@@ -190,6 +196,8 @@ impl ComputeDispatchBridge {
                     service_account,
                     template,
                     self.allow_private_endpoints,
+                    trusted_incluster,
+                    reused_http,
                 )?;
                 let exec = if bearer_token.is_none() {
                     exec.with_token_source(self.k8s_token_source.clone())?
@@ -263,7 +271,6 @@ impl ComputeDispatchBridge {
                 })?;
                 let bearer_token = env_non_empty("STREAM_DISPATCH_WEBHOOK_TOKEN");
                 let job_token_secret = [
-                    "STREAM_MASTER_KEY",
                     "STREAM_DISPATCH_WEBHOOK_SECRET",
                     "STREAM_WORKER_CONTROL_TOKEN",
                 ]
@@ -620,6 +627,7 @@ mod tests {
                 storage_location: "r2".into(),
                 tenant_id: Some("tenant-1".into()),
                 attempt: Some(1),
+                dispatch_generation: None,
             },
         );
 
@@ -638,6 +646,7 @@ mod tests {
                 storage_location: "s3".into(),
                 tenant_id: None,
                 attempt: Some(1),
+                dispatch_generation: None,
             },
         );
 
@@ -687,6 +696,7 @@ mod tests {
                 storage_location: "r2".into(),
                 tenant_id: Some("tenant-s".into()),
                 attempt: None,
+                dispatch_generation: None,
             },
         );
 
@@ -762,6 +772,7 @@ mod tests {
                     storage_location: "local".into(),
                     tenant_id: None,
                     attempt: None,
+                    dispatch_generation: None,
                 },
             );
         }
@@ -785,7 +796,10 @@ mod tests {
     fn dispatch_bridge_reuses_http_client() {
         let bridge = ComputeDispatchBridge::new(false);
         let cloned = bridge.clone();
-        assert!(Arc::ptr_eq(&bridge.shared_http_arc(), &cloned.shared_http_arc()));
+        assert!(Arc::ptr_eq(
+            &bridge.shared_http_arc(),
+            &cloned.shared_http_arc()
+        ));
         assert_eq!(
             format_k8s_service_endpoint("fd00::1", "6443"),
             "https://[fd00::1]:6443"
@@ -793,6 +807,32 @@ mod tests {
         assert_eq!(
             format_k8s_service_endpoint("10.96.0.1", "443"),
             "https://10.96.0.1:443"
+        );
+
+        let hard_spec = ComputeAttachmentSpec {
+            worker_executor: "kubernetes_job".into(),
+            k8s_api_endpoint: Some("https://10.0.0.10:6443".into()),
+            worker_image: Some("ghcr.io/stream/worker:v1".into()),
+            ..Default::default()
+        };
+        assert!(
+            bridge.build_executor(&hard_spec).is_err(),
+            "manifest private K8s API endpoint must fail SSRF check when allow_private_endpoints = false"
+        );
+        let trusted_exec = KubernetesJobExecutor::with_template_options(
+            format_k8s_service_endpoint("10.96.0.1", "443"),
+            "default",
+            "ghcr.io/stream/worker:v1",
+            Some("tok".into()),
+            None,
+            KubernetesJobTemplate::default(),
+            false,
+            true,
+            None,
+        );
+        assert!(
+            trusted_exec.is_ok(),
+            "env-sourced in-cluster KUBERNETES_SERVICE_HOST must bypass public-IP SSRF guard"
         );
     }
 }

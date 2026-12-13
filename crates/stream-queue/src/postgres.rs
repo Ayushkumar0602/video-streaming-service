@@ -772,25 +772,27 @@ impl JobQueue for PostgresJobQueue {
                 let requeue_msg = format!(
                     "worker '{worker_label}' lease expired (attempt {attempts}/{max_attempts}); re-queued"
                 );
-                let updated = sqlx::query(
+                let new_gen: Option<i32> = sqlx::query_scalar(
                     "UPDATE jobs
                      SET status = 'pending',
                          claimed_by = NULL,
                          lease_expires_at = NULL,
                          next_run_at = $1,
                          last_error = COALESCE(NULLIF(last_error, ''), $2),
+                         dispatch_generation = dispatch_generation + 1,
                          updated_at = $3
-                     WHERE id = $4 AND status = 'leased'",
+                     WHERE id = $4 AND status = 'leased'
+                     RETURNING dispatch_generation",
                 )
                 .bind(next_run_at)
                 .bind(&requeue_msg)
                 .bind(now)
                 .bind(&job_id)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
 
-                if updated.rows_affected() == 1 {
+                if let Some(gen) = new_gen {
                     if matches!(job_kind.as_str(), "chunk" | "stitch") {
                         sqlx::query(
                             "UPDATE videos
@@ -825,6 +827,10 @@ impl JobQueue for PostgresJobQueue {
                         .await
                         .map_err(map_sqlx_err)?;
 
+                    report.requeued_generations.insert(
+                        job_id.clone(),
+                        u32::try_from(gen.max(1)).unwrap_or(u32::MAX),
+                    );
                     report.requeued.push((job_id, video_id));
                 }
             } else {

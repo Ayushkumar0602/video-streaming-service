@@ -221,9 +221,9 @@ impl EcsTaskExecutor {
 
         let attempt = req.attempt.unwrap_or(1).max(1);
         let client_token = if token_suffix.is_empty() {
-            ecs_client_token(&req.job_id, attempt)
+            ecs_client_token(&req.job_id, attempt, req.dispatch_generation)
         } else {
-            let mut combined = ecs_client_token(&req.job_id, attempt);
+            let mut combined = ecs_client_token(&req.job_id, attempt, req.dispatch_generation);
             let max_prefix = 64usize.saturating_sub(token_suffix.len());
             if combined.len() > max_prefix {
                 combined.truncate(max_prefix);
@@ -260,8 +260,11 @@ impl EcsTaskExecutor {
     }
 }
 
-fn ecs_client_token(job_id: &str, attempt: u32) -> String {
-    let suffix = format!("-a{}", attempt.max(1));
+fn ecs_client_token(job_id: &str, attempt: u32, dispatch_generation: Option<u32>) -> String {
+    let suffix = match dispatch_generation.filter(|&g| g > 1) {
+        Some(gen_num) => format!("-g{gen_num}a{}", attempt.max(1)),
+        None => format!("-a{}", attempt.max(1)),
+    };
     let max_prefix = 64usize.saturating_sub(suffix.len());
     let mut prefix: String = job_id
         .chars()
@@ -478,7 +481,9 @@ impl ComputeExecutor for EcsTaskExecutor {
             upper.starts_with("RESOURCE:") || upper.contains("CAPACITY")
         });
         if self.runtime.spot_fallback
-            && self.effective_launch_type().eq_ignore_ascii_case("FARGATE_SPOT")
+            && self
+                .effective_launch_type()
+                .eq_ignore_ascii_case("FARGATE_SPOT")
             && is_capacity_failure
         {
             if let Ok((fallback_arns, _)) = self
@@ -544,6 +549,7 @@ mod tests {
                 storage_location: "s3".into(),
                 tenant_id: None,
                 attempt: None,
+                dispatch_generation: None,
             })
             .await
             .unwrap();
@@ -603,8 +609,15 @@ mod tests {
                 session_token: None,
             }));
 
-        assert_ne!(ecs_client_token("job-1", 2), ecs_client_token("job-1", 1));
-        assert!(!ecs_client_token(&"a".repeat(80), 2).ends_with("--a2"));
+        assert_ne!(
+            ecs_client_token("job-1", 2, None),
+            ecs_client_token("job-1", 1, None)
+        );
+        assert_ne!(
+            ecs_client_token("job-1", 1, Some(2)),
+            ecs_client_token("job-1", 1, Some(1))
+        );
+        assert!(!ecs_client_token(&"a".repeat(80), 2, None).ends_with("--a2"));
 
         let payload = exec.build_runtask_payload(&ComputeDispatchRequest {
             job_id: "job-1".into(),
@@ -612,6 +625,7 @@ mod tests {
             storage_location: "s3".into(),
             tenant_id: None,
             attempt: Some(2),
+            dispatch_generation: Some(3),
         });
         assert_eq!(
             payload
@@ -621,7 +635,7 @@ mod tests {
         );
         assert_eq!(
             payload.pointer("/clientToken").and_then(Value::as_str),
-            Some("job-1-a2")
+            Some("job-1-g3a2")
         );
 
         let err = exec
@@ -631,6 +645,7 @@ mod tests {
                 storage_location: "s3".into(),
                 tenant_id: None,
                 attempt: Some(2),
+                dispatch_generation: None,
             })
             .await
             .expect_err("HTTP 200 with empty tasks and failures[] must fail");
@@ -638,15 +653,20 @@ mod tests {
         assert!(err.to_string().contains("RESOURCE:CPU"));
 
         // Missing subnets validation for FARGATE.
-        let missing_subnet_exec =
-            EcsTaskExecutor::new("https://ecs.us-east-1.amazonaws.com", "c", "td:1", "worker", false)
-                .unwrap()
-                .with_sigv4(Some(AwsSigV4Config {
-                    region: "us-east-1".into(),
-                    access_key_id: "AKIA".into(),
-                    secret_access_key: "SECRET".into(),
-                    session_token: None,
-                }));
+        let missing_subnet_exec = EcsTaskExecutor::new(
+            "https://ecs.us-east-1.amazonaws.com",
+            "c",
+            "td:1",
+            "worker",
+            false,
+        )
+        .unwrap()
+        .with_sigv4(Some(AwsSigV4Config {
+            region: "us-east-1".into(),
+            access_key_id: "AKIA".into(),
+            secret_access_key: "SECRET".into(),
+            session_token: None,
+        }));
         let err = missing_subnet_exec
             .dispatch_job(ComputeDispatchRequest {
                 job_id: "j1".into(),
@@ -654,6 +674,7 @@ mod tests {
                 storage_location: "s3".into(),
                 tenant_id: None,
                 attempt: None,
+                dispatch_generation: None,
             })
             .await
             .expect_err("FARGATE without subnets must fail validation");

@@ -70,7 +70,9 @@ test('pipeline funnel and stage timing SVG charts render clean non-empty markup'
 });
 
 import fs from 'node:fs';
-import { normalizeBaseUrl } from './api.js';
+import vm from 'node:vm';
+import { AdminApiClient, normalizeBaseUrl } from './api.js';
+import { buildComputeBatchPayload, renderComputePolicy, submitComputePolicy } from './views/compute.js';
 
 test('WEB-03 and WEB-01/04/05 security invariants hold across Admin and Studio UI', () => {
   const jobsJs = fs.readFileSync(new URL('./views/jobs.js', import.meta.url), 'utf8');
@@ -95,4 +97,135 @@ test('WEB-03 and WEB-01/04/05 security invariants hold across Admin and Studio U
   const studioAppJs = fs.readFileSync(new URL('../../app.js', import.meta.url), 'utf8');
   assert.ok(studioAppJs.includes('isApiOriginUrl(targetUrl)'), 'PUT upload must guard Authorization with isApiOriginUrl');
   assert.ok(studioAppJs.includes('sanitizeMediaCssUrl'), 'storyboard sprite CSS url must be sanitized');
+
+  // Round-2: Studio apiFetch & probeEndpoint gate authHeaders with isApiOriginUrl
+  const apiFetchMatch = studioAppJs.match(/async function apiFetch\([\s\S]*?\n  \}/);
+  assert.ok(apiFetchMatch, 'apiFetch definition missing');
+  assert.ok(apiFetchMatch[0].includes('isApiOriginUrl(url)'), 'apiFetch must gate authHeaders with isApiOriginUrl(url)');
+
+  const probeMatch = studioAppJs.match(/async function probeEndpoint\([\s\S]*?\n  \}/);
+  assert.ok(probeMatch, 'probeEndpoint definition missing');
+  assert.ok(probeMatch[0].includes('isApiOriginUrl(url)'), 'probeEndpoint must gate authHeaders with isApiOriginUrl(url)');
+  assert.ok(probeMatch[0].includes('redactTokenQuery(url)'), 'probeEndpoint must redact token query before setting dom.probeUrl');
+
+  // Round-2: redactTokenQuery functional test + logEvent coverage
+  const redactMatch = studioAppJs.match(/function redactTokenQuery\([\s\S]*?\n  \}/);
+  assert.ok(redactMatch, 'redactTokenQuery helper missing in web/app.js');
+  const redactFn = vm.runInNewContext(`(${redactMatch[0]})`, {});
+  assert.equal(
+    redactFn('https://cdn.example.com/streams/v1/master.m3u8?token=secret.jwt.tok&profiles=720p&Signature=abc123&signature=xyz#frag'),
+    'https://cdn.example.com/streams/v1/master.m3u8?token=REDACTED&profiles=720p&Signature=REDACTED&signature=REDACTED#frag',
+  );
+  assert.equal(
+    redactFn('/streams/v1/seg.m4s?X-Amz-Signature=sigval&X-Amz-Security-Token=stval&ok=1'),
+    '/streams/v1/seg.m4s?X-Amz-Signature=REDACTED&X-Amz-Security-Token=REDACTED&ok=1',
+  );
+  assert.ok(
+    studioAppJs.includes('HLS manifest ${redactTokenQuery(streamUrl)}'),
+    'attachHls error log must redact streamUrl token query',
+  );
+  assert.ok(
+    studioAppJs.includes('Attached native HLS stream: ${redactTokenQuery(streamUrl)}'),
+    'attachHls native HLS log must redact streamUrl token query',
+  );
+});
+
+test('Compute policy view fails closed on manage_manifests, preserves auth_idp, and refuses unloaded policy', async () => {
+  const computeSrc = fs.readFileSync(new URL('./views/compute.js', import.meta.url), 'utf8');
+  assert.ok(
+    computeSrc.includes('manage_manifests === true'),
+    'compute.js must fail closed on manage_manifests === true',
+  );
+  assert.equal(
+    computeSrc.includes("mode: 'disabled'"),
+    false,
+    'compute.js must never synthesize { mode: "disabled" } for auth_idp',
+  );
+
+  // buildComputeBatchPayload rejects null/undefined currentPolicy and preserves loaded auth_idp
+  assert.throws(
+    () => buildComputeBatchPayload({ profiles: ['720p'] }, null),
+    /Runtime policy must be loaded/,
+  );
+
+  const preserved = buildComputeBatchPayload(
+    { profiles: ['720p'], encode_preset: 'veryfast' },
+    { auth: { mode: 'oidc', jwks_uri: 'https://idp.example.com/jwks.json' } },
+  );
+  const rtPreserved = preserved.find((d) => d.kind === 'RuntimePolicy');
+  assert.deepEqual(rtPreserved.spec.auth_idp, {
+    mode: 'oidc',
+    jwks_uri: 'https://idp.example.com/jwks.json',
+  });
+
+  // renderComputePolicy hides apply button when manage_manifests is missing/false
+  const origDoc = globalThis.document;
+  let applyHidden = null;
+  globalThis.document = {
+    getElementById: (id) =>
+      id === 'pol-apply-btn'
+        ? { classList: { toggle: (_cls, hidden) => { applyHidden = hidden; } } }
+        : null,
+    querySelectorAll: () => [{ value: '720p' }],
+  };
+  try {
+    renderComputePolicy(null, { permissions: {} });
+    assert.equal(applyHidden, true);
+
+    renderComputePolicy(null, { permissions: { manage_manifests: true } });
+    assert.equal(applyHidden, false);
+
+    // submitComputePolicy refuses submit when runtimePolicy is unloaded
+    const notices = [];
+    let batchCalled = false;
+    await submitComputePolicy(
+      {
+        state: { runtimePolicy: null },
+        notify: (type, msg) => notices.push({ type, msg }),
+        api: { batchManifests: async () => { batchCalled = true; return {}; } },
+      },
+      false,
+    );
+    assert.equal(batchCalled, false);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].type, 'error');
+    assert.match(notices[0].msg, /not loaded/i);
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test('AdminApiClient invokes onUnauthorized hook on HTTP 401 and main.js wires it to signOut', async () => {
+  const origFetch = globalThis.fetch;
+  const origWin = globalThis.window;
+  globalThis.window = globalThis.window || { location: { origin: 'http://127.0.0.1:9090' } };
+
+  const unauthorizedCalls = [];
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 401,
+    statusText: 'Unauthorized',
+    text: async () => JSON.stringify({ error: 'token expired' }),
+  });
+
+  try {
+    const client = new AdminApiClient(
+      () => ({ apiBase: 'http://127.0.0.1:9090', token: 'expired-tok' }),
+      { onUnauthorized: (err) => unauthorizedCalls.push(err) },
+    );
+
+    await assert.rejects(
+      () => client.listJobs(),
+      (err) => err instanceof Error && err.status === 401 && err.message === 'token expired',
+    );
+    assert.equal(unauthorizedCalls.length, 1);
+    assert.equal(unauthorizedCalls[0].status, 401);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWin;
+  }
+
+  const mainSrc = fs.readFileSync(new URL('./main.js', import.meta.url), 'utf8');
+  assert.ok(mainSrc.includes('onUnauthorized:'), 'main.js must wire onUnauthorized on AdminApiClient');
+  assert.ok(mainSrc.includes('handleSessionUnauthorized('), 'main.js onUnauthorized must invoke handleSessionUnauthorized -> signOut');
 });

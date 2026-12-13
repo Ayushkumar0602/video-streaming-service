@@ -213,7 +213,10 @@ async fn sandbox_caps_unbounded_single_line_output() {
         .expect("20 MiB single-line output must drain cleanly without hanging or OOM");
 
     assert!(output.status.success());
-    assert_eq!(output.stdout.len(), 64 * 1024);
+    assert!(
+        output.stdout.is_empty(),
+        "stdout Vec must not accumulate when on_stdout_line callback is supplied"
+    );
     assert!(output.stdout_truncated);
     assert!(output.stderr_truncated);
     assert!(output.stderr_tail.len() <= 30);
@@ -232,6 +235,16 @@ async fn sandbox_caps_unbounded_single_line_output() {
             "stdout line callback must be capped at 8 KiB, got {len} bytes"
         );
     }
+
+    // Without a line callback, stdout accumulates up to max_stdout_bytes cleanly.
+    let mut cmd_no_cb = Command::new("awk");
+    cmd_no_cb
+        .arg(r#"BEGIN{s=sprintf("%08192d",0); gsub(/0/,"a",s); for(i=0;i<16;i++) printf "%s",s}"#);
+    let out_no_cb = run_sandboxed_command(cmd_no_cb, limits, &CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(out_no_cb.stdout.len(), 64 * 1024);
+    assert!(out_no_cb.stdout_truncated);
 }
 
 #[cfg(unix)]
@@ -274,6 +287,7 @@ fn ffmpeg_input_args_enforce_file_pipe_whitelist() {
             gop_frames: 60,
         }],
         target_fps: 30,
+        target_fps_rational: None,
         max_fps: None,
         include_audio: true,
         segment_duration_secs: 2,
@@ -481,8 +495,11 @@ async fn ffprobe_and_ffmpeg_reject_http_nested_playlists_before_socket_opens() {
     assert!(!concat_err.status.success());
     let stderr_joined = concat_err.stderr_tail_joined();
     assert!(
-        stderr_joined.contains("not on whitelist") || stderr_joined.contains("Invalid argument"),
-        "expected protocol whitelist rejection in stderr, got: {stderr_joined}"
+        stderr_joined.contains("not on whitelist")
+            || stderr_joined.contains("Invalid argument")
+            || stderr_joined.contains("Unsafe file name")
+            || stderr_joined.contains("Operation not permitted"),
+        "expected concat safe-mode or protocol whitelist rejection in stderr, got: {stderr_joined}"
     );
 
     assert!(

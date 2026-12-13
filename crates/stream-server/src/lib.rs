@@ -238,7 +238,7 @@ fn validate_aes128_secret(
         && core_resolve_aes128_derivation_secret(cfg, None).is_none()
     {
         return Err(CoreError::Validation(
-            "encryption_mode = 'aes-128' requires shared STREAM_MASTER_KEY (>= 32 bytes) or [auth].jwt_hs256_secret (cannot fall back to ephemeral security.admin_bootstrap_token)".into(),
+            "encryption_mode = 'aes-128' requires shared STREAM_MASTER_KEY (>= 32 bytes; cannot fall back to jwt_hs256_secret or ephemeral security.admin_bootstrap_token)".into(),
         ));
     }
     Ok(())
@@ -700,6 +700,7 @@ pub async fn run_local_healthcheck(port: u16) -> CoreResult<()> {
 fn build_secret_cipher(
     cfg: &AppConfig,
     r2_config_path: &std::path::Path,
+    mode: ServerMode,
 ) -> CoreResult<Arc<dyn SecretCipher>> {
     if let Some(kms_cipher) = build_kms_secret_cipher(&cfg.kms)? {
         return Ok(kms_cipher);
@@ -716,6 +717,12 @@ fn build_secret_cipher(
         return Err(CoreError::Validation(
             "security.hardened = true requires STREAM_MASTER_KEY env var or [kms] provider for encrypting stored credentials".into(),
         ));
+    }
+    if !matches!(mode, ServerMode::All) {
+        return Err(CoreError::Validation(format!(
+            "distributed mode '--mode {}' requires explicit STREAM_MASTER_KEY env var or [kms] provider (cannot auto-write local ./data/.master.key)",
+            mode.as_str()
+        )));
     }
     let db_lower = cfg.database.url.trim().to_ascii_lowercase();
     if db_lower.starts_with("postgres://") || db_lower.starts_with("postgresql://") {
@@ -741,7 +748,7 @@ async fn build_core_deps_with_mode_options(
     init_queue: bool,
 ) -> CoreResult<CoreRuntimeDeps> {
     let r2_config_path = resolve_r2_runtime_path(cfg);
-    let cipher = build_secret_cipher(cfg, &r2_config_path)?;
+    let cipher = build_secret_cipher(cfg, &r2_config_path, db_mode)?;
     validate_cipher_for_config(cfg, cipher.as_ref())?;
     build_core_deps_with_options(
         cfg,
@@ -1361,7 +1368,6 @@ async fn serve_remote_worker_http_listener(
 
 fn resolve_worker_http_signing_secret(_cfg: &AppConfig) -> CoreResult<String> {
     for env_key in [
-        "STREAM_MASTER_KEY",
         "STREAM_DISPATCH_WEBHOOK_SECRET",
         "STREAM_WORKER_CONTROL_TOKEN",
     ] {
@@ -1373,7 +1379,7 @@ fn resolve_worker_http_signing_secret(_cfg: &AppConfig) -> CoreResult<String> {
         }
     }
     Err(CoreError::Validation(
-        "--mode worker-http requires a >=32-byte signing secret via STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, or STREAM_WORKER_CONTROL_TOKEN"
+        "--mode worker-http requires a >=32-byte signing secret via STREAM_DISPATCH_WEBHOOK_SECRET or STREAM_WORKER_CONTROL_TOKEN"
             .into(),
     ))
 }
@@ -1557,6 +1563,7 @@ fn spawn_api_stale_job_watchdog(
                                 storage_location,
                                 tenant_id,
                                 attempt: Some(job.attempt.max(1)),
+                                dispatch_generation: Some(job.dispatch_generation.max(1)),
                             },
                         );
                     }
@@ -1773,6 +1780,9 @@ mod tests {
         cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
         cfg.database.url = format!("sqlite://{}?mode=rwc", dir.path().join(db_name).display());
         cfg.transcoder.raw_staging_dir = dir.path().join("tmp").to_string_lossy().into_owned();
+        if mode != ServerMode::All {
+            cfg.security.allow_plaintext_dev_secrets = true;
+        }
         cfg
     }
 
@@ -2183,9 +2193,21 @@ mod tests {
         };
         assert!(matches!(err2, CoreError::Validation(_)));
 
-        // Providing an explicit shared jwt_hs256_secret succeeds.
+        // jwt_hs256_secret must NOT satisfy AES-128 media key derivation (isolated key domain).
         cfg.auth.jwt_hs256_secret = Some("shared-cluster-aes128-secret-32-bytes!".to_string());
-        assert!(build_runtime(cfg, None).await.is_ok());
+        let jwt_err = match build_runtime(cfg.clone(), None).await {
+            Ok(_) => panic!("expected build_runtime to reject jwt_hs256_secret for AES-128 key"),
+            Err(err) => err,
+        };
+        assert!(matches!(jwt_err, CoreError::Validation(_)));
+
+        // Providing explicit shared STREAM_MASTER_KEY succeeds.
+        assert!(validate_aes128_secret(&cfg, None).is_err());
+        assert!(stream_worker::resolve_aes128_derivation_secret(
+            &cfg,
+            Some("shared-cluster-aes128-secret-32-bytes!")
+        )
+        .is_some());
 
         // Persisted RuntimePolicy with encryption_mode = "aes128" must also fail fast without shared secret.
         let dir_rt = TempDir::new().unwrap();
@@ -2576,6 +2598,7 @@ mod tests {
         let storage_root = dir.path().join("storage");
         let mut base_cfg = AppConfig::default();
         base_cfg.server.host = "127.0.0.1".to_string();
+        base_cfg.security.allow_plaintext_dev_secrets = true;
         base_cfg.storage.backend = StorageBackendKind::Local;
         base_cfg.storage.local_root = storage_root.to_string_lossy().into_owned();
         base_cfg.database.url = format!("sqlite://{}?mode=rwc", db_path.display());
@@ -2907,8 +2930,9 @@ mod tests {
         };
         cfg.validate().unwrap();
 
-        let cipher = build_secret_cipher(&cfg, &dir.path().join("r2-runtime.json"))
-            .expect("KMS config must satisfy hardened mode without STREAM_MASTER_KEY");
+        let cipher =
+            build_secret_cipher(&cfg, &dir.path().join("r2-runtime.json"), ServerMode::Api)
+                .expect("KMS config must satisfy hardened mode without STREAM_MASTER_KEY");
         assert_eq!(cipher.provider_name(), "kms_envelope_aes_256_gcm");
     }
 
@@ -2960,8 +2984,23 @@ mod tests {
         pg_cfg.database.url = "postgres://user:pass@localhost:5432/vss".into();
         pg_cfg.security.hardened = false;
         assert!(
-            build_secret_cipher(&pg_cfg, &dir.path().join("ro_dir/r2-runtime.json")).is_err(),
+            build_secret_cipher(
+                &pg_cfg,
+                &dir.path().join("ro_dir/r2-runtime.json"),
+                ServerMode::All,
+            )
+            .is_err(),
             "Postgres mode without STREAM_MASTER_KEY or [kms] must not auto-write ./data/.master.key"
+        );
+        pg_cfg.database.url = "sqlite://local.db?mode=rwc".into();
+        assert!(
+            build_secret_cipher(
+                &pg_cfg,
+                &dir.path().join("ro_dir/r2-runtime.json"),
+                ServerMode::Api,
+            )
+            .is_err(),
+            "Distributed --mode api without STREAM_MASTER_KEY or [kms] must not auto-write ./data/.master.key"
         );
     }
 }

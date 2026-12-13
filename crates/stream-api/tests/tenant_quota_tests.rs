@@ -966,6 +966,8 @@ async fn worker_non_retryable_quota_failure_marks_job_dead_without_reclaim() {
                 .header("Content-Type", "application/json")
                 .body(Body::from(
                     json!({
+                        "worker_id": "w-dead-1",
+                        "attempt": manifest.attempt,
                         "lease_token": manifest.lease_token,
                         "error_message": "quota exceeded: max_video_duration_secs",
                         "retryable": false,

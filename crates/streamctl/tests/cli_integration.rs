@@ -1034,7 +1034,7 @@ spec:
         "expected 403 CliError::Auth message, got: {ov_err}"
     );
 
-    // 3. Non-admin API key (`tenant-a`) running `storage test r2_global` -> CliError::Auth (HTTP 403, non-zero exit).
+    // 3. Non-admin API key (`tenant-a`) running `storage test r2_global` -> HTTP 404 (no cross-tenant profile existence oracle), non-zero exit.
     let (st_code, _, st_err) = run_ctl(
         &h.cfg_path,
         &[
@@ -1051,14 +1051,14 @@ spec:
     assert_ne!(st_code, 0, "non-admin storage test must exit non-zero");
     assert_eq!(
         st_code, 1,
-        "expected CliError::Auth exit code 1, got {st_code}: {st_err}"
+        "expected non-zero CliError exit code 1, got {st_code}: {st_err}"
     );
     assert!(
-        st_err.contains("403")
+        st_err.contains("404")
             && st_err
                 .to_ascii_lowercase()
-                .contains("authentication failed"),
-        "expected 403 CliError::Auth message, got: {st_err}"
+                .contains("not found: storage profile 'r2_global'"),
+        "expected 404 NotFound without existence oracle, got: {st_err}"
     );
 
     // 4. Saved config file must remain completely untouched, and saved admin context still works.
@@ -1555,6 +1555,11 @@ async fn tls_insecure_and_http_guards_persist_correctly() {
     let h = spawn_harness(false).await;
     let tok_file = h._dir.path().join("admin.token");
     fs::write(&tok_file, format!("{ADMIN_TOKEN}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     // 1. Login via --token-file and --environment production persists production=true so future --tls-insecure fails.
     let (login_code, _, login_err) = run_ctl(

@@ -8,6 +8,9 @@ const {
   buildStorageTargetOptions,
   buildStorageFilterItems,
   computePipelineStepIndex,
+  loadPersistedUploadParts,
+  savePersistedUploadParts,
+  clearPersistedUploadParts,
   uploadMultipartPartsConcurrently,
 } = require('./upload-manager.js');
 
@@ -185,4 +188,180 @@ test('uploadMultipartPartsConcurrently enforces CORS ETag, aborts via signal, an
       }),
     /missing exposed CORS ETag/i,
   );
+});
+
+test('uploadMultipartPartsConcurrently persists completed parts across simulated reload, preserves on pause, and cleans up on abort/completion', async () => {
+  const partBytes = 10;
+  const fakeBytes = new Uint8Array(30); // 3 parts
+  const fakeFile = {
+    size: fakeBytes.byteLength,
+    slice: (start, end) => fakeBytes.slice(start, end),
+  };
+
+  // In-memory mock Storage simulating browser localStorage/sessionStorage across reloads
+  const storeMap = new Map();
+  const mockStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  };
+
+  // Safe fallback when storage is undefined in Node
+  assert.deepEqual(loadPersistedUploadParts('up_none'), []);
+  assert.equal(savePersistedUploadParts('up_none', [{ part_number: 1, etag: '"e1"', size_bytes: 10 }]), false);
+  assert.equal(clearPersistedUploadParts('up_none'), false);
+
+  // Session 1: part 1 & 2 succeed, pause happens before part 3
+  let paused = false;
+  const createdSession1 = {
+    upload_id: 'up_reload_1',
+    parts_url: '/v1/uploads/up_reload_1/parts',
+    uploaded_parts: [],
+  };
+  await assert.rejects(
+    () =>
+      uploadMultipartPartsConcurrently({
+        file: fakeFile,
+        created: createdSession1,
+        partBytes,
+        concurrency: 1,
+        storage: mockStorage,
+        isPausedFn: () => paused,
+        sleepFn: async () => {},
+        apiFetchFn: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          return {
+            ok: true,
+            json: async () => ({
+              urls: body.part_numbers.map((pn) => ({
+                part_number: pn,
+                method: 'PUT',
+                url: `https://s3.test/p${pn}`,
+                headers: {},
+              })),
+            }),
+          };
+        },
+        putPartFn: async (target) => {
+          const pn = target.part_number;
+          if (pn === 2) {
+            // Pause right after part 2 returns
+            paused = true;
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map([['etag', `"etag-${pn}"`]]),
+          };
+        },
+      }),
+    /Aborted/,
+  );
+
+  // Persisted parts must survive pause across page reload
+  const persistedAfterPause = loadPersistedUploadParts('up_reload_1', mockStorage, {
+    partBytes,
+    totalBytes: 30,
+  });
+  assert.deepEqual(
+    persistedAfterPause.map((p) => ({ part_number: p.part_number, etag: p.etag })),
+    [
+      { part_number: 1, etag: '"etag-1"' },
+      { part_number: 2, etag: '"etag-2"' },
+    ],
+  );
+
+  // Session 2 (after page reload): fresh `created` object with NO in-memory records
+  const uploadedAfterReload = [];
+  const createdSession2 = {
+    upload_id: 'up_reload_1',
+    parts_url: '/v1/uploads/up_reload_1/parts',
+    uploaded_parts: [],
+  };
+  const resumed = await uploadMultipartPartsConcurrently({
+    file: fakeFile,
+    created: createdSession2,
+    partBytes,
+    concurrency: 1,
+    storage: mockStorage,
+    sleepFn: async () => {},
+    apiFetchFn: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      return {
+        ok: true,
+        json: async () => ({
+          urls: body.part_numbers.map((pn) => ({
+            part_number: pn,
+            method: 'PUT',
+            url: `https://s3.test/p${pn}`,
+            headers: {},
+          })),
+        }),
+      };
+    },
+    putPartFn: async (target) => {
+      uploadedAfterReload.push(target.part_number);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['etag', `"etag-${target.part_number}"`]]),
+      };
+    },
+  });
+
+  // Parts 1 & 2 were NOT re-uploaded, yet all 3 (part_number, etag) pairs are returned for complete!
+  assert.deepEqual(uploadedAfterReload, [3]);
+  assert.deepEqual(
+    resumed.parts.map((p) => ({ part_number: p.part_number, etag: p.etag })),
+    [
+      { part_number: 1, etag: '"etag-1"' },
+      { part_number: 2, etag: '"etag-2"' },
+      { part_number: 3, etag: '"etag-3"' },
+    ],
+  );
+
+  // Explicit cleanup on completion clears storage
+  assert.equal(clearPersistedUploadParts('up_reload_1', mockStorage), true);
+  assert.deepEqual(loadPersistedUploadParts('up_reload_1', mockStorage), []);
+
+  // Explicit abort via AbortController signal (when not paused) cleans up persisted parts
+  const ac = new AbortController();
+  await assert.rejects(
+    () =>
+      uploadMultipartPartsConcurrently({
+        file: fakeFile,
+        created: { upload_id: 'up_abort_1', parts_url: '/v1/uploads/up_abort_1/parts', uploaded_parts: [] },
+        partBytes,
+        concurrency: 1,
+        storage: mockStorage,
+        signal: ac.signal,
+        sleepFn: async () => {},
+        apiFetchFn: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          return {
+            ok: true,
+            json: async () => ({
+              urls: body.part_numbers.map((pn) => ({
+                part_number: pn,
+                method: 'PUT',
+                url: `https://s3.test/p${pn}`,
+                headers: {},
+              })),
+            }),
+          };
+        },
+        putPartFn: async (target) => {
+          if (target.part_number === 1) {
+            ac.abort();
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map([['etag', `"etag-${target.part_number}"`]]),
+          };
+        },
+      }),
+    /Aborted/,
+  );
+  assert.deepEqual(loadPersistedUploadParts('up_abort_1', mockStorage), []);
 });

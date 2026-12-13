@@ -165,6 +165,9 @@ impl FfprobeInspector {
         input_path: &Path,
         cancel: CancellationToken,
     ) -> CoreResult<MediaProbe> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         validate_existing_media_input_path(input_path)?;
         let args = Self::build_probe_args(input_path);
         let mut cmd = Command::new("ffprobe");
@@ -225,10 +228,7 @@ impl FfprobeInspector {
         )
         .ok();
 
-        let stream_bps = video_stream
-            .bit_rate
-            .as_ref()
-            .and_then(parse_positive_bps);
+        let stream_bps = video_stream.bit_rate.as_ref().and_then(parse_positive_bps);
         let format_bps = parsed
             .format
             .as_ref()
@@ -263,7 +263,7 @@ impl FfprobeInspector {
             .transpose()
             .ok()
             .flatten()
-            .filter(|v| v.is_finite() && *v >= 0.0)
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0);
         let audio_start_time = parsed
             .streams
@@ -274,7 +274,7 @@ impl FfprobeInspector {
             .transpose()
             .ok()
             .flatten()
-            .filter(|v| v.is_finite() && *v >= 0.0);
+            .filter(|v| v.is_finite());
         let av_start_offset_secs = audio_start_time
             .map(|a| video_start_time - a)
             .filter(|d| d.is_finite())
@@ -322,7 +322,7 @@ impl FfprobeInspector {
             "-read_intervals".to_string(),
             "%+60".to_string(),
             "-select_streams".to_string(),
-            "v:0".to_string(),
+            "V:0".to_string(),
             "-skip_frame".to_string(),
             "nokey".to_string(),
             "-show_entries".to_string(),
@@ -344,6 +344,25 @@ impl FfprobeInspector {
         }
         let text = String::from_utf8(output.stdout).ok()?;
         parse_mean_gop_from_keyframe_csv(&text)
+    }
+
+    /// Returns `true` when raw `ffprobe` JSON reports 10-bit pixel format or HDR color transfer/primaries.
+    pub fn is_hdr_stream_json(json: &str) -> bool {
+        let Ok(parsed) = serde_json::from_str::<FfprobeOutput>(json) else {
+            return false;
+        };
+        let Some(video_stream) = select_primary_video_stream(&parsed.streams) else {
+            return false;
+        };
+        is_hdr_stream(video_stream)
+    }
+
+    /// Best-effort check returning `true` when `input_path` carries 10-bit/HDR stream metadata.
+    pub async fn probe_is_hdr(&self, input_path: &Path, cancel: &CancellationToken) -> bool {
+        let Ok(stdout) = self.run_raw_probe_json(input_path, cancel).await else {
+            return false;
+        };
+        Self::is_hdr_stream_json(&stdout)
     }
 
     async fn run_raw_probe_json(
@@ -395,6 +414,25 @@ fn select_primary_video_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStre
         })
 }
 
+fn is_hdr_stream(stream: &FfprobeStream) -> bool {
+    let transfer_hdr = stream.color_transfer.as_deref().is_some_and(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "smpte2084" | "arib-std-b67" | "smpte428"
+        )
+    });
+    let primaries_hdr = stream
+        .color_primaries
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("bt2020"));
+    let space_hdr = stream.color_space.as_deref().is_some_and(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        low.starts_with("bt2020")
+    });
+    let pix_10bit = crate::transcoder::is_10bit_or_hdr_pix_fmt(stream.pix_fmt.as_deref());
+    transfer_hdr || primaries_hdr || space_hdr || pix_10bit
+}
+
 fn parse_positive_bps(val: &Value) -> Option<u64> {
     match val {
         Value::Number(n) => n.as_u64().filter(|&v| v > 0),
@@ -407,7 +445,7 @@ pub(crate) fn parse_mean_gop_from_keyframe_csv(csv: &str) -> Option<f64> {
     let times: Vec<f64> = csv
         .lines()
         .filter_map(|line| line.trim().trim_end_matches(',').parse::<f64>().ok())
-        .filter(|t| t.is_finite() && *t >= 0.0)
+        .filter(|t| t.is_finite())
         .collect();
     if times.len() < 2 {
         return None;
@@ -422,8 +460,15 @@ pub(crate) fn parse_mean_gop_from_keyframe_csv(csv: &str) -> Option<f64> {
 #[async_trait]
 impl MediaInspector for FfprobeInspector {
     async fn probe(&self, input_path: &Path) -> CoreResult<MediaProbe> {
-        self.probe_with_cancel(input_path, CancellationToken::new())
-            .await
+        FfprobeInspector::probe_with_cancel(self, input_path, CancellationToken::new()).await
+    }
+
+    async fn probe_with_cancel(
+        &self,
+        input_path: &Path,
+        cancel: CancellationToken,
+    ) -> CoreResult<MediaProbe> {
+        FfprobeInspector::probe_with_cancel(self, input_path, cancel).await
     }
 }
 
@@ -445,6 +490,9 @@ struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     pix_fmt: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    color_space: Option<String>,
     level: Option<i32>,
     bit_rate: Option<Value>,
     start_time: Option<Value>,

@@ -1,7 +1,8 @@
 //! Cross-pod cluster control-plane synchronization (`Postgres LISTEN/NOTIFY` + in-process bus).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,28 @@ use tracing::{info, warn};
 use crate::{map_sqlx_err, MetadataBackend};
 
 const PG_CONTROL_CHANNEL: &str = "stream_control_events";
+const RECONNECT_BASE_MS: u64 = 500;
+const RECONNECT_MAX_MS: u64 = 30_000;
+static BACKOFF_JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_reconnect_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(6);
+    let base_ms = RECONNECT_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(RECONNECT_MAX_MS);
+    let max_jitter = (base_ms / 2).max(1);
+    let seq = BACKOFF_JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = seq ^ nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let jitter_ms = x % max_jitter;
+    Duration::from_millis(base_ms.saturating_add(jitter_ms).min(RECONNECT_MAX_MS))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -72,6 +95,7 @@ impl PostgresNotifyControlBus {
         let self_instance_id = instance_id.clone();
 
         tokio::spawn(async move {
+            let mut reconnect_attempt: u32 = 0;
             loop {
                 if shutdown.is_cancelled() {
                     break;
@@ -80,36 +104,38 @@ impl PostgresNotifyControlBus {
                     Ok(mut listener) => {
                         if let Err(err) = listener.listen(PG_CONTROL_CHANNEL).await {
                             warn!(error = %err, "failed to LISTEN on postgres control channel");
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            continue;
-                        }
-                        info!(
-                            channel = PG_CONTROL_CHANNEL,
-                            "postgres cluster control bus listener active"
-                        );
-                        // Trigger catch-up sync for all subscribers on initial connect and reconnect.
-                        let _ = listener_tx.send(ClusterEvent::RuntimePolicyChanged { version: 0 });
-                        let _ = listener_tx.send(ClusterEvent::StorageProfileChanged {
-                            profile_id: "*".to_string(),
-                            version: 0,
-                        });
-                        let _ = listener_tx.send(ClusterEvent::AuthPolicyChanged { version: 0 });
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = shutdown.cancelled() => return,
-                                msg = listener.recv() => match msg {
-                                    Ok(notification) => {
-                                        if let Some(ev) = should_forward_notify_payload(
-                                            notification.payload(),
-                                            &self_instance_id,
-                                        ) {
-                                            let _ = listener_tx.send(ev);
+                        } else {
+                            info!(
+                                channel = PG_CONTROL_CHANNEL,
+                                "postgres cluster control bus listener active"
+                            );
+                            // Trigger catch-up sync for all subscribers on initial connect and reconnect.
+                            let _ =
+                                listener_tx.send(ClusterEvent::RuntimePolicyChanged { version: 0 });
+                            let _ = listener_tx.send(ClusterEvent::StorageProfileChanged {
+                                profile_id: "*".to_string(),
+                                version: 0,
+                            });
+                            let _ =
+                                listener_tx.send(ClusterEvent::AuthPolicyChanged { version: 0 });
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = shutdown.cancelled() => return,
+                                    msg = listener.recv() => match msg {
+                                        Ok(notification) => {
+                                            reconnect_attempt = 0;
+                                            if let Some(ev) = should_forward_notify_payload(
+                                                notification.payload(),
+                                                &self_instance_id,
+                                            ) {
+                                                let _ = listener_tx.send(ev);
+                                            }
                                         }
-                                    }
-                                    Err(err) => {
-                                        warn!(error = %err, "postgres control bus listener disconnected; reconnecting");
-                                        break;
+                                        Err(err) => {
+                                            warn!(error = %err, "postgres control bus listener disconnected; reconnecting");
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -119,10 +145,12 @@ impl PostgresNotifyControlBus {
                         warn!(error = %err, "failed to connect postgres control bus listener; retrying");
                     }
                 }
+                let backoff = next_reconnect_backoff(reconnect_attempt);
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = tokio::time::sleep(backoff) => {}
                 }
             }
         });
@@ -213,5 +241,24 @@ mod tests {
         let profile_payload = serde_json::to_string(&profile_event).unwrap();
         let profile_decoded: ClusterEvent = serde_json::from_str(&profile_payload).unwrap();
         assert_eq!(profile_decoded, profile_event);
+    }
+
+    #[test]
+    fn reconnect_backoff_is_exponential_capped_and_jittered() {
+        let d0 = next_reconnect_backoff(0);
+        let d3 = next_reconnect_backoff(3);
+        let d20 = next_reconnect_backoff(20);
+        assert!(d0 >= Duration::from_millis(500) && d0 < Duration::from_millis(750));
+        assert!(d3 >= Duration::from_millis(4000) && d3 < Duration::from_millis(6000));
+        assert!(d20 <= Duration::from_millis(RECONNECT_MAX_MS));
+        assert!(d20 >= Duration::from_millis(RECONNECT_MAX_MS));
+
+        let samples: std::collections::HashSet<u128> = (0..16)
+            .map(|_| next_reconnect_backoff(3).as_millis())
+            .collect();
+        assert!(
+            samples.len() > 1,
+            "expected jittered variation across samples: {samples:?}"
+        );
     }
 }

@@ -22,8 +22,8 @@ use crate::commands::{
     DiffArgs, GetArgs, JobsArgs, RollbackArgs, StorageArgs,
 };
 use crate::config::{
-    load_config, normalize_server_url, redact_url_userinfo, resolve_config_path, save_config,
-    AuthHeaderMode, ContextEntry, ResolvedConnection,
+    load_config, normalize_server_url, read_secret_file, redact_url_userinfo, resolve_config_path,
+    save_config, AuthHeaderMode, ContextEntry, ResolvedConnection, MAX_SECRET_FILE_BYTES,
 };
 use crate::error::{CliError, CliResult};
 
@@ -287,32 +287,7 @@ pub(crate) fn resolve_cli_token(cli: &Cli) -> CliResult<Option<String>> {
         ));
     }
     if let Some(ref path) = cli.token_file {
-        let meta = std::fs::metadata(path).map_err(|err| {
-            CliError::Validation(format!(
-                "failed reading `--token-file` '{}': {err}",
-                path.display()
-            ))
-        })?;
-        if meta.len() > 1024 * 1024 {
-            return Err(CliError::Validation(format!(
-                "`--token-file` '{}' exceeds 1 MiB limit",
-                path.display()
-            )));
-        }
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            CliError::Validation(format!(
-                "failed reading `--token-file` '{}': {err}",
-                path.display()
-            ))
-        })?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(CliError::Validation(format!(
-                "`--token-file` '{}' is empty",
-                path.display()
-            )));
-        }
-        return Ok(Some(trimmed));
+        return read_secret_file("--token-file", path).map(Some);
     }
     Ok(cli
         .token
@@ -361,8 +336,16 @@ async fn handle_login(
     }
 
     let token = if args.token_stdin {
-        let mut buf = String::new();
-        stdin.read_to_string(&mut buf)?;
+        let mut raw_bytes = Vec::new();
+        std::io::Read::take(&mut *stdin, MAX_SECRET_FILE_BYTES + 1).read_to_end(&mut raw_bytes)?;
+        if raw_bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
+            return Err(CliError::Validation(
+                "stdin token exceeds 1 MiB limit for `--token-stdin`".to_string(),
+            ));
+        }
+        let buf = String::from_utf8(raw_bytes).map_err(|err| {
+            CliError::Validation(format!("stdin token is not valid UTF-8: {err}"))
+        })?;
         let trimmed = buf.trim().to_string();
         if trimmed.is_empty() {
             return Err(CliError::Validation(
@@ -466,7 +449,7 @@ async fn handle_login(
 
     let out = LoginOutput {
         context: ctx_name,
-        server,
+        server: redact_url_userinfo(&server),
         server_mode: verified.overview.server_mode,
         database_backend: verified.overview.database_backend,
         active_default_storage: verified.overview.active_default_storage,
@@ -510,7 +493,7 @@ fn handle_context(
                 .map(|entry| ContextSummary {
                     name: entry.name.clone(),
                     current: cfg.current_context.as_deref() == Some(entry.name.as_str()),
-                    server: entry.server.clone(),
+                    server: redact_url_userinfo(&entry.server),
                     auth_header: entry.auth_header,
                     tls_insecure: entry.tls_insecure,
                     updated_at: entry.updated_at,
@@ -944,5 +927,81 @@ mod tests {
         let reloaded = load_config(&cfg_path).expect("reload");
         assert_eq!(reloaded.current_context, None);
         assert!(!reloaded.contexts.contains_key("prod"));
+    }
+
+    #[tokio::test]
+    async fn login_redacts_server_userinfo_in_output_and_enforces_token_file_perms() {
+        let server_url = spawn_server("correct-token").await;
+        let server_with_creds = server_url.replacen("http://", "http://alice:supersecretpass@", 1);
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        let tok_file = dir.path().join("tok.secret");
+        std::fs::write(&tok_file, "correct-token\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut empty_in = std::io::empty();
+            let code = run_cli_with_io(
+                vec![
+                    "streamctl".into(),
+                    "--config".into(),
+                    cfg_path.as_os_str().to_os_string(),
+                    "--token-file".into(),
+                    tok_file.as_os_str().to_os_string(),
+                    "-o".into(),
+                    "json".into(),
+                    "login".into(),
+                    "--server".into(),
+                    server_with_creds.clone().into(),
+                ],
+                &mut empty_in,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+            assert_eq!(code, 1);
+            assert!(
+                String::from_utf8_lossy(&stderr).contains("insecure permissions"),
+                "expected insecure permissions error, got: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut empty_in = std::io::empty();
+        let code = run_cli_with_io(
+            vec![
+                "streamctl".into(),
+                "--config".into(),
+                cfg_path.as_os_str().to_os_string(),
+                "--token-file".into(),
+                tok_file.as_os_str().to_os_string(),
+                "-o".into(),
+                "json".into(),
+                "login".into(),
+                "--server".into(),
+                server_with_creds.into(),
+            ],
+            &mut empty_in,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        let out_str = String::from_utf8_lossy(&stdout);
+        assert!(
+            !out_str.contains("supersecretpass"),
+            "LoginOutput leaked URL password: {out_str}"
+        );
+        assert!(
+            !out_str.contains("alice:"),
+            "LoginOutput leaked URL username: {out_str}"
+        );
     }
 }

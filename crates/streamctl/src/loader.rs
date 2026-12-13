@@ -356,18 +356,19 @@ where
         resources.extend(parsed);
     }
 
-    let warnings = validate_manifest_stream(&resources, options.allow_private_urls).map_err(|err| {
-        let ve = attribute_validation_error(
-            &resources,
-            &parse_records,
-            options.allow_private_urls,
-            &err.to_string(),
-        );
-        CliError::Validation(redact_secrets_in_str(
-            &strip_validation_prefix(&ve),
-            &resolved_secrets,
-        ))
-    })?;
+    let warnings =
+        validate_manifest_stream(&resources, options.allow_private_urls).map_err(|err| {
+            let ve = attribute_validation_error(
+                &resources,
+                &parse_records,
+                options.allow_private_urls,
+                &err.to_string(),
+            );
+            CliError::Validation(redact_secrets_in_str(
+                &strip_validation_prefix(&ve),
+                &resolved_secrets,
+            ))
+        })?;
 
     resources.sort_by_key(resource_apply_rank);
 
@@ -376,6 +377,42 @@ where
         resources,
         warnings,
     })
+}
+
+const MAX_YAML_DEPTH: usize = 32;
+const MAX_YAML_NODES: usize = 100_000;
+const MAX_YAML_ALIASES: usize = 64;
+
+fn check_yaml_alias_bomb_budget(raw: &str) -> CliResult<()> {
+    let mut alias_count = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let mut chars = trimmed.chars().peekable();
+        let mut prev_space_or_delim = true;
+        while let Some(c) = chars.next() {
+            if c == '#' && prev_space_or_delim {
+                break;
+            }
+            if prev_space_or_delim
+                && c == '*'
+                && chars
+                    .peek()
+                    .is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '-'))
+            {
+                alias_count += 1;
+                if alias_count > MAX_YAML_ALIASES {
+                    return Err(CliError::Validation(format!(
+                        "manifest YAML exceeds maximum alias reference limit ({MAX_YAML_ALIASES})"
+                    )));
+                }
+            }
+            prev_space_or_delim = c.is_ascii_whitespace() || matches!(c, '[' | '{' | ',' | ':');
+        }
+    }
+    Ok(())
 }
 
 fn expand_yaml_stream_ast<F>(
@@ -393,9 +430,11 @@ where
             "manifest stream must not be empty".to_string(),
         ));
     }
+    check_yaml_alias_bomb_budget(trimmed)?;
 
     let mut out = String::new();
     let mut non_null_docs = 0usize;
+    let mut node_count = 0usize;
     for doc in serde_yaml::Deserializer::from_str(trimmed) {
         let value = serde_yaml::Value::deserialize(doc).map_err(|err| {
             CliError::Validation(format!("failed to parse manifest YAML/JSON stream: {err}"))
@@ -407,15 +446,28 @@ where
             continue;
         }
         non_null_docs += 1;
-        let expanded_val =
-            expand_yaml_value_ast(value, allowlist, lookup, resolved_secrets)?;
-        let rendered = serde_yaml::to_string(&expanded_val)
-            .map_err(|err| CliError::Validation(format!("failed serializing manifest YAML: {err}")))?;
+        let expanded_val = expand_yaml_value_ast(
+            value,
+            allowlist,
+            lookup,
+            resolved_secrets,
+            0,
+            &mut node_count,
+        )?;
+        let rendered = serde_yaml::to_string(&expanded_val).map_err(|err| {
+            CliError::Validation(format!("failed serializing manifest YAML: {err}"))
+        })?;
         let body = rendered.strip_prefix("---\n").unwrap_or(&rendered);
         out.push_str("---\n");
         out.push_str(body);
         if !body.ends_with('\n') {
             out.push('\n');
+        }
+        if out.len() as u64 > MAX_MANIFEST_FILE_BYTES {
+            return Err(CliError::Validation(format!(
+                "expanded manifest exceeds maximum allowed size of {} bytes",
+                MAX_MANIFEST_FILE_BYTES
+            )));
         }
     }
     if non_null_docs == 0 {
@@ -431,10 +483,23 @@ fn expand_yaml_value_ast<F>(
     allowlist: &[String],
     lookup: &mut F,
     resolved_secrets: &mut Vec<(String, String)>,
+    depth: usize,
+    node_count: &mut usize,
 ) -> CliResult<serde_yaml::Value>
 where
     F: FnMut(&str) -> Option<String>,
 {
+    if depth > MAX_YAML_DEPTH {
+        return Err(CliError::Validation(format!(
+            "manifest YAML exceeds maximum nesting depth ({MAX_YAML_DEPTH})"
+        )));
+    }
+    *node_count += 1;
+    if *node_count > MAX_YAML_NODES {
+        return Err(CliError::Validation(format!(
+            "manifest YAML exceeds maximum node budget ({MAX_YAML_NODES})"
+        )));
+    }
     match value {
         serde_yaml::Value::String(s) => {
             let expanded = expand_env_vars_with_allowlist(
@@ -453,6 +518,8 @@ where
                     allowlist,
                     lookup,
                     resolved_secrets,
+                    depth + 1,
+                    node_count,
                 )?);
             }
             Ok(serde_yaml::Value::Sequence(out))
@@ -468,7 +535,14 @@ where
                         ));
                     }
                 }
-                let ev = expand_yaml_value_ast(v, allowlist, lookup, resolved_secrets)?;
+                let ev = expand_yaml_value_ast(
+                    v,
+                    allowlist,
+                    lookup,
+                    resolved_secrets,
+                    depth + 1,
+                    node_count,
+                )?;
                 out.insert(k, ev);
             }
             Ok(serde_yaml::Value::Mapping(out))
@@ -479,6 +553,8 @@ where
                 allowlist,
                 lookup,
                 resolved_secrets,
+                depth + 1,
+                node_count,
             )?;
             Ok(serde_yaml::Value::Tagged(Box::new(
                 serde_yaml::value::TaggedValue {
@@ -1557,15 +1633,14 @@ spec:
             );
             let jail = dir.path().join("jail");
             fs::create_dir_all(&jail).unwrap();
-            symlink(outside_dir.path().join("escape.yaml"), jail.join("esc.yaml")).unwrap();
-            let esc_err = load_manifest_inputs_with_env(
-                &[jail],
-                true,
-                None,
-                false,
-                env_lookup(&[]),
+            symlink(
+                outside_dir.path().join("escape.yaml"),
+                jail.join("esc.yaml"),
             )
-            .unwrap_err();
+            .unwrap();
+            let esc_err =
+                load_manifest_inputs_with_env(&[jail], true, None, false, env_lookup(&[]))
+                    .unwrap_err();
             assert!(
                 esc_err.to_string().contains("escapes"),
                 "expected escape error, got: {esc_err}"
@@ -1576,14 +1651,38 @@ spec:
         let huge_file = huge_dir.path().join("huge.yaml");
         let f = fs::File::create(&huge_file).unwrap();
         f.set_len(MAX_MANIFEST_FILE_BYTES + 1).unwrap();
-        let huge_err = load_manifest_inputs_with_env(
-            &[huge_file],
-            false,
-            None,
-            false,
-            env_lookup(&[]),
-        )
-        .unwrap_err();
+        let huge_err =
+            load_manifest_inputs_with_env(&[huge_file], false, None, false, env_lookup(&[]))
+                .unwrap_err();
         assert!(huge_err.to_string().contains("maximum allowed size"));
+
+        // 4. Deeply nested YAML & billion-laughs alias bombs rejected before OOM.
+        let deep_yaml = format!("{}leaf: 1\n", "a:\n".repeat(40).replace('\n', "\n  "));
+        let mut nested = "a:\n".to_string();
+        for d in 1..=36usize {
+            nested.push_str(&format!("{}k{d}:\n", "  ".repeat(d)));
+        }
+        nested.push_str(&format!("{}v: 1\n", "  ".repeat(37)));
+        let deep_file = dir.path().join("deep.yaml");
+        write_file(&deep_file, &nested);
+        let deep_err =
+            load_manifest_inputs_with_env(&[deep_file], false, None, false, env_lookup(&[]))
+                .unwrap_err();
+        assert!(
+            deep_err.to_string().contains("maximum nesting depth"),
+            "{deep_err}"
+        );
+        let _ = deep_yaml;
+
+        let mut bomb = String::from("a: &a [1, 2]\nb:\n");
+        for i in 0..70 {
+            bomb.push_str(&format!("  k{i}: *a\n"));
+        }
+        let bomb_file = dir.path().join("bomb.yaml");
+        write_file(&bomb_file, &bomb);
+        let bomb_err =
+            load_manifest_inputs_with_env(&[bomb_file], false, None, false, env_lookup(&[]))
+                .unwrap_err();
+        assert!(bomb_err.to_string().contains("alias"), "{bomb_err}");
     }
 }

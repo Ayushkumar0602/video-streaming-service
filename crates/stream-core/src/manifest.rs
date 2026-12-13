@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{validate_webhook_target_url, CoreError, CoreResult};
+use crate::{validate_https_or_loopback_url, validate_webhook_target_url, CoreError, CoreResult};
 
 pub const MANIFEST_API_VERSION: &str = "streamstudio.io/v1alpha1";
 pub const MANIFEST_API_VERSION_V1ALPHA2: &str = "streamstudio.io/v1alpha2";
@@ -1014,7 +1014,11 @@ pub fn validate_auth_idp_attachment(
                         "spec.auth_idp.jwks_uri is required when auth_idp.mode = 'oidc'".into(),
                     )
                 })?;
-            validate_webhook_target_url("spec.auth_idp.jwks_uri", jwks, allow_private_endpoints)?;
+            validate_https_or_loopback_url(
+                "spec.auth_idp.jwks_uri",
+                jwks,
+                allow_private_endpoints,
+            )?;
             Ok(())
         }
         other => Err(CoreError::Validation(format!(
@@ -1702,10 +1706,12 @@ pub fn validate_manifest_stream_with_options(
                 allow_private_webhook_urls,
                 custom_profile_names,
             )?),
-            other => warnings.extend(other.validate_with_custom_profiles(
-                allow_private_webhook_urls,
-                custom_profile_names,
-            )?),
+            other => {
+                warnings.extend(other.validate_with_custom_profiles(
+                    allow_private_webhook_urls,
+                    custom_profile_names,
+                )?)
+            }
         }
     }
 
@@ -2083,7 +2089,21 @@ spec:
 "#;
         let runtime_res = parse_manifest_stream(ssrf_runtime).unwrap();
         assert!(runtime_res[0].validate(false).is_err());
-        assert!(runtime_res[0].validate(true).is_ok());
+        assert!(runtime_res[0].validate(true).is_err());
+
+        let https_private_runtime = r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: oidc-private-https
+spec:
+  auth_idp:
+    mode: oidc
+    jwks_uri: https://10.0.0.8:8080/jwks.json
+"#;
+        let https_runtime_res = parse_manifest_stream(https_private_runtime).unwrap();
+        assert!(https_runtime_res[0].validate(false).is_err());
+        assert!(https_runtime_res[0].validate(true).is_ok());
     }
 
     #[test]

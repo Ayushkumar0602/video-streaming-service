@@ -46,6 +46,7 @@ mod tests {
                 storage_location: "r2".into(),
                 tenant_id: None,
                 attempt: None,
+                dispatch_generation: None,
             })
             .await
             .unwrap();

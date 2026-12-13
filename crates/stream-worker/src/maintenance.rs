@@ -141,6 +141,7 @@ impl MaintenanceCoordinator {
                             storage_location: video.storage_location,
                             tenant_id: video.tenant_id,
                             attempt: None,
+                            dispatch_generation: report.requeued_generations.get(job_id).copied(),
                         },
                     );
                 }

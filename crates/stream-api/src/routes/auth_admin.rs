@@ -9,8 +9,8 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use stream_core::{
-    new_id, validate_webhook_target_url, ApiKeyRecord, AuthMode, AuthPolicySecrets,
-    AuthPolicyState, ClusterEvent, CoreError, SecretCipher, TenantScope, MIN_HMAC_SECRET_BYTES,
+    new_id, ApiKeyRecord, AuthMode, AuthPolicySecrets, AuthPolicyState, ClusterEvent, CoreError,
+    SecretCipher, TenantScope, MIN_HMAC_SECRET_BYTES,
 };
 use stream_storage::{LocalAesGcmCipher, NoopDevCipher};
 
@@ -197,7 +197,8 @@ pub async fn whoami(
     let (is_bootstrap, scope) = resolve_caller_scope(&state, &headers, cached_scope).await?;
     require_operator_access(&state, &headers, &scope, "inspect caller identity")?;
 
-    let is_admin = is_bootstrap || !state.auth.is_enforced() || scope.is_admin();
+    let is_admin =
+        is_bootstrap || !state.auth.is_enforced() || crate::state::is_global_admin(&scope);
     let is_operator = is_admin || scope.is_operator();
     let can_write = is_admin || !state.auth.is_enforced() || scope.can_write();
 
@@ -301,13 +302,13 @@ pub async fn update_policy(
                 "oidc_jwks_uri is required when mode is 'oidc'".into(),
             )));
         };
-        validate_webhook_target_url(
+        stream_core::validate_https_or_loopback_url(
             "oidc_jwks_uri",
             uri,
             state.config.webhooks.allow_private_urls,
         )?;
     } else if let Some(uri) = jwks_uri.as_deref() {
-        validate_webhook_target_url(
+        stream_core::validate_https_or_loopback_url(
             "oidc_jwks_uri",
             uri,
             state.config.webhooks.allow_private_urls,
@@ -418,8 +419,7 @@ pub async fn create_key(
             .any(|r| r.eq_ignore_ascii_case("admin") || r.eq_ignore_ascii_case("operator"))
     {
         return Err(ApiError(CoreError::Validation(
-            "tenant-scoped API keys cannot carry cluster-global 'admin' or 'operator' roles"
-                .into(),
+            "tenant-scoped API keys cannot carry cluster-global 'admin' or 'operator' roles".into(),
         )));
     }
     let now = Utc::now();
@@ -690,13 +690,13 @@ pub(crate) async fn sync_auth_policy_from_manifest(
                 "spec.auth_idp.jwks_uri is required when mode is 'oidc'".into(),
             )));
         };
-        validate_webhook_target_url(
+        stream_core::validate_https_or_loopback_url(
             "spec.auth_idp.jwks_uri",
             uri,
             state.config.webhooks.allow_private_urls,
         )?;
     } else if let Some(uri) = jwks_uri.as_deref() {
-        validate_webhook_target_url(
+        stream_core::validate_https_or_loopback_url(
             "spec.auth_idp.jwks_uri",
             uri,
             state.config.webhooks.allow_private_urls,

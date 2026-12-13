@@ -658,13 +658,7 @@ async fn cluster_list_profiles_does_not_decrypt_or_rebuild_operators() {
         ) -> CoreResult<()> {
             unimplemented!()
         }
-        async fn acquire_upload_writer(
-            &self,
-            _: &str,
-            _: u64,
-            _: &str,
-            _: i64,
-        ) -> CoreResult<()> {
+        async fn acquire_upload_writer(&self, _: &str, _: u64, _: &str, _: i64) -> CoreResult<()> {
             unimplemented!()
         }
         async fn renew_upload_writer(&self, _: &str, _: &str, _: i64) -> CoreResult<()> {

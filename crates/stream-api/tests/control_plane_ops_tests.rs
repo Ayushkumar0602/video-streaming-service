@@ -935,7 +935,7 @@ async fn verify_playback_cors_probe_detects_missing_cors_missing_expose_and_full
         )
         .await
         .unwrap();
-    assert_eq!(tenant_probing_global.status(), StatusCode::FORBIDDEN);
+    assert_eq!(tenant_probing_global.status(), StatusCode::NOT_FOUND);
 
     // Local profile reports proxy mode cleanly for admin.
     let local_resp = app
@@ -2620,7 +2620,7 @@ async fn test_saved_storage_profile_enforces_403_cross_tenant_and_allows_owner()
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Non-admin tenant-a calling POST /test on global profile -> 403 Forbidden.
+    // 2. Non-admin tenant-a calling POST /test on global profile -> 404 NotFound.
     let tenant_a_on_global = app
         .clone()
         .oneshot(
@@ -2633,7 +2633,7 @@ async fn test_saved_storage_profile_enforces_403_cross_tenant_and_allows_owner()
         )
         .await
         .unwrap();
-    assert_eq!(tenant_a_on_global.status(), StatusCode::FORBIDDEN);
+    assert_eq!(tenant_a_on_global.status(), StatusCode::NOT_FOUND);
 
     // 3. Non-admin tenant-a calling POST /test on tenant-b profile -> 403 Forbidden.
     let tenant_a_on_b = app

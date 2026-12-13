@@ -84,11 +84,10 @@ pub fn is_aes128_encryption_mode(mode: &str) -> bool {
 
 /// Resolves the deterministic AES-128 content key derivation secret shared by `stream-worker` and `stream-api`.
 ///
-/// Checks `master_key_override` (if provided) or `STREAM_MASTER_KEY` first, then explicit
-/// `[auth].jwt_hs256_secret`. Never falls back to `[security].admin_bootstrap_token`, which can
-/// be generated ephemerally per process and diverge between API and worker pods.
+/// Accepts `master_key_override` (`[kms]` / config wiring) or `STREAM_MASTER_KEY`. Never falls
+/// back to `[auth].jwt_hs256_secret` or `[security].admin_bootstrap_token`.
 pub fn resolve_aes128_derivation_secret(
-    cfg: &AppConfig,
+    _cfg: &AppConfig,
     master_key_override: Option<&str>,
 ) -> Option<String> {
     let env_master;
@@ -99,15 +98,7 @@ pub fn resolve_aes128_derivation_secret(
             env_master.as_deref()
         }
     };
-    if let Some(trimmed) = master
-        .map(str::trim)
-        .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
-    {
-        return Some(trimmed.to_string());
-    }
-    cfg.auth
-        .jwt_hs256_secret
-        .as_deref()
+    master
         .map(str::trim)
         .filter(|s| s.len() >= MIN_HMAC_SECRET_BYTES)
         .map(ToOwned::to_owned)
@@ -287,17 +278,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_aes128_secret_prefers_master_key_then_jwt_and_never_uses_bootstrap_token() {
+    fn resolve_aes128_secret_requires_master_key_and_never_uses_jwt_or_bootstrap_token() {
         let mut cfg = AppConfig::default();
         cfg.security.admin_bootstrap_token =
             Some("bootstrap-token-must-never-be-used-for-aes128".into());
         assert_eq!(resolve_aes128_derivation_secret(&cfg, Some("")), None);
 
         cfg.auth.jwt_hs256_secret = Some("shared-jwt-secret-at-least-32-bytes!".into());
-        assert_eq!(
-            resolve_aes128_derivation_secret(&cfg, Some("")).as_deref(),
-            Some("shared-jwt-secret-at-least-32-bytes!")
-        );
+        assert_eq!(resolve_aes128_derivation_secret(&cfg, Some("")), None);
 
         assert_eq!(
             resolve_aes128_derivation_secret(&cfg, Some("explicit-master-key-at-least-32-bytes!"))

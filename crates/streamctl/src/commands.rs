@@ -1,7 +1,7 @@
 //! Operational `streamctl` subcommands (`get`, `diff`, `apply`, `rollback`, `storage`, `jobs`, `audit`, `blueprint`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -23,10 +23,11 @@ use crate::client::{
     ManifestRevisionSummary, RevokeApiKeyResponse, StorageTestResponse, UpdateAuthPolicyPayload,
     WhoAmIResponse,
 };
-use crate::config::{redact_url_userinfo, resolve_effective_connection};
+use crate::config::{read_secret_file, redact_url_userinfo, resolve_effective_connection};
 use crate::error::{CliError, CliResult};
 use crate::loader::{
     load_manifest_inputs_with_options, LoadedManifestBundle, ManifestLoadOptions,
+    MAX_MANIFEST_FILE_BYTES,
 };
 use crate::{
     check_local_tls_insecure_guard, emit_tls_insecure_warning, resolve_cli_token, write_json,
@@ -571,8 +572,20 @@ fn load_bundle_from_args(
     stderr: &mut dyn Write,
 ) -> CliResult<LoadedManifestBundle> {
     let stdin_content = if files.iter().any(|p| p == Path::new("-")) {
-        let mut buf = String::new();
-        stdin.read_to_string(&mut buf)?;
+        let mut raw_bytes = Vec::new();
+        std::io::Read::take(&mut *stdin, MAX_MANIFEST_FILE_BYTES + 1)
+            .read_to_end(&mut raw_bytes)?;
+        if raw_bytes.len() as u64 > MAX_MANIFEST_FILE_BYTES {
+            return Err(CliError::Validation(format!(
+                "<stdin>: manifest exceeds maximum allowed size of {} bytes",
+                MAX_MANIFEST_FILE_BYTES
+            )));
+        }
+        let buf = String::from_utf8(raw_bytes).map_err(|err| {
+            CliError::Validation(format!(
+                "<stdin>: manifest stream is not valid UTF-8: {err}"
+            ))
+        })?;
         Some(buf)
     } else {
         None
@@ -777,7 +790,7 @@ pub(crate) async fn handle_rollback(
         );
         let _ = stderr.flush();
         let mut answer = String::new();
-        stdin.read_to_string(&mut answer)?;
+        BufReader::new(stdin).read_line(&mut answer)?;
         let confirmed = matches!(
             answer
                 .lines()
@@ -1129,8 +1142,8 @@ pub(crate) async fn handle_blueprint(
     let resp = client.get_blueprint(args.target.as_str(), &opts).await?;
 
     if let Some(ref out_path) = args.out_file {
-        let restrict_perms = matches!(args.target, BlueprintTargetArg::Env)
-            || is_sensitive_output_path(out_path);
+        let restrict_perms =
+            matches!(args.target, BlueprintTargetArg::Env) || is_sensitive_output_path(out_path);
         write_file_atomic_with_mode(out_path, resp.content.as_bytes(), restrict_perms)?;
         let summary = BlueprintWriteOutput {
             target: resp.target,
@@ -2046,32 +2059,7 @@ fn resolve_secret_arg_or_file(
         )));
     }
     if let Some(path) = file {
-        let meta = fs::metadata(path).map_err(|err| {
-            CliError::Validation(format!(
-                "failed reading `--{flag}-file` '{}': {err}",
-                path.display()
-            ))
-        })?;
-        if meta.len() > 1024 * 1024 {
-            return Err(CliError::Validation(format!(
-                "`--{flag}-file` '{}' exceeds 1 MiB limit",
-                path.display()
-            )));
-        }
-        let raw = fs::read_to_string(path).map_err(|err| {
-            CliError::Validation(format!(
-                "failed reading `--{flag}-file` '{}': {err}",
-                path.display()
-            ))
-        })?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(CliError::Validation(format!(
-                "`--{flag}-file` '{}' is empty",
-                path.display()
-            )));
-        }
-        return Ok(Some(trimmed));
+        return read_secret_file(&format!("--{flag}-file"), path).map(Some);
     }
     Ok(inline
         .map(str::trim)
@@ -2091,5 +2079,186 @@ fn render_revoked_api_key(
             writeln!(out, "Revoked API key {} at {}", resp.id, resp.revoked_at)?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::Path as AxumPath;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use clap::Parser;
+    use stream_core::PlatformManifestV1;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    struct SingleLineNoEofReader {
+        line: &'static [u8],
+        reads: usize,
+    }
+
+    impl SingleLineNoEofReader {
+        fn new(line: &'static [u8]) -> Self {
+            Self { line, reads: 0 }
+        }
+    }
+
+    impl Read for SingleLineNoEofReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            assert_eq!(
+                self.reads, 1,
+                "stdin reader polled past first newline (would block waiting for EOF)"
+            );
+            let n = self.line.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.line[..n]);
+            Ok(n)
+        }
+    }
+
+    struct InfiniteStreamReader {
+        bytes_read: u64,
+    }
+
+    impl Read for InfiniteStreamReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len();
+            buf[..n].fill(b'a');
+            self.bytes_read += n as u64;
+            Ok(n)
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_rollback_reads_single_line_without_waiting_for_eof() {
+        let app = Router::new().route(
+            "/v1/admin/manifest/rollback/{version}",
+            post(|AxumPath(version): AxumPath<i64>| async move {
+                Json(ManifestApplyResponse {
+                    revision: ManifestRevisionSummary {
+                        version,
+                        checksum_sha256: "abc123".to_string(),
+                        applied_by: Some("admin".to_string()),
+                        applied_at: "2026-12-13T00:00:00Z".to_string(),
+                        status: "active".to_string(),
+                    },
+                    manifest: PlatformManifestV1::default(),
+                    redacted_yaml: "api_version: streamstudio.io/v1alpha1\n".to_string(),
+                    diff_summary: vec!["rolled back".to_string()],
+                })
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let cli = Cli::try_parse_from([
+            "streamctl",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--server",
+            &format!("http://{addr}"),
+            "--token",
+            "tok",
+            "rollback",
+            "2",
+        ])
+        .unwrap();
+        let args = RollbackArgs {
+            version: 2,
+            yes: false,
+        };
+
+        // 1. Declining with `n\n` aborts after one line without requiring EOF.
+        let mut no_reader = SingleLineNoEofReader::new(b"n\n");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let err = handle_rollback(&cli, &args, &mut no_reader, &mut stdout, &mut stderr)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("rollback aborted"));
+        assert_eq!(no_reader.reads, 1);
+
+        // 2. Confirming with `y\n` completes rollback after one line without requiring EOF.
+        let mut yes_reader = SingleLineNoEofReader::new(b"y\n");
+        stdout.clear();
+        stderr.clear();
+        handle_rollback(&cli, &args, &mut yes_reader, &mut stdout, &mut stderr)
+            .await
+            .expect("rollback with y\\n must succeed without EOF");
+        assert_eq!(yes_reader.reads, 1);
+        assert!(String::from_utf8_lossy(&stdout).contains("Rolled back"));
+    }
+
+    #[test]
+    fn load_bundle_from_args_bounds_stdin_to_max_manifest_bytes() {
+        let mut infinite = InfiniteStreamReader { bytes_read: 0 };
+        let mut stderr = Vec::new();
+        let err = load_bundle_from_args(
+            &[PathBuf::from("-")],
+            false,
+            false,
+            &[],
+            &mut infinite,
+            false,
+            &mut stderr,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("maximum allowed size"),
+            "expected size limit error, got: {err}"
+        );
+        assert_eq!(
+            infinite.bytes_read,
+            MAX_MANIFEST_FILE_BYTES + 1,
+            "stdin must stop reading at MAX_MANIFEST_FILE_BYTES + 1"
+        );
+    }
+
+    #[test]
+    fn resolve_secret_arg_or_file_enforces_0600_permissions() {
+        let dir = TempDir::new().unwrap();
+        let jwt_file = dir.path().join("jwt.secret");
+        let playback_file = dir.path().join("playback.secret");
+        fs::write(&jwt_file, "jwt-secret-value\n").unwrap();
+        fs::write(&playback_file, "playback-secret-value\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&jwt_file, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&playback_file, fs::Permissions::from_mode(0o640)).unwrap();
+
+            let err_jwt =
+                resolve_secret_arg_or_file("jwt-hs256-secret", None, Some(&jwt_file)).unwrap_err();
+            assert!(err_jwt.to_string().contains("insecure permissions"));
+
+            let err_pb =
+                resolve_secret_arg_or_file("playback-signing-secret", None, Some(&playback_file))
+                    .unwrap_err();
+            assert!(err_pb.to_string().contains("insecure permissions"));
+
+            fs::set_permissions(&jwt_file, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&playback_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        assert_eq!(
+            resolve_secret_arg_or_file("jwt-hs256-secret", None, Some(&jwt_file))
+                .unwrap()
+                .as_deref(),
+            Some("jwt-secret-value")
+        );
+        assert_eq!(
+            resolve_secret_arg_or_file("playback-signing-secret", None, Some(&playback_file))
+                .unwrap()
+                .as_deref(),
+            Some("playback-secret-value")
+        );
     }
 }

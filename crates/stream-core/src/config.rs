@@ -1730,16 +1730,11 @@ impl AppConfig {
                                 .to_string(),
                         )
                     })?;
-                let parsed_jwks = validate_webhook_target_url(
+                validate_https_or_loopback_url(
                     "auth.oidc_jwks_uri",
                     jwks_uri,
                     self.webhooks.allow_private_urls,
                 )?;
-                if !parsed_jwks.is_https && !is_loopback_host(&parsed_jwks.host) {
-                    return Err(CoreError::Validation(
-                        "auth.oidc_jwks_uri must use https:// for non-loopback hosts".to_string(),
-                    ));
-                }
             }
         }
 
@@ -2190,11 +2185,8 @@ impl AppConfig {
         }
 
         if let Some(url) = &self.kms.endpoint {
-            let parsed_kms = validate_webhook_target_url(
-                "kms.endpoint",
-                url,
-                self.kms.allow_private_endpoints,
-            )?;
+            let parsed_kms =
+                validate_webhook_target_url("kms.endpoint", url, self.kms.allow_private_endpoints)?;
             if !parsed_kms.is_https && !is_loopback_host(&parsed_kms.host) {
                 return Err(CoreError::Validation(
                     "kms.endpoint must use https:// for non-loopback hosts".to_string(),
@@ -2297,7 +2289,9 @@ fn validate_pem_private_key(field: &str, raw: &str) -> CoreResult<()> {
     let body: String = trimmed
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("-----BEGIN ") && !line.starts_with("-----END "))
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("-----BEGIN ") && !line.starts_with("-----END ")
+        })
         .collect();
     if body.is_empty()
         || !body
@@ -2316,13 +2310,30 @@ fn validate_hardened_postgres_tls(db_url: &str) -> CoreResult<()> {
     if !lower.starts_with("postgres://") && !lower.starts_with("postgresql://") {
         return Ok(());
     }
-    let query = lower.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let has_tls = query.split('&').any(|pair| {
+    let query = lower
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+        .unwrap_or("");
+    let mut sslmodes = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
         let mut parts = pair.splitn(2, '=');
         let k = parts.next().unwrap_or("").trim();
         let v = parts.next().unwrap_or("").trim();
-        k == "sslmode" && matches!(v, "require" | "verify-ca" | "verify-full")
-    });
+        if k == "sslmode" {
+            sslmodes.push(v);
+        }
+    }
+    if sslmodes.len() > 1 {
+        return Err(CoreError::Validation(
+            "database.url must not contain duplicate 'sslmode' query parameters".to_string(),
+        ));
+    }
+    let has_tls = sslmodes
+        .first()
+        .is_some_and(|v| matches!(*v, "require" | "verify-ca" | "verify-full"));
     if !has_tls {
         return Err(CoreError::Validation(
             "database.url Postgres connections require sslmode=require|verify-ca|verify-full when security.hardened = true"
@@ -2706,6 +2717,22 @@ pub async fn resolve_validated_socket_addrs(
     Ok(addrs)
 }
 
+/// Validates an external endpoint (OIDC JWKS, Vault/AWS KMS, webhook-style control endpoint)
+/// for SSRF safety and requires `https://` for all non-loopback hosts.
+pub fn validate_https_or_loopback_url(
+    field: &str,
+    value: &str,
+    allow_private_urls: bool,
+) -> CoreResult<ParsedWebhookUrl> {
+    let parsed = validate_webhook_target_url(field, value, allow_private_urls)?;
+    if !parsed.is_https && !is_loopback_host(&parsed.host) {
+        return Err(CoreError::Validation(format!(
+            "{field} must use https:// for non-loopback hosts"
+        )));
+    }
+    Ok(parsed)
+}
+
 /// Validates a webhook target URL for syntax, forbidden characters, and SSRF host/IP safety.
 pub fn validate_webhook_target_url(
     field: &str,
@@ -2806,7 +2833,8 @@ pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             if let Some(v4) = nat64_embedded_ipv4(v6) {
                 let o = v4.octets();
-                if v4.is_link_local() || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200) {
+                if v4.is_link_local() || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+                {
                     return true;
                 }
             }
@@ -3842,7 +3870,8 @@ audio_kbps = 128
     }
 
     #[tokio::test]
-    async fn resolve_validated_socket_addrs_blocks_imds_even_when_allow_private_true_and_debug_redacts_secrets() {
+    async fn resolve_validated_socket_addrs_blocks_imds_even_when_allow_private_true_and_debug_redacts_secrets(
+    ) {
         // SEC-11: allow_private_urls = true must STILL block cloud metadata endpoints & NAT64/mapped IPs.
         assert!(resolve_validated_socket_addrs("169.254.169.254", true)
             .await
@@ -3950,6 +3979,18 @@ audio_kbps = 128
         non_tls_pg.database.url =
             "postgres://user:pass@db.example.com:5432/vss?sslmode=require".into();
         non_tls_pg.validate().expect("TLS Postgres passes hardened");
+
+        let mut dup_sslmode_pg = base.clone();
+        dup_sslmode_pg.database.url =
+            "postgres://user:pass@db.example.com:5432/vss?sslmode=require&sslmode=disable".into();
+        assert!(dup_sslmode_pg.validate().is_err());
+
+        let mut frag_sslmode_pg = base.clone();
+        frag_sslmode_pg.database.url =
+            "postgres://user:pass@db.example.com:5432/vss?sslmode=require#frag".into();
+        frag_sslmode_pg
+            .validate()
+            .expect("TLS Postgres with URL fragment passes hardened");
 
         let mut bad_s3 = base.clone();
         bad_s3.storage.s3_endpoint = Some("http://127.0.0.1:9000".into());

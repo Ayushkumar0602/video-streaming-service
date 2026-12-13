@@ -129,8 +129,9 @@ export function clearStoredSession() {
 }
 
 export class AdminApiClient {
-  constructor(getSession) {
+  constructor(getSession, { onUnauthorized = null } = {}) {
     this.getSession = getSession;
+    this.onUnauthorized = typeof onUnauthorized === 'function' ? onUnauthorized : null;
   }
 
   async request(method, path, body = null, { rawText = false } = {}) {
@@ -170,6 +171,13 @@ export class AdminApiClient {
         `HTTP ${res.status} ${res.statusText}`;
       const err = new Error(msg);
       err.status = res.status;
+      if (res.status === 401 && typeof this.onUnauthorized === 'function') {
+        try {
+          this.onUnauthorized(err);
+        } catch {
+          // Never mask the original 401 error if the hook throws.
+        }
+      }
       throw err;
     }
     return rawText ? text : parsed;

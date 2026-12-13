@@ -990,27 +990,79 @@ impl MetadataStore for SqliteMetadataStore {
         let completed_ts = completed_at.map(to_sqlite_ts);
         let now = to_sqlite_ts(Utc::now());
 
-        let result = sqlx::query(
-            "UPDATE upload_sessions
-            SET received_bytes = ?1,
-                completed = CASE WHEN ?2 IS NOT NULL THEN 1 ELSE completed END,
-                completed_at = COALESCE(?2, completed_at),
-                updated_at = ?3
-            WHERE id = ?4",
-        )
-        .bind(received_bytes)
-        .bind(completed_ts)
-        .bind(now)
-        .bind(upload_id)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let row = sqlx::query(
+                "SELECT u.total_bytes, u.received_bytes, v.tenant_id, v.status
+                 FROM upload_sessions u
+                 INNER JOIN videos v ON v.id = u.video_id
+                 WHERE u.id = ?1",
+            )
+            .bind(upload_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
 
-        if result.rows_affected() == 0 {
-            return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+            let Some(row) = row else {
+                return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+            };
+            let prev_total = i64_to_u64(
+                row.try_get("total_bytes").map_err(map_sqlx_err)?,
+                "total_bytes",
+            )?;
+            let prev_recv = i64_to_u64(
+                row.try_get("received_bytes").map_err(map_sqlx_err)?,
+                "received_bytes",
+            )?;
+            let tenant_id: Option<String> = row.try_get("tenant_id").map_err(map_sqlx_err)?;
+            let video_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+            let prev_reserved = prev_total.max(prev_recv);
+            let delta = bytes_received.saturating_sub(prev_reserved);
+            if delta > 0 && !matches!(video_status.as_str(), "deleting" | "deleted") {
+                let scoped = tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                adjust_tenant_storage_sqlite_tx(
+                    tx.conn(),
+                    scoped,
+                    i64::try_from(delta).unwrap_or(i64::MAX),
+                    None,
+                    &now,
+                )
+                .await?;
+            }
+
+            sqlx::query(
+                "UPDATE upload_sessions
+                SET received_bytes = ?1,
+                    completed = CASE WHEN ?2 IS NOT NULL THEN 1 ELSE completed END,
+                    completed_at = COALESCE(?2, completed_at),
+                    updated_at = ?3
+                WHERE id = ?4",
+            )
+            .bind(received_bytes)
+            .bind(completed_ts)
+            .bind(&now)
+            .bind(upload_id)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok(())
         }
+        .await;
 
-        Ok(())
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 
     async fn acquire_upload_writer(
@@ -1272,8 +1324,28 @@ impl MetadataStore for SqliteMetadataStore {
         let now_ts = to_sqlite_ts(now);
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
+            let video_id: Option<String> =
+                sqlx::query_scalar("SELECT video_id FROM upload_sessions WHERE id = ?1")
+                    .bind(upload_id)
+                    .fetch_optional(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+            let Some(video_id) = video_id else {
+                return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
+            };
+
+            let video_row = sqlx::query("SELECT status, webhook_url FROM videos WHERE id = ?1")
+                .bind(&video_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            let Some(video_row) = video_row else {
+                return Err(CoreError::NotFound(format!("video '{video_id}'")));
+            };
+
             let row = sqlx::query(
-                "SELECT video_id, completed, in_flight_token
+                "SELECT completed, in_flight_token
                 FROM upload_sessions
                 WHERE id = ?1",
             )
@@ -1286,7 +1358,6 @@ impl MetadataStore for SqliteMetadataStore {
                 return Err(CoreError::NotFound(format!("upload session '{upload_id}'")));
             };
 
-            let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
             let completed: i64 = row.try_get("completed").map_err(map_sqlx_err)?;
             let active_token: Option<String> =
                 row.try_get("in_flight_token").map_err(map_sqlx_err)?;
@@ -1297,14 +1368,6 @@ impl MetadataStore for SqliteMetadataStore {
                 )));
             }
 
-            let video_row = sqlx::query("SELECT status, webhook_url FROM videos WHERE id = ?1")
-                .bind(&video_id)
-                .fetch_optional(tx.conn())
-                .await
-                .map_err(map_sqlx_err)?;
-            let Some(video_row) = video_row else {
-                return Err(CoreError::NotFound(format!("video '{video_id}'")));
-            };
             let status_raw: String = video_row.try_get("status").map_err(map_sqlx_err)?;
             let webhook_url: Option<String> =
                 video_row.try_get("webhook_url").map_err(map_sqlx_err)?;
@@ -2397,6 +2460,7 @@ impl MetadataStore for SqliteMetadataStore {
                 j.job_kind,
                 j.parent_job_id,
                 j.chunk_index,
+                j.dispatch_generation,
                 v.stage_detail,
                 COALESCE(v.progress_pct, 0) AS progress_pct,
                 j.created_at,
@@ -2445,6 +2509,7 @@ impl MetadataStore for SqliteMetadataStore {
                 j.job_kind,
                 j.parent_job_id,
                 j.chunk_index,
+                j.dispatch_generation,
                 v.stage_detail,
                 COALESCE(v.progress_pct, 0) AS progress_pct,
                 j.created_at,
@@ -2481,6 +2546,7 @@ impl MetadataStore for SqliteMetadataStore {
                 j.job_kind,
                 j.parent_job_id,
                 j.chunk_index,
+                j.dispatch_generation,
                 v.stage_detail,
                 COALESCE(v.progress_pct, 0) AS progress_pct,
                 j.created_at,
@@ -2548,7 +2614,7 @@ impl MetadataStore for SqliteMetadataStore {
                 &video_status,
             )?;
 
-            let updated_job = sqlx::query(
+            let new_dispatch_gen: i64 = sqlx::query_scalar(
                 "UPDATE jobs
                  SET status = 'pending',
                      attempts = 0,
@@ -2556,24 +2622,25 @@ impl MetadataStore for SqliteMetadataStore {
                      lease_expires_at = NULL,
                      next_run_at = ?1,
                      last_error = NULL,
+                     dispatch_generation = dispatch_generation + 1,
                      updated_at = ?1
                  WHERE id = ?2
                    AND (
                        status IN ('dead', 'failed', 'cancelled')
                        OR (status IN ('pending', 'queued') AND (claimed_by IS NULL OR TRIM(claimed_by) = ''))
-                   )",
+                   )
+                 RETURNING dispatch_generation",
             )
             .bind(&now_ts)
             .bind(job_id)
-            .execute(tx.conn())
+            .fetch_optional(tx.conn())
             .await
-            .map_err(map_sqlx_err)?;
-
-            if updated_job.rows_affected() != 1 {
-                return Err(CoreError::Conflict(format!(
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| {
+                CoreError::Conflict(format!(
                     "job '{job_id}' state changed concurrently during retry"
-                )));
-            }
+                ))
+            })?;
 
             sqlx::query(
                 "UPDATE videos
@@ -2616,6 +2683,7 @@ impl MetadataStore for SqliteMetadataStore {
                 job_kind,
                 parent_job_id,
                 chunk_index,
+                dispatch_generation: i64_to_u32(new_dispatch_gen, "dispatch_generation")?,
             })
         }
         .await;
@@ -2657,6 +2725,7 @@ impl MetadataStore for SqliteMetadataStore {
                     j.job_kind,
                     j.parent_job_id,
                     j.chunk_index,
+                    j.dispatch_generation,
                     j.created_at,
                     v.status AS video_status,
                     v.stage_detail,
@@ -2727,6 +2796,7 @@ impl MetadataStore for SqliteMetadataStore {
             let chunk_index = chunk_index_raw
                 .map(|v| i64_to_u32(v, "chunk_index"))
                 .transpose()?;
+            let dispatch_gen_raw: i64 = row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
             let created_raw: String = row.try_get("created_at").map_err(map_sqlx_err)?;
 
             Ok(AdminJobRecord {
@@ -2746,6 +2816,7 @@ impl MetadataStore for SqliteMetadataStore {
                 job_kind,
                 parent_job_id,
                 chunk_index,
+                dispatch_generation: i64_to_u32(dispatch_gen_raw, "dispatch_generation")?,
             })
         }
         .await;
@@ -3097,7 +3168,7 @@ impl MetadataStore for SqliteMetadataStore {
                                          THEN COALESCE(total_bytes, 0)
                                          ELSE COALESCE(received_bytes, 0)
                                     END
-                             FROM upload_sessions WHERE video_id = ?1 LIMIT 1), 0)",
+                             FROM upload_sessions WHERE video_id = ?1 ORDER BY created_at DESC LIMIT 1), 0)",
                     )
                     .bind(&job.video_id)
                     .fetch_one(tx.conn())
@@ -4179,16 +4250,14 @@ impl MetadataStore for SqliteMetadataStore {
             let policy_opt =
                 resolve_effective_tenant_quota_sqlite_tx(tx.conn(), scoped_tenant).await?;
             let max_storage_bytes = policy_opt.as_ref().and_then(|p| p.max_storage_bytes);
-            if additional_bytes > 0 {
-                adjust_tenant_storage_sqlite_tx(
-                    tx.conn(),
-                    scoped_tenant,
-                    i64::try_from(additional_bytes).unwrap_or(i64::MAX),
-                    max_storage_bytes,
-                    &now_ts,
-                )
-                .await?;
-            }
+            adjust_tenant_storage_sqlite_tx(
+                tx.conn(),
+                scoped_tenant,
+                i64::try_from(additional_bytes).unwrap_or(i64::MAX),
+                max_storage_bytes,
+                &now_ts,
+            )
+            .await?;
             if let Some(policy) = policy_opt {
                 let mut usage = get_tenant_usage_sqlite_tx(tx.conn(), scoped_tenant, now).await?;
                 usage.used_storage_bytes =
@@ -4254,6 +4323,7 @@ impl MetadataStore for SqliteMetadataStore {
                                         END
                                  FROM upload_sessions u
                                  WHERE u.video_id = v.id
+                                 ORDER BY u.created_at DESC
                                  LIMIT 1),
                                 0
                             )
@@ -4312,7 +4382,7 @@ async fn ensure_tenant_counter_sqlite_tx(
                                  THEN COALESCE(u.total_bytes, 0)
                                  ELSE COALESCE(u.received_bytes, 0)
                             END
-                     FROM upload_sessions u WHERE u.video_id = v.id LIMIT 1),
+                     FROM upload_sessions u WHERE u.video_id = v.id ORDER BY u.created_at DESC LIMIT 1),
                     0
                 ) + COALESCE(
                     (SELECT SUM(COALESCE(r.size_bytes, 0)) FROM renditions r WHERE r.video_id = v.id),
@@ -4410,6 +4480,15 @@ async fn adjust_tenant_storage_sqlite_tx(
         .execute(&mut *conn)
         .await
         .map_err(map_sqlx_err)?;
+    } else {
+        if let Some(max_bytes) = max_storage_bytes {
+            let current = get_counter_storage_bytes_sqlite_tx(conn, scoped).await?;
+            if current > max_bytes {
+                return Err(CoreError::QuotaExceeded(format!(
+                    "tenant '{label}' storage usage ({current} + 0 = {current} bytes) exceeds max_storage_bytes ({max_bytes} bytes)"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -4827,6 +4906,7 @@ fn row_to_admin_job_record(row: &SqliteRow, now: DateTime<Utc>) -> CoreResult<Ad
     let chunk_index = chunk_index_raw
         .map(|v| i64_to_u32(v, "chunk_index"))
         .transpose()?;
+    let dispatch_gen_raw: i64 = row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
 
     Ok(AdminJobRecord {
         job_id: row.try_get("job_id").map_err(map_sqlx_err)?,
@@ -4845,6 +4925,7 @@ fn row_to_admin_job_record(row: &SqliteRow, now: DateTime<Utc>) -> CoreResult<Ad
         job_kind,
         parent_job_id,
         chunk_index,
+        dispatch_generation: i64_to_u32(dispatch_gen_raw, "dispatch_generation")?,
     })
 }
 

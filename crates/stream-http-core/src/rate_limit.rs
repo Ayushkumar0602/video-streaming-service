@@ -114,23 +114,40 @@ impl TokenBucketRateLimiter {
 
     /// Returns `true` when `key` already exists and has fewer than `1.0` tokens available.
     /// Does not consume any tokens, allowing pre-auth IP throttling without penalizing shared NATs.
+    /// Refreshes LRU recency when exhausted so an actively throttled key cannot age out via LRU eviction.
     pub fn is_exhausted(&self, key: &str) -> bool {
+        self.is_exhausted_at(key, Instant::now())
+    }
+
+    /// Returns `true` when `key` already exists and has fewer than `1.0` tokens available at `now`.
+    pub fn is_exhausted_at(&self, key: &str, now: Instant) -> bool {
         if self.rps == 0 {
             return false;
         }
-        let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let burst_f = f64::from(self.burst);
         let rps_f = f64::from(self.rps);
-        let Some(bucket) = guard.buckets.get_mut(key) else {
-            return false;
+        let seq = guard.next_seq;
+        let old_seq = {
+            let Some(bucket) = guard.buckets.get_mut(key) else {
+                return false;
+            };
+            let elapsed = now
+                .saturating_duration_since(bucket.last_refill)
+                .as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * rps_f).min(burst_f);
+            bucket.last_refill = now;
+            if bucket.tokens >= 1.0 {
+                return false;
+            }
+            let old_seq = bucket.last_seq;
+            bucket.last_seq = seq;
+            old_seq
         };
-        let elapsed = now
-            .saturating_duration_since(bucket.last_refill)
-            .as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rps_f).min(burst_f);
-        bucket.last_refill = now;
-        bucket.tokens < 1.0
+        guard.next_seq = seq.wrapping_add(1);
+        guard.lru.remove(&old_seq);
+        guard.lru.insert(seq, key.to_string());
+        true
     }
 
     /// Checks and consumes 1 token for `key` at `now`, returning `false` when exhausted.
@@ -301,6 +318,35 @@ mod tests {
         assert!(!guard.buckets.contains_key("k2"));
         assert!(guard.buckets.contains_key("k3"));
         assert!(guard.buckets.contains_key("k4"));
+    }
+
+    #[test]
+    fn throttled_key_refreshes_lru_order_and_survives_capacity_eviction() {
+        let limiter = TokenBucketRateLimiter::new(1, 1, 3);
+        let t0 = Instant::now();
+
+        // Exhaust attacker key so it is throttled.
+        assert!(limiter.check_at("ip:attacker", t0));
+        assert!(limiter.is_exhausted_at("ip:attacker", t0));
+        assert!(!limiter.check_at("ip:attacker", t0));
+
+        // Touch > max_buckets (3) other keys while attacker continues hitting is_exhausted.
+        // Without LRU refresh in is_exhausted, ip:attacker would be evicted and regain its burst.
+        for i in 0..6 {
+            let other = format!("ip:other-{i}");
+            assert!(limiter.check_at(&other, t0));
+            assert!(
+                limiter.is_exhausted_at("ip:attacker", t0),
+                "attacker must remain exhausted after touching {other}"
+            );
+        }
+
+        // Verify attacker is still present, still exhausted, and LRU size invariant holds.
+        assert!(!limiter.check_at("ip:attacker", t0));
+        let guard = limiter.inner.lock().unwrap();
+        assert_eq!(guard.buckets.len(), 3);
+        assert_eq!(guard.lru.len(), 3);
+        assert!(guard.buckets.contains_key("ip:attacker"));
     }
 
     #[test]

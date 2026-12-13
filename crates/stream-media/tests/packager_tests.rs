@@ -6,8 +6,9 @@ use stream_core::{
 };
 use stream_media::{
     build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout, build_hls_master_playlist,
-    build_shaka_args, build_shaka_args_for_layout, h264_codec_tag, normalize_shaka_mpd_base_urls,
-    select_packager, AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
+    build_hls_master_playlist_with_profiles, build_shaka_args, build_shaka_args_for_layout,
+    h264_codec_tag, h264_codec_tag_for_profile, normalize_shaka_mpd_base_urls, select_packager,
+    AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -960,4 +961,193 @@ async fn live_ffmpeg_fallback_packager_handles_mid_run_cancellation_and_partial_
         .await
         .unwrap_err();
     assert!(matches!(fail_err, CoreError::Media(msg) if !msg.is_empty()));
+}
+
+#[test]
+fn h264_codec_tag_for_profile_propagates_baseline_main_and_high_profiles() {
+    assert_eq!(
+        h264_codec_tag_for_profile(640, 360, Some(30.0), Some("Constrained Baseline")),
+        "avc1.42e01e"
+    );
+    assert_eq!(
+        h264_codec_tag_for_profile(640, 360, Some(30.0), Some("Baseline")),
+        "avc1.42001e"
+    );
+    assert_eq!(
+        h264_codec_tag_for_profile(1280, 720, Some(30.0), Some("Main")),
+        "avc1.4d401f"
+    );
+    assert_eq!(
+        h264_codec_tag_for_profile(1920, 1080, Some(30.0), Some("High")),
+        "avc1.640028"
+    );
+    assert_eq!(
+        h264_codec_tag_for_profile(1920, 1080, Some(30.0), None),
+        "avc1.640028"
+    );
+
+    let tracks = vec![
+        EncodedTrack {
+            profile_name: "720p".to_string(),
+            codec: Codec::H264,
+            audio_codec: Some(AudioCodec::Aac),
+            width: 1280,
+            height: 720,
+            fps: Some(30.0),
+            bitrate_kbps: 2800,
+            audio_kbps: Some(128),
+            file_path: PathBuf::from("/tmp/v_720p.mp4"),
+            size_bytes: None,
+        },
+        EncodedTrack {
+            profile_name: "360p".to_string(),
+            codec: Codec::H264,
+            audio_codec: Some(AudioCodec::Aac),
+            width: 640,
+            height: 360,
+            fps: Some(30.0),
+            bitrate_kbps: 800,
+            audio_kbps: Some(128),
+            file_path: PathBuf::from("/tmp/v_360p.mp4"),
+            size_bytes: None,
+        },
+    ];
+    let playlist = build_hls_master_playlist_with_profiles(
+        &tracks,
+        true,
+        &[
+            Some("Main".to_string()),
+            Some("Constrained Baseline".to_string()),
+        ],
+    );
+    assert!(playlist.contains("CODECS=\"avc1.4d401f,mp4a.40.2\""));
+    assert!(playlist.contains("CODECS=\"avc1.42e01e,mp4a.40.2\""));
+    assert!(!playlist.contains("avc1.6400"));
+}
+
+#[tokio::test]
+async fn live_aes128_and_h264_profile_propagation_work_in_ffmpeg_and_auto_packagers() {
+    let dir = tempfile::tempdir().unwrap();
+    let v_base = dir.path().join("video_360p.mp4");
+    let v_main = dir.path().join("video_720p.mp4");
+
+    for (path, size, profile) in [
+        (&v_base, "640x360", "baseline"),
+        (&v_main, "1280x720", "main"),
+    ] {
+        let out = run_cmd(
+            "ffmpeg",
+            &[
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=duration=2:size={size}:rate=30"),
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                profile,
+                "-preset",
+                "veryfast",
+                "-g",
+                "60",
+                "-keyint_min",
+                "60",
+                "-sc_threshold",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let tracks = vec![
+        EncodedTrack {
+            profile_name: "720p".to_string(),
+            codec: Codec::H264,
+            audio_codec: None,
+            width: 1280,
+            height: 720,
+            fps: Some(30.0),
+            bitrate_kbps: 2800,
+            audio_kbps: None,
+            file_path: v_main,
+            size_bytes: None,
+        },
+        EncodedTrack {
+            profile_name: "360p".to_string(),
+            codec: Codec::H264,
+            audio_codec: None,
+            width: 640,
+            height: 360,
+            fps: Some(30.0),
+            bitrate_kbps: 800,
+            audio_kbps: None,
+            file_path: v_base,
+            size_bytes: None,
+        },
+    ];
+
+    for (packager_mode, label) in [
+        (PackagerMode::Ffmpeg, "ffmpeg"),
+        (PackagerMode::Auto, "auto"),
+    ] {
+        let out_dir = dir.path().join(format!("out_{label}"));
+        let req = PackageRequest {
+            video_id: format!("vid_aes_{label}"),
+            tracks: tracks.clone(),
+            output_dir: out_dir.clone(),
+            manifest_mode: ManifestMode::Vod,
+            packager: packager_mode,
+            packaging_layout: PackagingLayout::MultiSegment,
+            segment_duration_secs: 2,
+            encryption: Some(stream_core::EncryptionSpec {
+                scheme: "aes-128".into(),
+                key_id: Some("k1".into()),
+                license_url: Some("/streams/vid_aes/encryption.key".into()),
+                key_hex: Some("0x00112233445566778899aabbccddeeff".into()),
+                iv_hex: Some("0xffeeddccbbaa99887766554433221100".into()),
+            }),
+        };
+
+        let artifacts = AutoPackager::with_shaka_available(true)
+            .package(req, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(artifacts.hls_master_rel_path, "master.m3u8");
+
+        // Publishable output_dir must be clean of any .key or .keyinfo files.
+        for entry in std::fs::read_dir(&out_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".key") && !name.ends_with(".keyinfo"),
+                "found key file in publishable dir: {name}"
+            );
+        }
+
+        let master = std::fs::read_to_string(out_dir.join("master.m3u8")).unwrap();
+        assert!(
+            master.contains("CODECS=\"avc1.4d401f\""),
+            "expected Main profile tag in master:\n{master}"
+        );
+        assert!(
+            master.contains("CODECS=\"avc1.42e01e\""),
+            "expected Constrained Baseline profile tag in master:\n{master}"
+        );
+        assert!(!master.contains("avc1.6400"));
+
+        let v360_pl = std::fs::read_to_string(out_dir.join("v_360p/playlist.m3u8")).unwrap();
+        assert!(
+            v360_pl.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"/streams/vid_aes/encryption.key\",IV=0xffeeddccbbaa99887766554433221100"),
+            "unexpected AES-128 playlist:\n{v360_pl}"
+        );
+        assert!(!v360_pl.contains("IV=0x0x"));
+    }
 }

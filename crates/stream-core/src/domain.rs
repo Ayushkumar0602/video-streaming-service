@@ -1024,6 +1024,10 @@ pub struct ManifestDryRunReport {
     pub diff_summary: Vec<String>,
 }
 
+fn default_dispatch_generation() -> u32 {
+    1
+}
+
 /// Request dispatched to a pluggable [`crate::ComputeExecutor`] (K8s Job, ECS RunTask, webhook, or local).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputeDispatchRequest {
@@ -1033,6 +1037,8 @@ pub struct ComputeDispatchRequest {
     pub tenant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_generation: Option<u32>,
 }
 
 /// Execution handle / receipt returned by a [`crate::ComputeExecutor`].
@@ -1399,6 +1405,8 @@ pub struct AdminJobRecord {
     pub parent_job_id: Option<String>,
     #[serde(default)]
     pub chunk_index: Option<u32>,
+    #[serde(default = "default_dispatch_generation")]
+    pub dispatch_generation: u32,
 }
 
 /// Live upload session visibility record returned by `GET /v1/admin/uploads`.
@@ -1501,6 +1509,8 @@ pub struct ExpiredLeaseSweepReport {
     pub requeued: Vec<(String, String)>,
     /// `(job_id, video_id, reason)` transitioned to `dead` because `attempts >= max_attempts`.
     pub dead_lettered: Vec<(String, String, String)>,
+    /// Monotonic dispatch generation indexed by `job_id` for reclaimed jobs.
+    pub requeued_generations: HashMap<String, u32>,
 }
 
 /// Diagnostic report returned by `POST /v1/storage/profiles/{id}/verify-playback`.
@@ -1804,7 +1814,7 @@ impl WorkerEncryptionSpec {
             hex::encode(bytes)
         } else {
             return Err(CoreError::Validation(
-                "runtime policy requires aes128 encryption, but worker has no EncryptionKeyProvider configured (configure STREAM_MASTER_KEY or auth.jwt_hs256_secret)".into(),
+                "runtime policy requires aes128 encryption, but worker has no EncryptionKeyProvider configured (configure STREAM_MASTER_KEY)".into(),
             ));
         };
 

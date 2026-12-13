@@ -117,6 +117,11 @@ async fn storage_control_routes_mask_secrets_reject_ssrf_and_enforce_admin_role(
                 roles: vec!["admin".to_string()],
             },
             stream_core::ApiKeyEntry {
+                key: "operator-key".to_string(),
+                tenant_id: None,
+                roles: vec!["operator".to_string()],
+            },
+            stream_core::ApiKeyEntry {
                 key: "tenant-key".to_string(),
                 tenant_id: Some("acme".to_string()),
                 roles: vec![],
@@ -177,14 +182,29 @@ async fn storage_control_routes_mask_secrets_reject_ssrf_and_enforce_admin_role(
     };
     let router = build_router(state, None);
 
-    // Non-admin tenant can inspect sanitized targets but cannot mutate R2 config.
-    let status_resp = router
+    // Tenant-scoped unprivileged key is rejected on cluster /v1/storage/status (403);
+    // cluster-global operator can inspect sanitized targets without admin R2 secrets.
+    let tenant_status_resp = router
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
                 .uri("/v1/storage/status")
                 .header(header::AUTHORIZATION, "Bearer tenant-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tenant_status_resp.status(), StatusCode::FORBIDDEN);
+
+    let status_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/storage/status")
+                .header(header::AUTHORIZATION, "Bearer operator-key")
                 .body(Body::empty())
                 .unwrap(),
         )

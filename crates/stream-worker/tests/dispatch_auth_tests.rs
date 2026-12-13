@@ -231,6 +231,7 @@ async fn ecs_adapter_uses_container_credentials_and_attaches_security_token() {
             storage_location: "s3".into(),
             tenant_id: None,
             attempt: None,
+            dispatch_generation: None,
         })
         .await
         .expect("ECS dispatch via container credentials should succeed");
@@ -556,6 +557,7 @@ async fn ecs_adapter_fails_closed_when_no_credentials_resolve() {
             storage_location: "s3".into(),
             tenant_id: None,
             attempt: None,
+            dispatch_generation: None,
         })
         .await
         .expect_err("ECS dispatch must fail closed when no credentials resolve");
@@ -604,6 +606,7 @@ async fn k8s_adapter_reads_incluster_token_and_ca_file() {
         storage_location: "s3".into(),
         tenant_id: None,
         attempt: None,
+        dispatch_generation: None,
     })
     .await
     .unwrap();
@@ -617,6 +620,7 @@ async fn k8s_adapter_reads_incluster_token_and_ca_file() {
         storage_location: "s3".into(),
         tenant_id: None,
         attempt: None,
+        dispatch_generation: None,
     })
     .await
     .unwrap();

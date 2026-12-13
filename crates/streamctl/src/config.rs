@@ -73,7 +73,7 @@ impl fmt::Debug for ContextEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ContextEntry")
             .field("name", &self.name)
-            .field("server", &self.server)
+            .field("server", &redact_url_userinfo(&self.server))
             .field("token", &"[redacted]")
             .field("auth_header", &self.auth_header)
             .field("tls_insecure", &self.tls_insecure)
@@ -340,6 +340,50 @@ where
     })
 }
 
+pub(crate) const MAX_SECRET_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Reads a secret or token file after verifying POSIX `0o600` permissions and a 1 MiB cap.
+pub(crate) fn read_secret_file(flag_label: &str, path: &Path) -> CliResult<String> {
+    let meta = fs::metadata(path).map_err(|err| {
+        CliError::Validation(format!(
+            "failed reading `{flag_label}` '{}': {err}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o077) != 0 {
+            return Err(CliError::Validation(format!(
+                "refusing to read `{flag_label}` '{}' with insecure permissions {:o} (run `chmod 600`)",
+                path.display(),
+                mode & 0o777
+            )));
+        }
+    }
+    if meta.len() > MAX_SECRET_FILE_BYTES {
+        return Err(CliError::Validation(format!(
+            "`{flag_label}` '{}' exceeds 1 MiB limit",
+            path.display()
+        )));
+    }
+    let raw = fs::read_to_string(path).map_err(|err| {
+        CliError::Validation(format!(
+            "failed reading `{flag_label}` '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(CliError::Validation(format!(
+            "`{flag_label}` '{}' is empty",
+            path.display()
+        )));
+    }
+    Ok(trimmed)
+}
+
 /// Normalizes a server base URL by trimming whitespace and trailing slashes.
 pub fn normalize_server_url(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
@@ -578,11 +622,19 @@ mod tests {
 
     #[test]
     fn debug_impls_redact_token_secrets() {
-        let entry = sample_context("prod", "https://stream.example.com", "top-secret-value-123");
+        let entry = sample_context(
+            "prod",
+            "https://user:urlpass@stream.example.com",
+            "top-secret-value-123",
+        );
         let debug_entry = format!("{entry:?}");
         assert!(
             !debug_entry.contains("top-secret-value-123"),
             "ContextEntry Debug leaked token: {debug_entry}"
+        );
+        assert!(
+            !debug_entry.contains("urlpass"),
+            "ContextEntry Debug leaked URL password: {debug_entry}"
         );
         assert!(
             debug_entry.contains("[redacted]"),

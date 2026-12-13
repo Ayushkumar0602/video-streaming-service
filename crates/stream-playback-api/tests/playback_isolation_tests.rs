@@ -400,3 +400,190 @@ async fn playback_plane_cookie_enabled_false_rejects_stream_pb_cookie_while_allo
         .unwrap();
     assert_eq!(qry_res.status(), StatusCode::OK);
 }
+
+struct RolloverPrefixSigner {
+    bucket: std::sync::atomic::AtomicU64,
+}
+
+impl EdgeUrlSigner for RolloverPrefixSigner {
+    fn sign_url<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        raw_url: &'life1 str,
+        _expires_in_secs: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = stream_core::CoreResult<String>> + Send + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let b = self.bucket.load(std::sync::atomic::Ordering::SeqCst);
+        let signed = self.apply_prefix_query(
+            raw_url,
+            &format!("Policy=p{b}&Signature=sig{b}&Key-Pair-Id=K1"),
+        );
+        Box::pin(async move { Ok(signed) })
+    }
+
+    fn sign_prefix_query<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _raw_prefix_wildcard_url: &'life1 str,
+        _expires_in_secs: u64,
+        _bucket_secs: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = stream_core::CoreResult<Option<String>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let b = self.bucket.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { Ok(Some(format!("Policy=p{b}&Signature=sig{b}&Key-Pair-Id=K1"))) })
+    }
+
+    fn is_per_request_signed(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn warm_manifest_cache_emits_updated_prefix_signatures_after_bucket_rollover() {
+    let (_dir, mut state, storage) = setup_playback_state(true, AuthMode::Disabled, None).await;
+    seed_ready_video(state.metadata.as_ref(), storage.as_ref(), "vid_pb_rollover").await;
+
+    let variant_key = StorageKeys::cmaf_file("vid_pb_rollover", "v_720p/prog.m3u8").unwrap();
+    let variant_body = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n";
+    storage
+        .put_bytes(
+            &variant_key,
+            bytes::Bytes::from_static(variant_body.as_bytes()),
+        )
+        .await
+        .unwrap();
+
+    let vtt_key = StorageKeys::storyboard_vtt("vid_pb_rollover").unwrap();
+    let vtt_body = "WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nsprite.jpg#xywh=0,0,160,90\n";
+    storage
+        .put_bytes(&vtt_key, bytes::Bytes::from_static(vtt_body.as_bytes()))
+        .await
+        .unwrap();
+
+    let signer = Arc::new(RolloverPrefixSigner {
+        bucket: std::sync::atomic::AtomicU64::new(1),
+    });
+    state.config.storage.public_base_url = Some("https://cdn.example.com".to_string());
+    state.config.storage.edge_signing_mode = stream_core::EdgeSigningMode::CloudFrontPrefix;
+    state.url_signer = signer.clone();
+    let mut policy = state.runtime_policy.get().await;
+    policy.abr_player.direct_segment_uris = true;
+    state.runtime_policy.set(policy).await;
+
+    let manifest_cache = Arc::clone(&state.manifest_cache);
+    let app = build_playback_router(state);
+
+    // Bucket 1: warms manifest_cache and serves sig1
+    let pl1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_rollover/v_720p/prog.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pl1.status(), StatusCode::OK);
+    let pl1_etag = pl1.headers().get(axum::http::header::ETAG).unwrap().clone();
+    let pl1_text =
+        String::from_utf8(pl1.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(pl1_text.contains("Signature=sig1"));
+
+    let vtt1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_rollover/storyboard.vtt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vtt1.status(), StatusCode::OK);
+    let vtt1_text = String::from_utf8(
+        vtt1.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(vtt1_text.contains("Signature=sig1"));
+
+    // Verify manifest_cache holds the unsigned template (no baked signature)
+    let cached_pl = manifest_cache
+        .get(&stream_core::ManifestCacheKey {
+            video_id: "vid_pb_rollover".to_string(),
+            artifact_path: "v_720p/prog.m3u8".to_string(),
+            variant_key: String::new(),
+        })
+        .expect("variant template should be cached");
+    assert!(!cached_pl.body.contains("sig1"));
+
+    // Roll over to bucket 2 WITHOUT clearing manifest_cache
+    signer.bucket.store(2, std::sync::atomic::Ordering::SeqCst);
+
+    let pl2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_rollover/v_720p/prog.m3u8")
+                .header(axum::http::header::IF_NONE_MATCH, pl1_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pl2.status(), StatusCode::OK);
+    let pl2_text =
+        String::from_utf8(pl2.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(pl2_text.contains("Signature=sig2"), "got: {pl2_text}");
+    assert!(!pl2_text.contains("sig1"), "served stale sig1: {pl2_text}");
+
+    let vtt2 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_pb_rollover/storyboard.vtt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vtt2.status(), StatusCode::OK);
+    let vtt2_text = String::from_utf8(
+        vtt2.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(vtt2_text.contains("Signature=sig2"), "got: {vtt2_text}");
+    assert!(
+        !vtt2_text.contains("sig1"),
+        "served stale sig1: {vtt2_text}"
+    );
+}

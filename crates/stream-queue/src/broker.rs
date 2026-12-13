@@ -499,6 +499,57 @@ fn resp_bytes_to_string(val: RespValue, context: &str) -> CoreResult<String> {
 }
 
 #[cfg(feature = "redis-queue")]
+fn parse_stream_entry(entry: RespValue) -> CoreResult<Option<BrokerJobMessage>> {
+    let mut entry_parts = match entry {
+        RespValue::Array(None) | RespValue::BulkString(None) => return Ok(None),
+        RespValue::Array(Some(parts)) if parts.len() >= 2 => parts.into_iter(),
+        other => {
+            return Err(CoreError::External(format!(
+                "malformed Redis stream entry: {other:?}"
+            )));
+        }
+    };
+    let msg_id = resp_bytes_to_string(
+        entry_parts.next().expect("checked len >= 2"),
+        "stream entry id",
+    )?;
+    let fields = match entry_parts.next() {
+        Some(RespValue::Array(Some(kv))) => kv,
+        Some(RespValue::Array(None) | RespValue::BulkString(None)) => return Ok(None),
+        other => {
+            return Err(CoreError::External(format!(
+                "malformed Redis stream field list: {other:?}"
+            )));
+        }
+    };
+    let mut job_id: Option<String> = None;
+    let mut video_id: Option<String> = None;
+    let mut iter = fields.into_iter();
+    while let (Some(k_val), Some(v_val)) = (iter.next(), iter.next()) {
+        let key = resp_bytes_to_string(k_val, "stream field key")?;
+        match key.as_str() {
+            "job_id" => {
+                job_id = Some(resp_bytes_to_string(v_val, "stream job_id")?);
+            }
+            "video_id" => {
+                video_id = Some(resp_bytes_to_string(v_val, "stream video_id")?);
+            }
+            _ => {}
+        }
+    }
+    let job_id = job_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        CoreError::External(format!(
+            "Redis stream entry '{msg_id}' is missing non-empty 'job_id' field"
+        ))
+    })?;
+    Ok(Some(BrokerJobMessage {
+        job_id,
+        video_id: video_id.unwrap_or_default(),
+        receipt_handle: Some(msg_id),
+    }))
+}
+
+#[cfg(feature = "redis-queue")]
 fn parse_xreadgroup_response(resp: RespValue) -> CoreResult<Option<BrokerJobMessage>> {
     let streams = match resp {
         RespValue::Array(None) | RespValue::BulkString(None) => return Ok(None),
@@ -537,57 +588,57 @@ fn parse_xreadgroup_response(resp: RespValue) -> CoreResult<Option<BrokerJobMess
     let Some(first_entry) = entries.into_iter().next() else {
         return Ok(None);
     };
-    let mut entry_parts = match first_entry {
-        RespValue::Array(Some(parts)) if parts.len() >= 2 => parts.into_iter(),
+    parse_stream_entry(first_entry)
+}
+
+#[cfg(feature = "redis-queue")]
+fn parse_xautoclaim_response(
+    resp: RespValue,
+) -> CoreResult<(Option<String>, Option<BrokerJobMessage>)> {
+    let items = match resp {
+        RespValue::Array(Some(items)) if items.len() >= 2 => items,
+        RespValue::Array(None) | RespValue::BulkString(None) => return Ok((None, None)),
+        RespValue::Error(msg) => {
+            return Err(CoreError::External(format!(
+                "Redis XAUTOCLAIM failed: {msg}"
+            )));
+        }
         other => {
             return Err(CoreError::External(format!(
-                "malformed XREADGROUP entry: {other:?}"
+                "unexpected Redis XAUTOCLAIM reply: {other:?}"
             )));
         }
     };
-    let msg_id = resp_bytes_to_string(
-        entry_parts.next().expect("checked len >= 2"),
-        "stream entry id",
+    let mut iter = items.into_iter();
+    let next_cursor = resp_bytes_to_string(
+        iter.next().expect("checked len >= 2"),
+        "XAUTOCLAIM next cursor",
     )?;
-    let fields = match entry_parts.next() {
-        Some(RespValue::Array(Some(kv))) => kv,
+    let entries = match iter.next() {
+        Some(RespValue::Array(Some(entries))) => entries,
+        Some(RespValue::Array(None) | RespValue::BulkString(None)) => Vec::new(),
         other => {
             return Err(CoreError::External(format!(
-                "malformed XREADGROUP field list: {other:?}"
+                "malformed XAUTOCLAIM entries list: {other:?}"
             )));
         }
     };
-    let mut job_id: Option<String> = None;
-    let mut video_id: Option<String> = None;
-    let mut iter = fields.into_iter();
-    while let (Some(k_val), Some(v_val)) = (iter.next(), iter.next()) {
-        let key = resp_bytes_to_string(k_val, "stream field key")?;
-        match key.as_str() {
-            "job_id" => {
-                job_id = Some(resp_bytes_to_string(v_val, "stream job_id")?);
-            }
-            "video_id" => {
-                video_id = Some(resp_bytes_to_string(v_val, "stream video_id")?);
-            }
-            _ => {}
+    for entry in entries {
+        if let Some(msg) = parse_stream_entry(entry)? {
+            return Ok((Some(next_cursor), Some(msg)));
         }
     }
-    let job_id = job_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-        CoreError::External(format!(
-            "Redis stream entry '{msg_id}' is missing non-empty 'job_id' field"
-        ))
-    })?;
-    Ok(Some(BrokerJobMessage {
-        job_id,
-        video_id: video_id.unwrap_or_default(),
-        receipt_handle: Some(msg_id),
-    }))
+    Ok((Some(next_cursor), None))
 }
 
 /// Hardened Redis Streams RESP2 transport (`XGROUP CREATE`, `XADD`, `XREADGROUP`, `XACK`)
 /// supporting both plain TCP (`redis://`) and TLS (`rediss://` / `redis_tls = true`) with `AUTH`.
 #[cfg(feature = "redis-queue")]
 const DEFAULT_REDIS_STREAM_MAXLEN: usize = 100_000;
+#[cfg(feature = "redis-queue")]
+const DEFAULT_REDIS_AUTOCLAIM_MIN_IDLE: Duration = Duration::from_secs(60);
+#[cfg(feature = "redis-queue")]
+const DEFAULT_REDIS_AUTOCLAIM_INTERVAL: Duration = Duration::from_secs(15);
 
 #[cfg(feature = "redis-queue")]
 #[derive(Clone)]
@@ -598,10 +649,14 @@ pub struct RedisStreamsBroker {
     consumer_name: String,
     max_stream_len: usize,
     io_timeout: Duration,
+    autoclaim_min_idle: Duration,
+    autoclaim_interval: Duration,
     tls_config: Option<Arc<rustls::ClientConfig>>,
     cmd_conn: Arc<tokio::sync::Mutex<Option<RedisConnection>>>,
     read_conn: Arc<tokio::sync::Mutex<Option<RedisConnection>>>,
     group_ensured: Arc<tokio::sync::Mutex<bool>>,
+    last_autoclaim: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    autoclaim_cursor: Arc<tokio::sync::Mutex<String>>,
 }
 
 #[cfg(feature = "redis-queue")]
@@ -653,16 +708,27 @@ impl RedisStreamsBroker {
             consumer_name,
             max_stream_len: DEFAULT_REDIS_STREAM_MAXLEN,
             io_timeout: Duration::from_secs(5),
+            autoclaim_min_idle: DEFAULT_REDIS_AUTOCLAIM_MIN_IDLE,
+            autoclaim_interval: DEFAULT_REDIS_AUTOCLAIM_INTERVAL,
             tls_config: None,
             cmd_conn: Arc::new(tokio::sync::Mutex::new(None)),
             read_conn: Arc::new(tokio::sync::Mutex::new(None)),
             group_ensured: Arc::new(tokio::sync::Mutex::new(false)),
+            last_autoclaim: Arc::new(tokio::sync::Mutex::new(None)),
+            autoclaim_cursor: Arc::new(tokio::sync::Mutex::new("0-0".to_string())),
         })
     }
 
     /// Overrides the approximate `MAXLEN ~ <cap>` trim limit passed on every `XADD`.
     pub fn with_max_stream_len(mut self, max_stream_len: usize) -> Self {
         self.max_stream_len = max_stream_len.max(1);
+        self
+    }
+
+    /// Configures periodic `XAUTOCLAIM` idle threshold and sweep interval for crashed-worker PEL recovery.
+    pub fn with_autoclaim(mut self, min_idle: Duration, interval: Duration) -> Self {
+        self.autoclaim_min_idle = min_idle.max(Duration::from_millis(1));
+        self.autoclaim_interval = interval;
         self
     }
 
@@ -869,6 +935,67 @@ impl RedisStreamsBroker {
             ))),
         }
     }
+
+    async fn try_autoclaim_once(&self) -> CoreResult<Option<BrokerJobMessage>> {
+        {
+            let mut last = self.last_autoclaim.lock().await;
+            if let Some(prev) = *last {
+                if prev.elapsed() < self.autoclaim_interval {
+                    return Ok(None);
+                }
+            }
+            *last = Some(Instant::now());
+        }
+
+        let cursor = self.autoclaim_cursor.lock().await.clone();
+        let min_idle_ms = self.autoclaim_min_idle.as_millis().max(1).to_string();
+        let resp = match self
+            .exec_on(
+                &self.cmd_conn,
+                &[
+                    b"XAUTOCLAIM",
+                    self.stream_key.as_bytes(),
+                    self.consumer_group.as_bytes(),
+                    self.consumer_name.as_bytes(),
+                    min_idle_ms.as_bytes(),
+                    cursor.as_bytes(),
+                    b"COUNT",
+                    b"1",
+                ],
+                self.io_timeout,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::debug!(error = %err, "Redis XAUTOCLAIM failed; continuing to XREADGROUP");
+                return Ok(None);
+            }
+        };
+
+        if let RespValue::Error(ref msg) = resp {
+            if msg.contains("NOGROUP") {
+                *self.group_ensured.lock().await = false;
+                self.ensure_group().await?;
+                return Ok(None);
+            }
+            tracing::debug!(error = %msg, "Redis XAUTOCLAIM returned error; continuing to XREADGROUP");
+            return Ok(None);
+        }
+
+        match parse_xautoclaim_response(resp) {
+            Ok((next_cursor, msg_opt)) => {
+                if let Some(next) = next_cursor {
+                    *self.autoclaim_cursor.lock().await = next;
+                }
+                Ok(msg_opt)
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "failed parsing Redis XAUTOCLAIM response");
+                Ok(None)
+            }
+        }
+    }
 }
 
 #[cfg(feature = "redis-queue")]
@@ -904,6 +1031,9 @@ impl QueueBrokerTransport for RedisStreamsBroker {
 
     async fn receive_job(&self, max_wait: Duration) -> CoreResult<Option<BrokerJobMessage>> {
         self.ensure_group().await?;
+        if let Some(claimed) = self.try_autoclaim_once().await? {
+            return Ok(Some(claimed));
+        }
         for attempt in 0..2 {
             let block_ms_str;
             let resp = if max_wait.is_zero() {
@@ -999,14 +1129,17 @@ impl QueueBrokerTransport for RedisStreamsBroker {
 
 #[cfg(feature = "http-bridge")]
 #[derive(Debug, Clone, Copy)]
-struct BridgeSsrfDnsResolver;
+struct BridgeSsrfDnsResolver {
+    allow_private_urls: bool,
+}
 
 #[cfg(feature = "http-bridge")]
 impl Resolve for BridgeSsrfDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let allow_private = self.allow_private_urls;
         Box::pin(async move {
-            let addrs = resolve_validated_socket_addrs(&host, false)
+            let addrs = resolve_validated_socket_addrs(&host, allow_private)
                 .await
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
             let iter: Addrs = Box::new(addrs.into_iter());
@@ -1076,15 +1209,17 @@ impl HttpQueueBridgeBroker {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let mut builder = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
-            .redirect(redirect::Policy::none());
-        if !allow_private_endpoints {
-            builder = builder.dns_resolver(Arc::new(BridgeSsrfDnsResolver));
-        }
-        let client = builder.build().map_err(|err| {
-            CoreError::External(format!("failed building HTTP queue bridge client: {err}"))
-        })?;
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .dns_resolver(Arc::new(BridgeSsrfDnsResolver {
+                allow_private_urls: allow_private_endpoints,
+            }))
+            .build()
+            .map_err(|err| {
+                CoreError::External(format!("failed building HTTP queue bridge client: {err}"))
+            })?;
 
         Ok(Self {
             publish_url,
@@ -1299,7 +1434,7 @@ impl JobQueue for BrokerBackedJobQueue {
     ) -> CoreResult<Option<TranscodeJob>> {
         loop {
             let next_msg = {
-                let mut q = self.prefetched.lock().unwrap();
+                let mut q = self.prefetched.lock().unwrap_or_else(|p| p.into_inner());
                 q.pop_front()
             };
             let msg = match next_msg {
@@ -1326,7 +1461,7 @@ impl JobQueue for BrokerBackedJobQueue {
                 if let Some(receipt) = msg.receipt_handle {
                     self.pending_acks
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|p| p.into_inner())
                         .insert(job.id.clone(), receipt);
                 }
                 return Ok(Some(job));
@@ -1371,7 +1506,11 @@ impl JobQueue for BrokerBackedJobQueue {
 
     async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
         self.durable.complete(job_id, worker_id).await?;
-        let receipt = self.pending_acks.lock().unwrap().remove(job_id);
+        let receipt = self
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(job_id);
         if let Some(receipt) = receipt {
             self.ack_best_effort(job_id, &receipt).await;
         }
@@ -1400,7 +1539,11 @@ impl JobQueue for BrokerBackedJobQueue {
         self.durable
             .fail_with_options(job_id, worker_id, error, retry_after_secs, retryable)
             .await?;
-        let receipt = self.pending_acks.lock().unwrap().remove(job_id);
+        let receipt = self
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(job_id);
         if let Some(receipt) = receipt {
             self.ack_best_effort(job_id, &receipt).await;
         }
@@ -1409,7 +1552,11 @@ impl JobQueue for BrokerBackedJobQueue {
 
     async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
         self.durable.release_lease(job_id, worker_id).await?;
-        let receipt = self.pending_acks.lock().unwrap().remove(job_id);
+        let receipt = self
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(job_id);
         if let Some(receipt) = receipt {
             self.ack_best_effort(job_id, &receipt).await;
         }
@@ -1426,7 +1573,11 @@ impl JobQueue for BrokerBackedJobQueue {
         self.durable
             .release_lease_after(job_id, worker_id, delay)
             .await?;
-        let receipt = self.pending_acks.lock().unwrap().remove(job_id);
+        let receipt = self
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(job_id);
         if let Some(receipt) = receipt {
             self.ack_best_effort(job_id, &receipt).await;
         }
@@ -1437,7 +1588,12 @@ impl JobQueue for BrokerBackedJobQueue {
     }
 
     async fn wait_until_ready(&self, max_wait: Duration) {
-        if !self.prefetched.lock().unwrap().is_empty() {
+        if !self
+            .prefetched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+        {
             return;
         }
         let started = Instant::now();
@@ -1447,7 +1603,10 @@ impl JobQueue for BrokerBackedJobQueue {
             res = self.broker.receive_job(max_wait) => {
                 match res {
                     Ok(Some(msg)) => {
-                        self.prefetched.lock().unwrap().push_back(msg);
+                        self.prefetched
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push_back(msg);
                     }
                     Ok(None) => {
                         let elapsed = started.elapsed();
@@ -1517,7 +1676,11 @@ impl JobQueue for BrokerBackedJobQueue {
                 chunks,
             )
             .await?;
-        let receipt = self.pending_acks.lock().unwrap().remove(parent_job_id);
+        let receipt = self
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(parent_job_id);
         if let Some(receipt) = receipt {
             self.ack_best_effort(parent_job_id, &receipt).await;
         }
@@ -1554,7 +1717,11 @@ impl JobQueue for BrokerBackedJobQueue {
                 chunk_meta_json,
             )
             .await?;
-        let receipt = self.pending_acks.lock().unwrap().remove(chunk_job_id);
+        let receipt = self
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(chunk_job_id);
         if let Some(receipt) = receipt {
             self.ack_best_effort(chunk_job_id, &receipt).await;
         }
@@ -1818,9 +1985,125 @@ mod tests {
         let cmds = seen.lock().unwrap();
         assert_eq!(
             cmds[0],
-            vec!["XADD", "stream:jobs", "MAXLEN", "~", "500", "*", "job_id", "j1", "video_id", "v1"]
+            vec![
+                "XADD",
+                "stream:jobs",
+                "MAXLEN",
+                "~",
+                "500",
+                "*",
+                "job_id",
+                "j1",
+                "video_id",
+                "v1"
+            ]
         );
         assert_eq!(cmds[1], vec!["XACK", "stream:jobs", "workers", "1-0"]);
         assert_eq!(cmds[2], vec!["XDEL", "stream:jobs", "1-0"]);
+    }
+
+    #[cfg(feature = "redis-queue")]
+    #[tokio::test]
+    async fn redis_receive_job_runs_periodic_xautoclaim_for_crashed_worker_pel_recovery() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = sock.into_split();
+            let mut reader = BufReader::new(read_half);
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let argc: usize = hdr.trim().trim_start_matches('*').parse().unwrap_or(0);
+                if argc == 0 {
+                    continue;
+                }
+                let mut parts = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    let mut len_line = String::new();
+                    reader.read_line(&mut len_line).await.unwrap();
+                    let len: usize = len_line.trim().trim_start_matches('$').parse().unwrap();
+                    let mut buf = vec![0u8; len + 2];
+                    reader.read_exact(&mut buf).await.unwrap();
+                    parts.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                }
+                let cmd_name = parts.first().map(|s| s.as_str()).unwrap_or("");
+                seen_srv.lock().unwrap().push(parts.clone());
+                let reply: &[u8] = match cmd_name {
+                    "XGROUP" => b"+OK\r\n",
+                    "XAUTOCLAIM" => {
+                        b"*2\r\n$3\r\n0-0\r\n*1\r\n*2\r\n$3\r\n9-0\r\n*4\r\n$6\r\njob_id\r\n$7\r\njob_pel\r\n$8\r\nvideo_id\r\n$7\r\nvid_pel\r\n"
+                    }
+                    _ => b"*-1\r\n",
+                };
+                write_half.write_all(reply).await.unwrap();
+            }
+        });
+
+        let broker = RedisStreamsBroker::new(
+            format!("redis://{addr}"),
+            "stream:jobs",
+            "workers",
+            "w2",
+            false,
+        )
+        .unwrap()
+        .with_autoclaim(Duration::from_millis(500), Duration::from_secs(10));
+
+        let msg = broker
+            .receive_job(Duration::from_millis(10))
+            .await
+            .unwrap()
+            .expect("should recover crashed worker entry via XAUTOCLAIM");
+        assert_eq!(msg.job_id, "job_pel");
+        assert_eq!(msg.video_id, "vid_pel");
+        assert_eq!(msg.receipt_handle.as_deref(), Some("9-0"));
+        drop(broker);
+        let _ = tokio::time::timeout(Duration::from_millis(200), srv_task).await;
+
+        let cmds = seen.lock().unwrap();
+        assert_eq!(cmds[1][0], "XAUTOCLAIM");
+        assert_eq!(cmds[1][4], "500");
+    }
+
+    #[cfg(feature = "http-bridge")]
+    #[tokio::test]
+    async fn http_queue_bridge_client_blocks_imds_even_when_allow_private_true() {
+        let resolver = BridgeSsrfDnsResolver {
+            allow_private_urls: true,
+        };
+        let err = resolver
+            .resolve("169.254.169.254".parse().unwrap())
+            .await
+            .err()
+            .expect("IMDS must remain blocked even when allow_private_urls=true");
+        assert!(err.to_string().contains("metadata"));
+
+        assert!(HttpQueueBridgeBroker::new(
+            "http://169.254.169.254/publish",
+            None,
+            None,
+            None,
+            true,
+        )
+        .is_err());
+
+        // Private non-IMDS bridge URL is allowed when allow_private_endpoints=true.
+        assert!(HttpQueueBridgeBroker::new(
+            "http://127.0.0.1:9001/publish",
+            None,
+            None,
+            None,
+            true,
+        )
+        .is_ok());
     }
 }

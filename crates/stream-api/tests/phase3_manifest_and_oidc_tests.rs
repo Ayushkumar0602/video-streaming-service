@@ -619,6 +619,17 @@ spec:
 async fn aes128_encryption_key_endpoint_enforces_auth_and_matches_worker_key() {
     let dir = TempDir::new().unwrap();
     let master = "aes128-shared-cluster-master-secret-32b";
+    struct MasterKeyRestore(Option<String>);
+    impl Drop for MasterKeyRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("STREAM_MASTER_KEY", v),
+                None => std::env::remove_var("STREAM_MASTER_KEY"),
+            }
+        }
+    }
+    let _master_restore = MasterKeyRestore(std::env::var("STREAM_MASTER_KEY").ok());
+    std::env::set_var("STREAM_MASTER_KEY", master);
     let mut cfg = AppConfig {
         auth: AuthConfig {
             mode: AuthMode::ApiKey,
@@ -1477,13 +1488,21 @@ struct FailingBatchMeta {
 
 #[async_trait::async_trait]
 impl MetadataStore for FailingBatchMeta {
-    async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> stream_core::CoreResult<()> {
+    async fn create_video(
+        &self,
+        asset: &VideoAsset,
+        upload: &UploadSession,
+    ) -> stream_core::CoreResult<()> {
         self.inner.create_video(asset, upload).await
     }
     async fn get_video(&self, video_id: &str) -> stream_core::CoreResult<VideoAsset> {
         self.inner.get_video(video_id).await
     }
-    async fn list_videos(&self, limit: u32, offset: u32) -> stream_core::CoreResult<Vec<VideoAsset>> {
+    async fn list_videos(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> stream_core::CoreResult<Vec<VideoAsset>> {
         self.inner.list_videos(limit, offset).await
     }
     async fn transition_video_status(
@@ -1516,13 +1535,19 @@ impl MetadataStore for FailingBatchMeta {
     ) -> stream_core::CoreResult<()> {
         self.inner.save_renditions(video_id, renditions).await
     }
-    async fn get_renditions(&self, video_id: &str) -> stream_core::CoreResult<Vec<stream_core::Rendition>> {
+    async fn get_renditions(
+        &self,
+        video_id: &str,
+    ) -> stream_core::CoreResult<Vec<stream_core::Rendition>> {
         self.inner.get_renditions(video_id).await
     }
     async fn get_upload_session(&self, upload_id: &str) -> stream_core::CoreResult<UploadSession> {
         self.inner.get_upload_session(upload_id).await
     }
-    async fn get_upload_by_video(&self, video_id: &str) -> stream_core::CoreResult<Option<UploadSession>> {
+    async fn get_upload_by_video(
+        &self,
+        video_id: &str,
+    ) -> stream_core::CoreResult<Option<UploadSession>> {
         self.inner.get_upload_by_video(video_id).await
     }
     async fn update_upload_offset(
@@ -1597,12 +1622,19 @@ impl MetadataStore for FailingBatchMeta {
             .release_upload_writer(upload_id, writer_token)
             .await
     }
-    async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> stream_core::CoreResult<()> {
+    async fn mark_upload_expired(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+    ) -> stream_core::CoreResult<()> {
         self.inner
             .mark_upload_expired(upload_id, writer_token)
             .await
     }
-    async fn list_upload_parts(&self, upload_id: &str) -> stream_core::CoreResult<Vec<stream_core::UploadPartRecord>> {
+    async fn list_upload_parts(
+        &self,
+        upload_id: &str,
+    ) -> stream_core::CoreResult<Vec<stream_core::UploadPartRecord>> {
         self.inner.list_upload_parts(upload_id).await
     }
     async fn find_expired_uploads(
@@ -1612,10 +1644,15 @@ impl MetadataStore for FailingBatchMeta {
     ) -> stream_core::CoreResult<Vec<UploadSession>> {
         self.inner.find_expired_uploads(older_than, limit).await
     }
-    async fn list_storage_profiles(&self) -> stream_core::CoreResult<Vec<stream_core::StorageProfileRecord>> {
+    async fn list_storage_profiles(
+        &self,
+    ) -> stream_core::CoreResult<Vec<stream_core::StorageProfileRecord>> {
         self.inner.list_storage_profiles().await
     }
-    async fn get_storage_profile(&self, id: &str) -> stream_core::CoreResult<Option<stream_core::StorageProfileRecord>> {
+    async fn get_storage_profile(
+        &self,
+        id: &str,
+    ) -> stream_core::CoreResult<Option<stream_core::StorageProfileRecord>> {
         self.inner.get_storage_profile(id).await
     }
     async fn upsert_storage_profile(
@@ -1672,7 +1709,9 @@ impl MetadataStore for FailingBatchMeta {
             .save_deployment_manifest(checksum_sha256, manifest_yaml, applied_by)
             .await
     }
-    async fn get_runtime_policy(&self) -> stream_core::CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
+    async fn get_runtime_policy(
+        &self,
+    ) -> stream_core::CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
         self.inner.get_runtime_policy().await
     }
     async fn upsert_runtime_policy(
@@ -1689,7 +1728,9 @@ impl MetadataStore for FailingBatchMeta {
         }
         self.inner.upsert_runtime_policy(policy).await
     }
-    async fn get_auth_policy_state(&self) -> stream_core::CoreResult<Option<stream_core::AuthPolicyState>> {
+    async fn get_auth_policy_state(
+        &self,
+    ) -> stream_core::CoreResult<Option<stream_core::AuthPolicyState>> {
         self.inner.get_auth_policy_state().await
     }
     async fn upsert_auth_policy_state(
@@ -1704,7 +1745,9 @@ impl MetadataStore for FailingBatchMeta {
     ) -> stream_core::CoreResult<Option<stream_core::TenantQuotaPolicy>> {
         self.inner.get_tenant_quota(tenant_id).await
     }
-    async fn list_tenant_quotas(&self) -> stream_core::CoreResult<Vec<stream_core::TenantQuotaPolicy>> {
+    async fn list_tenant_quotas(
+        &self,
+    ) -> stream_core::CoreResult<Vec<stream_core::TenantQuotaPolicy>> {
         self.inner.list_tenant_quotas().await
     }
     async fn upsert_tenant_quota(

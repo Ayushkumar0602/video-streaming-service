@@ -23,15 +23,18 @@ pub(crate) const TIMESTAMP_HEADER: &str = "X-Stream-Timestamp";
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// DNS resolver that rejects private, loopback, link-local, and metadata IPs at connect time.
-#[derive(Debug)]
-pub(crate) struct SsrfSafeDnsResolver;
+/// DNS resolver enforcing SSRF safety via [`resolve_validated_socket_addrs`], always blocking cloud IMDS.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SsrfSafeDnsResolver {
+    pub(crate) allow_private: bool,
+}
 
 impl Resolve for SsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let allow_private = self.allow_private;
         Box::pin(async move {
-            let addrs = resolve_validated_socket_addrs(&host, false)
+            let addrs = resolve_validated_socket_addrs(&host, allow_private)
                 .await
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
             let iter: Addrs = Box::new(addrs.into_iter());
@@ -57,12 +60,13 @@ impl HttpWebhookNotifier {
     /// Creates a new [`HttpWebhookNotifier`] with a custom base backoff delay in milliseconds.
     pub fn with_backoff(cfg: WebhookConfig, base_delay_ms: u64) -> Self {
         let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .timeout(timeout)
-            .redirect(redirect::Policy::none());
-        if !cfg.allow_private_urls {
-            builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
-        }
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver {
+                allow_private: cfg.allow_private_urls,
+            }));
         let client = builder.build().unwrap_or_else(|_| Client::new());
 
         Self {

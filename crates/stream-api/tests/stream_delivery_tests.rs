@@ -514,8 +514,17 @@ async fn master_m3u8_returns_202_while_processing_and_206_range_for_m4s_when_rea
         .await
         .unwrap();
     assert_eq!(head_res.status(), StatusCode::OK);
-    assert_eq!(head_res.headers().get(header::CONTENT_LENGTH).unwrap(), "11");
-    assert!(head_res.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert_eq!(
+        head_res.headers().get(header::CONTENT_LENGTH).unwrap(),
+        "11"
+    );
+    assert!(head_res
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
 
     // Mismatched If-Range + Range -> 200 OK full entity instead of 206 Partial Content
     let if_range_mismatch = h
@@ -534,7 +543,13 @@ async fn master_m3u8_returns_202_while_processing_and_206_range_for_m4s_when_rea
         .unwrap();
     assert_eq!(if_range_mismatch.status(), StatusCode::OK);
     assert_eq!(
-        if_range_mismatch.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        if_range_mismatch
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
         b"0123456789"
     );
 

@@ -260,7 +260,7 @@ spec:
           args: ["--mode", "worker"]
           env:
             - { name: STREAM_CONTROL_PLANE_URL, value: "http://stream-control-plane.video-streaming.svc.cluster.local:8080" }
-            - name: STREAM_WORKER__EXECUTOR_KIND, value: "k8s-cpu-pool" }
+            - { name: STREAM_WORKER__EXECUTOR_KIND, value: "k8s-cpu-pool" }
             - { name: STREAM_TRANSCODER__MAX_CONCURRENT_JOBS, value: "2" }
             - { name: STREAM_TRANSCODER__RAW_STAGING_DIR, value: "/tmp/staging" }
             - name: STREAM_WORKER_CONTROL_TOKEN
@@ -359,4 +359,4 @@ Apply on your S3 bucket (`aws s3api put-bucket-cors --bucket <BUCKET> --cors-con
 
 ## 4. Production Docker Compose 3-Plane + Redis + MinIO + Nginx Example
 
-See [`docker-compose.production.yml`](../docker-compose.production.yml) in the repository root for the ready-to-run hardened 3-plane Compose template (`read_only: true`, `cap_drop: [ALL]`, non-root `10001:10001`, shared Secrets forwarded identically to both `control-plane` and `playback`), and pair with a reverse proxy routing `/streams/` (including `/streams/*/encryption.key`) + `/watch/` -> `playback:8080`, and `/` -> `control-plane:8080`.
+See [`docker-compose.production.yml`](../docker-compose.production.yml) in the repository root for the ready-to-run hardened 3-plane Compose template (`read_only: true`, `cap_drop: [ALL]`, non-root `10001:10001`, shared Secrets forwarded identically to both `control-plane` and `playback`), enforce TLS Postgres (`?sslmode=require` on `STREAM_DATABASE__URL`) when connecting to external/managed PostgreSQL, and pair with a reverse proxy routing `/streams/` (including `/streams/*/encryption.key`) + `/watch/` -> `playback:8080`, and `/` -> `control-plane:8080`.

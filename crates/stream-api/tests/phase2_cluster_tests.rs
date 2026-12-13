@@ -502,7 +502,7 @@ async fn tenant_byos_isolation_forbids_cross_tenant_usage_and_mutations() {
         Err(CoreError::Forbidden(_))
     ));
 
-    // Tenant B attempting to delete or overwrite Tenant A's profile gets 403 Forbidden.
+    // Tenant B attempting to delete or overwrite Tenant A's profile gets 404 NotFound (preventing enumeration).
     let del_b = app
         .clone()
         .oneshot(
@@ -515,7 +515,7 @@ async fn tenant_byos_isolation_forbids_cross_tenant_usage_and_mutations() {
         )
         .await
         .unwrap();
-    assert_eq!(del_b.status(), StatusCode::FORBIDDEN);
+    assert_eq!(del_b.status(), StatusCode::NOT_FOUND);
 
     // Tenant A uploads automatically resolve its own BYOS default `tenant-a-r2`.
     let upload_a = app

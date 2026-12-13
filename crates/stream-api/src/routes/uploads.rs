@@ -215,7 +215,8 @@ async fn create_video_inner(
     }
 
     let auth_ctx = auth_context_from_headers(headers);
-    let effective_tenant_id = if !state.auth.is_enforced() || scope.is_admin() {
+    let effective_tenant_id = if !state.auth.is_enforced() || crate::state::is_global_admin(&scope)
+    {
         auth_ctx.tenant_hint.or_else(|| scope.tenant_id.clone())
     } else {
         let Some(tid) = scope.tenant_id.clone() else {
@@ -2045,6 +2046,7 @@ async fn finalize_and_queue_upload_inner(
                 storage_location: video.storage_location,
                 tenant_id: video.tenant_id,
                 attempt: Some(1),
+                dispatch_generation: None,
             },
         );
     }

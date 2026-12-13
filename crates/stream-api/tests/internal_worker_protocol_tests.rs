@@ -232,7 +232,12 @@ fn path_and_query(url: &str) -> String {
 #[tokio::test]
 async fn http_worker_protocol_full_lifecycle() {
     let _env_lock = ENV_LOCK.lock().await;
-    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let _env = WorkerEnvGuard::set(&[
+        ("STREAM_WORKER_CONTROL_TOKEN", Some(WORKER_SECRET)),
+        ("STREAM_DISPATCH_WEBHOOK_SECRET", None),
+        ("STREAM_MASTER_KEY", Some(WORKER_SECRET)),
+        ("STREAM_CONTROL_PLANE_URL", None),
+    ]);
     let dir = TempDir::new().unwrap();
     let (state, metadata, storage, app) = setup_control_plane(&dir, true, "aes128").await;
     let raw_payload = b"simulated-raw-mp4-bytes-0123456789";
@@ -868,7 +873,15 @@ impl Packager for StubPackager {
 #[tokio::test]
 async fn http_worker_control_client_and_runner_e2e_over_tcp() {
     let _env_lock = ENV_LOCK.lock().await;
-    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cp_url = format!("http://{addr}");
+    let _env = WorkerEnvGuard::set(&[
+        ("STREAM_WORKER_CONTROL_TOKEN", Some(WORKER_SECRET)),
+        ("STREAM_DISPATCH_WEBHOOK_SECRET", None),
+        ("STREAM_MASTER_KEY", Some(WORKER_SECRET)),
+        ("STREAM_CONTROL_PLANE_URL", Some(&cp_url)),
+    ]);
     let dir = TempDir::new().unwrap();
     let (state, metadata, storage, app) = setup_control_plane(&dir, true, "aes128").await;
     let raw_payload = b"e2e-http-worker-raw-source-bytes";
@@ -882,8 +895,6 @@ async fn http_worker_control_client_and_runner_e2e_over_tcp() {
     )
     .await;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let server_handle = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -2464,6 +2475,8 @@ async fn distributed_chunk_http_worker_dag_e2e_with_dispatch_bridge_and_security
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let cp_url = format!("http://{addr}");
+    let _cp_url_env = WorkerEnvGuard::set(&[("STREAM_CONTROL_PLANE_URL", Some(&cp_url))]);
     let server_handle = tokio::spawn(async move {
         axum::serve(listener, app.clone()).await.unwrap();
     });
@@ -3148,5 +3161,8 @@ async fn worker_protocol_blocks_forwarded_host_spoofing_and_master_key_fallback(
             attempt: Some(1),
         },
     );
-    assert!(short_res.is_err(), "mint_job_token must reject < 32-byte secrets");
+    assert!(
+        short_res.is_err(),
+        "mint_job_token must reject < 32-byte secrets"
+    );
 }

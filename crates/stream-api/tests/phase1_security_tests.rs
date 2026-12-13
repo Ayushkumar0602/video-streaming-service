@@ -820,11 +820,36 @@ async fn private_stream_with_edge_signer_allows_signed_segments_but_suppresses_u
     assert_eq!(abr_json["direct_segment_uris"], true);
 }
 
+static MASTER_KEY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct MasterKeyEnvGuard(Option<String>);
+impl MasterKeyEnvGuard {
+    fn set(val: Option<&str>) -> Self {
+        let prev = std::env::var("STREAM_MASTER_KEY").ok();
+        match val {
+            Some(v) => std::env::set_var("STREAM_MASTER_KEY", v),
+            None => std::env::remove_var("STREAM_MASTER_KEY"),
+        }
+        Self(prev)
+    }
+}
+impl Drop for MasterKeyEnvGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(v) => std::env::set_var("STREAM_MASTER_KEY", v),
+            None => std::env::remove_var("STREAM_MASTER_KEY"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn runtime_auth_policy_toggle_to_private_never_serves_cached_public_manifest() {
     use stream_api::{build_admin_router, HotReloadableAuthPolicy};
     use stream_core::{ApiKeyEntry, AuthMode, SecretCipher};
     use stream_storage::NoopDevCipher;
+
+    let _master_lock = MASTER_KEY_ENV_LOCK.lock().await;
+    let _master_restore = MasterKeyEnvGuard::set(None);
 
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("toggle.db");
@@ -1287,6 +1312,11 @@ async fn seed_private_playback_fixture(
 #[tokio::test]
 async fn private_playback_accepts_header_and_cookie_tokens() {
     use stream_core::{ApiKeyEntry, AuthConfig, AuthMode};
+
+    let _master_lock = MASTER_KEY_ENV_LOCK.lock().await;
+    let _master_restore = MasterKeyEnvGuard::set(Some(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ));
 
     let mut cfg = AppConfig {
         auth: AuthConfig {
@@ -2124,8 +2154,13 @@ async fn playback_session_cookie_secure_flag_cannot_be_downgraded_by_http_origin
     cfg.server.cors_allowed_origins = vec!["*".into()];
 
     let (_dir, state, app, metadata) = setup_private_auth_test_env(cfg, None).await;
-    seed_private_playback_fixture(&metadata, &state.storage, "vid-p1-sec-origin", Some("tenant-a"))
-        .await;
+    seed_private_playback_fixture(
+        &metadata,
+        &state.storage,
+        "vid-p1-sec-origin",
+        Some("tenant-a"),
+    )
+    .await;
 
     let mut req = Request::builder()
         .method(Method::POST)
@@ -2219,7 +2254,12 @@ async fn hardened_mode_hides_healthz_inventory_denies_empty_cors_and_scrubs_500_
         "CSP must self-host scripts without cdn.jsdelivr.net: {csp}"
     );
     let body: serde_json::Value = serde_json::from_slice(
-        &unauth_health.into_body().collect().await.unwrap().to_bytes(),
+        &unauth_health
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(body, serde_json::json!({ "status": "ok" }));
@@ -2299,7 +2339,8 @@ async fn json_complete_upload_enforces_2mib_body_limit_while_put_streams_larger(
         .unwrap();
     assert_eq!(create_res.status(), StatusCode::CREATED);
     let created: Value =
-        serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let upload_id = created["upload_id"].as_str().unwrap();
 
     // POST /v1/uploads/{id}/complete with > 2 MiB JSON fails with 413 Payload Too Large.

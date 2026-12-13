@@ -1,8 +1,10 @@
 //! Envelope and AEAD encryption adapters implementing [`stream_core::SecretCipher`].
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -12,7 +14,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use stream_core::{
     is_loopback_host, AppConfig, CoreError, CoreResult, EncryptedSecret, SecretCipher,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const AES_256_KEY_LEN: usize = 32;
 const ENV_MASTER_KEY: &str = "STREAM_MASTER_KEY";
@@ -188,11 +190,100 @@ impl<T: KmsKeyWrapper + ?Sized> KmsKeyWrapper for Arc<T> {
     }
 }
 
+const DEFAULT_DEK_CACHE_CAPACITY: usize = 1024;
+const DEFAULT_DEK_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type DekCacheKey = (String, Vec<u8>);
+
+struct CachedDekEntry {
+    dek: Zeroizing<[u8; AES_256_KEY_LEN]>,
+    inserted_at: Instant,
+}
+
+#[derive(Default)]
+struct DekCacheState {
+    order: VecDeque<DekCacheKey>,
+    entries: HashMap<DekCacheKey, CachedDekEntry>,
+}
+
+/// Bounded, TTL-expiring, zeroizing in-memory cache of unwrapped DEKs keyed by `(context, wrapped_dek)`.
+pub(crate) struct ZeroizingDekCache {
+    capacity: usize,
+    ttl: Duration,
+    state: StdMutex<DekCacheState>,
+}
+
+impl ZeroizingDekCache {
+    pub(crate) fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl,
+            state: StdMutex::new(DekCacheState::default()),
+        }
+    }
+
+    pub(crate) fn default_bounded() -> Self {
+        Self::new(DEFAULT_DEK_CACHE_CAPACITY, DEFAULT_DEK_CACHE_TTL)
+    }
+
+    pub(crate) fn get(
+        &self,
+        context: &str,
+        wrapped_dek: &[u8],
+    ) -> Option<Zeroizing<[u8; AES_256_KEY_LEN]>> {
+        let key = (context.to_string(), wrapped_dek.to_vec());
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let expired = guard
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.inserted_at.elapsed() >= self.ttl);
+        if expired {
+            guard.entries.remove(&key);
+            return None;
+        }
+        guard
+            .entries
+            .get(&key)
+            .map(|entry| Zeroizing::new(*entry.dek))
+    }
+
+    pub(crate) fn insert(&self, context: &str, wrapped_dek: &[u8], dek: [u8; AES_256_KEY_LEN]) {
+        let key = (context.to_string(), wrapped_dek.to_vec());
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.entries.contains_key(&key) {
+            while guard.entries.len() >= self.capacity {
+                let Some(oldest) = guard.order.pop_front() else {
+                    break;
+                };
+                guard.entries.remove(&oldest);
+            }
+            guard.order.push_back(key.clone());
+        }
+        guard.entries.insert(
+            key,
+            CachedDekEntry {
+                dek: Zeroizing::new(dek),
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len()
+    }
+}
+
 /// Envelope-encryption [`SecretCipher`] generating per-secret DEKs via [`KmsKeyWrapper`] and
 /// sealing secrets locally with AES-256-GCM + AAD context binding.
 pub struct EnvelopeSecretCipher<W: KmsKeyWrapper> {
     wrapper: W,
     rng: SystemRandom,
+    dek_cache: ZeroizingDekCache,
 }
 
 impl<W: KmsKeyWrapper + fmt::Debug> fmt::Debug for EnvelopeSecretCipher<W> {
@@ -208,6 +299,7 @@ impl<W: KmsKeyWrapper> EnvelopeSecretCipher<W> {
         Self {
             wrapper,
             rng: SystemRandom::new(),
+            dek_cache: ZeroizingDekCache::default_bounded(),
         }
     }
 }
@@ -261,8 +353,14 @@ impl<W: KmsKeyWrapper> SecretCipher for EnvelopeSecretCipher<W> {
                 "envelope secret wrapped_dek_b64 must not be empty".into(),
             ));
         }
-        let mut dek = self.wrapper.decrypt_data_key(context, &wrapped).await?;
+        if let Some(cached_dek) = self.dek_cache.get(context, &wrapped) {
+            return open_aes_gcm(&cached_dek, context, blob);
+        }
+        let mut dek = Zeroizing::new(self.wrapper.decrypt_data_key(context, &wrapped).await?);
         let res = open_aes_gcm(&dek, context, blob);
+        if res.is_ok() {
+            self.dek_cache.insert(context, &wrapped, *dek);
+        }
         dek.zeroize();
         res
     }
@@ -529,5 +627,63 @@ mod tests {
 
         non_dev_cfg.security.allow_plaintext_dev_secrets = true;
         assert!(validate_cipher_for_config(&non_dev_cfg, &NoopDevCipher).is_ok());
+    }
+
+    #[tokio::test]
+    async fn envelope_cipher_caches_decrypted_dek_bounded_and_evicts_oldest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingKms(AtomicUsize);
+
+        #[async_trait]
+        impl KmsKeyWrapper for CountingKms {
+            async fn generate_data_key(&self, context: &str) -> CoreResult<GeneratedDataKey> {
+                let mut dek = [3u8; 32];
+                dek[0] = context.as_bytes().first().copied().unwrap_or(1);
+                Ok(GeneratedDataKey {
+                    key_id: "k1".into(),
+                    plaintext_dek: dek,
+                    wrapped_dek: dek.iter().map(|b| b ^ 0x5A).collect(),
+                })
+            }
+
+            async fn decrypt_data_key(
+                &self,
+                _context: &str,
+                wrapped_dek: &[u8],
+            ) -> CoreResult<[u8; 32]> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut dek = [0u8; 32];
+                for (i, b) in wrapped_dek.iter().take(32).enumerate() {
+                    dek[i] = b ^ 0x5A;
+                }
+                Ok(dek)
+            }
+        }
+
+        let wrapper = Arc::new(CountingKms(AtomicUsize::new(0)));
+        let env_cipher = EnvelopeSecretCipher::new(Arc::clone(&wrapper));
+        let blob = env_cipher.encrypt("ctx:a", b"secret-1").await.unwrap();
+        assert_eq!(
+            env_cipher.decrypt("ctx:a", &blob).await.unwrap(),
+            b"secret-1"
+        );
+        assert_eq!(wrapper.0.load(Ordering::SeqCst), 1);
+        // Second decrypt with same (context, wrapped_dek) hits DEK cache without calling KMS.
+        assert_eq!(
+            env_cipher.decrypt("ctx:a", &blob).await.unwrap(),
+            b"secret-1"
+        );
+        assert_eq!(wrapper.0.load(Ordering::SeqCst), 1);
+
+        // Verify bounded capacity eviction on ZeroizingDekCache.
+        let cache = ZeroizingDekCache::new(2, Duration::from_secs(60));
+        cache.insert("c1", b"w1", [1u8; 32]);
+        cache.insert("c2", b"w2", [2u8; 32]);
+        cache.insert("c3", b"w3", [3u8; 32]);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("c1", b"w1").is_none());
+        assert!(cache.get("c2", b"w2").is_some());
+        assert!(cache.get("c3", b"w3").is_some());
     }
 }

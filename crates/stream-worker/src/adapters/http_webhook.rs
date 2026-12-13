@@ -10,8 +10,10 @@ use stream_core::{
     ComputeExecutor, CoreError, CoreResult, SignedExecutionEnvelope, SignedJobClaims,
 };
 
-use super::build_compute_http_client;
+use super::build_compute_http_client_with_timeout;
 use crate::webhook::{HttpWebhookNotifier, SIGNATURE_HEADER, TIMESTAMP_HEADER};
+
+const DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_SECS: u64 = 120;
 
 /// Dispatches job requests to an external HTTP webhook / serverless orchestrator
 /// (`db_poll` payload or stateless `signed_stateless` envelope with scoped `job_token`).
@@ -56,6 +58,12 @@ impl ExternalWebhookExecutor {
             &endpoint_url,
             allow_private_endpoints,
         )?;
+        let timeout_secs = std::env::var("STREAM_DISPATCH_WEBHOOK_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_SECS)
+            .min(900);
         Ok(Self {
             endpoint_url,
             bearer_token,
@@ -64,7 +72,11 @@ impl ExternalWebhookExecutor {
             control_plane_base_url: None,
             job_token_secret: None,
             job_token_ttl_secs: 7200,
-            http: build_compute_http_client(allow_private_endpoints, None)?,
+            http: build_compute_http_client_with_timeout(
+                allow_private_endpoints,
+                None,
+                timeout_secs,
+            )?,
         })
     }
 
@@ -103,10 +115,13 @@ impl ExternalWebhookExecutor {
     }
 
     fn serialize_payload(&self, req: &ComputeDispatchRequest) -> CoreResult<Vec<u8>> {
-        if self.envelope_mode == "signed_stateless" {
+        if matches!(
+            self.envelope_mode.as_str(),
+            "signed_stateless" | "signed_job_token"
+        ) {
             let secret = self.job_token_secret.as_deref().ok_or_else(|| {
                 CoreError::Validation(
-                    "signed_stateless worker envelope requires >=32-byte STREAM_MASTER_KEY, STREAM_DISPATCH_WEBHOOK_SECRET, or STREAM_WORKER_CONTROL_TOKEN"
+                    "signed_stateless worker envelope requires >=32-byte STREAM_DISPATCH_WEBHOOK_SECRET or STREAM_WORKER_CONTROL_TOKEN"
                         .into(),
                 )
             })?;
@@ -232,6 +247,7 @@ mod tests {
                 storage_location: "r2".into(),
                 tenant_id: Some("t1".into()),
                 attempt: None,
+                dispatch_generation: None,
             })
             .await
             .unwrap();

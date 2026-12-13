@@ -2766,3 +2766,83 @@ async fn tenant_usage_counters_track_chunks_renditions_deletions_and_reconcile()
     .unwrap();
     assert_eq!(counter_after_delete, 0);
 }
+
+#[tokio::test]
+async fn job_dispatch_generation_increments_on_retry_and_update_upload_offset_updates_counter() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+
+    store
+        .upsert_tenant_quota(&stream_core::TenantQuotaPolicy {
+            tenant_id: "tenant-dg".into(),
+            max_storage_bytes: Some(500),
+            max_concurrent_uploads: Some(1),
+            max_active_jobs: None,
+            max_video_duration_secs: None,
+            max_source_pixels: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // 1. Zero-byte admission locks counter & enforces max_concurrent_uploads = 1.
+    let mut v1 = VideoAsset::new_vod("vid_dg_1", None, None, None);
+    v1.tenant_id = Some("tenant-dg".into());
+    let mut u1 = test_upload("up_dg_1", "vid_dg_1", 0);
+    u1.received_bytes = 0;
+    u1.completed = false;
+    store
+        .check_and_reserve_tenant_quota(&v1, &u1, None)
+        .await
+        .unwrap();
+
+    let mut v2 = VideoAsset::new_vod("vid_dg_2", None, None, None);
+    v2.tenant_id = Some("tenant-dg".into());
+    let mut u2 = test_upload("up_dg_2", "vid_dg_2", 0);
+    u2.received_bytes = 0;
+    u2.completed = false;
+    let err = store
+        .check_and_reserve_tenant_quota(&v2, &u2, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::QuotaExceeded(_)));
+
+    // 2. update_upload_offset keeps tenant_usage_counters consistent.
+    store
+        .update_upload_offset("up_dg_1", 320, Some(now))
+        .await
+        .unwrap();
+    let counter_bytes: i64 = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = 'tenant-dg'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(counter_bytes, 320);
+
+    // 3. dispatch_generation starts at 1 and increments on retry_admin_job.
+    let ts = now.to_rfc3339();
+    sqlx::query(
+        "INSERT INTO jobs (
+            id, video_id, source_key, status, attempts, max_attempts,
+            claimed_by, lease_expires_at, next_run_at, last_error,
+            created_at, updated_at
+         ) VALUES ('job_dg_1', 'vid_dg_1', 'videos/vid_dg_1/raw/source.mp4', 'dead', 3, 3, NULL, NULL, ?1, 'boom', ?1, ?1)",
+    )
+    .bind(&ts)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let before = store.get_admin_job("job_dg_1").await.unwrap().unwrap();
+    assert_eq!(before.dispatch_generation, 1);
+
+    let retried = store.retry_admin_job("job_dg_1", Utc::now()).await.unwrap();
+    assert_eq!(retried.dispatch_generation, 2);
+    assert_eq!(retried.attempt, 0);
+
+    let after = store.get_admin_job("job_dg_1").await.unwrap().unwrap();
+    assert_eq!(after.dispatch_generation, 2);
+}

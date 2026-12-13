@@ -29,7 +29,7 @@ use crate::process::{
 use crate::splitter::{
     build_audio_extract_args_with_start_offset, build_chunk_video_args_with_hw_options,
     build_concat_list_content, build_direct_cmaf_concat_args, build_gop_split_args_with_reset,
-    parse_chunk_index, should_split_for_gop_density, should_split_transcode,
+    parse_chunk_index, should_split_for_probed_gop, should_split_transcode,
 };
 use crate::{
     can_remux_compatible_rung_with_constraints, select_encoder, AbrLadderPlanner, AbrPlan,
@@ -218,10 +218,12 @@ impl FfmpegTranscoder {
 
         if !used_chunked {
             let preset = resolve_effective_preset(req.encode_preset.as_deref());
+            let tonemap_hdr = resolve_tonemap_hdr(req, self.probe_timeout, cancel).await;
             let opts = VideoTranscodeOptions {
                 preset,
                 threads: req.ffmpeg_threads,
-                supports_hw_scale,
+                supports_hw_scale: supports_hw_scale && !tonemap_hdr,
+                tonemap_hdr,
             };
             let transcode_args = if video_only_chunk {
                 build_chunk_video_args_with_hw_options(
@@ -290,16 +292,19 @@ impl FfmpegTranscoder {
         cancel: &CancellationToken,
     ) -> CoreResult<bool> {
         let inspector = FfprobeInspector::new().with_timeout(self.probe_timeout);
-        if let Some(mean_gop_secs) = inspector.probe_mean_gop_secs(&req.input_path, cancel).await {
-            if !should_split_for_gop_density(mean_gop_secs, req.chunk_segment_secs) {
-                tracing::warn!(
-                    video_id = %req.video_id,
-                    mean_gop_secs,
-                    chunk_segment_secs = req.chunk_segment_secs,
-                    "source keyframes too sparse for chunked split; falling back to single-pass transcode"
-                );
-                return Ok(false);
-            }
+        let mean_gop_secs = inspector.probe_mean_gop_secs(&req.input_path, cancel).await;
+        if !should_split_for_probed_gop(
+            mean_gop_secs,
+            req.probe.duration_secs,
+            req.chunk_segment_secs,
+        ) {
+            tracing::warn!(
+                video_id = %req.video_id,
+                mean_gop_secs = ?mean_gop_secs,
+                chunk_segment_secs = req.chunk_segment_secs,
+                "source keyframes too sparse for chunked split; falling back to single-pass transcode"
+            );
+            return Ok(false);
         }
 
         let src_chunks_dir = chunks_work_dir.join("src");
@@ -385,6 +390,7 @@ impl FfmpegTranscoder {
         let max_parallel = req.chunk_max_parallel.max(1);
         let chunk_threads = resolve_per_chunk_threads(req.ffmpeg_threads, max_parallel);
         let preset = resolve_effective_preset(req.encode_preset.as_deref());
+        let tonemap_hdr = resolve_tonemap_hdr(req, self.probe_timeout, cancel).await;
         let semaphore = Arc::new(Semaphore::new(max_parallel));
         let child_cancel = cancel.child_token();
         let mut tasks = JoinSet::new();
@@ -399,7 +405,8 @@ impl FfmpegTranscoder {
                 VideoTranscodeOptions {
                     preset,
                     threads: chunk_threads,
-                    supports_hw_scale,
+                    supports_hw_scale: supports_hw_scale && !tonemap_hdr,
+                    tonemap_hdr,
                 },
             );
             let task_sem = Arc::clone(&semaphore);
@@ -909,7 +916,7 @@ async fn chunk_has_video_packets(
         "-v".to_string(),
         "error".to_string(),
         "-select_streams".to_string(),
-        "v:0".to_string(),
+        "V:0".to_string(),
         "-count_packets".to_string(),
         "-show_entries".to_string(),
         "stream=nb_read_packets".to_string(),
@@ -1130,7 +1137,7 @@ impl FfmpegTranscoder {
                 audio_codec: plan.include_audio.then_some(AudioCodec::Aac),
                 width: rung.target_width,
                 height: rung.target_height,
-                fps: Some(f64::from(plan.target_fps)),
+                fps: Some(plan.effective_fps()),
                 bitrate_kbps: rung.profile.maxrate_kbps,
                 audio_kbps: plan.include_audio.then_some(audio_kbps),
                 file_path,
@@ -1190,25 +1197,30 @@ impl TranscodeEngine for FfmpegTranscoder {
             plan.rungs.iter().map(|r| r.profile.clone()).collect();
 
         let inspector = FfprobeInspector::new().with_timeout(self.probe_timeout);
-        if let Some(mean_gop_secs) = inspector.probe_mean_gop_secs(&req.input_path, &cancel).await {
-            if !should_split_for_gop_density(mean_gop_secs, req.chunk_segment_secs) {
-                tracing::warn!(
-                    video_id = %req.video_id,
-                    mean_gop_secs,
-                    chunk_segment_secs = req.chunk_segment_secs,
-                    "source keyframes too sparse for distributed split; falling back to single-job transcode"
-                );
-                return Ok(SplitChunksArtifacts {
-                    chunk_paths: Vec::new(),
-                    audio_path: None,
-                    poster_path: None,
-                    storyboard_sprite_path: None,
-                    storyboard_vtt_path: None,
-                    planned_profiles,
-                    target_fps: plan.target_fps,
-                    include_audio: plan.include_audio,
-                });
-            }
+        let mean_gop_secs = inspector
+            .probe_mean_gop_secs(&req.input_path, &cancel)
+            .await;
+        if !should_split_for_probed_gop(
+            mean_gop_secs,
+            req.probe.duration_secs,
+            req.chunk_segment_secs,
+        ) {
+            tracing::warn!(
+                video_id = %req.video_id,
+                mean_gop_secs = ?mean_gop_secs,
+                chunk_segment_secs = req.chunk_segment_secs,
+                "source keyframes too sparse for distributed split; falling back to single-job transcode"
+            );
+            return Ok(SplitChunksArtifacts {
+                chunk_paths: Vec::new(),
+                audio_path: None,
+                poster_path: None,
+                storyboard_sprite_path: None,
+                storyboard_vtt_path: None,
+                planned_profiles,
+                target_fps: plan.target_fps,
+                include_audio: plan.include_audio,
+            });
         }
 
         let src_chunks_dir = req.output_dir.join("src");
@@ -1351,6 +1363,7 @@ impl TranscodeEngine for FfmpegTranscoder {
             let profile_name =
                 stream_core::StorageKeys::validate_profile_segment(&rung.profile_name)?;
             let list_content = build_concat_list_content(&rung.chunk_rel_paths)?;
+            validate_concat_rel_paths_no_symlinks(&req.chunks_root_dir, &rung.chunk_rel_paths)?;
             let list_file = req
                 .chunks_root_dir
                 .join(format!("concat_{profile_name}.txt"));
@@ -1428,7 +1441,7 @@ pub fn build_remux_copy_args(
         "-i".to_string(),
         input_path.to_string_lossy().into_owned(),
         "-map".to_string(),
-        "0:v:0".to_string(),
+        "0:V:0".to_string(),
         "-c:v".to_string(),
         "copy".to_string(),
         "-an".to_string(),
@@ -1451,6 +1464,77 @@ pub fn build_remux_copy_args(
     }
     harden_user_media_input_args(&mut args);
     args
+}
+
+/// Returns `true` when `pix_fmt` indicates a 10-bit or higher bit-depth pixel format
+/// that should be tone-mapped to 8-bit `yuv420p` SDR when transcoding.
+pub fn is_10bit_or_hdr_pix_fmt(pix_fmt: Option<&str>) -> bool {
+    let Some(fmt) = pix_fmt.map(|s| s.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    fmt.contains("p10")
+        || fmt.contains("p12")
+        || fmt.contains("p16")
+        || fmt.contains("p010")
+        || fmt.contains("p012")
+        || fmt.contains("p016")
+}
+
+async fn resolve_tonemap_hdr(
+    req: &TranscodeRequest,
+    probe_timeout: Duration,
+    cancel: &CancellationToken,
+) -> bool {
+    if is_10bit_or_hdr_pix_fmt(req.probe.pix_fmt.as_deref()) {
+        return true;
+    }
+    if req.input_path.is_file() {
+        return FfprobeInspector::new()
+            .with_timeout(probe_timeout)
+            .probe_is_hdr(&req.input_path, cancel)
+            .await;
+    }
+    false
+}
+
+fn validate_concat_rel_paths_no_symlinks(
+    chunks_root_dir: &Path,
+    rel_paths: &[PathBuf],
+) -> CoreResult<()> {
+    for rel_path in rel_paths {
+        let mut cur = chunks_root_dir.to_path_buf();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(part) => {
+                    cur.push(part);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(CoreError::Validation(format!(
+                                "concat chunk path component must not be a symbolic link: '{}'",
+                                cur.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(CoreError::Validation(format!(
+                                "cannot inspect concat chunk path '{}': {err}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(CoreError::Validation(format!(
+                        "concat chunk path must be relative without '..': '{}'",
+                        rel_path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` when `probe` describes an unrotated, hardware-decodable 8-bit 4:2:0 stream
@@ -1525,6 +1609,7 @@ pub struct VideoTranscodeOptions<'a> {
     pub preset: &'a str,
     pub threads: usize,
     pub supports_hw_scale: bool,
+    pub tonemap_hdr: bool,
 }
 
 impl Default for VideoTranscodeOptions<'_> {
@@ -1533,6 +1618,7 @@ impl Default for VideoTranscodeOptions<'_> {
             preset: "veryfast",
             threads: 0,
             supports_hw_scale: false,
+            tonemap_hdr: false,
         }
     }
 }
@@ -1555,6 +1641,22 @@ pub fn map_nvenc_preset(raw: &str) -> &'static str {
         "slower" => "p6",
         "veryslow" => "p7",
         _ => "p2",
+    }
+}
+
+/// Maps standard speed preset names to valid `h264_qsv` `-preset` values.
+///
+/// Intel QuickSync (`h264_qsv`) rejects `ultrafast` and `superfast`, so those map safely to `veryfast`.
+pub fn map_qsv_preset(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ultrafast" | "superfast" | "veryfast" => "veryfast",
+        "faster" => "faster",
+        "fast" => "fast",
+        "medium" => "medium",
+        "slow" => "slow",
+        "slower" => "slower",
+        "veryslow" => "veryslow",
+        _ => "veryfast",
     }
 }
 
@@ -1586,6 +1688,7 @@ pub fn build_ffmpeg_args_with_options(
             preset,
             threads,
             supports_hw_scale: false,
+            tonemap_hdr: false,
         },
     )
 }
@@ -1634,6 +1737,7 @@ pub fn build_video_ladder_args(
             preset,
             threads,
             supports_hw_scale: false,
+            tonemap_hdr: false,
         },
     )
 }
@@ -1650,6 +1754,7 @@ pub fn build_video_ladder_args_with_hw_options(
     options: VideoTranscodeOptions<'_>,
 ) -> Vec<String> {
     let use_hw_scale = options.supports_hw_scale
+        && !options.tonemap_hdr
         && matches!(
             encoder,
             DetectedEncoder::Nvenc | DetectedEncoder::Qsv | DetectedEncoder::Vaapi
@@ -1681,7 +1786,10 @@ pub fn build_video_ladder_args_with_hw_options(
     match (encoder, use_hw_scale) {
         (DetectedEncoder::Nvenc, true) => {
             if std::env::var_os("STREAM_CUDA_DEVICE_INDEX").is_some() {
-                args.extend(["-hwaccel_device".to_string(), cuda_device_index().to_string()]);
+                args.extend([
+                    "-hwaccel_device".to_string(),
+                    cuda_device_index().to_string(),
+                ]);
             }
             args.extend([
                 "-hwaccel".to_string(),
@@ -1722,10 +1830,15 @@ pub fn build_video_ladder_args_with_hw_options(
 
     if !plan.rungs.is_empty() {
         args.push("-filter_complex".to_string());
-        args.push(build_filter_complex(plan, encoder, use_hw_scale));
+        args.push(build_filter_complex(
+            plan,
+            encoder,
+            use_hw_scale,
+            options.tonemap_hdr,
+        ));
     }
 
-    let fps_str = plan.target_fps.to_string();
+    let fps_str = plan.ffmpeg_fps_arg();
     for (idx, rung) in plan.rungs.iter().enumerate() {
         let gop_str = rung.gop_frames.to_string();
         args.extend([
@@ -1751,6 +1864,16 @@ pub fn build_video_ladder_args_with_hw_options(
         ]);
         if encoder != DetectedEncoder::Vaapi && !use_hw_scale {
             args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+        }
+        if options.tonemap_hdr {
+            args.extend([
+                "-color_primaries".to_string(),
+                "bt709".to_string(),
+                "-color_trc".to_string(),
+                "bt709".to_string(),
+                "-colorspace".to_string(),
+                "bt709".to_string(),
+            ]);
         }
         args.extend([
             "-metadata:s:v".to_string(),
@@ -1814,6 +1937,8 @@ pub fn build_thumbnail_args(
         format!("{seek_secs:.3}"),
         "-i".to_string(),
         input_path.to_string_lossy().into_owned(),
+        "-map".to_string(),
+        "0:V:0".to_string(),
         "-frames:v".to_string(),
         "1".to_string(),
         "-q:v".to_string(),
@@ -1870,6 +1995,8 @@ pub fn build_storyboard_args(
         "-nostats".to_string(),
         "-i".to_string(),
         input_path.to_string_lossy().into_owned(),
+        "-map".to_string(),
+        "0:V:0".to_string(),
         "-vf".to_string(),
         filter,
         "-frames:v".to_string(),
@@ -2040,19 +2167,24 @@ fn format_hw_scale_filter(encoder: DetectedEncoder, width: u32, height: u32) -> 
     }
 }
 
-fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder, use_hw_scale: bool) -> String {
-    if use_hw_scale {
+fn build_filter_complex(
+    plan: &AbrPlan,
+    encoder: DetectedEncoder,
+    use_hw_scale: bool,
+    tonemap_hdr: bool,
+) -> String {
+    if use_hw_scale && !tonemap_hdr {
         if plan.rungs.len() == 1 {
             let rung = &plan.rungs[0];
             let scale = format_hw_scale_filter(encoder, rung.target_width, rung.target_height);
-            return format!("[0:v]setpts=PTS-STARTPTS,{scale}[v0]");
+            return format!("[0:V:0]setpts=PTS-STARTPTS,{scale}[v0]");
         }
 
         let split_labels: String = (0..plan.rungs.len())
             .map(|idx| format!("[v{idx}_in]"))
             .collect();
         let mut graph = format!(
-            "[0:v]setpts=PTS-STARTPTS,split={}{split_labels}",
+            "[0:V:0]setpts=PTS-STARTPTS,split={}{split_labels}",
             plan.rungs.len()
         );
         for (idx, rung) in plan.rungs.iter().enumerate() {
@@ -2063,9 +2195,14 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder, use_hw_scale: 
     }
 
     let fps_filter = if plan.max_fps.is_some() {
-        format!(",fps={}", plan.target_fps)
+        format!(",fps={}", plan.ffmpeg_fps_arg())
     } else {
         String::new()
+    };
+    let tonemap_filter = if tonemap_hdr {
+        ",tonemap=hable:desat=0"
+    } else {
+        ""
     };
     let vaapi_upload = if encoder == DetectedEncoder::Vaapi {
         ",format=nv12,hwupload"
@@ -2076,7 +2213,7 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder, use_hw_scale: 
     if plan.rungs.len() == 1 {
         let rung = &plan.rungs[0];
         return format!(
-            "[0:v]setpts=PTS-STARTPTS{fps_filter},format=yuv420p,scale={}:{}:flags=lanczos{vaapi_upload}[v0]",
+            "[0:V:0]setpts=PTS-STARTPTS{fps_filter}{tonemap_filter},format=yuv420p,scale={}:{}:flags=lanczos{vaapi_upload}[v0]",
             rung.target_width, rung.target_height
         );
     }
@@ -2085,7 +2222,7 @@ fn build_filter_complex(plan: &AbrPlan, encoder: DetectedEncoder, use_hw_scale: 
         .map(|idx| format!("[v{idx}_in]"))
         .collect();
     let mut graph = format!(
-        "[0:v]setpts=PTS-STARTPTS{fps_filter},format=yuv420p,split={}{split_labels}",
+        "[0:V:0]setpts=PTS-STARTPTS{fps_filter}{tonemap_filter},format=yuv420p,split={}{split_labels}",
         plan.rungs.len()
     );
     for (idx, rung) in plan.rungs.iter().enumerate() {
@@ -2144,9 +2281,10 @@ fn append_encoder_rate_control(
             ]);
         }
         DetectedEncoder::Qsv => {
+            let qsv_preset = map_qsv_preset(preset);
             args.extend([
                 "-preset".to_string(),
-                normalized_preset,
+                qsv_preset.to_string(),
                 "-global_quality".to_string(),
                 profile.crf.to_string(),
                 "-maxrate".to_string(),

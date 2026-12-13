@@ -125,6 +125,120 @@
     return 1;
   }
 
+  const MULTIPART_PARTS_STORAGE_PREFIX = 'stream_multipart_parts_v1:';
+
+  function resolvePartStorage(explicitStorage = null) {
+    if (explicitStorage && typeof explicitStorage.getItem === 'function' && typeof explicitStorage.setItem === 'function') {
+      return explicitStorage;
+    }
+    try {
+      if (typeof root !== 'undefined' && root && root.localStorage && typeof root.localStorage.getItem === 'function') {
+        return root.localStorage;
+      }
+    } catch {
+      // Ignore storage access errors (e.g. sandboxed iframe / private mode).
+    }
+    try {
+      if (typeof root !== 'undefined' && root && root.sessionStorage && typeof root.sessionStorage.getItem === 'function') {
+        return root.sessionStorage;
+      }
+    } catch {
+      // Ignore storage access errors.
+    }
+    return null;
+  }
+
+  function partStorageKey(uploadId) {
+    const cleanId = String(uploadId || '').trim();
+    return cleanId ? `${MULTIPART_PARTS_STORAGE_PREFIX}${encodeURIComponent(cleanId)}` : '';
+  }
+
+  function normalizePartRecord(rec) {
+    if (!rec || !Number.isInteger(rec.part_number) || rec.part_number < 1 || !rec.etag) {
+      return null;
+    }
+    return {
+      part_number: rec.part_number,
+      etag: String(rec.etag),
+      size_bytes: Number(rec.size_bytes) || 0,
+    };
+  }
+
+  function loadPersistedUploadParts(uploadId, explicitStorage = null, { partBytes = null, totalBytes = null } = {}) {
+    const key = partStorageKey(uploadId);
+    const store = resolvePartStorage(explicitStorage);
+    if (!key || !store) return [];
+    try {
+      const raw = store.getItem(key);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      let rawList = [];
+      if (Array.isArray(parsed)) {
+        rawList = parsed;
+      } else if (parsed && typeof parsed === 'object') {
+        if (
+          partBytes !== null
+          && Number.isFinite(parsed.part_bytes)
+          && parsed.part_bytes !== partBytes
+        ) {
+          return [];
+        }
+        if (
+          totalBytes !== null
+          && Number.isFinite(parsed.total_bytes)
+          && parsed.total_bytes !== totalBytes
+        ) {
+          return [];
+        }
+        if (Array.isArray(parsed.parts)) {
+          rawList = parsed.parts;
+        }
+      }
+      const deduped = new Map();
+      for (const item of rawList) {
+        const norm = normalizePartRecord(item);
+        if (norm) deduped.set(norm.part_number, norm);
+      }
+      return Array.from(deduped.values()).sort((a, b) => a.part_number - b.part_number);
+    } catch {
+      return [];
+    }
+  }
+
+  function savePersistedUploadParts(uploadId, records, { partBytes = null, totalBytes = null } = {}, explicitStorage = null) {
+    const key = partStorageKey(uploadId);
+    const store = resolvePartStorage(explicitStorage);
+    if (!key || !store) return false;
+    try {
+      const deduped = new Map();
+      for (const item of (Array.isArray(records) ? records : [])) {
+        const norm = normalizePartRecord(item);
+        if (norm) deduped.set(norm.part_number, norm);
+      }
+      const payload = {
+        part_bytes: Number.isFinite(partBytes) ? partBytes : null,
+        total_bytes: Number.isFinite(totalBytes) ? totalBytes : null,
+        parts: Array.from(deduped.values()).sort((a, b) => a.part_number - b.part_number),
+      };
+      store.setItem(key, JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function clearPersistedUploadParts(uploadId, explicitStorage = null) {
+    const key = partStorageKey(uploadId);
+    const store = resolvePartStorage(explicitStorage);
+    if (!key || !store || typeof store.removeItem !== 'function') return false;
+    try {
+      store.removeItem(key);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function uploadMultipartPartsConcurrently({
     file,
     created,
@@ -138,23 +252,25 @@
     isPausedFn = () => false,
     signal = null,
     sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+    storage = null,
   }) {
     if (!file || !created || !created.parts_url) {
       throw new Error('Missing file or multipart upload session metadata');
     }
     const totalBytes = file.size;
     const totalParts = Math.max(1, Math.ceil(totalBytes / partBytes));
+    const persistedRecords = loadPersistedUploadParts(created.upload_id, storage, {
+      partBytes,
+      totalBytes,
+    });
     const priorRecords = Array.isArray(created.uploaded_part_records)
       ? created.uploaded_part_records
       : [];
     const partResultsMap = new Map();
-    for (const rec of priorRecords) {
-      if (rec && Number.isInteger(rec.part_number) && rec.etag) {
-        partResultsMap.set(rec.part_number, {
-          part_number: rec.part_number,
-          etag: String(rec.etag),
-          size_bytes: Number(rec.size_bytes) || 0,
-        });
+    for (const rec of [...persistedRecords, ...priorRecords]) {
+      const norm = normalizePartRecord(rec);
+      if (norm) {
+        partResultsMap.set(norm.part_number, norm);
       }
     }
     const completedSet = new Set(Array.isArray(created.uploaded_parts) ? created.uploaded_parts : []);
@@ -168,7 +284,18 @@
       }
     }
 
-    let uploadedBytes = Math.min(totalBytes, completedSet.size * partBytes);
+    let uploadedBytes = 0;
+    for (const pn of completedSet) {
+      const rec = partResultsMap.get(pn);
+      if (rec && rec.size_bytes > 0) {
+        uploadedBytes += rec.size_bytes;
+      } else {
+        const start = (pn - 1) * partBytes;
+        const end = Math.min(totalBytes, start + partBytes);
+        uploadedBytes += Math.max(0, end - start);
+      }
+    }
+    uploadedBytes = Math.min(totalBytes, uploadedBytes);
     let lastReportAt = 0;
     let lastReportedPct = -10;
 
@@ -219,107 +346,127 @@
     const batchSize = Math.max(concurrency * 2, 8);
     const workerCount = Math.max(1, Math.min(6, concurrency));
 
-    for (let i = 0; i < missing.length; i += batchSize) {
-      if (isPausedFn()) {
-        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
-      }
-      const batch = missing.slice(i, i + batchSize);
-      const signedMap = await presignParts(batch);
-      let cursor = 0;
+    try {
+      for (let i = 0; i < missing.length; i += batchSize) {
+        if (isPausedFn() || (signal && signal.aborted)) {
+          throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        }
+        const batch = missing.slice(i, i + batchSize);
+        const signedMap = await presignParts(batch);
+        let cursor = 0;
 
-      const workerFn = async () => {
-        while (cursor < batch.length) {
-          if (isPausedFn()) {
-            throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
-          }
-          const pn = batch[cursor];
-          cursor += 1;
-          let target = signedMap.get(pn);
-          if (!target) continue;
-
-          const start = (pn - 1) * partBytes;
-          const end = Math.min(totalBytes, start + partBytes);
-          const blob = file.slice(start, end);
-          const partSize = end - start;
-
-          let lastErr = null;
-          let etag = null;
-          for (let attempt = 1; attempt <= maxAttemptsPerPart; attempt += 1) {
+        const workerFn = async () => {
+          while (cursor < batch.length) {
             if (isPausedFn() || (signal && signal.aborted)) {
               throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
             }
-            try {
-              const putRes = await putPartFn(target, blob, { signal });
-              if (putRes.ok) {
-                const rawEtag =
-                  putRes.headers && typeof putRes.headers.get === 'function'
-                    ? putRes.headers.get('etag') || putRes.headers.get('ETag')
-                    : null;
-                const cleanEtag = rawEtag ? String(rawEtag).trim() : '';
-                if (!cleanEtag) {
-                  throw Object.assign(
-                    new Error(`Part ${pn} response is missing exposed CORS ETag header`),
-                    { nonRetryable: true },
-                  );
-                }
-                etag = cleanEtag;
-                lastErr = null;
-                break;
-              }
-              if (putRes.status === 403 && attempt < maxAttemptsPerPart) {
-                const refreshed = await presignParts([pn]);
-                if (refreshed.has(pn)) {
-                  target = refreshed.get(pn);
-                }
-              }
-              const retryable =
-                putRes.status >= 500 ||
-                putRes.status === 403 ||
-                putRes.status === 408 ||
-                putRes.status === 429;
-              lastErr = Object.assign(
-                new Error(`Part ${pn} HTTP ${putRes.status}`),
-                { nonRetryable: !retryable },
-              );
-              if (!retryable) {
-                break;
-              }
-            } catch (err) {
-              lastErr = err;
-              if (err && (err.name === 'AbortError' || err.nonRetryable)) {
-                break;
-              }
-            }
-            if (attempt < maxAttemptsPerPart) {
-              await sleepFn(400 * (2 ** (attempt - 1)));
-            }
-          }
-          if (lastErr) {
-            throw lastErr;
-          }
+            const pn = batch[cursor];
+            cursor += 1;
+            let target = signedMap.get(pn);
+            if (!target) continue;
 
-          const record = { part_number: pn, etag, size_bytes: partSize };
-          partResultsMap.set(pn, record);
-          if (Array.isArray(created.uploaded_parts) && !created.uploaded_parts.includes(pn)) {
-            created.uploaded_parts.push(pn);
-          }
-          if (!Array.isArray(created.uploaded_part_records)) {
-            created.uploaded_part_records = [];
-          }
-          created.uploaded_part_records.push(record);
-          uploadedBytes = Math.min(totalBytes, uploadedBytes + partSize);
-          if (typeof onProgress === 'function') {
-            onProgress(
-              uploadedBytes,
-              totalBytes,
-              `Uploaded part ${partResultsMap.size}/${totalParts} (${workerCount}x concurrent)…`,
+            const start = (pn - 1) * partBytes;
+            const end = Math.min(totalBytes, start + partBytes);
+            const blob = file.slice(start, end);
+            const partSize = end - start;
+
+            let lastErr = null;
+            let etag = null;
+            for (let attempt = 1; attempt <= maxAttemptsPerPart; attempt += 1) {
+              if (isPausedFn() || (signal && signal.aborted)) {
+                throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+              }
+              try {
+                const putRes = await putPartFn(target, blob, { signal });
+                if (putRes.ok) {
+                  const rawEtag =
+                    putRes.headers && typeof putRes.headers.get === 'function'
+                      ? putRes.headers.get('etag') || putRes.headers.get('ETag')
+                      : null;
+                  const cleanEtag = rawEtag ? String(rawEtag).trim() : '';
+                  if (!cleanEtag) {
+                    throw Object.assign(
+                      new Error(`Part ${pn} response is missing exposed CORS ETag header`),
+                      { nonRetryable: true },
+                    );
+                  }
+                  etag = cleanEtag;
+                  lastErr = null;
+                  break;
+                }
+                if (putRes.status === 403 && attempt < maxAttemptsPerPart) {
+                  const refreshed = await presignParts([pn]);
+                  if (refreshed.has(pn)) {
+                    target = refreshed.get(pn);
+                  }
+                }
+                const retryable =
+                  putRes.status >= 500 ||
+                  putRes.status === 403 ||
+                  putRes.status === 408 ||
+                  putRes.status === 429;
+                lastErr = Object.assign(
+                  new Error(`Part ${pn} HTTP ${putRes.status}`),
+                  { nonRetryable: !retryable },
+                );
+                if (!retryable) {
+                  break;
+                }
+              } catch (err) {
+                lastErr = err;
+                if (err && (err.name === 'AbortError' || err.nonRetryable)) {
+                  break;
+                }
+              }
+              if (attempt < maxAttemptsPerPart) {
+                await sleepFn(400 * (2 ** (attempt - 1)));
+              }
+            }
+            if (lastErr) {
+              throw lastErr;
+            }
+
+            const record = { part_number: pn, etag, size_bytes: partSize };
+            partResultsMap.set(pn, record);
+            if (Array.isArray(created.uploaded_parts) && !created.uploaded_parts.includes(pn)) {
+              created.uploaded_parts.push(pn);
+            }
+            if (!Array.isArray(created.uploaded_part_records)) {
+              created.uploaded_part_records = [];
+            }
+            const existingIdx = created.uploaded_part_records.findIndex(
+              (r) => r && r.part_number === pn,
             );
+            if (existingIdx >= 0) {
+              created.uploaded_part_records[existingIdx] = record;
+            } else {
+              created.uploaded_part_records.push(record);
+            }
+            savePersistedUploadParts(
+              created.upload_id,
+              Array.from(partResultsMap.values()),
+              { partBytes, totalBytes },
+              storage,
+            );
+            uploadedBytes = Math.min(totalBytes, uploadedBytes + partSize);
+            if (typeof onProgress === 'function') {
+              onProgress(
+                uploadedBytes,
+                totalBytes,
+                `Uploaded part ${partResultsMap.size}/${totalParts} (${workerCount}x concurrent)…`,
+              );
+            }
+            await maybeReportServerProgress(false, `multipart_part_${pn}`);
           }
-          await maybeReportServerProgress(false, `multipart_part_${pn}`);
-        }
-      };
+        };
 
-      await Promise.all(Array.from({ length: Math.min(workerCount, batch.length) }, () => workerFn()));
+        await Promise.all(Array.from({ length: Math.min(workerCount, batch.length) }, () => workerFn()));
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError' && !isPausedFn()) {
+        clearPersistedUploadParts(created.upload_id, storage);
+      }
+      throw err;
     }
 
     const partResults = Array.from(partResultsMap.values()).sort((a, b) => a.part_number - b.part_number);
@@ -337,6 +484,9 @@
     buildStorageTargetOptions,
     buildStorageFilterItems,
     computePipelineStepIndex,
+    loadPersistedUploadParts,
+    savePersistedUploadParts,
+    clearPersistedUploadParts,
     uploadMultipartPartsConcurrently,
   };
 

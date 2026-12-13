@@ -12,7 +12,9 @@ use stream_core::{
     RuntimePolicySnapshot, StorageProfileManifestSpec, StorageProfileSummary, StorageRuntimeStatus,
 };
 
-use crate::config::{normalize_server_url, redact_url_userinfo, AuthHeaderMode, ResolvedConnection};
+use crate::config::{
+    normalize_server_url, redact_url_userinfo, AuthHeaderMode, ResolvedConnection,
+};
 use crate::error::{CliError, CliResult};
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -250,7 +252,7 @@ pub struct ControlPlaneClient {
 impl fmt::Debug for ControlPlaneClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlPlaneClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_userinfo(&self.base_url))
             .field("token", &"[redacted]")
             .field("auth_header", &self.auth_header)
             .finish()
@@ -340,15 +342,12 @@ impl ControlPlaneClient {
     ) -> CliResult<Response> {
         let url = format!("{}{}", self.base_url, path_and_query);
         let req = configure(self.apply_auth(self.http.request(method, &url)));
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| {
-                CliError::Network(format!(
-                    "failed to reach {}: {err}",
-                    redact_url_userinfo(&url)
-                ))
-            })?;
+        let resp = req.send().await.map_err(|err| {
+            CliError::Network(format!(
+                "failed to reach {}: {err}",
+                redact_url_userinfo(&url)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             return Err(extract_http_error(resp, action).await);
@@ -429,30 +428,23 @@ impl ControlPlaneClient {
     /// Calls `GET /healthz` to verify server reachability and basic liveness.
     pub async fn healthz(&self) -> CliResult<serde_json::Value> {
         let url = format!("{}/healthz", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|err| {
-                CliError::Network(format!(
-                    "failed to reach {}: {err}",
-                    redact_url_userinfo(&url)
-                ))
-            })?;
+        let resp = self.http.get(&url).send().await.map_err(|err| {
+            CliError::Network(format!(
+                "failed to reach {}: {err}",
+                redact_url_userinfo(&url)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             return Err(extract_http_error(resp, "health check").await);
         }
 
-        resp.json::<serde_json::Value>()
-            .await
-            .map_err(|err| {
-                CliError::Network(format!(
-                    "invalid JSON from {}: {err}",
-                    redact_url_userinfo(&url)
-                ))
-            })
+        resp.json::<serde_json::Value>().await.map_err(|err| {
+            CliError::Network(format!(
+                "invalid JSON from {}: {err}",
+                redact_url_userinfo(&url)
+            ))
+        })
     }
 
     /// Calls `GET /healthz` and `GET /v1/admin/overview`, rejecting invalid credentials
@@ -740,8 +732,14 @@ impl ControlPlaneClient {
 
 fn sanitize_path_segment(label: &str, raw: &str) -> CliResult<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#')
-    {
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed != "."
+        && trimmed != ".."
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
         return Err(CliError::Validation(format!("invalid {label} '{trimmed}'")));
     }
     Ok(trimmed.to_string())
@@ -985,7 +983,9 @@ mod tests {
             get(move |headers: HeaderMap| {
                 let flag = std::sync::Arc::clone(&flag);
                 async move {
-                    if headers.contains_key("x-admin-token") || headers.contains_key("authorization") {
+                    if headers.contains_key("x-admin-token")
+                        || headers.contains_key("authorization")
+                    {
                         flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     StatusCode::OK
@@ -1044,5 +1044,29 @@ mod tests {
             CliError::Validation(_)
         ));
         assert!(parse_error_detail(&"x".repeat(8192), StatusCode::BAD_GATEWAY).len() <= 4128);
+
+        assert!(sanitize_path_segment("video id", "..").is_err());
+        assert!(sanitize_path_segment("video id", ".").is_err());
+        assert!(sanitize_path_segment("video id", "a\\b").is_err());
+        assert!(sanitize_path_segment("video id", "a%2fb").is_err());
+        assert!(sanitize_path_segment("video id", &"a".repeat(129)).is_err());
+        assert_eq!(
+            sanitize_path_segment("video id", "vid_123-abc.1").unwrap(),
+            "vid_123-abc.1"
+        );
+
+        let userinfo_client = ControlPlaneClient::new(&ResolvedConnection {
+            context_name: None,
+            server: "https://alice:topsecret@stream.example.com".into(),
+            token: "tok".into(),
+            auth_header: AuthHeaderMode::Bearer,
+            tls_insecure: false,
+            allow_insecure_http: false,
+            is_production: false,
+        })
+        .unwrap();
+        let dbg = format!("{userinfo_client:?}");
+        assert!(!dbg.contains("topsecret"), "{dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
     }
 }

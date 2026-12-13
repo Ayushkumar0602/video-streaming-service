@@ -564,6 +564,7 @@ async fn sqlite_reclaim_or_deadletter_expired_leases_recovers_and_deadletters_zo
         report.requeued[0],
         (j1.clone(), "vid_z_requeue".to_string())
     );
+    assert_eq!(report.requeued_generations.get(&j1), Some(&2));
     assert_eq!(report.dead_lettered.len(), 1);
     assert_eq!(report.dead_lettered[0].0, j2);
     assert_eq!(report.dead_lettered[0].1, "vid_z_dead");

@@ -42,6 +42,13 @@ impl fmt::Debug for ResolvedAwsCredentials {
     }
 }
 
+struct CachedAwsCredentials {
+    creds: ResolvedAwsCredentials,
+    fetched_at: DateTime<Utc>,
+}
+
+const UNEXPIRING_CREDENTIAL_REFRESH_WINDOW_SECS: i64 = 300;
+
 /// Asynchronous AWS credential chain resolving credentials in strict precedence:
 /// 1. Static environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`)
 /// 2. ECS Task Role / Pod Identity container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`)
@@ -58,7 +65,7 @@ pub struct AwsCredentialChain {
     http: reqwest::Client,
     ssrf_http: reqwest::Client,
     imds_http: reqwest::Client,
-    cache: Arc<RwLock<Option<ResolvedAwsCredentials>>>,
+    cache: Arc<RwLock<Option<CachedAwsCredentials>>>,
 }
 
 impl fmt::Debug for AwsCredentialChain {
@@ -97,8 +104,11 @@ impl AwsCredentialChain {
 
         let ssrf_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .no_proxy()
             .redirect(redirect::Policy::none())
-            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver {
+                allow_private: false,
+            }))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -185,12 +195,12 @@ impl AwsCredentialChain {
             return Ok(env_creds);
         }
 
-        // Fast-path: return cached dynamic credentials if outside the 60s refresh window.
+        // Fast-path: return cached dynamic credentials if within refresh window.
         {
             let guard = self.cache.read().await;
             if let Some(ref cached) = *guard {
                 if !needs_refresh(cached, Utc::now()) {
-                    return Ok(cached.clone());
+                    return Ok(cached.creds.clone());
                 }
             }
         }
@@ -198,12 +208,15 @@ impl AwsCredentialChain {
         let mut write_guard = self.cache.write().await;
         if let Some(ref cached) = *write_guard {
             if !needs_refresh(cached, Utc::now()) {
-                return Ok(cached.clone());
+                return Ok(cached.creds.clone());
             }
         }
 
         let resolved = self.resolve_uncached_dynamic(region).await?;
-        *write_guard = Some(resolved.clone());
+        *write_guard = Some(CachedAwsCredentials {
+            creds: resolved.clone(),
+            fetched_at: Utc::now(),
+        });
         Ok(resolved)
     }
 
@@ -384,15 +397,12 @@ impl AwsCredentialChain {
             return Ok((url, use_ssrf_dns));
         }
 
-        let use_legacy = env_non_empty("AWS_STS_REGIONAL_ENDPOINTS")
-            .is_some_and(|v| v.eq_ignore_ascii_case("legacy"));
-        if use_legacy {
-            return Ok(("https://sts.amazonaws.com".to_string(), true));
-        }
-
         let effective_region = non_empty(Some(region))
             .or_else(|| env_non_empty("AWS_REGION"))
             .or_else(|| env_non_empty("AWS_DEFAULT_REGION"));
+
+        let use_legacy = env_non_empty("AWS_STS_REGIONAL_ENDPOINTS")
+            .is_some_and(|v| v.eq_ignore_ascii_case("legacy"));
 
         if let Some(r) = effective_region {
             if !r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -400,12 +410,13 @@ impl AwsCredentialChain {
                     "invalid AWS region '{r}' for STS regional endpoint"
                 )));
             }
-            let partition_suffix = if r.starts_with("cn-") {
-                "amazonaws.com.cn"
-            } else {
-                "amazonaws.com"
-            };
-            Ok((format!("https://sts.{r}.{partition_suffix}"), true))
+            if r.starts_with("cn-") {
+                return Ok((format!("https://sts.{r}.amazonaws.com.cn"), true));
+            }
+            if use_legacy {
+                return Ok(("https://sts.amazonaws.com".to_string(), true));
+            }
+            Ok((format!("https://sts.{r}.amazonaws.com"), true))
         } else {
             Ok(("https://sts.amazonaws.com".to_string(), true))
         }
@@ -624,10 +635,13 @@ fn extract_authority_host(authority: &str) -> CoreResult<&str> {
     Ok(host)
 }
 
-fn needs_refresh(creds: &ResolvedAwsCredentials, now: DateTime<Utc>) -> bool {
-    match creds.expires_at {
+fn needs_refresh(cached: &CachedAwsCredentials, now: DateTime<Utc>) -> bool {
+    match cached.creds.expires_at {
         Some(exp) => now >= exp - chrono::Duration::seconds(CREDENTIAL_REFRESH_WINDOW_SECS),
-        None => false,
+        None => {
+            now >= cached.fetched_at
+                + chrono::Duration::seconds(UNEXPIRING_CREDENTIAL_REFRESH_WINDOW_SECS)
+        }
     }
 }
 
@@ -818,5 +832,22 @@ mod tests {
             chain.resolve_sts_endpoint("cn-north-1").unwrap().0,
             "https://sts.cn-north-1.amazonaws.com.cn"
         );
+
+        let now = Utc::now();
+        let unexpiring = CachedAwsCredentials {
+            creds: ResolvedAwsCredentials {
+                access_key_id: "AKIA".into(),
+                secret_access_key: "SECRET".into(),
+                session_token: None,
+                expires_at: None,
+            },
+            fetched_at: now - chrono::Duration::seconds(301),
+        };
+        assert!(needs_refresh(&unexpiring, now));
+        let fresh_unexpiring = CachedAwsCredentials {
+            creds: unexpiring.creds.clone(),
+            fetched_at: now - chrono::Duration::seconds(60),
+        };
+        assert!(!needs_refresh(&fresh_unexpiring, now));
     }
 }

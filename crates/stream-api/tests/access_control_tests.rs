@@ -460,7 +460,12 @@ async fn rbac_fail_closed_blocks_empty_roles_upload_mutations_and_cross_tenant_o
     let scoped_ops_a_key = "sk_test_scoped_ops_a_0001";
 
     metadata
-        .create_api_key(&seed_key("k-empty", empty_roles_key, Some("tenant-a"), vec![]))
+        .create_api_key(&seed_key(
+            "k-empty",
+            empty_roles_key,
+            Some("tenant-a"),
+            vec![],
+        ))
         .await
         .unwrap();
     metadata
@@ -501,7 +506,8 @@ async fn rbac_fail_closed_blocks_empty_roles_upload_mutations_and_cross_tenant_o
                 .header("X-Admin-Token", bootstrap)
                 .header("Content-Type", "application/json")
                 .body(Body::from(
-                    json!({ "name": "sync-trigger", "roles": ["viewer"], "tenant_id": "tenant-a" }).to_string(),
+                    json!({ "name": "sync-trigger", "roles": ["viewer"], "tenant_id": "tenant-a" })
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -686,4 +692,96 @@ async fn rbac_fail_closed_blocks_empty_roles_upload_mutations_and_cross_tenant_o
         .await
         .unwrap();
     assert_eq!(huge_ttl_res.status(), StatusCode::BAD_REQUEST);
+
+    // Round-2 P0: A tenant-scoped caller holding the "admin" role MUST NOT bypass global admin isolation.
+    let scoped_admin_a_key = "ak-scoped-admin-a";
+    metadata
+        .create_api_key(&seed_key(
+            "k-scoped-admin-a",
+            scoped_admin_a_key,
+            Some("tenant-a"),
+            vec!["admin"],
+        ))
+        .await
+        .unwrap();
+    let _ = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/admin/auth/keys")
+                .header("X-Admin-Token", bootstrap)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "sync-trigger-2", "roles": ["viewer"], "tenant_id": "tenant-a" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    for path in [
+        "/v1/admin/overview",
+        "/v1/diagnostics/logs",
+        "/v1/storage/status",
+    ] {
+        let res = admin_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .header("X-API-Key", scoped_admin_a_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "tenant-scoped admin must be blocked from cluster route {path}"
+        );
+    }
+
+    let mint_global = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/admin/auth/keys")
+                .header("X-API-Key", scoped_admin_a_key)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "escalate", "roles": ["admin"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mint_global.status(), StatusCode::FORBIDDEN);
+
+    // Tenant-scoped admin listing videos with ?tenant_id=tenant-b sees zero tenant-b videos.
+    let list_cross = public_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/videos?tenant_id=tenant-b")
+                .header("X-API-Key", scoped_admin_a_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_cross.status(), StatusCode::OK);
+    let list_json = read_json(list_cross).await;
+    assert!(
+        list_json["videos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["tenant_id"] != "tenant-b"),
+        "tenant-scoped admin must stay confined to own tenant: {list_json}"
+    );
 }

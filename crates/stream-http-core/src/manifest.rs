@@ -220,11 +220,19 @@ pub fn rewrite_mpd_base_url_with_query(
     rewrite_mpd_base_url_exact(raw, &target_url).unwrap_or_else(|| raw.to_string())
 }
 
+fn base_url_tag_name(mpd_prefix: Option<&str>) -> String {
+    match mpd_prefix {
+        Some(prefix) if !prefix.is_empty() => format!("{prefix}:BaseURL"),
+        _ => "BaseURL".to_string(),
+    }
+}
+
 fn rewrite_mpd_base_url_exact(raw: &str, target_url: &str) -> Option<String> {
     let mut reader = Reader::from_str(raw);
     let mut writer = Writer::new(Vec::with_capacity(raw.len() + target_url.len() + 32));
     let mut depth: usize = 0;
     let mut saw_mpd = false;
+    let mut mpd_prefix: Option<String> = None;
     let mut injected_or_replaced = false;
     let mut skip_base_url_inner = false;
 
@@ -232,20 +240,25 @@ fn rewrite_mpd_base_url_exact(raw: &str, target_url: &str) -> Option<String> {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                let name = e.name();
-                let is_mpd = name.as_ref() == "MPD";
-                let is_base_url = depth == 1 && name.as_ref() == "BaseURL";
+                let local_name = e.local_name();
+                let is_mpd = local_name.as_ref() == "MPD";
+                let is_base_url = depth == 1 && local_name.as_ref() == "BaseURL";
                 if skip_base_url_inner {
                     depth += 1;
                     continue;
                 }
+                if is_mpd && depth == 0 {
+                    mpd_prefix = e.name().prefix().map(|p| p.into_inner().to_string());
+                }
                 if depth == 1 && !injected_or_replaced && !is_base_url {
-                    write_base_url_element(&mut writer, target_url).ok()?;
+                    let tag = base_url_tag_name(mpd_prefix.as_deref());
+                    write_base_url_element(&mut writer, &tag, target_url).ok()?;
                     injected_or_replaced = true;
                 }
                 if is_base_url {
                     if !injected_or_replaced {
-                        write_base_url_element(&mut writer, target_url).ok()?;
+                        let tag = e.name().as_ref().to_string();
+                        write_base_url_element(&mut writer, &tag, target_url).ok()?;
                         injected_or_replaced = true;
                     }
                     skip_base_url_inner = true;
@@ -259,33 +272,37 @@ fn rewrite_mpd_base_url_exact(raw: &str, target_url: &str) -> Option<String> {
                 depth += 1;
             }
             Ok(Event::Empty(e)) => {
-                let name_owned = e.name().as_ref().to_string();
-                if name_owned == "MPD" && depth == 0 {
+                let qname_owned = e.name().as_ref().to_string();
+                let local_owned = e.local_name().as_ref().to_string();
+                if local_owned == "MPD" && depth == 0 {
                     saw_mpd = true;
+                    mpd_prefix = e.name().prefix().map(|p| p.into_inner().to_string());
                     let owned = e.into_owned();
                     writer.write_event(Event::Start(owned)).ok()?;
-                    write_base_url_element(&mut writer, target_url).ok()?;
+                    let tag = base_url_tag_name(mpd_prefix.as_deref());
+                    write_base_url_element(&mut writer, &tag, target_url).ok()?;
                     writer
-                        .write_event(Event::End(BytesEnd::new(name_owned)))
+                        .write_event(Event::End(BytesEnd::new(qname_owned)))
                         .ok()?;
                     injected_or_replaced = true;
                 } else {
-                    if depth == 1 && !injected_or_replaced && name_owned != "BaseURL" {
-                        write_base_url_element(&mut writer, target_url).ok()?;
+                    if depth == 1 && !injected_or_replaced && local_owned != "BaseURL" {
+                        let tag = base_url_tag_name(mpd_prefix.as_deref());
+                        write_base_url_element(&mut writer, &tag, target_url).ok()?;
                         injected_or_replaced = true;
                     }
-                    if !(depth == 1 && name_owned == "BaseURL") {
+                    if !(depth == 1 && local_owned == "BaseURL") {
                         writer.write_event(Event::Empty(e.into_owned())).ok()?;
                     } else if !injected_or_replaced {
-                        write_base_url_element(&mut writer, target_url).ok()?;
+                        write_base_url_element(&mut writer, &qname_owned, target_url).ok()?;
                         injected_or_replaced = true;
                     }
                 }
             }
             Ok(Event::End(e)) => {
                 depth = depth.saturating_sub(1);
-                let end_is_base = e.name().as_ref() == "BaseURL";
-                let end_is_mpd = e.name().as_ref() == "MPD";
+                let end_is_base = e.local_name().as_ref() == "BaseURL";
+                let end_is_mpd = e.local_name().as_ref() == "MPD";
                 if skip_base_url_inner && depth == 1 && end_is_base {
                     skip_base_url_inner = false;
                     continue;
@@ -294,7 +311,8 @@ fn rewrite_mpd_base_url_exact(raw: &str, target_url: &str) -> Option<String> {
                     continue;
                 }
                 if depth == 0 && end_is_mpd && !injected_or_replaced {
-                    write_base_url_element(&mut writer, target_url).ok()?;
+                    let tag = base_url_tag_name(mpd_prefix.as_deref());
+                    write_base_url_element(&mut writer, &tag, target_url).ok()?;
                     injected_or_replaced = true;
                 }
                 writer.write_event(Event::End(e.into_owned())).ok()?;
@@ -319,11 +337,12 @@ fn rewrite_mpd_base_url_exact(raw: &str, target_url: &str) -> Option<String> {
 
 fn write_base_url_element(
     writer: &mut Writer<Vec<u8>>,
+    tag_name: &str,
     target_url: &str,
 ) -> std::io::Result<()> {
-    writer.write_event(Event::Start(BytesStart::new("BaseURL")))?;
+    writer.write_event(Event::Start(BytesStart::new(tag_name)))?;
     writer.write_event(Event::Text(BytesText::new(target_url)))?;
-    writer.write_event(Event::End(BytesEnd::new("BaseURL")))?;
+    writer.write_event(Event::End(BytesEnd::new(tag_name)))?;
     Ok(())
 }
 
@@ -415,12 +434,10 @@ pub fn propagate_playback_token_to_mpd(raw: &str, token: &str) -> String {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                if e.name().as_ref() == "BaseURL" {
+                if e.local_name().as_ref() == "BaseURL" {
                     in_base_url = true;
                     base_url_buf.clear();
-                    writer
-                        .write_event(Event::Start(e.into_owned()))
-                        .ok();
+                    writer.write_event(Event::Start(e.into_owned())).ok();
                 } else {
                     let rewritten = rewrite_mpd_tag_attrs(e, &encoded_token);
                     writer.write_event(Event::Start(rewritten)).ok();
@@ -433,8 +450,19 @@ pub fn propagate_playback_token_to_mpd(raw: &str, token: &str) -> String {
             Ok(Event::Text(t)) if in_base_url => {
                 base_url_buf.push_str(t.xml10_content().as_ref());
             }
+            Ok(Event::GeneralRef(r)) if in_base_url => {
+                if let Ok(Some(ch)) = r.resolve_char_ref() {
+                    base_url_buf.push(ch);
+                } else if let Some(resolved) = quick_xml::escape::resolve_xml_entity(r.as_ref()) {
+                    base_url_buf.push_str(resolved);
+                } else {
+                    base_url_buf.push('&');
+                    base_url_buf.push_str(r.as_ref());
+                    base_url_buf.push(';');
+                }
+            }
             Ok(Event::End(e)) => {
-                if e.name().as_ref() == "BaseURL" && in_base_url {
+                if e.local_name().as_ref() == "BaseURL" && in_base_url {
                     let trimmed = base_url_buf.trim();
                     let out_txt = if !trimmed.is_empty() && is_api_proxied_relative_uri(trimmed) {
                         append_query_token(trimmed, &encoded_token)
@@ -468,11 +496,17 @@ fn rewrite_mpd_tag_attrs(e: BytesStart<'_>, encoded_token: &str) -> BytesStart<'
             continue;
         };
         let key_str = attr.key.as_ref();
-        let val_str = attr.value.as_ref();
-        if matches!(key_str, "media" | "initialization" | "sourceURL")
-            && is_api_proxied_relative_uri(val_str)
+        #[allow(deprecated)]
+        let Ok(unescaped) = attr.unescape_value() else {
+            out.push_attribute(attr);
+            continue;
+        };
+        if matches!(
+            attr.key.local_name().as_ref(),
+            "media" | "initialization" | "sourceURL"
+        ) && is_api_proxied_relative_uri(unescaped.as_ref())
         {
-            let updated = append_query_token(val_str, encoded_token);
+            let updated = append_query_token(unescaped.as_ref(), encoded_token);
             out.push_attribute((key_str, updated.as_str()));
         } else {
             out.push_attribute(attr);
@@ -696,5 +730,82 @@ fn rewrite_uri_attr(
         format!("{}{}{}", &line[..start], rewritten, &line[end..])
     } else {
         line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_mpd_base_url_handles_namespace_prefixed_mpd_and_base_url() {
+        let with_existing = r#"<mpd:MPD xmlns:mpd="urn:mpeg:dash:schema:mpd:2011"><mpd:BaseURL>old/</mpd:BaseURL><mpd:Period id="0"/></mpd:MPD>"#;
+        let replaced =
+            rewrite_mpd_base_url(with_existing, Some("https://cdn.example.com"), "vid_ns");
+        assert_eq!(replaced.matches("BaseURL>").count(), 2); // opening + closing
+        assert!(replaced
+            .contains("<mpd:BaseURL>https://cdn.example.com/videos/vid_ns/cmaf/</mpd:BaseURL>"));
+        assert!(!replaced.contains("old/"));
+        assert!(replaced.contains("<mpd:Period id=\"0\"/>"));
+
+        let without_base =
+            r#"<mpd:MPD xmlns:mpd="urn:mpeg:dash:schema:mpd:2011"><mpd:Period id="0"/></mpd:MPD>"#;
+        let injected =
+            rewrite_mpd_base_url(without_base, Some("https://cdn.example.com"), "vid_ns");
+        assert!(injected.contains(
+            "<mpd:BaseURL>https://cdn.example.com/videos/vid_ns/cmaf/</mpd:BaseURL><mpd:Period"
+        ));
+
+        let self_closing = r#"<mpd:MPD xmlns:mpd="urn:mpeg:dash:schema:mpd:2011"/>"#;
+        let expanded =
+            rewrite_mpd_base_url(self_closing, Some("https://cdn.example.com"), "vid_ns");
+        assert_eq!(
+            expanded,
+            r#"<mpd:MPD xmlns:mpd="urn:mpeg:dash:schema:mpd:2011"><mpd:BaseURL>https://cdn.example.com/videos/vid_ns/cmaf/</mpd:BaseURL></mpd:MPD>"#
+        );
+    }
+
+    #[test]
+    fn propagate_playback_token_to_mpd_handles_namespaced_base_url_and_unescapes_amp_attrs() {
+        let raw = r#"<mpd:MPD xmlns:mpd="urn:mpeg:dash:schema:mpd:2011">
+  <mpd:BaseURL>cmaf/?Policy=abc&amp;Signature=xyz</mpd:BaseURL>
+  <mpd:Period id="0">
+    <mpd:AdaptationSet mimeType="video/mp4">
+      <mpd:Representation id="360p" bandwidth="800000">
+        <mpd:SegmentTemplate initialization="v_360p/init.mp4?Policy=abc&amp;Signature=xyz" media="v_360p/seg_$Number$.m4s?Policy=abc&amp;Signature=xyz" sourceURL="https://cdn.example.com/ext.mp4?Policy=abc&amp;Signature=xyz"/>
+      </mpd:Representation>
+    </mpd:AdaptationSet>
+  </mpd:Period>
+</mpd:MPD>"#;
+
+        let out = propagate_playback_token_to_mpd(raw, "tok=1");
+        assert!(
+            !out.contains("&amp;amp;"),
+            "MPD output must not double-escape XML entities: {out}"
+        );
+        assert!(
+            out.contains(
+                "<mpd:BaseURL>cmaf/?Policy=abc&amp;Signature=xyz&amp;token=tok%3D1</mpd:BaseURL>"
+            ),
+            "unexpected BaseURL rewrite: {out}"
+        );
+        assert!(
+            out.contains(
+                "initialization=\"v_360p/init.mp4?Policy=abc&amp;Signature=xyz&amp;token=tok%3D1\""
+            ),
+            "unexpected initialization attr: {out}"
+        );
+        assert!(
+            out.contains(
+                "media=\"v_360p/seg_$Number$.m4s?Policy=abc&amp;Signature=xyz&amp;token=tok%3D1\""
+            ),
+            "unexpected media attr: {out}"
+        );
+        assert!(
+            out.contains(
+                "sourceURL=\"https://cdn.example.com/ext.mp4?Policy=abc&amp;Signature=xyz\""
+            ),
+            "external sourceURL must stay untouched: {out}"
+        );
     }
 }

@@ -14,8 +14,11 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+type HmacSha256 = Hmac<Sha256>;
 use stream_core::{
     is_aes128_encryption_mode, mint_job_token_with_lease, new_id, resolve_aes128_derivation_secret,
     resolve_effective_packaging_layout, verify_job_token, AdminJobRecord, AdminWorkerRecord,
@@ -241,7 +244,10 @@ pub struct WorkerCallbackAck {
 }
 
 fn resolve_job_token_secret(_state: &AppState) -> Option<String> {
-    for env_key in ["STREAM_DISPATCH_WEBHOOK_SECRET", "STREAM_WORKER_CONTROL_TOKEN"] {
+    for env_key in [
+        "STREAM_DISPATCH_WEBHOOK_SECRET",
+        "STREAM_WORKER_CONTROL_TOKEN",
+    ] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();
             if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
@@ -261,7 +267,10 @@ fn resolve_job_token_secret(_state: &AppState) -> Option<String> {
 
 fn resolve_worker_control_secrets(_state: &AppState) -> Vec<String> {
     let mut secrets = Vec::new();
-    for env_key in ["STREAM_WORKER_CONTROL_TOKEN", "STREAM_DISPATCH_WEBHOOK_SECRET"] {
+    for env_key in [
+        "STREAM_WORKER_CONTROL_TOKEN",
+        "STREAM_DISPATCH_WEBHOOK_SECRET",
+    ] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();
             if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
@@ -428,9 +437,30 @@ fn verify_active_lease_ownership(
     payload_attempt: Option<i32>,
     allow_already_completed_match: bool,
 ) -> Result<VerifiedLeaseOwner, ApiError> {
+    verify_active_lease_ownership_with_cancel(
+        job_id,
+        job_record,
+        auth,
+        payload_worker_id,
+        payload_attempt,
+        allow_already_completed_match,
+        false,
+    )
+}
+
+fn verify_active_lease_ownership_with_cancel(
+    job_id: &str,
+    job_record: Option<&AdminJobRecord>,
+    auth: &WorkerCallerAuth,
+    payload_worker_id: Option<&str>,
+    payload_attempt: Option<i32>,
+    allow_already_completed_match: bool,
+    allow_cancelled_match: bool,
+) -> Result<VerifiedLeaseOwner, ApiError> {
     let job = job_record.ok_or_else(|| ApiError(CoreError::NotFound(format!("job '{job_id}'"))))?;
     let status_ok = is_leased_job_status(&job.status)
-        || (allow_already_completed_match && job.status.eq_ignore_ascii_case("completed"));
+        || (allow_already_completed_match && job.status.eq_ignore_ascii_case("completed"))
+        || (allow_cancelled_match && job.status.eq_ignore_ascii_case("cancelled"));
     if !status_ok {
         return Err(ApiError(CoreError::Conflict(format!(
             "job '{job_id}' is not actively leased (status '{}')",
@@ -486,12 +516,18 @@ fn verify_active_lease_ownership(
             })
         }
         WorkerCallerAuth::ControlSecret => {
-            if let Some(pw) = payload_worker_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if pw != active_worker_id {
-                    return Err(ApiError(CoreError::Conflict(format!(
-                        "stale worker lease for '{job_id}': caller worker '{pw}' != active '{active_worker_id}'"
-                    ))));
-                }
+            let pw = payload_worker_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError(CoreError::Conflict(format!(
+                        "worker_id is required on ControlSecret lease callbacks for '{job_id}'"
+                    )))
+                })?;
+            if pw != active_worker_id {
+                return Err(ApiError(CoreError::Conflict(format!(
+                    "stale worker lease for '{job_id}': caller worker '{pw}' != active '{active_worker_id}'"
+                ))));
             }
             if let Some(pa) = payload_attempt {
                 if pa != active_attempt {
@@ -538,6 +574,7 @@ async fn notify_dispatch_bridge_for_jobs(
                 storage_location: video.storage_location.clone(),
                 tenant_id: video.tenant_id.clone(),
                 attempt: Some(job.attempts.max(1)),
+                dispatch_generation: None,
             },
         );
     }
@@ -650,7 +687,11 @@ async fn resolve_control_plane_base_url(
                 && !s.chars().any(char::is_whitespace)
         });
 
-    if let Some(host) = forwarded_host.or(host_header) {
+    if let Some(host) = if trust_proxy {
+        forwarded_host.or(host_header)
+    } else {
+        None
+    } {
         let forwarded_proto = if trust_proxy {
             headers
                 .get("x-forwarded-proto")
@@ -1226,7 +1267,9 @@ async fn claim_worker_job(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
-    connect_info: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    connect_info: Option<
+        axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    >,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     verify_worker_control_bearer(&state, &headers)?;
@@ -1479,9 +1522,14 @@ async fn presign_worker_uploads(
     AxumPath(job_id): AxumPath<String>,
     headers: HeaderMap,
     uri: Uri,
+    connect_info: Option<
+        axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    >,
     Json(req): Json<WorkerPresignUploadsRequest>,
 ) -> Result<Json<WorkerPresignUploadsResponse>, ApiError> {
     validate_job_id_segment(&job_id)?;
+    let peer_addr =
+        connect_info.map(|axum::extract::Extension(axum::extract::ConnectInfo(addr))| addr);
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     if req.keys.len() > MAX_PRESIGN_KEYS_PER_REQUEST {
         return Err(ApiError(CoreError::Validation(format!(
@@ -1536,7 +1584,7 @@ async fn presign_worker_uploads(
     .await?;
 
     let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
-    let base_url = resolve_control_plane_base_url(&state, &headers, &uri, None).await;
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri, peer_addr).await;
     let mut fallback_token: Option<String> = None;
     let mut targets = Vec::with_capacity(validated_keys.len());
 
@@ -1622,9 +1670,14 @@ async fn presign_worker_downloads(
     AxumPath(job_id): AxumPath<String>,
     headers: HeaderMap,
     uri: Uri,
+    connect_info: Option<
+        axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    >,
     Json(req): Json<WorkerPresignUploadsRequest>,
 ) -> Result<Json<WorkerPresignDownloadsResponse>, ApiError> {
     validate_job_id_segment(&job_id)?;
+    let peer_addr =
+        connect_info.map(|axum::extract::Extension(axum::extract::ConnectInfo(addr))| addr);
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     if req.keys.len() > MAX_PRESIGN_KEYS_PER_REQUEST {
         return Err(ApiError(CoreError::Validation(format!(
@@ -1665,7 +1718,7 @@ async fn presign_worker_downloads(
     .await?;
 
     let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
-    let base_url = resolve_control_plane_base_url(&state, &headers, &uri, None).await;
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri, peer_addr).await;
     let mut fallback_token: Option<String> = None;
     let mut targets = Vec::with_capacity(validated_keys.len());
 
@@ -2415,13 +2468,16 @@ async fn report_worker_complete(
         ))));
     }
 
+    let job_already_completed_by_owner = job_record
+        .as_ref()
+        .is_some_and(|j| j.status.eq_ignore_ascii_case("completed"));
     let verified = verify_active_lease_ownership(
         &job_id,
         job_record.as_ref(),
         &auth,
         body.worker_id.as_deref(),
         body.attempt,
-        video.status == VideoStatus::Ready,
+        video.status == VideoStatus::Ready || job_already_completed_by_owner,
     )?;
 
     validate_optional_video_artifact_key(
@@ -2450,6 +2506,11 @@ async fn report_worker_complete(
             video_id,
         }));
     }
+
+    // Fence lease ownership atomically in the job queue BEFORE saving renditions, marking
+    // the video Ready, or emitting the video.ready webhook outbox event.
+    let transitioned =
+        complete_job_if_leased(&state, &job_id, false, job_record.as_ref(), &verified).await?;
 
     let enc_mode = body
         .encryption_mode
@@ -2516,25 +2577,8 @@ async fn report_worker_complete(
     if let Err(err) = commit_res {
         if let Ok(latest) = state.metadata.get_video(&video_id).await {
             if latest.status == VideoStatus::Ready {
-                let latest_job = state.metadata.get_admin_job(&job_id).await?;
-                let latest_verified = verify_active_lease_ownership(
-                    &job_id,
-                    latest_job.as_ref(),
-                    &auth,
-                    body.worker_id.as_deref(),
-                    body.attempt,
-                    true,
-                )?;
-                let transitioned = complete_job_if_leased(
-                    &state,
-                    &job_id,
-                    true,
-                    latest_job.as_ref(),
-                    &latest_verified,
-                )
-                .await?;
                 if transitioned {
-                    mark_worker_job_finished_heartbeat(&state, &latest_verified.worker_id).await;
+                    mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
                 }
                 return Ok(Json(WorkerCallbackAck {
                     ok: true,
@@ -2546,8 +2590,6 @@ async fn report_worker_complete(
         return Err(ApiError(err));
     }
 
-    let transitioned =
-        complete_job_if_leased(&state, &job_id, true, job_record.as_ref(), &verified).await?;
     if transitioned {
         mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
     }
@@ -2886,13 +2928,14 @@ async fn cleanup_worker_job(
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
-    let _ = verify_active_lease_ownership(
+    let _ = verify_active_lease_ownership_with_cancel(
         &job_id,
         job_record.as_ref(),
         &auth,
         body.worker_id.as_deref(),
         None,
         !body.cancel,
+        body.cancel,
     )?;
 
     let video = state.metadata.get_video(&video_id).await?;
@@ -3079,16 +3122,55 @@ pub fn build_worker_http_router_with_metrics(
         .with_state(state)
 }
 
+const WORKER_WEBHOOK_REPLAY_WINDOW_SECS: i64 = 300;
+
+fn verify_stream_webhook_hmac(
+    secret: &str,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+) -> Result<(), &'static str> {
+    let ts_raw = headers
+        .get("x-stream-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing X-Stream-Timestamp header")?;
+    let sig_raw = headers
+        .get("x-stream-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing X-Stream-Signature header")?;
+    let ts_unix: i64 = ts_raw
+        .parse()
+        .map_err(|_| "invalid X-Stream-Timestamp header")?;
+    let now = Utc::now().timestamp();
+    if (now - ts_unix).abs() > WORKER_WEBHOOK_REPLAY_WINDOW_SECS {
+        return Err("expired X-Stream-Timestamp outside replay window");
+    }
+    let hex_sig = sig_raw
+        .strip_prefix("sha256=")
+        .ok_or("X-Stream-Signature must start with sha256=")?;
+    let provided = hex::decode(hex_sig).map_err(|_| "invalid X-Stream-Signature hex encoding")?;
+
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| "invalid HMAC signing key")?;
+    mac.update(ts_raw.as_bytes());
+    mac.update(b".");
+    mac.update(raw_body);
+    let expected = mac.finalize().into_bytes();
+    if bool::from(expected.ct_eq(&provided)) {
+        Ok(())
+    } else {
+        Err("invalid X-Stream-Signature")
+    }
+}
+
 async fn handle_worker_invoke(
     State(state): State<WorkerHttpState>,
     headers: HeaderMap,
-    Json(payload): Json<WorkerInvokePayload>,
+    body: Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let (job_id, maybe_token) = match payload {
-        WorkerInvokePayload::Envelope(env) => (env.dispatch.job_id, env.job_token),
-        WorkerInvokePayload::Direct { job_id } => (job_id, None),
-    };
-
     let Some(ref secret) = state.signing_secret else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3098,19 +3180,58 @@ async fn handle_worker_invoke(
             })),
         );
     };
+
+    let has_sig_headers =
+        headers.contains_key("x-stream-signature") || headers.contains_key("x-stream-timestamp");
+    let hmac_verified = if has_sig_headers {
+        match verify_stream_webhook_hmac(secret, &headers, &body) {
+            Ok(()) => true,
+            Err(msg) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "ok": false, "error": msg })),
+                );
+            }
+        }
+    } else {
+        false
+    };
+
+    let payload: WorkerInvokePayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid worker invoke JSON payload: {err}")
+                })),
+            );
+        }
+    };
+    let (job_id, maybe_token) = match payload {
+        WorkerInvokePayload::Envelope(env) => (env.dispatch.job_id, env.job_token),
+        WorkerInvokePayload::Direct { job_id } => (job_id, None),
+    };
+
     let bearer = extract_bearer_token(&headers);
     let tok_opt = maybe_token.as_deref().or(bearer);
-    let Some(tok) = tok_opt else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "missing signed worker job token" })),
-        );
-    };
-    if let Err(err) = verify_job_token(secret, tok, &job_id, Utc::now().timestamp()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        );
+    if !hmac_verified || tok_opt.is_some() {
+        let Some(tok) = tok_opt else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "missing X-Stream-Signature or signed worker job token"
+                })),
+            );
+        };
+        if let Err(err) = verify_job_token(secret, tok, &job_id, Utc::now().timestamp()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            );
+        }
     }
 
     match state.handler.execute_job_id(&job_id).await {
@@ -3190,6 +3311,7 @@ mod tests {
                 storage_location: "s3".into(),
                 tenant_id: None,
                 attempt: None,
+                dispatch_generation: None,
             },
             envelope_mode: "signed_stateless".into(),
             job_token: Some(expired_tok),
@@ -3228,6 +3350,7 @@ mod tests {
             ..expired_env
         };
         let ok_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -3239,6 +3362,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Forged X-Stream-Signature -> 401
+        let bad_sig_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .header("x-stream-timestamp", Utc::now().timestamp().to_string())
+                    .header("x-stream-signature", "sha256=deadbeef")
+                    .body(Body::from(r#"{"job_id":"job_1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sig_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid X-Stream-Signature + fresh timestamp authenticates Direct db_poll invoke -> 200
+        let direct_body = br#"{"job_id":"job_direct"}"#;
+        let ts_now = Utc::now().timestamp().to_string();
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(ts_now.as_bytes());
+        mac.update(b".");
+        mac.update(direct_body);
+        let sig_hdr = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let direct_ok = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .header("x-stream-timestamp", ts_now)
+                    .header("x-stream-signature", sig_hdr)
+                    .body(Body::from(&direct_body[..]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct_ok.status(), StatusCode::OK);
     }
 
     #[tokio::test]

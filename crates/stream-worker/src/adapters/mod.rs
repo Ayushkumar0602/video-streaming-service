@@ -19,12 +19,21 @@ pub(crate) fn build_compute_http_client(
     allow_private_endpoints: bool,
     ca_cert_pem: Option<&str>,
 ) -> CoreResult<reqwest::Client> {
+    build_compute_http_client_with_timeout(allow_private_endpoints, ca_cert_pem, 15)
+}
+
+pub(crate) fn build_compute_http_client_with_timeout(
+    allow_private_endpoints: bool,
+    ca_cert_pem: Option<&str>,
+    timeout_secs: u64,
+) -> CoreResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
-    if !allow_private_endpoints {
-        builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
-    }
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver {
+            allow_private: allow_private_endpoints,
+        }));
     if let Some(pem) = ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
         let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|err| {
             CoreError::Validation(format!("invalid compute TLS CA PEM certificate: {err}"))

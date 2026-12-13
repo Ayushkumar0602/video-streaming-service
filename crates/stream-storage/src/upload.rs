@@ -736,15 +736,11 @@ async fn finalize_s3_upload(op: &Operator, upload_id: &str, target_key: &str) ->
     let meta_key = s3_meta_key(upload_id);
     op.stat(&meta_key).await.map_err(map_opendal_err)?;
 
-    let parts = list_s3_parts(op, upload_id).await?;
-    let mut part_slices = Vec::with_capacity(parts.len());
-    for part_path in parts {
-        let meta = op.stat(&part_path).await.map_err(map_opendal_err)?;
-        let size = meta.content_length();
-        if size > 0 {
-            part_slices.push((part_path, size));
-        }
-    }
+    let part_slices: Vec<(String, u64)> = list_s3_parts(op, upload_id)
+        .await?
+        .into_iter()
+        .filter(|(_, size)| *size > 0)
+        .collect();
 
     let part_count = part_slices.len();
     assemble_s3_parts(op, upload_id, target_key, &part_slices).await?;
@@ -906,7 +902,7 @@ async fn abort_s3_upload(op: &Operator, upload_id: &str) -> CoreResult<()> {
     Ok(())
 }
 
-async fn list_s3_parts(op: &Operator, upload_id: &str) -> CoreResult<Vec<String>> {
+async fn list_s3_parts(op: &Operator, upload_id: &str) -> CoreResult<Vec<(String, u64)>> {
     let prefix = s3_parts_prefix(upload_id);
     let entries = match op.list(&prefix).await {
         Ok(entries) => entries,
@@ -914,12 +910,12 @@ async fn list_s3_parts(op: &Operator, upload_id: &str) -> CoreResult<Vec<String>
         Err(err) => return Err(map_opendal_err(err)),
     };
 
-    let mut parts: Vec<String> = entries
+    let mut parts: Vec<(String, u64)> = entries
         .into_iter()
         .filter(|entry| entry.metadata().is_file() && entry.path().starts_with(&prefix))
-        .map(|entry| entry.path().to_owned())
+        .map(|entry| (entry.path().to_owned(), entry.metadata().content_length()))
         .collect();
-    parts.sort();
+    parts.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(parts)
 }
 
@@ -1319,6 +1315,8 @@ mod tests {
             .unwrap();
         assert_eq!(off2, 11);
         let key2 = StorageKeys::upload_part_unique("up_s3_zero_patch", 6, "tok_b").unwrap();
+        let listed = list_s3_parts(&op, "up_s3_zero_patch").await.unwrap();
+        assert_eq!(listed, vec![(key1.clone(), 6), (key2.clone(), 5)]);
 
         // 4. Reject non-contiguous, out-of-order, or zero-size upload_parts.
         let gap_parts = vec![

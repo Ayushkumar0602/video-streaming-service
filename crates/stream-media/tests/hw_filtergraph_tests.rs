@@ -15,9 +15,9 @@ use stream_media::hw::{
 use stream_media::process::{run_sandboxed_command, SubprocessLimits};
 use stream_media::{
     build_chunk_video_args_with_hw_options, build_ffmpeg_args_with_hw_options,
-    is_zero_copy_hw_compatible, map_nvenc_preset, max_fps_exceeds_cap, resolve_effective_preset,
-    AbrLadderPlanner, AbrPlan, FfmpegTranscoder, FfprobeInspector, PlannedRung,
-    VideoTranscodeOptions,
+    is_10bit_or_hdr_pix_fmt, is_zero_copy_hw_compatible, map_nvenc_preset, map_qsv_preset,
+    max_fps_exceeds_cap, resolve_effective_preset, AbrLadderPlanner, AbrPlan, FfmpegTranscoder,
+    FfprobeInspector, PlannedRung, VideoTranscodeOptions,
 };
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +40,7 @@ fn two_rung_plan(target_fps: u32, max_fps: Option<u32>) -> AbrPlan {
             },
         ],
         target_fps,
+        target_fps_rational: None,
         max_fps,
         include_audio: false,
         segment_duration_secs: 4,
@@ -56,6 +57,7 @@ fn single_rung_plan(target_fps: u32, max_fps: Option<u32>) -> AbrPlan {
             gop_frames: target_fps * 2,
         }],
         target_fps,
+        target_fps_rational: None,
         max_fps,
         include_audio: true,
         segment_duration_secs: 4,
@@ -74,6 +76,7 @@ fn nvenc_with_cuda_scale_builds_zero_copy_gpu_filtergraph() {
             preset: "veryfast",
             threads: 0,
             supports_hw_scale: true,
+            tonemap_hdr: false,
         },
     );
     let joined = args.join(" ");
@@ -88,7 +91,7 @@ fn nvenc_with_cuda_scale_builds_zero_copy_gpu_filtergraph() {
         hwaccel_pos < input_pos,
         "CUDA hwaccel flags must precede -i input: {joined}"
     );
-    assert!(joined.contains("[0:v]setpts=PTS-STARTPTS,split=2[v0_in][v1_in]"));
+    assert!(joined.contains("[0:V:0]setpts=PTS-STARTPTS,split=2[v0_in][v1_in]"));
     assert!(joined.contains("[v0_in]scale_cuda=w=1280:h=720:format=yuv420p[v0]"));
     assert!(joined.contains("[v1_in]scale_cuda=w=640:h=360:format=yuv420p[v1]"));
     assert!(!joined.contains("flags=lanczos"));
@@ -107,12 +110,12 @@ fn nvenc_with_cuda_scale_builds_zero_copy_gpu_filtergraph() {
             preset: "medium",
             threads: 2,
             supports_hw_scale: true,
+            tonemap_hdr: false,
         },
     )
     .join(" ");
-    assert!(
-        medium_args.contains("[0:v]setpts=PTS-STARTPTS,scale_cuda=w=1280:h=720:format=yuv420p[v0]")
-    );
+    assert!(medium_args
+        .contains("[0:V:0]setpts=PTS-STARTPTS,scale_cuda=w=1280:h=720:format=yuv420p[v0]"));
     assert!(medium_args.contains("-preset p4"));
     assert!(medium_args.contains("-spatial-aq 1"));
 
@@ -140,6 +143,7 @@ fn nvenc_without_cuda_scale_falls_back_gracefully() {
             preset: "veryfast",
             threads: 0,
             supports_hw_scale: false,
+            tonemap_hdr: false,
         },
     );
     let joined = args.join(" ");
@@ -147,7 +151,7 @@ fn nvenc_without_cuda_scale_falls_back_gracefully() {
     assert!(!joined.contains("-hwaccel cuda"));
     assert!(!joined.contains("-hwaccel_output_format cuda"));
     assert!(!joined.contains("scale_cuda"));
-    assert!(joined.contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,split=2[v0_in][v1_in]"));
+    assert!(joined.contains("[0:V:0]setpts=PTS-STARTPTS,format=yuv420p,split=2[v0_in][v1_in]"));
     assert!(joined.contains("[v0_in]scale=1280:720:flags=lanczos[v0]"));
     assert!(joined.contains("[v1_in]scale=640:360:flags=lanczos[v1]"));
     assert!(joined.contains("-c:v h264_nvenc"));
@@ -169,6 +173,7 @@ fn qsv_and_vaapi_zero_copy_vs_fallback_filtergraphs() {
             preset: "faster",
             threads: 0,
             supports_hw_scale: true,
+            tonemap_hdr: false,
         },
     )
     .join(" ");
@@ -190,6 +195,7 @@ fn qsv_and_vaapi_zero_copy_vs_fallback_filtergraphs() {
             preset: "faster",
             threads: 0,
             supports_hw_scale: false,
+            tonemap_hdr: false,
         },
     )
     .join(" ");
@@ -207,6 +213,7 @@ fn qsv_and_vaapi_zero_copy_vs_fallback_filtergraphs() {
             preset: "veryfast",
             threads: 0,
             supports_hw_scale: true,
+            tonemap_hdr: false,
         },
     )
     .join(" ");
@@ -230,6 +237,7 @@ fn qsv_and_vaapi_zero_copy_vs_fallback_filtergraphs() {
             preset: "veryfast",
             threads: 0,
             supports_hw_scale: false,
+            tonemap_hdr: false,
         },
     )
     .join(" ");
@@ -285,6 +293,7 @@ fn max_fps_caps_60fps_output_rungs() {
             preset: "medium",
             threads: 2,
             supports_hw_scale: true,
+            tonemap_hdr: false,
         },
     )
     .join(" ");
@@ -637,6 +646,7 @@ fn slow_slower_veryslow_presets_validate_resolve_and_map_to_nvenc() {
                 preset,
                 threads: 0,
                 supports_hw_scale: true,
+                tonemap_hdr: false,
             },
         )
         .join(" ");
@@ -746,4 +756,129 @@ async fn live_ffmpeg_transcodes_fractional_fps_over_cap_without_remux_bypass() {
         "expected 30.4fps source to re-encode to 30fps instead of remuxing, got {}",
         out_probe.fps
     );
+}
+
+#[test]
+fn qsv_preset_mapping_and_hdr_tonemap_filtergraph() {
+    assert_eq!(map_qsv_preset("ultrafast"), "veryfast");
+    assert_eq!(map_qsv_preset("superfast"), "veryfast");
+    assert_eq!(map_qsv_preset("veryfast"), "veryfast");
+    assert_eq!(map_qsv_preset("faster"), "faster");
+    assert_eq!(map_qsv_preset("fast"), "fast");
+    assert_eq!(map_qsv_preset("medium"), "medium");
+    assert_eq!(map_qsv_preset("slow"), "slow");
+    assert_eq!(map_qsv_preset("slower"), "slower");
+    assert_eq!(map_qsv_preset("veryslow"), "veryslow");
+
+    let qsv_args = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/in.mp4"),
+        Path::new("/tmp/work"),
+        &single_rung_plan(30, None),
+        DetectedEncoder::Qsv,
+        VideoTranscodeOptions {
+            preset: "ultrafast",
+            threads: 0,
+            supports_hw_scale: false,
+            tonemap_hdr: false,
+        },
+    )
+    .join(" ");
+    assert!(qsv_args.contains("-c:v h264_qsv -preset veryfast"));
+    assert!(!qsv_args.contains("-preset ultrafast"));
+
+    assert!(is_10bit_or_hdr_pix_fmt(Some("yuv420p10le")));
+    assert!(is_10bit_or_hdr_pix_fmt(Some("p010le")));
+    assert!(!is_10bit_or_hdr_pix_fmt(Some("yuv420p")));
+
+    let hdr_args = build_ffmpeg_args_with_hw_options(
+        Path::new("/tmp/hdr.mp4"),
+        Path::new("/tmp/work"),
+        &two_rung_plan(30, None),
+        DetectedEncoder::Nvenc,
+        VideoTranscodeOptions {
+            preset: "veryfast",
+            threads: 0,
+            supports_hw_scale: true,
+            tonemap_hdr: true,
+        },
+    )
+    .join(" ");
+    assert!(hdr_args.contains(
+        "[0:V:0]setpts=PTS-STARTPTS,tonemap=hable:desat=0,format=yuv420p,split=2[v0_in][v1_in]"
+    ));
+    assert!(hdr_args.contains("-color_primaries bt709 -color_trc bt709 -colorspace bt709"));
+    assert!(!hdr_args.contains("scale_cuda"));
+}
+
+#[tokio::test]
+async fn live_ffmpeg_transcodes_10bit_hdr_input_with_tonemap_to_sdr() {
+    let dir = tempfile::tempdir().unwrap();
+    let hdr_mp4 = dir.path().join("hdr10.mp4");
+    let out_dir = dir.path().join("out");
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=1:size=640x360:rate=24",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-colorspace",
+        "bt2020nc",
+    ]);
+    cmd.arg(&hdr_mp4);
+    let gen = run_sandboxed_command(
+        cmd,
+        SubprocessLimits::for_probe(Duration::from_secs(20)),
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(gen.status.success(), "{}", gen.stderr_tail_joined());
+
+    let inspector = FfprobeInspector::new();
+    let probe = inspector.probe(&hdr_mp4).await.unwrap();
+    assert_eq!(probe.pix_fmt.as_deref(), Some("yuv420p10le"));
+
+    let profiles = vec![built_in_profiles()
+        .into_iter()
+        .find(|p| p.name == "360p")
+        .unwrap()];
+    let req = TranscodeRequest {
+        video_id: "vid_hdr_tonemap".into(),
+        input_path: hdr_mp4,
+        output_dir: out_dir,
+        probe,
+        profiles,
+        accel: AccelMode::Cpu,
+        segment_duration_secs: 2,
+        keyframe_interval_secs: 2,
+        chunk_split_min_duration_secs: 0,
+        chunk_segment_secs: 20,
+        chunk_max_parallel: 1,
+        remux_if_compatible: false,
+        encode_preset: Some("ultrafast".into()),
+        ffmpeg_threads: 1,
+        max_fps: None,
+        encryption: None,
+    };
+
+    let artifacts = FfmpegTranscoder::with_encoder(DetectedEncoder::Libx264)
+        .transcode(req, Arc::new(|_| {}), CancellationToken::new())
+        .await
+        .unwrap();
+    let out_probe = inspector
+        .probe(&artifacts.tracks[0].file_path)
+        .await
+        .unwrap();
+    assert_eq!(out_probe.pix_fmt.as_deref(), Some("yuv420p"));
 }

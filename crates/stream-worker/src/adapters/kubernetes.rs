@@ -270,6 +270,7 @@ pub struct KubernetesJobExecutor {
     service_account: Option<String>,
     template: KubernetesJobTemplate,
     allow_private_endpoints: bool,
+    shared_http: Option<reqwest::Client>,
     http_state: Arc<RwLock<CachedK8sHttp>>,
 }
 
@@ -317,6 +318,34 @@ impl KubernetesJobExecutor {
         template: KubernetesJobTemplate,
         allow_private_endpoints: bool,
     ) -> CoreResult<Self> {
+        Self::with_template_options(
+            api_server_url,
+            namespace,
+            image,
+            bearer_token,
+            service_account,
+            template,
+            allow_private_endpoints,
+            false,
+            None,
+        )
+    }
+
+    /// Creates a `KubernetesJobExecutor` for either a user/manifest endpoint (`trusted_incluster = false`)
+    /// or the pod-injected in-cluster `KUBERNETES_SERVICE_HOST` endpoint (`trusted_incluster = true`,
+    /// exempt from public-IP SSRF checks while still enforcing HTTPS and non-IMDS safety).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_template_options(
+        api_server_url: impl Into<String>,
+        namespace: impl Into<String>,
+        image: impl Into<String>,
+        bearer_token: Option<String>,
+        service_account: Option<String>,
+        template: KubernetesJobTemplate,
+        allow_private_endpoints: bool,
+        trusted_incluster: bool,
+        shared_http: Option<reqwest::Client>,
+    ) -> CoreResult<Self> {
         let api_server_url = api_server_url
             .into()
             .trim()
@@ -330,14 +359,24 @@ impl KubernetesJobExecutor {
                     .into(),
             ));
         }
+        let effective_allow_private = allow_private_endpoints || trusted_incluster;
         validate_webhook_target_url(
             "kubernetes.api_server_url",
             &api_server_url,
-            allow_private_endpoints,
+            effective_allow_private,
         )?;
+        if trusted_incluster && !api_server_url.starts_with("https://") {
+            return Err(CoreError::Validation(
+                "kubernetes.api_server_url in-cluster service endpoint must use https://".into(),
+            ));
+        }
         let token_source = KubernetesTokenSource::from_optional_static(bearer_token);
-        let http_state =
-            build_initial_http_state(allow_private_endpoints, &template, &token_source)?;
+        let http_state = build_initial_http_state(
+            effective_allow_private,
+            &template,
+            &token_source,
+            shared_http.as_ref(),
+        )?;
         Ok(Self {
             api_server_url,
             namespace,
@@ -345,7 +384,8 @@ impl KubernetesJobExecutor {
             token_source,
             service_account,
             template,
-            allow_private_endpoints,
+            allow_private_endpoints: effective_allow_private,
+            shared_http,
             http_state: Arc::new(RwLock::new(http_state)),
         })
     }
@@ -353,8 +393,12 @@ impl KubernetesJobExecutor {
     /// Overrides the [`KubernetesTokenSource`] (for example, pointing to custom projected
     /// ServiceAccount `token` and `ca.crt` paths in tests) and reloads the HTTP client CA trust.
     pub fn with_token_source(mut self, token_source: KubernetesTokenSource) -> CoreResult<Self> {
-        let http_state =
-            build_initial_http_state(self.allow_private_endpoints, &self.template, &token_source)?;
+        let http_state = build_initial_http_state(
+            self.allow_private_endpoints,
+            &self.template,
+            &token_source,
+            self.shared_http.as_ref(),
+        )?;
         self.token_source = token_source;
         self.http_state = Arc::new(RwLock::new(http_state));
         Ok(self)
@@ -422,7 +466,15 @@ impl KubernetesJobExecutor {
             None
         };
 
-        let client = build_compute_http_client(self.allow_private_endpoints, ca_pem.as_deref())?;
+        let client = if ca_pem.is_none() {
+            if let Some(ref shared) = self.shared_http {
+                shared.clone()
+            } else {
+                build_compute_http_client(self.allow_private_endpoints, None)?
+            }
+        } else {
+            build_compute_http_client(self.allow_private_endpoints, ca_pem.as_deref())?
+        };
         *write_guard = CachedK8sHttp {
             client: client.clone(),
             ca_modified,
@@ -436,7 +488,7 @@ impl KubernetesJobExecutor {
     /// Builds the `batch/v1` `Job` JSON payload (isolated for deterministic testing).
     pub fn build_job_manifest(&self, req: &ComputeDispatchRequest) -> Value {
         let attempt = req.attempt.unwrap_or(1).max(1);
-        let job_name = k8s_job_name(&req.job_id, attempt);
+        let job_name = k8s_job_name(&req.job_id, attempt, req.dispatch_generation);
         let scratch_mount = self
             .template
             .scratch_mount_path
@@ -579,10 +631,7 @@ impl KubernetesJobExecutor {
             sc.insert("runAsUser".into(), Value::Number(uid.into()));
         }
         if !sc.is_empty() {
-            sc.insert(
-                "seccompProfile".into(),
-                json!({ "type": "RuntimeDefault" }),
-            );
+            sc.insert("seccompProfile".into(), json!({ "type": "RuntimeDefault" }));
             pod_spec["securityContext"] = Value::Object(sc);
         }
 
@@ -620,6 +669,7 @@ fn build_initial_http_state(
     allow_private_endpoints: bool,
     template: &KubernetesJobTemplate,
     token_source: &KubernetesTokenSource,
+    shared_http: Option<&reqwest::Client>,
 ) -> CoreResult<CachedK8sHttp> {
     let explicit_ca = template
         .ca_cert_pem
@@ -650,7 +700,15 @@ fn build_initial_http_state(
     };
 
     let file_ca = token_source.read_ca_cert_pem_sync()?;
-    let client = build_compute_http_client(allow_private_endpoints, file_ca.as_deref())?;
+    let client = if file_ca.is_none() {
+        if let Some(shared) = shared_http {
+            shared.clone()
+        } else {
+            build_compute_http_client(allow_private_endpoints, None)?
+        }
+    } else {
+        build_compute_http_client(allow_private_endpoints, file_ca.as_deref())?
+    };
     Ok(CachedK8sHttp {
         client,
         ca_modified,
@@ -660,8 +718,11 @@ fn build_initial_http_state(
     })
 }
 
-fn k8s_job_name(job_id: &str, attempt: u32) -> String {
-    let suffix = format!("-a{}", attempt.max(1));
+fn k8s_job_name(job_id: &str, attempt: u32, dispatch_generation: Option<u32>) -> String {
+    let suffix = match dispatch_generation.filter(|&g| g > 1) {
+        Some(gen_num) => format!("-g{gen_num}a{}", attempt.max(1)),
+        None => format!("-a{}", attempt.max(1)),
+    };
     let max_prefix = 63usize
         .saturating_sub("stream-worker-".len())
         .saturating_sub(suffix.len());
@@ -700,7 +761,7 @@ impl ComputeExecutor for KubernetesJobExecutor {
         req: ComputeDispatchRequest,
     ) -> CoreResult<ComputeDispatchReceipt> {
         let attempt = req.attempt.unwrap_or(1).max(1);
-        let job_name = k8s_job_name(&req.job_id, attempt);
+        let job_name = k8s_job_name(&req.job_id, attempt, req.dispatch_generation);
         let url = format!(
             "{}/apis/batch/v1/namespaces/{}/jobs",
             self.api_server_url, self.namespace
@@ -795,6 +856,7 @@ mod tests {
                 storage_location: "r2".into(),
                 tenant_id: Some("acme".into()),
                 attempt: None,
+                dispatch_generation: None,
             })
             .await
             .expect("409 Conflict must be treated as idempotent success");
@@ -845,8 +907,8 @@ mod tests {
     #[tokio::test]
     async fn k8s_job_avoids_409_lockout_sets_scratch_env_and_hardened_pod_spec() {
         let truncated_job_id = format!("{}-{}", "a".repeat(39), "trailing");
-        assert!(!k8s_job_name(&truncated_job_id, 2).contains("--a2"));
-        assert!(k8s_job_name("job-xyz", 2).ends_with("-a2"));
+        assert!(!k8s_job_name(&truncated_job_id, 2, None).contains("--a2"));
+        assert!(k8s_job_name("job-xyz", 2, None).ends_with("-a2"));
 
         let exec = KubernetesJobExecutor::with_template(
             "https://kubernetes.default.svc",
@@ -869,11 +931,16 @@ mod tests {
             storage_location: "s3".into(),
             tenant_id: None,
             attempt: Some(2),
+            dispatch_generation: None,
         });
         assert!(manifest
             .pointer("/metadata/name")
             .and_then(Value::as_str)
             .is_some_and(|n| n.ends_with("-a2") && !n.contains("--a2")));
+        assert_ne!(
+            k8s_job_name("job-retry", 1, Some(2)),
+            k8s_job_name("job-retry", 1, Some(1))
+        );
         assert_eq!(
             manifest
                 .pointer("/spec/activeDeadlineSeconds")
@@ -891,8 +958,7 @@ mod tests {
             .and_then(Value::as_array)
             .unwrap();
         assert!(envs.iter().any(|e| {
-            e["name"] == "STREAM_TRANSCODER__RAW_STAGING_DIR"
-                && e["value"] == "/tmp/stream-scratch"
+            e["name"] == "STREAM_TRANSCODER__RAW_STAGING_DIR" && e["value"] == "/tmp/stream-scratch"
         }));
         assert!(envs
             .iter()

@@ -18,7 +18,7 @@ A production-oriented, self-hosted video platform for ingest, adaptive transcodi
 
 The service can run as a single all-in-one process for development or as distributed containers for ECS, Kubernetes, virtual machines, cloud-native storage, and GPU worker fleets.
 
-> [Live documentation](https://service-documentatio-2aj4.bolt.host/) · [GitHub Packages](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container) · [Repository documentation](usage-docs/)
+> [Live documentation](https://service-documentatio-2aj4.bolt.host/) · [GitHub Packages](https://github.com/Ayushkumar0602/video-streaming-service/pkgs/container) · [Repository documentation](usage-docs/README.md)
 
 ## Highlights
 
@@ -68,7 +68,7 @@ The default ingress split is:
 
 | Route | Plane |
 | --- | --- |
-| `/streams/*/encryption.key` | Control Plane |
+| `/streams/*/encryption.key` | Playback Plane |
 | `/streams/*`, `/watch/*`, `/v1/videos/*/abr-config` | Playback Plane |
 | `/v1/videos*`, `/v1/uploads*`, `/v1/storage*`, `/admin/*`, `/v1/admin/*`, `/v1/internal/workers/*` | Control Plane |
 

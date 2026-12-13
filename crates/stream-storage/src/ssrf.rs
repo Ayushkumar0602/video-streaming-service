@@ -10,8 +10,8 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect;
 use stream_core::{
-    is_forbidden_ssrf_ip, resolve_validated_socket_addrs, validate_webhook_target_url, CoreError,
-    CoreResult,
+    is_cloud_metadata_ip, is_forbidden_ssrf_ip, resolve_validated_socket_addrs,
+    validate_webhook_target_url, CoreError, CoreResult,
 };
 
 /// Reqwest DNS resolver enforcing [`resolve_validated_socket_addrs`] immediately before connect,
@@ -73,24 +73,32 @@ impl SsrfGuardedTransport {
 
 impl HttpTransport for SsrfGuardedTransport {
     async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-        if !self.allow_private_endpoints {
-            if let Some(host) = req.uri().host() {
-                let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-                if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-                    if is_forbidden_ssrf_ip(ip) {
-                        return Err(opendal::Error::new(
-                            ErrorKind::PermissionDenied,
-                            format!("blocked SSRF HTTP request to disallowed IP literal {ip}"),
-                        ));
-                    }
-                } else {
-                    let full_uri = req.uri().to_string();
-                    if let Err(err) = validate_webhook_target_url("s3.request", &full_uri, false) {
-                        return Err(opendal::Error::new(
-                            ErrorKind::PermissionDenied,
-                            err.to_string(),
-                        ));
-                    }
+        if let Some(host) = req.uri().host() {
+            let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                if is_cloud_metadata_ip(ip) {
+                    return Err(opendal::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("blocked SSRF HTTP request to cloud metadata IP literal {ip}"),
+                    ));
+                }
+                if !self.allow_private_endpoints && is_forbidden_ssrf_ip(ip) {
+                    return Err(opendal::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("blocked SSRF HTTP request to disallowed IP literal {ip}"),
+                    ));
+                }
+            } else {
+                let full_uri = req.uri().to_string();
+                if let Err(err) = validate_webhook_target_url(
+                    "s3.request",
+                    &full_uri,
+                    self.allow_private_endpoints,
+                ) {
+                    return Err(opendal::Error::new(
+                        ErrorKind::PermissionDenied,
+                        err.to_string(),
+                    ));
                 }
             }
         }
@@ -170,5 +178,28 @@ mod tests {
             .err()
             .expect("must block 169.254.169.254");
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn ssrf_transport_blocks_cloud_imds_even_when_allow_private_endpoints_true() {
+        let transporter = build_ssrf_safe_http_transporter(None, true).unwrap();
+        for imds_uri in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let req = Request::builder()
+                .uri(imds_uri)
+                .body(Buffer::new())
+                .unwrap();
+            let err = transporter
+                .fetch(req)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected IMDS block for {imds_uri}"));
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
     }
 }

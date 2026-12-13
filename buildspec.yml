@@ -28,7 +28,8 @@ phases:
       - GIT_TAGS="$(git tag --points-at HEAD 2>/dev/null || true)"
       - |
         IS_MAIN_OR_RELEASE=false
-        if [ "${HEAD_REF}" = "refs/heads/main" ] || [[ "${HEAD_REF}" == refs/tags/* ]] || [ "${GIT_BRANCH}" = "main" ] || [ -n "${GIT_TAGS}" ] || [ "${PUBLISH_LATEST:-false}" = "true" ]; then
+        WEBHOOK_EVT="${CODEBUILD_WEBHOOK_EVENT:-}"
+        if [[ "${WEBHOOK_EVT}" != PULL_REQUEST_* ]] && { [ "${HEAD_REF}" = "refs/heads/main" ] || [[ "${HEAD_REF}" == refs/tags/* ]] || [ "${GIT_BRANCH}" = "main" ] || [ -n "${GIT_TAGS}" ] || [ "${PUBLISH_LATEST:-false}" = "true" ]; }; then
           IS_MAIN_OR_RELEASE=true
         fi
       - echo "Logging in to Amazon ECR (${ECR_REGISTRY})..."
@@ -38,7 +39,8 @@ phases:
           echo "Logging in to GitHub Container Registry (${GHCR_REGISTRY})..."
           printf '%s' "${GHCR_TOKEN}" | docker login "${GHCR_REGISTRY}" -u "${GHCR_USERNAME}" --password-stdin
         fi
-      - echo "Bootstrapping multi-arch docker buildx builder (${PLATFORMS})..."
+      - echo "Installing QEMU binfmt handlers and bootstrapping multi-arch docker buildx builder (${PLATFORMS})..."
+      - docker run --privileged --rm tonistiigi/binfmt --install arm64,amd64 || true
       - docker buildx inspect vssbuilder >/dev/null 2>&1 || docker buildx create --name vssbuilder --driver docker-container --bootstrap
       - docker buildx use vssbuilder
 

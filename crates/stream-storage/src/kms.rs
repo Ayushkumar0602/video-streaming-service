@@ -2,8 +2,8 @@
 //! implementing [`crate::cipher::KmsKeyWrapper`] for [`crate::cipher::EnvelopeSecretCipher`].
 //!
 //! All outbound HTTP requests use [`crate::ssrf::build_ssrf_safe_http_client`] with redirects
-//! disabled and [`validate_webhook_target_url`] SSRF checks (blocking cloud IMDS unconditionally,
-//! and blocking loopback/RFC1918 unless `allow_private_endpoints = true`).
+//! disabled and [`validate_https_or_loopback_url`] SSRF/TLS checks (blocking cloud IMDS unconditionally,
+//! requiring `https://` for non-loopback hosts, and blocking loopback/RFC1918 unless `allow_private_endpoints = true`).
 
 use std::fmt;
 use std::sync::Arc;
@@ -19,11 +19,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use stream_core::{
-    validate_webhook_target_url, CoreError, CoreResult, KmsConfig, KmsProviderKind, SecretCipher,
+    validate_https_or_loopback_url, CoreError, CoreResult, KmsConfig, KmsProviderKind, SecretCipher,
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cipher::{EnvelopeSecretCipher, GeneratedDataKey, KmsKeyWrapper};
+use crate::aws_creds::{AwsCredentialChain, ResolvedAwsCredentials};
+use crate::cipher::{EnvelopeSecretCipher, GeneratedDataKey, KmsKeyWrapper, ZeroizingDekCache};
 use crate::ssrf::build_ssrf_safe_http_client;
 
 const AES_256_KEY_LEN: usize = 32;
@@ -82,7 +83,7 @@ impl VaultTransitKmsWrapper {
                 "Vault Transit kms.endpoint must not be empty".into(),
             ));
         }
-        validate_webhook_target_url("kms.endpoint", &clean_endpoint, allow_private_endpoints)?;
+        validate_https_or_loopback_url("kms.endpoint", &clean_endpoint, allow_private_endpoints)?;
 
         let clean_mount = mount.trim().trim_matches('/').to_string();
         if clean_mount.is_empty()
@@ -141,7 +142,7 @@ impl VaultTransitKmsWrapper {
 
     fn post_vault(&self, op: &str, payload: &Value) -> CoreResult<reqwest::RequestBuilder> {
         let url = format!("{}/v1/{}/{op}/{}", self.endpoint, self.mount, self.key_id);
-        validate_webhook_target_url("kms.endpoint", &url, self.allow_private_endpoints)?;
+        validate_https_or_loopback_url("kms.endpoint", &url, self.allow_private_endpoints)?;
         let mut req = self
             .http
             .post(url)
@@ -332,14 +333,21 @@ impl AwsKmsCredentials {
     }
 }
 
+#[derive(Clone, Debug)]
+enum AwsKmsCredSource {
+    Static(AwsKmsCredentials),
+    Chain(AwsCredentialChain),
+}
+
 /// Pure-Rust AWS KMS JSON 1.1 HTTP client signed with AWS SigV4 (`kms` service scope).
 pub struct AwsKmsHttpWrapper {
     endpoint: String,
     region: String,
     key_id: String,
-    creds: AwsKmsCredentials,
+    creds: AwsKmsCredSource,
     http: Client,
     allow_private_endpoints: bool,
+    dek_cache: ZeroizingDekCache,
 }
 
 impl fmt::Debug for AwsKmsHttpWrapper {
@@ -355,12 +363,56 @@ impl fmt::Debug for AwsKmsHttpWrapper {
 }
 
 impl AwsKmsHttpWrapper {
-    /// Constructs an [`AwsKmsHttpWrapper`] targeting `endpoint` (or `https://kms.{region}.amazonaws.com`).
+    /// Constructs an [`AwsKmsHttpWrapper`] with explicit static credentials targeting `endpoint`
+    /// (or `https://kms.{region}.amazonaws.com`).
     pub fn new(
         endpoint: Option<String>,
         region: &str,
         key_id: &str,
         creds: AwsKmsCredentials,
+        timeout_secs: u64,
+        allow_private_endpoints: bool,
+    ) -> CoreResult<Self> {
+        if creds.access_key_id.trim().is_empty() || creds.secret_access_key.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "aws_kms_http credentials must not be empty".into(),
+            ));
+        }
+        Self::new_with_source(
+            endpoint,
+            region,
+            key_id,
+            AwsKmsCredSource::Static(creds),
+            timeout_secs,
+            allow_private_endpoints,
+        )
+    }
+
+    /// Constructs an [`AwsKmsHttpWrapper`] resolving dynamic credentials via [`AwsCredentialChain`]
+    /// (static env -> ECS container -> EKS IRSA -> EC2 IMDSv2).
+    pub fn from_credential_chain(
+        endpoint: Option<String>,
+        region: &str,
+        key_id: &str,
+        chain: AwsCredentialChain,
+        timeout_secs: u64,
+        allow_private_endpoints: bool,
+    ) -> CoreResult<Self> {
+        Self::new_with_source(
+            endpoint,
+            region,
+            key_id,
+            AwsKmsCredSource::Chain(chain),
+            timeout_secs,
+            allow_private_endpoints,
+        )
+    }
+
+    fn new_with_source(
+        endpoint: Option<String>,
+        region: &str,
+        key_id: &str,
+        creds: AwsKmsCredSource,
         timeout_secs: u64,
         allow_private_endpoints: bool,
     ) -> CoreResult<Self> {
@@ -376,11 +428,6 @@ impl AwsKmsHttpWrapper {
                 "aws_kms_http key_id must not be empty".into(),
             ));
         }
-        if creds.access_key_id.trim().is_empty() || creds.secret_access_key.trim().is_empty() {
-            return Err(CoreError::Validation(
-                "aws_kms_http credentials must not be empty".into(),
-            ));
-        }
 
         let resolved_endpoint = endpoint
             .as_deref()
@@ -389,7 +436,11 @@ impl AwsKmsHttpWrapper {
             .map(|s| s.trim_end_matches('/').to_string())
             .unwrap_or_else(|| format!("https://kms.{clean_region}.amazonaws.com"));
 
-        validate_webhook_target_url("kms.endpoint", &resolved_endpoint, allow_private_endpoints)?;
+        validate_https_or_loopback_url(
+            "kms.endpoint",
+            &resolved_endpoint,
+            allow_private_endpoints,
+        )?;
         let _ = extract_sigv4_endpoint_parts(&resolved_endpoint)?;
         let timeout = Duration::from_secs(timeout_secs.max(1));
         let http = build_ssrf_safe_http_client(Some(timeout), allow_private_endpoints)?;
@@ -401,16 +452,37 @@ impl AwsKmsHttpWrapper {
             creds,
             http,
             allow_private_endpoints,
+            dek_cache: ZeroizingDekCache::default_bounded(),
         })
     }
 
+    async fn resolve_creds(&self) -> CoreResult<AwsKmsCredentials> {
+        match &self.creds {
+            AwsKmsCredSource::Static(c) => Ok(c.clone()),
+            AwsKmsCredSource::Chain(chain) => {
+                let resolved: ResolvedAwsCredentials =
+                    chain.resolve_for_region(&self.region).await?;
+                Ok(AwsKmsCredentials {
+                    access_key_id: resolved.access_key_id.clone(),
+                    secret_access_key: resolved.secret_access_key.clone(),
+                    session_token: resolved.session_token.clone(),
+                })
+            }
+        }
+    }
+
     async fn call_kms(&self, amz_target: &str, payload_val: &Value) -> CoreResult<Value> {
-        validate_webhook_target_url("kms.endpoint", &self.endpoint, self.allow_private_endpoints)?;
+        validate_https_or_loopback_url(
+            "kms.endpoint",
+            &self.endpoint,
+            self.allow_private_endpoints,
+        )?;
         let payload = serde_json::to_vec(payload_val)
             .map_err(|err| CoreError::External(format!("failed serializing KMS request: {err}")))?;
+        let active_creds = self.resolve_creds().await?;
 
         let (amz_date, authorization) = build_kms_sigv4_headers(
-            &self.creds,
+            &active_creds,
             &self.region,
             &self.endpoint,
             amz_target,
@@ -425,8 +497,7 @@ impl AwsKmsHttpWrapper {
             .header("x-amz-date", amz_date)
             .header("authorization", authorization);
 
-        if let Some(tok) = self
-            .creds
+        if let Some(tok) = active_creds
             .session_token
             .as_deref()
             .map(str::trim)
@@ -536,6 +607,9 @@ impl KmsKeyWrapper for AwsKmsHttpWrapper {
                 "AWS KMS wrapped_dek must not be empty".into(),
             ));
         }
+        if let Some(cached) = self.dek_cache.get(context, wrapped_dek) {
+            return Ok(*cached);
+        }
         let req_body = json!({
             "CiphertextBlob": BASE64_STANDARD.encode(wrapped_dek),
             "EncryptionContext": { "stream_context": context },
@@ -568,6 +642,7 @@ impl KmsKeyWrapper for AwsKmsHttpWrapper {
         let mut dek = [0u8; AES_256_KEY_LEN];
         dek.copy_from_slice(&raw_plain);
         raw_plain.zeroize();
+        self.dek_cache.insert(context, wrapped_dek, dek);
         Ok(dek)
     }
 }
@@ -657,15 +732,24 @@ pub fn build_kms_secret_cipher(cfg: &KmsConfig) -> CoreResult<Option<Arc<dyn Sec
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or_else(|| "us-east-1".to_string());
-            let creds = AwsKmsCredentials::from_env()?;
-            let wrapper = AwsKmsHttpWrapper::new(
-                cfg.endpoint.clone(),
-                &region,
-                key_id,
-                creds,
-                cfg.timeout_secs,
-                cfg.allow_private_endpoints,
-            )?;
+            let wrapper = match AwsKmsCredentials::from_env() {
+                Ok(creds) => AwsKmsHttpWrapper::new(
+                    cfg.endpoint.clone(),
+                    &region,
+                    key_id,
+                    creds,
+                    cfg.timeout_secs,
+                    cfg.allow_private_endpoints,
+                )?,
+                Err(_) => AwsKmsHttpWrapper::from_credential_chain(
+                    cfg.endpoint.clone(),
+                    &region,
+                    key_id,
+                    AwsCredentialChain::new().with_default_region(&region),
+                    cfg.timeout_secs,
+                    cfg.allow_private_endpoints,
+                )?,
+            };
             Ok(Some(Arc::new(EnvelopeSecretCipher::new(wrapper))))
         }
     }
@@ -894,5 +978,36 @@ mod tests {
             auth_implicit_port, auth_root,
             "non-root path /aws-kms must produce distinct canonical SigV4 signature from /"
         );
+    }
+
+    #[test]
+    fn kms_constructors_reject_non_loopback_http_even_when_allow_private_true() {
+        let vault_err = VaultTransitKmsWrapper::new(
+            "http://10.0.0.5:8200",
+            "transit",
+            "k1",
+            "tok",
+            None,
+            5,
+            true,
+        )
+        .unwrap_err();
+        assert!(vault_err.to_string().contains("https://"));
+
+        let creds = AwsKmsCredentials {
+            access_key_id: "AKIA".into(),
+            secret_access_key: "SECRET".into(),
+            session_token: None,
+        };
+        let aws_err = AwsKmsHttpWrapper::new(
+            Some("http://10.0.0.5:4566".into()),
+            "us-east-1",
+            "alias/test",
+            creds,
+            5,
+            true,
+        )
+        .unwrap_err();
+        assert!(aws_err.to_string().contains("https://"));
     }
 }

@@ -70,7 +70,10 @@ export function extractComputePolicyViewModel(policy = {}) {
   };
 }
 
-export function buildComputeBatchPayload(formValues = {}, currentPolicy = {}) {
+export function buildComputeBatchPayload(formValues = {}, currentPolicy) {
+  if (!currentPolicy || typeof currentPolicy !== 'object') {
+    throw new Error('Runtime policy must be loaded before updating compute settings.');
+  }
   const profiles = Array.isArray(formValues.profiles) ? formValues.profiles : [];
   if (!profiles.length) {
     throw new Error('Select at least one ABR profile (e.g. 720p, 360p).');
@@ -113,7 +116,10 @@ export function buildComputeBatchPayload(formValues = {}, currentPolicy = {}) {
     webhook_url: String(formValues.webhook_url || '').trim() || null,
   };
 
-  const currentAuth = currentPolicy.auth || { mode: 'disabled' };
+  const currentAuth =
+    currentPolicy.auth && typeof currentPolicy.auth === 'object' && currentPolicy.auth.mode
+      ? currentPolicy.auth
+      : null;
   const prevAbr = currentPolicy.abr_player || {};
   const prevRet = currentPolicy.retention || {};
   const prevSec = currentPolicy.security || {};
@@ -121,7 +127,7 @@ export function buildComputeBatchPayload(formValues = {}, currentPolicy = {}) {
   const redirectVal = formValues.edge_redirect;
 
   const runtimeSpec = {
-    auth_idp: currentAuth,
+    ...(currentAuth ? { auth_idp: currentAuth } : {}),
     media_defaults: {
       ...(currentPolicy.media || {}),
       profiles,
@@ -200,7 +206,7 @@ export function buildComputeBatchPayload(formValues = {}, currentPolicy = {}) {
 }
 
 export function renderComputePolicy(policy, whoami) {
-  const canManage = whoami?.permissions?.manage_manifests !== false;
+  const canManage = whoami?.permissions?.manage_manifests === true;
   el('pol-apply-btn')?.classList.toggle('hidden', !canManage);
   if (!policy) return;
 
@@ -263,7 +269,11 @@ function updateExecutorVisibility() {
   );
 }
 
-async function submitComputePolicy(ctx, dryRun) {
+export async function submitComputePolicy(ctx, dryRun) {
+  if (!ctx?.state?.runtimePolicy || !ctx.state.runtimePolicy.auth?.mode) {
+    ctx?.notify?.('error', 'Runtime policy is not loaded yet; refresh before modifying compute settings.');
+    return;
+  }
   const profiles = Array.from(document.querySelectorAll('input[name="pol-abr-profile"]:checked')).map(
     (c) => c.value
   );
@@ -307,7 +317,7 @@ async function submitComputePolicy(ctx, dryRun) {
         csp_extra_media_origins: el('pol-csp-media')?.value,
         enable_hsts: Boolean(el('pol-enable-hsts')?.checked),
       },
-      ctx.state.runtimePolicy || {}
+      ctx.state.runtimePolicy
     );
   } catch (validationErr) {
     ctx.notify('error', validationErr.message);

@@ -139,6 +139,44 @@
     }
   }
 
+  function redactTokenQuery(rawUrl) {
+    const raw = String(rawUrl || '');
+    if (!raw) return raw;
+    try {
+      const qIdx = raw.indexOf('?');
+      if (qIdx === -1) return raw;
+      const hashIdx = raw.indexOf('#', qIdx);
+      const base = raw.slice(0, qIdx);
+      const query = hashIdx === -1 ? raw.slice(qIdx + 1) : raw.slice(qIdx + 1, hashIdx);
+      const hash = hashIdx === -1 ? '' : raw.slice(hashIdx);
+      const redactedQuery = query
+        .split('&')
+        .map((pair) => {
+          const eqIdx = pair.indexOf('=');
+          if (eqIdx === -1) return pair;
+          const key = pair.slice(0, eqIdx);
+          const lower = key.toLowerCase();
+          if (
+            lower === 'token'
+            || lower === 'signature'
+            || lower === 'sig'
+            || lower === 'x-amz-signature'
+            || lower === 'x-amz-security-token'
+          ) {
+            return `${key}=REDACTED`;
+          }
+          return pair;
+        })
+        .join('&');
+      return `${base}?${redactedQuery}${hash}`;
+    } catch {
+      return raw.replace(
+        /([?&](?:token|signature|sig|x-amz-signature|x-amz-security-token)=)[^&#]*/gi,
+        '$1REDACTED',
+      );
+    }
+  }
+
   function authHeaders(extra = {}) {
     const headers = { 'X-Requested-With': 'XMLHttpRequest', ...extra };
     if (state.authToken) {
@@ -745,8 +783,11 @@
   }
 
   async function apiFetch(path, options = {}) {
-    const headers = authHeaders(options.headers || {});
-    return fetch(apiUrl(path), { ...options, headers });
+    const url = apiUrl(path);
+    const headers = isApiOriginUrl(url)
+      ? authHeaders(options.headers || {})
+      : { ...(options.headers || {}) };
+    return fetch(url, { ...options, headers });
   }
 
   function prefetchVideoManifest(video) {
@@ -1239,9 +1280,9 @@
     const full = apiUrl(relOrAbs);
     try {
       await navigator.clipboard.writeText(full);
-      logEvent('ok', `Copied ${label}: ${full}`, 'general');
+      logEvent('ok', `Copied ${label}: ${redactTokenQuery(full)}`, 'general');
     } catch {
-      logEvent('info', `${label}: ${full}`, 'general');
+      logEvent('info', `${label}: ${redactTokenQuery(full)}`, 'general');
     }
   }
 
@@ -1827,7 +1868,7 @@
     await destroyPlayers();
     clearStoryboard();
     switchTab('watch');
-    logEvent('info', `Loading custom ${state.protocol.toUpperCase()} stream: ${resolvedUrl}`, 'network');
+    logEvent('info', `Loading custom ${state.protocol.toUpperCase()} stream: ${redactTokenQuery(resolvedUrl)}`, 'network');
     if (state.protocol === 'dash') {
       await attachShakaDash(resolvedUrl);
     } else {
@@ -1863,7 +1904,7 @@
           if (dom.profilesFeedback) {
             dom.profilesFeedback.textContent = `HTTP ${probeRes.status}: ${msg}`;
           }
-          logEvent('err', `HLS manifest ${streamUrl} -> ${probeRes.status}: ${msg}`, 'error');
+          logEvent('err', `HLS manifest ${redactTokenQuery(streamUrl)} -> ${probeRes.status}: ${msg}`, 'error');
           return;
         }
       } catch (err) {
@@ -2096,7 +2137,7 @@
       dom.videoPlayer.src = streamUrl;
       dom.qualityHud.classList.remove('hidden');
       updateQualityUi();
-      logEvent('ok', `Attached native HLS stream: ${streamUrl}`, 'abr');
+      logEvent('ok', `Attached native HLS stream: ${redactTokenQuery(streamUrl)}`, 'abr');
       return;
     }
 
@@ -2712,6 +2753,7 @@
       const msg = await safeReadErrorMessage(compRes);
       throw new Error(`Complete multipart failed (${compRes.status}): ${msg}`);
     }
+    window.StreamUploadManager?.clearPersistedUploadParts?.(created.upload_id);
     state.upload.inFlight = false;
     updateUploadButtons();
     updateUploadProgress(file.size, file.size, 'Upload queued for processing');
@@ -2960,6 +3002,9 @@
     if (state.upload.xhr) {
       state.upload.xhr.abort();
     }
+    if (state.upload.uploadId) {
+      window.StreamUploadManager?.clearPersistedUploadParts?.(state.upload.uploadId);
+    }
     stopTranscodePolling();
     state.upload = {
       file: null,
@@ -3042,10 +3087,11 @@
 
   async function probeEndpoint(path, { rangeHeader = null, label = path } = {}) {
     const url = apiUrl(path);
-    dom.probeUrl.textContent = url;
+    dom.probeUrl.textContent = redactTokenQuery(url);
     try {
-      const headers = rangeHeader ? { Range: rangeHeader } : {};
-      const res = await fetch(url, { headers: authHeaders(headers) });
+      const baseHeaders = rangeHeader ? { Range: rangeHeader } : {};
+      const headers = isApiOriginUrl(url) ? authHeaders(baseHeaders) : baseHeaders;
+      const res = await fetch(url, { headers });
       dom.probeStatus.textContent = `${res.status} ${res.statusText}`;
       dom.probeCtype.textContent = res.headers.get('content-type') || '—';
       dom.probeCrange.textContent = res.headers.get('content-range') || '—';

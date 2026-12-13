@@ -1048,7 +1048,10 @@ impl MediaPipelineRunner {
         }
 
         if let Some(source_bytes) = self.transfer.source_size(manifest).await {
-            self.check_staging_headroom(source_bytes, &format!("source '{}'", manifest.source_key))?;
+            self.check_staging_headroom(
+                source_bytes,
+                &format!("source '{}'", manifest.source_key),
+            )?;
         }
 
         let input_ext = sanitize_extension(&manifest.source_ext);
@@ -1745,7 +1748,7 @@ impl MediaPipelineRunner {
             .transcode_chunk_video(
                 TranscodeRequest {
                     video_id: manifest.video_id.clone(),
-                    input_path: chunk_path,
+                    input_path: chunk_path.clone(),
                     output_dir: chunk_out_dir,
                     probe,
                     profiles,
@@ -1766,6 +1769,7 @@ impl MediaPipelineRunner {
             )
             .await
             .map_err(RunnerFailure::plain)?;
+        let _ = tokio::fs::remove_file(&chunk_path).await;
         stage_timings_ms.insert(
             "transcode".to_string(),
             u64::try_from(tx_started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -2872,8 +2876,7 @@ impl MediaPipelineRunner {
             self.config.min_free_staging_bytes,
         ) {
             self.metrics.record_worker_staging_pressure(true);
-            let defer_secs =
-                u64::try_from(self.config.retry_after_secs.clamp(5, 60)).unwrap_or(15);
+            let defer_secs = u64::try_from(self.config.retry_after_secs.clamp(5, 60)).unwrap_or(15);
             return Err(RunnerFailure {
                 err: CoreError::Storage(format!(
                     "insufficient staging disk space for {estimated_source_bytes} byte {source_desc}"

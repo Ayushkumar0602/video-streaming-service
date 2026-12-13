@@ -7,12 +7,11 @@ pub use stream_core::OsStagingDiskProbe;
 use stream_core::{CoreResult, StagingDiskProbe};
 use tracing::warn;
 
-/// Computes conservative staging disk requirement (`2.5x * source_bytes + headroom_bytes`)
-/// covering raw source staging plus multi-rendition CMAF outputs before upload.
+/// Computes conservative staging disk requirement (`3x * source_bytes + headroom_bytes`)
+/// covering raw source staging, intermediate splits/chunks, and multi-rendition CMAF outputs.
 pub fn required_scratch_bytes(expected_source_bytes: u64, headroom_bytes: u64) -> u64 {
     expected_source_bytes
-        .saturating_mul(2)
-        .saturating_add(expected_source_bytes / 2)
+        .saturating_mul(3)
         .saturating_add(headroom_bytes)
 }
 

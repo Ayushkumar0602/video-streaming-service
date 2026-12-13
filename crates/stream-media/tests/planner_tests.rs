@@ -213,3 +213,38 @@ fn planner_validates_inputs_and_intervals() {
         Err(CoreError::Validation(_))
     ));
 }
+
+#[test]
+fn planner_preserves_rational_ntsc_fps_accurately() {
+    let profiles = built_in_profiles();
+    for (fps, expected_rat, expected_str, expected_u32) in [
+        (24000.0 / 1001.0, (24000, 1001), "24000/1001", 24),
+        (23.976, (24000, 1001), "24000/1001", 24),
+        (30000.0 / 1001.0, (30000, 1001), "30000/1001", 30),
+        (29.97, (30000, 1001), "30000/1001", 30),
+        (60000.0 / 1001.0, (60000, 1001), "60000/1001", 60),
+        (59.94, (60000, 1001), "60000/1001", 60),
+    ] {
+        let probe = test_probe(1920, 1080, fps, true);
+        let plan = AbrLadderPlanner::plan_from_params(&probe, &profiles, 4, 2).unwrap();
+        assert_eq!(plan.target_fps, expected_u32);
+        assert_eq!(plan.target_fps_rational, Some(expected_rat));
+        assert_eq!(plan.ffmpeg_fps_arg(), expected_str);
+        assert!((plan.effective_fps() - fps).abs() < 0.001);
+    }
+
+    // max_fps=30 must NOT truncate 29.97 -> 30, while capping 59.94 -> 30.
+    let probe_2997 = test_probe(1920, 1080, 30000.0 / 1001.0, true);
+    let plan_2997_capped =
+        AbrLadderPlanner::plan_from_params_with_max_fps(&probe_2997, &profiles, 4, 2, Some(30))
+            .unwrap();
+    assert_eq!(plan_2997_capped.target_fps_rational, Some((30000, 1001)));
+    assert_eq!(plan_2997_capped.ffmpeg_fps_arg(), "30000/1001");
+
+    let probe_5994 = test_probe(1920, 1080, 60000.0 / 1001.0, true);
+    let plan_5994_capped =
+        AbrLadderPlanner::plan_from_params_with_max_fps(&probe_5994, &profiles, 4, 2, Some(30))
+            .unwrap();
+    assert_eq!(plan_5994_capped.target_fps_rational, Some((30, 1)));
+    assert_eq!(plan_5994_capped.ffmpeg_fps_arg(), "30");
+}

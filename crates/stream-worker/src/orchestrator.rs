@@ -449,7 +449,15 @@ impl PipelineOrchestrator {
         let force_abort = CancellationToken::new();
 
         if !shutdown.is_cancelled() {
-            self.run_deletion_sweep(&worker_id).await;
+            if let Ok(Some(guard)) = self
+                .deps
+                .metadata
+                .try_acquire_maintenance_leader(crate::maintenance::MAINTENANCE_LEADER_LOCK_ID)
+                .await
+            {
+                self.run_deletion_sweep(&worker_id).await;
+                guard.release().await;
+            }
         }
 
         loop {

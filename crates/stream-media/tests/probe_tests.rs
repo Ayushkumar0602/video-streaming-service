@@ -389,3 +389,38 @@ fn detected_encoder_serializes_to_canonical_ffmpeg_name() {
         "\"libx264\""
     );
 }
+
+#[test]
+fn parse_stream_timings_preserves_finite_negative_start_times() {
+    let json = r#"{
+      "streams": [
+        {
+          "codec_type": "video",
+          "codec_name": "h264",
+          "start_time": "-0.040000"
+        },
+        {
+          "codec_type": "audio",
+          "codec_name": "aac",
+          "start_time": "-0.100000"
+        }
+      ]
+    }"#;
+    let timing = FfprobeInspector::parse_stream_timings(json).unwrap();
+    assert!((timing.video_start_time - (-0.04)).abs() < 1e-6);
+    assert!((timing.audio_start_time.unwrap() - (-0.10)).abs() < 1e-6);
+    assert!((timing.av_start_offset_secs - 0.06).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn media_inspector_trait_probe_with_cancel_respects_pre_cancelled_token() {
+    let inspector: std::sync::Arc<dyn MediaInspector> =
+        std::sync::Arc::new(FfprobeInspector::new());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let err = inspector
+        .probe_with_cancel(std::path::Path::new("/nonexistent/file.mp4"), cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, CoreError::Cancelled);
+}

@@ -233,6 +233,7 @@ pub async fn retry_admin_job(
                     storage_location,
                     tenant_id,
                     attempt: Some(updated.attempt.max(1)),
+                    dispatch_generation: Some(updated.dispatch_generation.max(1)),
                 },
             );
             record_control_audit_event(

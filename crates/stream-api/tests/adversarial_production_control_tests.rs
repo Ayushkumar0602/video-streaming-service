@@ -378,6 +378,21 @@ async fn adversarial_encryption_oracle_cross_tenant_and_key_uri_leak_blocked() {
 
     let signer: Arc<dyn EdgeUrlSigner> =
         Arc::new(CloudflareHmacSigner::new(b"0123456789abcdef0123456789abcdef").unwrap());
+    let prev_master_key = std::env::var("STREAM_MASTER_KEY").ok();
+    struct MasterKeyRestore(Option<String>);
+    impl Drop for MasterKeyRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("STREAM_MASTER_KEY", v),
+                None => std::env::remove_var("STREAM_MASTER_KEY"),
+            }
+        }
+    }
+    let _master_guard = MasterKeyRestore(prev_master_key);
+    std::env::set_var(
+        "STREAM_MASTER_KEY",
+        "adv-jwt-hs256-master-secret-0123456789",
+    );
     let (state, metadata, _, _) = setup_adv_state(&dir, cfg, Some(signer), None, None).await;
     let app = build_router(state.clone(), None);
 
@@ -1462,7 +1477,7 @@ spec:
         .await
         .unwrap();
 
-    // Cross-tenant/global PATCH by t1 MUST return 403 Forbidden
+    // Cross-tenant/global PATCH by t1 MUST return 404 NotFound (no tenant profile enumeration)
     let patch_global = app
         .clone()
         .oneshot(
@@ -1476,7 +1491,7 @@ spec:
         )
         .await
         .unwrap();
-    assert_eq!(patch_global.status(), StatusCode::FORBIDDEN);
+    assert_eq!(patch_global.status(), StatusCode::NOT_FOUND);
 
     // Owner PATCH of own profile without re-submitting secrets MUST succeed (200 OK)
     let patch_own = app

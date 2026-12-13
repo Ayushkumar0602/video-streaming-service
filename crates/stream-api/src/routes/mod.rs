@@ -112,18 +112,26 @@ fn control_plane_base_router(state: AppState) -> Router {
         health_probe_routes()
     };
     if expose_admin {
-        router = router.route("/v1/diagnostics/logs", get(health::diagnostics_logs));
+        router = router.route(
+            "/v1/diagnostics/logs",
+            get(health::diagnostics_logs).layer(middleware::from_fn_with_state(
+                state.clone(),
+                rate_limit_middleware,
+            )),
+        );
     }
 
-    let worker_routes =
-        internal_workers::routes().layer(middleware::from_fn_with_state(
-            state.clone(),
-            rate_limit_middleware,
-        ));
+    let worker_routes = internal_workers::routes().layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit_middleware,
+    ));
+
+    if expose_internal_workers(&state.config) {
+        router = router.merge(worker_routes);
+    }
 
     router
         .merge(control_plane_routes)
-        .merge(worker_routes)
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,
@@ -159,6 +167,12 @@ fn attach_admin_hide_and_web_dir(
             .route("/v1/storage/{*path}", any(not_found_handler))
             .route("/v1/audit/events", any(not_found_handler))
             .route("/v1/diagnostics/logs", any(not_found_handler));
+        if !expose_internal_workers(&state.config) {
+            router = router
+                .route("/v1/internal/workers", any(not_found_handler))
+                .route("/v1/internal/workers/", any(not_found_handler))
+                .route("/v1/internal/workers/{*path}", any(not_found_handler));
+        }
         if !public_metrics_exposed(&state.config) {
             router = router.route("/metrics", any(not_found_handler));
         }
@@ -197,20 +211,28 @@ pub fn build_control_plane_router(state: AppState, web_dir: Option<PathBuf>) -> 
     attach_admin_hide_and_web_dir(router, &state, web_dir)
 }
 
+/// Determines whether `/v1/internal/workers/*` routes are exposed on the public control-plane
+/// listener. Disabled whenever `public_expose_admin = false` in hardened or dual-listener mode.
+fn expose_internal_workers(cfg: &stream_core::AppConfig) -> bool {
+    cfg.security.public_expose_admin
+        || (!cfg.security.hardened && cfg.security.admin_listen_addr.is_none())
+}
+
 /// Builds the dedicated admin control-plane HTTP router serving health probes, metrics,
 /// diagnostics logs, storage/audit/manifest/admin-ops endpoints, and optional `/admin` static UI.
 pub fn build_admin_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let metrics = Arc::clone(&state.metrics);
     let middleware_state = state.http_middleware_state();
-    let rate_limited_admin = admin_control_plane_routes().layer(middleware::from_fn_with_state(
-        state.clone(),
-        rate_limit_middleware,
-    ));
+    let rate_limited_admin = admin_control_plane_routes()
+        .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
+        .merge(internal_workers::routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ));
 
     let mut router = health_routes()
-        .route("/v1/diagnostics/logs", get(health::diagnostics_logs))
         .merge(rate_limited_admin)
-        .merge(internal_workers::routes())
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,

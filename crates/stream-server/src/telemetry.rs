@@ -28,13 +28,20 @@ impl OtelGuard {
     }
 }
 
+const OTEL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
+
 fn shutdown_otel_provider_blocking(provider: SdkTracerProvider) {
-    let _ = std::thread::Builder::new()
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    if std::thread::Builder::new()
         .name("otel-shutdown".to_string())
         .spawn(move || {
             let _ = provider.shutdown();
+            let _ = tx.send(());
         })
-        .map(|h| h.join());
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(OTEL_SHUTDOWN_TIMEOUT_SECS));
+    }
 }
 
 impl Drop for OtelGuard {

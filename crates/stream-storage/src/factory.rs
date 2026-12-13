@@ -147,6 +147,39 @@ impl AzureBlobSasSigner {
         })
     }
 
+    pub fn build_sas_string_to_sign(
+        &self,
+        key: &str,
+        permissions: &str,
+        now: DateTime<Utc>,
+        expires_in_secs: u64,
+    ) -> (String, String, String, String, String) {
+        let ttl = expires_in_secs.max(1) as i64;
+        let start = (now - ChronoDuration::seconds(30))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let expiry = (now + ChronoDuration::seconds(ttl))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let protocol = if self.endpoint.starts_with("http://") {
+            "https,http"
+        } else {
+            "https"
+        }
+        .to_string();
+        let clean_key = key.trim_start_matches('/').to_string();
+        let canonicalized_resource = format!(
+            "/blob/{}/{}/{}",
+            self.account_name, self.container, clean_key
+        );
+        let sv = "2022-11-02";
+        // Canonical string-to-sign for Blob Service SAS (`sv=2022-11-02`, resource `b`, 15 `\n` separators).
+        let string_to_sign = format!(
+            "{permissions}\n{start}\n{expiry}\n{canonicalized_resource}\n\n\n{protocol}\n{sv}\nb\n\n\n\n\n\n\n"
+        );
+        (string_to_sign, start, expiry, protocol, clean_key)
+    }
+
     pub fn sign_sas(
         &self,
         key: &str,
@@ -154,24 +187,9 @@ impl AzureBlobSasSigner {
         now: DateTime<Utc>,
         expires_in_secs: u64,
     ) -> CoreResult<String> {
-        let ttl = expires_in_secs.max(1) as i64;
-        let start = (now - ChronoDuration::seconds(30)).format("%Y-%m-%dT%H:%M:%SZ");
-        let expiry = (now + ChronoDuration::seconds(ttl)).format("%Y-%m-%dT%H:%M:%SZ");
-        let protocol = if self.endpoint.starts_with("http://") {
-            "https,http"
-        } else {
-            "https"
-        };
-        let clean_key = key.trim_start_matches('/');
-        let canonicalized_resource = format!(
-            "/blob/{}/{}/{}",
-            self.account_name, self.container, clean_key
-        );
         let sv = "2022-11-02";
-        // Canonical string-to-sign for Blob Service SAS (`sv=2022-11-02`, resource `b`).
-        let string_to_sign = format!(
-            "{permissions}\n{start}\n{expiry}\n{canonicalized_resource}\n\n\n{protocol}\n{sv}\nb\n\n\n\n\n\n"
-        );
+        let (string_to_sign, start, expiry, protocol, clean_key) =
+            self.build_sas_string_to_sign(key, permissions, now, expires_in_secs);
         let mut mac = HmacSha256::new_from_slice(&self.account_key)
             .map_err(|_| CoreError::External("invalid Azure SharedKey length".into()))?;
         mac.update(string_to_sign.as_bytes());
@@ -181,15 +199,15 @@ impl AzureBlobSasSigner {
             "{}/{}/{}",
             self.endpoint,
             self.container,
-            encode_uri_path(clean_key)
+            encode_uri_path(&clean_key)
         );
         let query = form_urlencoded(&[
             ("sv", sv),
-            ("st", &start.to_string()),
-            ("se", &expiry.to_string()),
+            ("st", &start),
+            ("se", &expiry),
             ("sr", "b"),
             ("sp", permissions),
-            ("spr", protocol),
+            ("spr", &protocol),
             ("sig", &sig),
         ]);
         Ok(format!("{base}?{query}"))
@@ -522,6 +540,38 @@ pub(crate) fn default_endpoint_and_region(
     Ok((endpoint, region))
 }
 
+fn env_non_empty_storage(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_azblob_env_creds(
+    endpoint_opt: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let account_name = env_non_empty_storage("AZURE_STORAGE_ACCOUNT_NAME")
+        .or_else(|| env_non_empty_storage("AZURE_STORAGE_ACCOUNT"))
+        .or_else(|| env_non_empty_storage("AZBLOB_ACCOUNT_NAME"))
+        .or_else(|| {
+            endpoint_opt.and_then(|ep| {
+                reqwest::Url::parse(ep).ok().and_then(|u| {
+                    u.host_str()
+                        .and_then(|h| h.strip_suffix(".blob.core.windows.net"))
+                        .filter(|s| !s.is_empty() && !s.contains('.'))
+                        .map(ToOwned::to_owned)
+                })
+            })
+        });
+    let account_key = env_non_empty_storage("AZURE_STORAGE_ACCOUNT_KEY")
+        .or_else(|| env_non_empty_storage("AZURE_STORAGE_ACCESS_KEY"))
+        .or_else(|| env_non_empty_storage("AZURE_STORAGE_MASTER_KEY"))
+        .or_else(|| env_non_empty_storage("AZBLOB_ACCOUNT_KEY"));
+    let sas_token = env_non_empty_storage("AZURE_STORAGE_SAS_TOKEN")
+        .or_else(|| env_non_empty_storage("AZURE_STORAGE_SAS_KEY"));
+    (account_name, account_key, sas_token)
+}
+
 #[cfg(feature = "azblob")]
 pub(crate) fn build_azblob_operator_from_config(cfg: &StorageConfig) -> CoreResult<Operator> {
     let bucket = cfg
@@ -535,14 +585,31 @@ pub(crate) fn build_azblob_operator_from_config(cfg: &StorageConfig) -> CoreResu
                     .into(),
             )
         })?;
-    let mut builder = Azblob::default().container(bucket);
-    if let Some(ep) = cfg
+    let ep_opt = cfg
         .s3_endpoint
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+        .map(|s| s.trim_end_matches('/').to_string());
+    let (account_name, account_key, sas_token) = resolve_azblob_env_creds(ep_opt.as_deref());
+    let resolved_ep = ep_opt.or_else(|| {
+        account_name
+            .as_deref()
+            .map(|acct| format!("https://{acct}.blob.core.windows.net"))
+    });
+
+    let mut builder = Azblob::default().container(bucket);
+    if let Some(ref ep) = resolved_ep {
+        validate_webhook_target_url("azblob.endpoint", ep, cfg.allow_private_endpoints)?;
         builder = builder.endpoint(ep);
+    }
+    if let Some(ref acct) = account_name {
+        builder = builder.account_name(acct);
+    }
+    if let Some(ref key) = account_key {
+        builder = builder.account_key(key);
+    } else if let Some(ref sas) = sas_token {
+        builder = builder.sas_token(sas);
     }
     Operator::new(builder).map_err(map_opendal_err)
 }
@@ -573,7 +640,23 @@ pub(crate) fn build_gcs_operator_from_config(cfg: &StorageConfig) -> CoreResult<
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        builder = builder.endpoint(ep);
+        let clean_ep = ep.trim_end_matches('/');
+        validate_webhook_target_url("gcs.endpoint", clean_ep, cfg.allow_private_endpoints)?;
+        builder = builder.endpoint(clean_ep);
+    }
+    if let Some(sa_json) = env_non_empty_storage("GOOGLE_SERVICE_ACCOUNT_KEY")
+        .or_else(|| env_non_empty_storage("GCS_SERVICE_ACCOUNT_JSON"))
+    {
+        builder = builder.credential(&sa_json);
+    } else if let Some(sa_path) = env_non_empty_storage("GOOGLE_APPLICATION_CREDENTIALS")
+        .or_else(|| env_non_empty_storage("GOOGLE_SERVICE_ACCOUNT_PATH"))
+    {
+        builder = builder.credential_path(&sa_path);
+    }
+    if let Some(token) =
+        env_non_empty_storage("GOOGLE_OAUTH2_TOKEN").or_else(|| env_non_empty_storage("GCS_TOKEN"))
+    {
+        builder = builder.token(token);
     }
     Operator::new(builder).map_err(map_opendal_err)
 }
@@ -583,6 +666,73 @@ pub(crate) fn build_gcs_operator_from_config(_cfg: &StorageConfig) -> CoreResult
     Err(CoreError::Validation(
         "GCS backend requested, but the 'gcs' Cargo feature is disabled".into(),
     ))
+}
+
+pub(crate) fn build_custom_presigner_from_config(
+    cfg: &StorageConfig,
+) -> CoreResult<Option<Arc<dyn CustomObjectPresigner>>> {
+    let Some(bucket) = cfg
+        .s3_bucket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    match cfg.backend {
+        StorageBackendKind::Azblob => {
+            #[cfg(feature = "azblob")]
+            {
+                let ep_opt = cfg
+                    .s3_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_end_matches('/').to_string());
+                let (account_name, account_key, _) = resolve_azblob_env_creds(ep_opt.as_deref());
+                let resolved_ep = ep_opt.or_else(|| {
+                    account_name
+                        .as_deref()
+                        .map(|acct| format!("https://{acct}.blob.core.windows.net"))
+                });
+                if let (Some(ep), Some(acct), Some(key)) = (resolved_ep, account_name, account_key)
+                {
+                    let signer = AzureBlobSasSigner::new(ep, bucket, acct, &key)?;
+                    return Ok(Some(Arc::new(signer)));
+                }
+            }
+            Ok(None)
+        }
+        StorageBackendKind::Gcs => {
+            #[cfg(feature = "gcs")]
+            {
+                let endpoint = cfg
+                    .s3_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_end_matches('/').to_string())
+                    .unwrap_or_else(|| "https://storage.googleapis.com".to_string());
+                let sa_json = env_non_empty_storage("GOOGLE_SERVICE_ACCOUNT_KEY")
+                    .or_else(|| env_non_empty_storage("GCS_SERVICE_ACCOUNT_JSON"))
+                    .or_else(|| {
+                        env_non_empty_storage("GOOGLE_APPLICATION_CREDENTIALS")
+                            .or_else(|| env_non_empty_storage("GOOGLE_SERVICE_ACCOUNT_PATH"))
+                            .and_then(|path| std::fs::read_to_string(path).ok())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(sa_json) = sa_json {
+                    let signer = GcsV4SignedUrlSigner::from_service_account_json(
+                        endpoint, bucket, &sa_json,
+                    )?;
+                    return Ok(Some(Arc::new(signer)));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 impl OpenDalStorage {
@@ -790,6 +940,22 @@ mod tests {
         ));
         assert!(url.contains("&sr=b&sp=r&"));
         assert!(url.contains("&sig="));
+
+        // Verify exact sv=2022-11-02 canonical string-to-sign (15 `\n` separators) and HMAC signature.
+        let (sts, start, expiry, protocol, clean_key) =
+            signer.build_sas_string_to_sign("videos/v1/master.m3u8", "r", now, 600);
+        assert_eq!(clean_key, "videos/v1/master.m3u8");
+        assert_eq!(sts.matches('\n').count(), 15);
+        assert_eq!(
+            sts,
+            format!(
+                "r\n{start}\n{expiry}\n/blob/acct1/media-bucket/videos/v1/master.m3u8\n\n\n{protocol}\n2022-11-02\nb\n\n\n\n\n\n\n"
+            )
+        );
+        let mut mac = HmacSha256::new_from_slice(b"0123456789abcdef0123456789abcdef").unwrap();
+        mac.update(sts.as_bytes());
+        let expected_sig = pct_encode(&BASE64_STANDARD.encode(mac.finalize().into_bytes()), true);
+        assert!(url.ends_with(&format!("&sig={expected_sig}")));
     }
 
     #[test]

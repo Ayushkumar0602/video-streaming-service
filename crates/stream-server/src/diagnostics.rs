@@ -100,6 +100,69 @@ fn is_captured_target(target: &str) -> bool {
     target.starts_with("stream_") || target.starts_with("tower_http")
 }
 
+fn is_sensitive_field_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "bearer"
+            | "secret"
+            | "password"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "x-api-key"
+            | "signature"
+            | "credential"
+            | "private_key"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_password")
+        || lower.ends_with("_key")
+        || lower.ends_with("_signature")
+}
+
+fn scrub_diagnostic_secrets(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for marker in [
+        "Bearer ",
+        "bearer ",
+        "token=",
+        "signature=",
+        "Signature=",
+        "X-Amz-Signature=",
+        "x-amz-signature=",
+        "X-Amz-Security-Token=",
+        "x-amz-security-token=",
+        "password=",
+        "secret=",
+        "api_key=",
+    ] {
+        out = redact_marker_values(&out, marker);
+    }
+    out
+}
+
+fn redact_marker_values(input: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(marker) {
+        let start = cursor + rel;
+        let val_start = start + marker.len();
+        out.push_str(&input[cursor..val_start]);
+        let rest = &input[val_start..];
+        let val_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
+            })
+            .unwrap_or(rest.len());
+        out.push_str("[redacted]");
+        cursor = val_start + val_end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 #[derive(Default)]
 struct EventFieldVisitor {
     message: Option<String>,
@@ -108,10 +171,15 @@ struct EventFieldVisitor {
 
 impl EventFieldVisitor {
     fn push_value(&mut self, field: &Field, rendered: String) {
-        if field.name() == "message" {
-            self.message = Some(rendered);
+        let redacted = if is_sensitive_field_name(field.name()) {
+            "[redacted]".to_string()
         } else {
-            self.fields.push(format!("{}={rendered}", field.name()));
+            scrub_diagnostic_secrets(&rendered)
+        };
+        if field.name() == "message" {
+            self.message = Some(redacted);
+        } else {
+            self.fields.push(format!("{}={redacted}", field.name()));
         }
     }
 
@@ -214,5 +282,33 @@ mod tests {
         assert!(logs[2].message.contains("stream artifact served"));
         assert!(logs[2].message.contains("video_id=vid-1"));
         assert!(logs[2].message.contains("status=200"));
+    }
+
+    #[test]
+    fn ring_log_layer_scrubs_sensitive_fields_and_url_token_patterns() {
+        let store = Arc::new(RingDiagnosticsLogStore::new(10));
+        let subscriber = tracing_subscriber::registry().with(RingLogLayer::new(
+            Arc::clone(&store) as Arc<dyn DiagnosticsLogStore>
+        ));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "stream_api::routes::auth",
+                token = "super-secret-jwt-token",
+                api_key = "sk-live-secret-123",
+                auth_header = "Bearer my-bearer-secret",
+                "rejected https://cdn.example.com/seg.m4s?token=signed-pb-secret&Signature=aws-sig-secret"
+            );
+        });
+
+        let logs = store.recent(10);
+        assert_eq!(logs.len(), 1);
+        let msg = &logs[0].message;
+        assert!(!msg.contains("super-secret-jwt-token"), "{msg}");
+        assert!(!msg.contains("sk-live-secret-123"), "{msg}");
+        assert!(!msg.contains("my-bearer-secret"), "{msg}");
+        assert!(!msg.contains("signed-pb-secret"), "{msg}");
+        assert!(!msg.contains("aws-sig-secret"), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
     }
 }

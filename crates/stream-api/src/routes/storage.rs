@@ -365,16 +365,16 @@ pub async fn upsert_storage_profile(
         req.tenant_id.as_deref(),
         "configure storage profile",
     )?;
-    if state.auth.is_enforced() && !scope.is_admin() {
+    if state.auth.is_enforced() && !crate::state::is_global_admin(&scope) {
         if let Some(existing) = state
             .metadata
             .get_storage_profile(&id.trim().to_ascii_lowercase())
             .await?
         {
             if existing.tenant_id.as_deref() != tenant_id.as_deref() {
-                return Err(ApiError(CoreError::Forbidden(
-                    "cannot overwrite global or another tenant's storage profile".into(),
-                )));
+                return Err(ApiError(CoreError::NotFound(format!(
+                    "storage profile '{id}'"
+                ))));
             }
         }
     }
@@ -420,7 +420,7 @@ pub async fn patch_storage_profile_settings(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
-    let actor_tenant = if state.auth.is_enforced() && !scope.is_admin() {
+    let actor_tenant = if state.auth.is_enforced() && !crate::state::is_global_admin(&scope) {
         resolve_profile_tenant_scope(
             &state,
             &headers,
@@ -436,7 +436,11 @@ pub async fn patch_storage_profile_settings(
     let registry = profile_registry(&state)?;
     let summary = registry
         .update_profile_settings(&id, patch, actor_tenant.as_deref())
-        .await?;
+        .await
+        .map_err(|err| match err {
+            CoreError::Forbidden(_) => CoreError::NotFound(format!("storage profile '{id}'")),
+            other => other,
+        })?;
     state.manifest_cache.invalidate_all();
     record_control_audit_event(
         &state,
@@ -477,7 +481,11 @@ pub async fn delete_storage_profile(
     let registry = profile_registry(&state)?;
     registry
         .delete_profile(&id, &scope, state.auth.is_enforced())
-        .await?;
+        .await
+        .map_err(|err| match err {
+            CoreError::Forbidden(_) => CoreError::NotFound(format!("storage profile '{id}'")),
+            other => other,
+        })?;
     state.manifest_cache.invalidate_all();
     record_control_audit_event(
         &state,
@@ -513,7 +521,7 @@ pub async fn set_default_storage_profile(
         .get_storage_profile(&id.trim().to_ascii_lowercase())
         .await?
         .ok_or_else(|| ApiError(CoreError::NotFound(format!("storage profile '{id}'"))))?;
-    let target_tenant = if state.auth.is_enforced() && !scope.is_admin() {
+    let target_tenant = if state.auth.is_enforced() && !crate::state::is_global_admin(&scope) {
         let caller_tid = scope
             .tenant_id
             .as_deref()
@@ -659,12 +667,12 @@ async fn resolve_profile_target(
             action_desc,
         )?;
         if state.auth.is_enforced()
-            && !scope.is_admin()
+            && !crate::state::is_global_admin(scope)
             && existing.tenant_id.as_deref() != caller_tenant.as_deref()
         {
-            return Err(ApiError(CoreError::Forbidden(
-                "cannot access storage profile belonging to global scope or another tenant".into(),
-            )));
+            return Err(ApiError(CoreError::NotFound(format!(
+                "storage profile '{id_norm}'"
+            ))));
         }
         let storage = state
             .storage_resolver
@@ -942,7 +950,7 @@ pub async fn list_audit_events(
     require_admin_access(&state, &headers, &scope, "inspect security audit events")?;
 
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let tenant_filter = if state.auth.is_enforced() && !scope.is_admin() {
+    let tenant_filter = if state.auth.is_enforced() && !crate::state::is_global_admin(&scope) {
         scope.tenant_id.as_deref()
     } else {
         None
@@ -966,7 +974,7 @@ pub async fn get_storage_status(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
-    if state.config.security.hardened {
+    if state.auth.is_enforced() || state.config.security.hardened {
         crate::state::require_operator_access(&state, &headers, &scope, "inspect storage status")?;
     }
 

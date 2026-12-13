@@ -35,6 +35,7 @@ fn sample_plan() -> AbrPlan {
             },
         ],
         target_fps: 30,
+        target_fps_rational: None,
         max_fps: None,
         include_audio: true,
         segment_duration_secs: 2,
@@ -113,7 +114,7 @@ fn direct_cmaf_concat_args_omit_faststart_and_enforce_whitelists() {
     let joined = args.join(" ");
     assert!(joined.contains("-protocol_whitelist file,pipe"));
     assert!(joined.contains(&format!("-format_whitelist {CONCAT_FORMAT_WHITELIST}")));
-    assert!(joined.contains("-f concat -safe 0 -i /tmp/chunks/concat_720p.txt"));
+    assert!(joined.contains("-f concat -safe 1 -i /tmp/chunks/concat_720p.txt"));
     assert!(joined.contains("-c copy"));
     assert!(joined.contains("/tmp/out/video_720p.mp4"));
 
@@ -150,6 +151,7 @@ fn chunk_video_args_omit_faststart_while_single_pass_retains_faststart() {
             preset: "veryfast",
             threads: 2,
             supports_hw_scale: true,
+            tonemap_hdr: false,
         },
     );
     assert!(!hw_chunk_args.contains(&"+faststart".to_string()));
@@ -324,6 +326,40 @@ async fn concat_chunk_rungs_and_packagers_validate_inputs_before_spawning() {
         .await
         .unwrap_err();
     assert!(matches!(shaka_err, CoreError::Validation(_)));
+
+    // Symlink inside chunks_root_dir must be rejected before spawning concat ffmpeg.
+    #[cfg(unix)]
+    {
+        let real_chunk = dir.path().join("real_chunk.mp4");
+        std::fs::write(&real_chunk, b"dummy").unwrap();
+        let sym_sub = dir.path().join("out_0000");
+        std::fs::create_dir_all(&sym_sub).unwrap();
+        let sym_chunk = sym_sub.join("video_360p.mp4");
+        std::os::unix::fs::symlink(&real_chunk, &sym_chunk).unwrap();
+        let sym_err = transcoder
+            .concat_chunk_rungs(
+                ConcatChunksRequest {
+                    video_id: "vid_sym".to_string(),
+                    chunks_root_dir: dir.path().to_path_buf(),
+                    output_dir: dir.path().join("out_sym"),
+                    include_audio: false,
+                    rungs: vec![ConcatRungSpec {
+                        profile_name: "360p".to_string(),
+                        codec: Codec::H264,
+                        width: 640,
+                        height: 360,
+                        bitrate_kbps: 800,
+                        audio_kbps: None,
+                        fps: Some(30),
+                        chunk_rel_paths: vec![PathBuf::from("out_0000/video_360p.mp4")],
+                    }],
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(sym_err, CoreError::Validation(_)));
+    }
 }
 
 #[tokio::test]

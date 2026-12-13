@@ -107,9 +107,19 @@ pub struct ComputeAttachmentSpec {
     #[serde(default)]
     pub k8s_node_selector: BTreeMap<String, String>,
     pub k8s_ttl_seconds_after_finished: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_run_as_user: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_active_deadline_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_scratch_dir_env: Option<String>,
     pub worker_image: Option<String>,
     pub ecs_cluster: Option<String>,
     pub ecs_task_definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecs_container_name: Option<String>,
+    #[serde(default)]
+    pub ecs_spot_fallback: bool,
     pub ecs_region: Option<String>,
     pub ecs_launch_type: Option<String>,
     #[serde(default)]
@@ -151,9 +161,14 @@ impl Default for ComputeAttachmentSpec {
             k8s_scratch_size_limit: None,
             k8s_node_selector: BTreeMap::new(),
             k8s_ttl_seconds_after_finished: None,
+            k8s_run_as_user: None,
+            k8s_active_deadline_secs: None,
+            k8s_scratch_dir_env: None,
             worker_image: None,
             ecs_cluster: None,
             ecs_task_definition: None,
+            ecs_container_name: None,
+            ecs_spot_fallback: false,
             ecs_region: None,
             ecs_launch_type: None,
             ecs_subnets: Vec::new(),
@@ -894,16 +909,24 @@ pub fn validate_compute_attachment(
                 ));
             }
             if let Some(ref ep) = compute.k8s_api_endpoint {
-                validate_webhook_target_url(
+                let parsed_ep = validate_webhook_target_url(
                     "spec.compute.k8s_api_endpoint",
                     ep,
                     allow_private_endpoints,
                 )?;
-                let trimmed = ep.trim();
-                let is_remote_https = trimmed.starts_with("https://")
-                    && !trimmed.contains("127.0.0.1")
-                    && !trimmed.contains("localhost")
-                    && !trimmed.contains("kubernetes.default.svc");
+                let host_lower = parsed_ep.host.trim().to_ascii_lowercase();
+                let is_loopback =
+                    host_lower == "127.0.0.1" || host_lower == "::1" || host_lower == "localhost";
+                if !parsed_ep.is_https && !is_loopback {
+                    return Err(CoreError::Validation(
+                        "spec.compute.k8s_api_endpoint must use https:// for non-loopback hosts"
+                            .into(),
+                    ));
+                }
+                let is_local_or_incluster = is_loopback
+                    || host_lower == "kubernetes.default.svc"
+                    || host_lower == "kubernetes.default.svc.cluster.local";
+                let is_remote_https = parsed_ep.is_https && !is_local_or_incluster;
                 let has_ca_or_token = compute
                     .k8s_ca_cert_pem
                     .as_deref()
@@ -1197,10 +1220,16 @@ pub fn validate_storage_profile(
 ) -> CoreResult<Vec<String>> {
     let mut warnings = Vec::new();
     let id = profile.id.trim().to_ascii_lowercase();
-    if id.is_empty() {
-        return Err(CoreError::Validation(
-            "storage profile id must not be empty".into(),
-        ));
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(CoreError::Validation(format!(
+            "storage profile id '{}' must match ^[a-z0-9-_]{{1,64}}$",
+            profile.id.trim()
+        )));
     }
     let provider = profile.provider.trim().to_ascii_lowercase();
     if !matches!(provider.as_str(), "local" | "s3" | "r2" | "azblob" | "gcs") {
@@ -1363,6 +1392,15 @@ impl RuntimePolicyResource {
 
     /// Validates schema version, kind, `metadata.name`, IdP config, and media defaults.
     pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        self.validate_with_custom_profiles(allow_private_endpoints, &[])
+    }
+
+    /// Validates runtime policy allowing statically configured custom ABR profiles.
+    pub fn validate_with_custom_profiles(
+        &self,
+        allow_private_endpoints: bool,
+        custom_profile_names: &[String],
+    ) -> CoreResult<Vec<String>> {
         validate_api_version(&self.api_version)?;
         validate_expected_kind(&self.kind, RUNTIME_POLICY_KIND)?;
         validate_non_empty_metadata_name(&self.metadata, RUNTIME_POLICY_KIND)?;
@@ -1373,9 +1411,17 @@ impl RuntimePolicyResource {
             effective_auth_idp(&self.spec.auth_idp, self.spec.playback_plane.as_ref()).as_ref(),
             allow_private_endpoints,
         )?;
-        validate_media_defaults(&self.spec.media_defaults)?;
+        validate_media_defaults_with_custom(&self.spec.media_defaults, custom_profile_names)?;
         validate_abr_player_policy(&self.spec.abr_player)?;
         validate_edge_delivery_policy(&self.spec.edge_delivery)?;
+        crate::config::validate_csp_values(
+            "spec.security.embed_frame_ancestors",
+            &self.spec.security.embed_frame_ancestors,
+        )?;
+        crate::config::validate_csp_values(
+            "spec.security.csp_extra_media_origins",
+            &self.spec.security.csp_extra_media_origins,
+        )?;
         if let Some(ref distributed) = self.spec.distributed_transcode {
             validate_distributed_transcode(distributed)?;
         }
@@ -1495,10 +1541,23 @@ impl ManifestResource {
 
     /// Validates this resource against schema, field constraints, and SSRF URL safety.
     pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        self.validate_with_custom_profiles(allow_private_endpoints, &[])
+    }
+
+    /// Validates this resource allowing statically configured custom ABR profiles.
+    pub fn validate_with_custom_profiles(
+        &self,
+        allow_private_endpoints: bool,
+        custom_profile_names: &[String],
+    ) -> CoreResult<Vec<String>> {
         match self {
-            Self::Deployment(m) => m.validate(allow_private_endpoints),
+            Self::Deployment(m) => {
+                m.validate_with_custom_profiles(allow_private_endpoints, custom_profile_names)
+            }
             Self::StorageProfile(r) => r.validate(allow_private_endpoints),
-            Self::RuntimePolicy(r) => r.validate(allow_private_endpoints),
+            Self::RuntimePolicy(r) => {
+                r.validate_with_custom_profiles(allow_private_endpoints, custom_profile_names)
+            }
             Self::DispatchPolicy(r) => r.validate(allow_private_endpoints),
             Self::TenantQuota(r) => r.validate(allow_private_endpoints),
         }
@@ -1618,11 +1677,35 @@ pub fn validate_manifest_stream(
     resources: &[ManifestResource],
     allow_private_endpoints: bool,
 ) -> CoreResult<Vec<String>> {
+    validate_manifest_stream_with_options(
+        resources,
+        allow_private_endpoints,
+        allow_private_endpoints,
+        &[],
+    )
+}
+
+/// Validates every resource in a parsed stream with separate storage vs webhook/control SSRF flags
+/// and statically configured custom ABR profiles.
+pub fn validate_manifest_stream_with_options(
+    resources: &[ManifestResource],
+    allow_private_storage_endpoints: bool,
+    allow_private_webhook_urls: bool,
+    custom_profile_names: &[String],
+) -> CoreResult<Vec<String>> {
     let mut warnings = Vec::new();
     for resource in resources {
         match resource {
             ManifestResource::StorageProfile(sp) => sp.validate_envelope()?,
-            other => warnings.extend(other.validate(allow_private_endpoints)?),
+            ManifestResource::Deployment(m) => warnings.extend(m.validate_with_options(
+                allow_private_storage_endpoints,
+                allow_private_webhook_urls,
+                custom_profile_names,
+            )?),
+            other => warnings.extend(other.validate_with_custom_profiles(
+                allow_private_webhook_urls,
+                custom_profile_names,
+            )?),
         }
     }
 
@@ -1632,7 +1715,7 @@ pub fn validate_manifest_stream(
     });
     warnings.extend(validate_storage_profiles_batch(
         standalone_profiles,
-        allow_private_endpoints,
+        allow_private_storage_endpoints,
     )?);
 
     let standalone_quotas = resources.iter().filter_map(|res| match res {
@@ -1682,9 +1765,32 @@ impl PlatformManifestV1 {
 
     /// Validates schema version, compute/storage attachments, secret references, and SSRF URL safety.
     pub fn validate(&self, allow_private_endpoints: bool) -> CoreResult<Vec<String>> {
+        self.validate_with_custom_profiles(allow_private_endpoints, &[])
+    }
+
+    /// Validates manifest allowing statically configured custom ABR profiles.
+    pub fn validate_with_custom_profiles(
+        &self,
+        allow_private_endpoints: bool,
+        custom_profile_names: &[String],
+    ) -> CoreResult<Vec<String>> {
+        self.validate_with_options(
+            allow_private_endpoints,
+            allow_private_endpoints,
+            custom_profile_names,
+        )
+    }
+
+    /// Validates manifest with separate storage vs webhook/control SSRF flags and custom profiles.
+    pub fn validate_with_options(
+        &self,
+        allow_private_storage_endpoints: bool,
+        allow_private_webhook_urls: bool,
+        custom_profile_names: &[String],
+    ) -> CoreResult<Vec<String>> {
         validate_api_version(&self.api_version)?;
         validate_expected_kind(&self.kind, MANIFEST_KIND)?;
-        validate_compute_attachment(&self.spec.compute, allow_private_endpoints)?;
+        validate_compute_attachment(&self.spec.compute, allow_private_webhook_urls)?;
 
         match self
             .spec
@@ -1694,7 +1800,7 @@ impl PlatformManifestV1 {
             .to_ascii_lowercase()
             .as_str()
         {
-            "sql_poll" | "sqs" | "redis_streams" => {}
+            "sql_poll" | "redis_streams" | "http_bridge" => {}
             other => {
                 return Err(CoreError::Validation(format!(
                     "unsupported spec.job_queue.provider '{other}'"
@@ -1707,11 +1813,19 @@ impl PlatformManifestV1 {
         }
         validate_auth_idp_attachment(
             effective_auth_idp(&self.spec.auth_idp, self.spec.playback_plane.as_ref()).as_ref(),
-            allow_private_endpoints,
+            allow_private_webhook_urls,
         )?;
-        validate_media_defaults(&self.spec.media_defaults)?;
+        validate_media_defaults_with_custom(&self.spec.media_defaults, custom_profile_names)?;
         validate_abr_player_policy(&self.spec.abr_player)?;
         validate_edge_delivery_policy(&self.spec.edge_delivery)?;
+        crate::config::validate_csp_values(
+            "spec.security.embed_frame_ancestors",
+            &self.spec.security.embed_frame_ancestors,
+        )?;
+        crate::config::validate_csp_values(
+            "spec.security.csp_extra_media_origins",
+            &self.spec.security.csp_extra_media_origins,
+        )?;
         if let Some(ref distributed) = self.spec.distributed_transcode {
             validate_distributed_transcode(distributed)?;
         }
@@ -1719,7 +1833,10 @@ impl PlatformManifestV1 {
             validate_tenant_quotas_batch(quotas.iter())?;
         }
 
-        validate_storage_profiles_batch(self.spec.storage_profiles.iter(), allow_private_endpoints)
+        validate_storage_profiles_batch(
+            self.spec.storage_profiles.iter(),
+            allow_private_storage_endpoints,
+        )
     }
 }
 
@@ -1741,7 +1858,7 @@ spec:
     worker_image: ghcr.io/example/stream-server:v1
     max_concurrent_jobs: 8
   job_queue:
-    provider: sqs
+    provider: http_bridge
     queue_name: stream-transcode
   storage_profiles:
     - id: r2
@@ -2235,5 +2352,46 @@ spec:
         let mut cfg = crate::AppConfig::default();
         cfg.transcoder.encryption_mode = "cenc_clear_key".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn platform_manifest_queue_provider_matches_config_backend_and_host_checks() {
+        let mut manifest = PlatformManifestV1::default();
+        manifest.spec.job_queue.provider = "sqs".into();
+        assert!(manifest.validate(false).is_err());
+
+        for valid_provider in ["sql_poll", "redis_streams", "http_bridge"] {
+            manifest.spec.job_queue.provider = valid_provider.into();
+            manifest.validate(false).expect("supported provider passes");
+        }
+
+        let http_evil_localhost = ComputeAttachmentSpec {
+            topology: "eks".into(),
+            worker_executor: "kubernetes_job".into(),
+            worker_image: Some("ghcr.io/example/worker:v1".into()),
+            k8s_api_endpoint: Some("http://evil.com/localhost".into()),
+            ..ComputeAttachmentSpec::default()
+        };
+        assert!(validate_compute_attachment(&http_evil_localhost, false).is_err());
+
+        let https_evil_k8s_path = ComputeAttachmentSpec {
+            topology: "eks".into(),
+            worker_executor: "kubernetes_job".into(),
+            worker_image: Some("ghcr.io/example/worker:v1".into()),
+            k8s_api_endpoint: Some("https://evil.com/kubernetes.default.svc".into()),
+            ..ComputeAttachmentSpec::default()
+        };
+        assert!(validate_compute_attachment(&https_evil_k8s_path, false).is_err());
+
+        let mut bad_prof = StorageProfileManifestSpec::default();
+        bad_prof.id = "bad profile!".into();
+        bad_prof.provider = "local".into();
+        assert!(validate_storage_profile(&bad_prof, false, &[]).is_err());
+
+        manifest.spec.media_defaults.profiles = vec!["custom-4k".into()];
+        assert!(manifest.validate(false).is_err());
+        manifest
+            .validate_with_custom_profiles(false, &["custom-4k".to_string()])
+            .expect("custom profile passed to validate_media_defaults should succeed");
     }
 }

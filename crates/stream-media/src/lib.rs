@@ -9,10 +9,10 @@ pub mod splitter;
 pub mod transcoder;
 
 pub use hw::{
-    build_encoder_probe_args, build_hw_scale_probe_args, detect_capabilities, has_filter,
-    has_hwaccel, hw_scale_filter_name, hwaccel_name, probe_encoder_usable, select_encoder,
-    supports_hw_scale_from_filters, supports_hw_scale_from_probes, DetectedEncoder,
-    MediaCapabilities, DEFAULT_VAAPI_DEVICE,
+    build_encoder_probe_args, build_hw_scale_probe_args, cuda_device_index, detect_capabilities,
+    has_filter, has_hwaccel, hw_scale_filter_name, hwaccel_name, probe_encoder_usable,
+    select_encoder, supports_hw_scale_from_filters, supports_hw_scale_from_probes,
+    DetectedEncoder, MediaCapabilities, DEFAULT_CUDA_DEVICE_INDEX, DEFAULT_VAAPI_DEVICE,
 };
 pub use packager::{
     build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout,
@@ -20,17 +20,21 @@ pub use packager::{
     build_shaka_args_for_layout, h264_codec_tag, normalize_shaka_mpd_base_urls, select_packager,
     AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
 };
-pub use planner::{can_remux_compatible_rung, AbrLadderPlanner, AbrPlan, PlannedRung};
-pub use probe::FfprobeInspector;
+pub use planner::{
+    can_remux_compatible_rung, can_remux_compatible_rung_with_constraints, AbrLadderPlanner,
+    AbrPlan, PlannedRung, RemuxConstraints,
+};
+pub use probe::{FfprobeInspector, SourceStreamTiming};
 pub use process::{
     harden_ffmpeg_input_args, harden_user_media_input_args, run_sandboxed_command,
-    validate_local_media_input_path, SandboxedOutput, StdoutLineCallback, SubprocessLimits,
-    CONCAT_FORMAT_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
+    validate_existing_media_input_path, validate_local_media_input_path, SandboxedOutput,
+    StdoutLineCallback, SubprocessLimits, CONCAT_FORMAT_WHITELIST, USER_MEDIA_FORMAT_WHITELIST,
 };
 pub use splitter::{
-    build_audio_extract_args, build_chunk_video_args, build_chunk_video_args_with_hw_options,
-    build_chunk_video_args_with_options, build_concat_args, build_concat_list_content,
-    build_direct_cmaf_concat_args, build_gop_split_args, should_split_transcode,
+    build_audio_extract_args, build_audio_extract_args_with_start_offset, build_chunk_video_args,
+    build_chunk_video_args_with_hw_options, build_chunk_video_args_with_options, build_concat_args,
+    build_concat_list_content, build_direct_cmaf_concat_args, build_gop_split_args,
+    build_gop_split_args_with_reset, should_split_for_gop_density, should_split_transcode,
 };
 pub use transcoder::{
     build_ffmpeg_args, build_ffmpeg_args_with_hw_options, build_ffmpeg_args_with_options,

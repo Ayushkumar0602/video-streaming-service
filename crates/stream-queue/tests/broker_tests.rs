@@ -168,7 +168,11 @@ async fn serve_mock_redis_conn<S>(
             }
             "XADD" => {
                 let mut job_id = String::new();
-                let mut i = 3;
+                let mut i = text_args
+                    .iter()
+                    .position(|s| s == "*")
+                    .map(|pos| pos + 1)
+                    .unwrap_or(3);
                 while i + 1 < text_args.len() {
                     if text_args[i] == "job_id" {
                         job_id = text_args[i + 1].clone();
@@ -205,7 +209,7 @@ async fn serve_mock_redis_conn<S>(
                     write_half.write_all(b"*-1\r\n").await.unwrap();
                 }
             }
-            "XACK" => {
+            "XACK" | "XDEL" => {
                 write_half.write_all(b":1\r\n").await.unwrap();
             }
             _ => {

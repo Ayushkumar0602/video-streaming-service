@@ -2638,3 +2638,131 @@ async fn sqlite_tenant_quotas_crud_wildcard_fallback_and_atomic_reservation() {
         .unwrap();
     assert_eq!(eff_reverted.tenant_id, "*");
 }
+
+#[tokio::test]
+async fn tenant_usage_counters_track_chunks_renditions_deletions_and_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("quota_counters.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let store = SqliteMetadataStore::connect_and_migrate(&db_url)
+        .await
+        .unwrap();
+    let now = Utc::now();
+
+    store
+        .upsert_tenant_quota(&stream_core::TenantQuotaPolicy {
+            tenant_id: "tenant-cnt".into(),
+            max_storage_bytes: Some(1_000),
+            max_concurrent_uploads: Some(5),
+            max_active_jobs: Some(5),
+            max_video_duration_secs: None,
+            max_source_pixels: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let mut vid = VideoAsset::new_vod("vid_cnt_1", None, None, None);
+    vid.tenant_id = Some("tenant-cnt".into());
+    let mut up = test_upload("up_cnt_1", "vid_cnt_1", 0);
+    up.received_bytes = 0;
+    up.completed = false;
+    store
+        .check_and_reserve_tenant_quota(&vid, &up, None)
+        .await
+        .unwrap();
+
+    // Commit 600-byte chunk -> allowed; subsequent 500-byte chunk -> QuotaExceeded (1100 > 1000)
+    store
+        .acquire_upload_writer("up_cnt_1", 0, "tok-1", 60)
+        .await
+        .unwrap();
+    store
+        .record_upload_chunk_with_quota_check("up_cnt_1", "tok-1", 0, 600, None)
+        .await
+        .unwrap();
+    let quota_err = store
+        .record_upload_chunk_with_quota_check("up_cnt_1", "tok-1", 600, 1100, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(quota_err, CoreError::QuotaExceeded(_)));
+
+    let counter_after_chunk: i64 = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = 'tenant-cnt'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(counter_after_chunk, 600);
+
+    // save_renditions increments counter by 250
+    store
+        .save_renditions(
+            "vid_cnt_1",
+            &[Rendition {
+                id: "rend_cnt_1".into(),
+                video_id: "vid_cnt_1".into(),
+                profile_name: "360p".into(),
+                codec: Codec::H264,
+                audio_codec: Some(AudioCodec::Aac),
+                width: 640,
+                height: 360,
+                bitrate_kbps: 800,
+                audio_kbps: Some(128),
+                playlist_key: "videos/vid_cnt_1/cmaf/v_360p/playlist.m3u8".into(),
+                size_bytes: Some(250),
+                created_at: now,
+            }],
+        )
+        .await
+        .unwrap();
+    let counter_after_rend: i64 = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = 'tenant-cnt'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(counter_after_rend, 850);
+
+    // Simulate drift and verify reconcile_tenant_usage_counters repairs it
+    sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 999999 WHERE tenant_id = 'tenant-cnt'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store
+        .reconcile_tenant_usage_counters(Utc::now())
+        .await
+        .unwrap();
+    let reconciled: i64 = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = 'tenant-cnt'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(reconciled, 850);
+
+    // enqueue_video_deletion decrements counter back to 0 cleanly
+    let del_job = stream_core::DeletionJobRecord {
+        id: "del_cnt_1".into(),
+        video_id: "vid_cnt_1".into(),
+        tenant_id: Some("tenant-cnt".into()),
+        storage_location: "local".into(),
+        upload_id: Some("up_cnt_1".into()),
+        multipart_upload_id: None,
+        status: stream_core::DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.enqueue_video_deletion(&del_job).await.unwrap();
+    let counter_after_delete: i64 = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = 'tenant-cnt'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(counter_after_delete, 0);
+}

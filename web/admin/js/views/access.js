@@ -449,7 +449,11 @@ export function renderAuthPolicy(policy, whoami) {
 
   if (!policy) return;
   el('acl-policy-version').textContent = `v${policy.version}`;
-  const modeInput = document.querySelector(`input[name="acl-mode"][value="${policy.mode}"]`);
+  const modeVal = String(policy.mode || 'disabled');
+  const escapedMode = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(modeVal)
+    : modeVal.replace(/[^a-zA-Z0-9_-]/g, '');
+  const modeInput = document.querySelector(`input[name="acl-mode"][value="${escapedMode}"]`);
   if (modeInput) modeInput.checked = true;
 
   el('acl-allow-public-streams').checked = Boolean(policy.allow_public_streams);

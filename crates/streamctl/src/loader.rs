@@ -12,6 +12,15 @@ use stream_core::{parse_manifest_stream, validate_manifest_stream, ManifestResou
 use crate::error::{CliError, CliResult};
 
 const MAX_DIR_DEPTH: usize = 32;
+pub const MAX_MANIFEST_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Options controlling recursive loading, SSRF validation, and env allowlist policy.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestLoadOptions {
+    pub recursive: bool,
+    pub allow_private_urls: bool,
+    pub env_allowlist: Vec<String>,
+}
 
 /// Loaded, validated, and topologically sorted manifest bundle ready for `diff` or `apply`.
 #[derive(Clone, PartialEq, Eq)]
@@ -81,7 +90,33 @@ fn serialize_manifest_stream<'a>(
 /// - Missing or empty/whitespace-only values fail strictly with [`CliError::Validation`].
 /// - Unclosed `${` or invalid placeholder names fail loudly as syntax errors.
 /// - Non-placeholder `$` (e.g. `$foo`, `$$`, trailing `$`) is left untouched.
-pub fn expand_env_vars<F>(raw: &str, mut lookup: F) -> CliResult<String>
+pub fn expand_env_vars<F>(raw: &str, lookup: F) -> CliResult<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    expand_env_vars_with_allowlist(raw, None, lookup, None)
+}
+
+fn is_env_var_allowed(name: &str, allowlist: &[String]) -> bool {
+    name.starts_with("STREAM_") || allowlist.iter().any(|allowed| allowed == name)
+}
+
+fn redact_secrets_in_str(text: &str, resolved: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (name, val) in resolved {
+        if val.len() >= 3 {
+            out = out.replace(val, &format!("[REDACTED:{name}]"));
+        }
+    }
+    out
+}
+
+fn expand_env_vars_with_allowlist<F>(
+    raw: &str,
+    allowlist: Option<&[String]>,
+    mut lookup: F,
+    mut resolved_out: Option<&mut Vec<(String, String)>>,
+) -> CliResult<String>
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -125,6 +160,14 @@ where
                 )));
             }
 
+            if let Some(allowed) = allowlist {
+                if !is_env_var_allowed(name, allowed) {
+                    return Err(CliError::Validation(format!(
+                        "environment variable '{name}' is not allowlisted for manifest interpolation (only STREAM_* variables are allowed by default; pass `--allow-env {name}` to permit it)"
+                    )));
+                }
+            }
+
             let val = lookup(name).ok_or_else(|| {
                 CliError::Validation(format!(
                     "missing required environment variable '{name}' referenced in manifest"
@@ -136,6 +179,9 @@ where
                 )));
             }
 
+            if let Some(ref mut resolved) = resolved_out {
+                resolved.push((name.to_string(), val.clone()));
+            }
             out.push_str(&val);
             cursor = dollar_pos + 2 + close_rel + 1;
             continue;
@@ -175,11 +221,14 @@ pub fn load_manifest_inputs(
     stdin_content: Option<&str>,
     allow_private_urls: bool,
 ) -> CliResult<LoadedManifestBundle> {
-    load_manifest_inputs_with_env(
+    load_manifest_inputs_with_options(
         inputs,
-        recursive,
+        &ManifestLoadOptions {
+            recursive,
+            allow_private_urls,
+            env_allowlist: Vec::new(),
+        },
         stdin_content,
-        allow_private_urls,
         |key| std::env::var(key).ok(),
     )
 }
@@ -202,16 +251,40 @@ pub fn load_manifest_inputs_with_env<F>(
     recursive: bool,
     stdin_content: Option<&str>,
     allow_private_urls: bool,
+    lookup: F,
+) -> CliResult<LoadedManifestBundle>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    load_manifest_inputs_with_options(
+        inputs,
+        &ManifestLoadOptions {
+            recursive,
+            allow_private_urls,
+            env_allowlist: Vec::new(),
+        },
+        stdin_content,
+        lookup,
+    )
+}
+
+/// Full manifest loader enforcing AST-level `${VAR}` allowlist expansion, symlink root confinement,
+/// file size limits, and secret redaction across parse/validation error messages.
+pub fn load_manifest_inputs_with_options<F>(
+    inputs: &[PathBuf],
+    options: &ManifestLoadOptions,
+    stdin_content: Option<&str>,
     mut lookup: F,
 ) -> CliResult<LoadedManifestBundle>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let sources = collect_sources(inputs, recursive)?;
+    let sources = collect_sources(inputs, options.recursive)?;
 
     let mut source_files = Vec::with_capacity(sources.len());
     let mut resources = Vec::new();
     let mut parse_records = Vec::with_capacity(sources.len());
+    let mut resolved_secrets: Vec<(String, String)> = Vec::new();
 
     for source in sources {
         let (label, raw) = match source {
@@ -222,6 +295,12 @@ where
                             .to_string(),
                     )
                 })?;
+                if content.len() as u64 > MAX_MANIFEST_FILE_BYTES {
+                    return Err(CliError::Validation(format!(
+                        "<stdin>: manifest exceeds maximum allowed size of {} bytes",
+                        MAX_MANIFEST_FILE_BYTES
+                    )));
+                }
                 if content.trim().is_empty() {
                     return Err(CliError::Validation(
                         "<stdin>: manifest stream must not be empty".to_string(),
@@ -231,6 +310,15 @@ where
             }
             ManifestSource::File(path) => {
                 let label = path.display().to_string();
+                let meta = fs::metadata(&path).map_err(|err| {
+                    CliError::Validation(format!("failed to stat manifest '{label}': {err}"))
+                })?;
+                if meta.len() > MAX_MANIFEST_FILE_BYTES {
+                    return Err(CliError::Validation(format!(
+                        "manifest '{label}' exceeds maximum allowed size of {} bytes",
+                        MAX_MANIFEST_FILE_BYTES
+                    )));
+                }
                 let content = fs::read_to_string(&path).map_err(|err| {
                     CliError::Validation(format!("failed to read manifest '{label}': {err}"))
                 })?;
@@ -238,12 +326,25 @@ where
             }
         };
 
-        let expanded = expand_env_vars(&raw, &mut lookup).map_err(|err| {
-            CliError::Validation(format!("{label}: {}", strip_validation_prefix(&err)))
+        let expanded = expand_yaml_stream_ast(
+            &raw,
+            &options.env_allowlist,
+            &mut lookup,
+            &mut resolved_secrets,
+        )
+        .map_err(|err| {
+            let msg = redact_secrets_in_str(&strip_validation_prefix(&err), &resolved_secrets);
+            CliError::Validation(format!("{label}: {msg}"))
         })?;
 
-        let parsed = parse_manifest_stream(&expanded)
-            .map_err(|err| attribute_parse_error(&label, &expanded, &err.to_string()))?;
+        let parsed = parse_manifest_stream(&expanded).map_err(|err| {
+            let raw_err = redact_secrets_in_str(&err.to_string(), &resolved_secrets);
+            let pe = attribute_parse_error(&label, &expanded, &raw_err);
+            CliError::Validation(redact_secrets_in_str(
+                &strip_validation_prefix(&pe),
+                &resolved_secrets,
+            ))
+        })?;
 
         let count = parsed.len();
         source_files.push(label.clone());
@@ -255,13 +356,17 @@ where
         resources.extend(parsed);
     }
 
-    let warnings = validate_manifest_stream(&resources, allow_private_urls).map_err(|err| {
-        attribute_validation_error(
+    let warnings = validate_manifest_stream(&resources, options.allow_private_urls).map_err(|err| {
+        let ve = attribute_validation_error(
             &resources,
             &parse_records,
-            allow_private_urls,
+            options.allow_private_urls,
             &err.to_string(),
-        )
+        );
+        CliError::Validation(redact_secrets_in_str(
+            &strip_validation_prefix(&ve),
+            &resolved_secrets,
+        ))
     })?;
 
     resources.sort_by_key(resource_apply_rank);
@@ -271,6 +376,119 @@ where
         resources,
         warnings,
     })
+}
+
+fn expand_yaml_stream_ast<F>(
+    raw: &str,
+    allowlist: &[String],
+    lookup: &mut F,
+    resolved_secrets: &mut Vec<(String, String)>,
+) -> CliResult<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Validation(
+            "manifest stream must not be empty".to_string(),
+        ));
+    }
+
+    let mut out = String::new();
+    let mut non_null_docs = 0usize;
+    for doc in serde_yaml::Deserializer::from_str(trimmed) {
+        let value = serde_yaml::Value::deserialize(doc).map_err(|err| {
+            CliError::Validation(format!("failed to parse manifest YAML/JSON stream: {err}"))
+        })?;
+        if value.is_null() {
+            // Preserve null/empty document slots so parse and validation errors report
+            // the original document index 1:1 with the caller's YAML stream.
+            out.push_str("---\nnull\n");
+            continue;
+        }
+        non_null_docs += 1;
+        let expanded_val =
+            expand_yaml_value_ast(value, allowlist, lookup, resolved_secrets)?;
+        let rendered = serde_yaml::to_string(&expanded_val)
+            .map_err(|err| CliError::Validation(format!("failed serializing manifest YAML: {err}")))?;
+        let body = rendered.strip_prefix("---\n").unwrap_or(&rendered);
+        out.push_str("---\n");
+        out.push_str(body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if non_null_docs == 0 {
+        return Err(CliError::Validation(
+            "manifest stream must contain at least one resource document".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn expand_yaml_value_ast<F>(
+    value: serde_yaml::Value,
+    allowlist: &[String],
+    lookup: &mut F,
+    resolved_secrets: &mut Vec<(String, String)>,
+) -> CliResult<serde_yaml::Value>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    match value {
+        serde_yaml::Value::String(s) => {
+            let expanded = expand_env_vars_with_allowlist(
+                &s,
+                Some(allowlist),
+                lookup,
+                Some(resolved_secrets),
+            )?;
+            Ok(serde_yaml::Value::String(expanded))
+        }
+        serde_yaml::Value::Sequence(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(expand_yaml_value_ast(
+                    item,
+                    allowlist,
+                    lookup,
+                    resolved_secrets,
+                )?);
+            }
+            Ok(serde_yaml::Value::Sequence(out))
+        }
+        serde_yaml::Value::Mapping(map) => {
+            let mut out = serde_yaml::Mapping::with_capacity(map.len());
+            for (k, v) in map {
+                if let serde_yaml::Value::String(ref ks) = k {
+                    if ks.contains("${") {
+                        return Err(CliError::Validation(
+                            "manifest mapping keys must not contain environment variable placeholders"
+                                .to_string(),
+                        ));
+                    }
+                }
+                let ev = expand_yaml_value_ast(v, allowlist, lookup, resolved_secrets)?;
+                out.insert(k, ev);
+            }
+            Ok(serde_yaml::Value::Mapping(out))
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            let ev = expand_yaml_value_ast(
+                tagged.value,
+                allowlist,
+                lookup,
+                resolved_secrets,
+            )?;
+            Ok(serde_yaml::Value::Tagged(Box::new(
+                serde_yaml::value::TaggedValue {
+                    tag: tagged.tag,
+                    value: ev,
+                },
+            )))
+        }
+        other => Ok(other),
+    }
 }
 
 fn strip_validation_prefix(err: &CliError) -> String {
@@ -311,9 +529,22 @@ fn collect_sources(inputs: &[PathBuf], recursive: bool) -> CliResult<Vec<Manifes
         })?;
 
         if meta.is_dir() {
+            let root_canonical = fs::canonicalize(input).map_err(|err| {
+                CliError::Validation(format!(
+                    "failed to resolve directory '{}': {err}",
+                    input.display()
+                ))
+            })?;
             let mut ancestors = HashSet::new();
             let mut dir_files = Vec::new();
-            walk_directory(input, recursive, 0, &mut ancestors, &mut dir_files)?;
+            walk_directory(
+                input,
+                &root_canonical,
+                recursive,
+                0,
+                &mut ancestors,
+                &mut dir_files,
+            )?;
             if dir_files.is_empty() {
                 return Err(CliError::Validation(format!(
                     "no manifest files (.yaml, .yml, .json) found in directory '{}'",
@@ -350,6 +581,7 @@ fn collect_sources(inputs: &[PathBuf], recursive: bool) -> CliResult<Vec<Manifes
 
 fn walk_directory(
     dir: &Path,
+    root_canonical: &Path,
     recursive: bool,
     depth: usize,
     ancestors: &mut HashSet<PathBuf>,
@@ -368,6 +600,13 @@ fn walk_directory(
             dir.display()
         ))
     })?;
+    if !canonical.starts_with(root_canonical) {
+        return Err(CliError::Validation(format!(
+            "symlink directory '{}' escapes manifest root '{}'",
+            dir.display(),
+            root_canonical.display()
+        )));
+    }
     if !ancestors.insert(canonical.clone()) {
         return Err(CliError::Validation(format!(
             "cyclic directory symlink detected at '{}'",
@@ -394,6 +633,27 @@ fn walk_directory(
     entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
     for entry_path in entries {
+        let sym_meta = fs::symlink_metadata(&entry_path).map_err(|err| {
+            CliError::Validation(format!(
+                "failed to inspect path '{}': {err}",
+                entry_path.display()
+            ))
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            let target = fs::canonicalize(&entry_path).map_err(|err| {
+                CliError::Validation(format!(
+                    "failed to resolve symlink '{}': {err}",
+                    entry_path.display()
+                ))
+            })?;
+            if !target.starts_with(root_canonical) {
+                return Err(CliError::Validation(format!(
+                    "symlink '{}' escapes manifest root '{}'",
+                    entry_path.display(),
+                    root_canonical.display()
+                )));
+            }
+        }
         let meta = fs::metadata(&entry_path).map_err(|err| {
             CliError::Validation(format!(
                 "failed to inspect path '{}' (broken or cyclic symlink?): {err}",
@@ -403,9 +663,23 @@ fn walk_directory(
 
         if meta.is_dir() {
             if recursive {
-                walk_directory(&entry_path, recursive, depth + 1, ancestors, out_files)?;
+                walk_directory(
+                    &entry_path,
+                    root_canonical,
+                    recursive,
+                    depth + 1,
+                    ancestors,
+                    out_files,
+                )?;
             }
         } else if meta.is_file() && is_manifest_extension(&entry_path) {
+            if meta.len() > MAX_MANIFEST_FILE_BYTES {
+                return Err(CliError::Validation(format!(
+                    "manifest '{}' exceeds maximum allowed size of {} bytes",
+                    entry_path.display(),
+                    MAX_MANIFEST_FILE_BYTES
+                )));
+            }
             out_files.push(entry_path);
         }
     }
@@ -1073,11 +1347,19 @@ spec:
 "#,
         );
 
-        let bundle = load_manifest_inputs_with_env(
+        let bundle = load_manifest_inputs_with_options(
             &[file],
-            false,
+            &ManifestLoadOptions {
+                recursive: false,
+                allow_private_urls: false,
+                env_allowlist: vec![
+                    "R2_ACCESS_KEY".to_string(),
+                    "R2_SECRET_KEY".to_string(),
+                    "S3_ACCESS_KEY".to_string(),
+                    "S3_SECRET_KEY".to_string(),
+                ],
+            },
             None,
-            false,
             env_lookup(&[
                 ("R2_ACCESS_KEY", "AKIA_TOP_SECRET_KEY_VALUE"),
                 ("R2_SECRET_KEY", "SUPER_SECRET_R2_CREDENTIAL_999"),
@@ -1182,5 +1464,126 @@ spec:
             depth_err.to_string().to_lowercase().contains("depth"),
             "expected max depth error, got: {depth_err}"
         );
+    }
+
+    #[test]
+    fn loader_blocks_unallowlisted_env_exfiltration_and_symlink_escape() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. Disallow non-STREAM_* vars unless explicitly allowlisted.
+        let unallowlisted_file = dir.path().join("exfil.yaml");
+        write_file(
+            &unallowlisted_file,
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: r2-main
+spec:
+  id: r2_main
+  provider: r2
+  bucket: media
+  secret_access_key: ${AWS_SECRET_ACCESS_KEY}
+"#,
+        );
+        let err = load_manifest_inputs_with_env(
+            std::slice::from_ref(&unallowlisted_file),
+            false,
+            None,
+            false,
+            env_lookup(&[("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/SECRET")]),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("AWS_SECRET_ACCESS_KEY"));
+        assert!(!err.to_string().contains("wJalrXUtnFEMI/SECRET"));
+
+        // Explicit allowlist permits it cleanly.
+        let allowed = load_manifest_inputs_with_options(
+            &[unallowlisted_file],
+            &ManifestLoadOptions {
+                recursive: false,
+                allow_private_urls: false,
+                env_allowlist: vec!["AWS_SECRET_ACCESS_KEY".into()],
+            },
+            None,
+            env_lookup(&[("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/SECRET")]),
+        )
+        .unwrap();
+        assert_eq!(allowed.resources.len(), 1);
+
+        // 2. AST injection blocked AND secret redacted in validation errors.
+        let ast_file = dir.path().join("ast-inj.yaml");
+        write_file(
+            &ast_file,
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: StorageProfile
+metadata:
+  name: ast-test
+spec:
+  id: ${STREAM_INJECTED_ID}
+  provider: r2
+  bucket: media
+"#,
+        );
+        let secret_injection = "bad id\nkind: DeploymentManifest";
+        let err = load_manifest_inputs_with_env(
+            &[ast_file],
+            false,
+            None,
+            false,
+            env_lookup(&[("STREAM_INJECTED_ID", secret_injection)]),
+        )
+        .unwrap_err();
+        assert!(!err.to_string().contains(secret_injection));
+        assert!(err.to_string().contains("[REDACTED:STREAM_INJECTED_ID]"));
+
+        // 3. Symlink escaping root rejected on Unix + >10 MiB file rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_dir = TempDir::new().expect("outside");
+            write_file(
+                &outside_dir.path().join("escape.yaml"),
+                r#"
+api_version: streamstudio.io/v1alpha1
+kind: RuntimePolicy
+metadata:
+  name: esc
+spec:
+  auth_idp:
+    mode: disabled
+"#,
+            );
+            let jail = dir.path().join("jail");
+            fs::create_dir_all(&jail).unwrap();
+            symlink(outside_dir.path().join("escape.yaml"), jail.join("esc.yaml")).unwrap();
+            let esc_err = load_manifest_inputs_with_env(
+                &[jail],
+                true,
+                None,
+                false,
+                env_lookup(&[]),
+            )
+            .unwrap_err();
+            assert!(
+                esc_err.to_string().contains("escapes"),
+                "expected escape error, got: {esc_err}"
+            );
+        }
+
+        let huge_dir = TempDir::new().expect("huge");
+        let huge_file = huge_dir.path().join("huge.yaml");
+        let f = fs::File::create(&huge_file).unwrap();
+        f.set_len(MAX_MANIFEST_FILE_BYTES + 1).unwrap();
+        let huge_err = load_manifest_inputs_with_env(
+            &[huge_file],
+            false,
+            None,
+            false,
+            env_lookup(&[]),
+        )
+        .unwrap_err();
+        assert!(huge_err.to_string().contains("maximum allowed size"));
     }
 }

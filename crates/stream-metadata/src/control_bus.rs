@@ -4,27 +4,60 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgListener;
 use sqlx::PgPool;
-use stream_core::{ClusterControlBus, ClusterEvent, CoreError, CoreResult, InProcessControlBus};
+use stream_core::{
+    new_id, ClusterControlBus, ClusterEvent, CoreError, CoreResult, InProcessControlBus,
+};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::{map_sqlx_err, MetadataBackend};
 
 const PG_CONTROL_CHANNEL: &str = "stream_control_events";
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum NotifyPayload {
+    Envelope {
+        origin_instance_id: String,
+        event: ClusterEvent,
+    },
+    Legacy(ClusterEvent),
+}
+
+fn should_forward_notify_payload(raw: &str, self_instance_id: &str) -> Option<ClusterEvent> {
+    let parsed: NotifyPayload = serde_json::from_str(raw).ok()?;
+    match parsed {
+        NotifyPayload::Envelope {
+            origin_instance_id,
+            event,
+        } => {
+            if origin_instance_id == self_instance_id {
+                None
+            } else {
+                Some(event)
+            }
+        }
+        NotifyPayload::Legacy(event) => Some(event),
+    }
+}
+
 /// PostgreSQL `LISTEN/NOTIFY` implementation of [`ClusterControlBus`].
 #[derive(Clone)]
 pub struct PostgresNotifyControlBus {
     pool: PgPool,
+    instance_id: String,
     tx: broadcast::Sender<ClusterEvent>,
 }
 
 impl std::fmt::Debug for PostgresNotifyControlBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PostgresNotifyControlBus").finish()
+        f.debug_struct("PostgresNotifyControlBus")
+            .field("instance_id", &self.instance_id)
+            .finish()
     }
 }
 
@@ -32,9 +65,11 @@ impl PostgresNotifyControlBus {
     /// Connects a dedicated [`PgListener`] on `stream_control_events` and spawns a resilient
     /// reconnect loop forwarding remote pod notifications into an in-memory broadcast channel.
     pub fn spawn(pool: PgPool, shutdown: CancellationToken) -> Self {
+        let instance_id = new_id();
         let (tx, _) = broadcast::channel(512);
         let listener_pool = pool.clone();
         let listener_tx = tx.clone();
+        let self_instance_id = instance_id.clone();
 
         tokio::spawn(async move {
             loop {
@@ -65,13 +100,11 @@ impl PostgresNotifyControlBus {
                                 _ = shutdown.cancelled() => return,
                                 msg = listener.recv() => match msg {
                                     Ok(notification) => {
-                                        match serde_json::from_str::<ClusterEvent>(notification.payload()) {
-                                            Ok(ev) => {
-                                                let _ = listener_tx.send(ev);
-                                            }
-                                            Err(err) => {
-                                                debug!(error = %err, "ignoring malformed cluster control event payload");
-                                            }
+                                        if let Some(ev) = should_forward_notify_payload(
+                                            notification.payload(),
+                                            &self_instance_id,
+                                        ) {
+                                            let _ = listener_tx.send(ev);
                                         }
                                     }
                                     Err(err) => {
@@ -94,16 +127,22 @@ impl PostgresNotifyControlBus {
             }
         });
 
-        Self { pool, tx }
+        Self {
+            pool,
+            instance_id,
+            tx,
+        }
     }
 }
 
 #[async_trait]
 impl ClusterControlBus for PostgresNotifyControlBus {
     async fn publish(&self, event: ClusterEvent) -> CoreResult<()> {
-        let payload = serde_json::to_string(&event).map_err(|err| {
-            CoreError::External(format!("failed to serialize cluster event: {err}"))
-        })?;
+        let payload = serde_json::to_string(&NotifyPayload::Envelope {
+            origin_instance_id: self.instance_id.clone(),
+            event: event.clone(),
+        })
+        .map_err(|err| CoreError::External(format!("failed to serialize cluster event: {err}")))?;
         sqlx::query("SELECT pg_notify($1, $2)")
             .bind(PG_CONTROL_CHANNEL)
             .bind(payload)
@@ -137,6 +176,27 @@ pub fn connect_control_bus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_bus_ignores_self_echo() {
+        let ev = ClusterEvent::StorageProfileChanged {
+            profile_id: "p1".into(),
+            version: 2,
+        };
+        let payload = serde_json::to_string(&NotifyPayload::Envelope {
+            origin_instance_id: "pod-a".into(),
+            event: ev.clone(),
+        })
+        .unwrap();
+        assert!(should_forward_notify_payload(&payload, "pod-a").is_none());
+        assert_eq!(
+            should_forward_notify_payload(&payload, "pod-b"),
+            Some(ev.clone())
+        );
+
+        let legacy = serde_json::to_string(&ev).unwrap();
+        assert_eq!(should_forward_notify_payload(&legacy, "pod-a"), Some(ev));
+    }
 
     #[test]
     fn cluster_event_runtime_policy_changed_roundtrips_pg_notify_json() {

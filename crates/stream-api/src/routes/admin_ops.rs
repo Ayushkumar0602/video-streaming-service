@@ -119,6 +119,11 @@ async fn authorize_admin_operator(
     let scope =
         authorize_admin_or_request(state, headers, cached_scope.map(|Extension(s)| s)).await?;
     require_operator_access(state, headers, &scope, action)?;
+    if state.auth.is_enforced() && scope.tenant_id.is_some() {
+        return Err(ApiError(CoreError::Forbidden(format!(
+            "cluster-global operator or admin credential required to {action}"
+        ))));
+    }
     Ok(scope)
 }
 
@@ -227,6 +232,7 @@ pub async fn retry_admin_job(
                     video_id: updated.video_id.clone(),
                     storage_location,
                     tenant_id,
+                    attempt: Some(updated.attempt.max(1)),
                 },
             );
             record_control_audit_event(

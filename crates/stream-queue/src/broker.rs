@@ -587,12 +587,16 @@ fn parse_xreadgroup_response(resp: RespValue) -> CoreResult<Option<BrokerJobMess
 /// Hardened Redis Streams RESP2 transport (`XGROUP CREATE`, `XADD`, `XREADGROUP`, `XACK`)
 /// supporting both plain TCP (`redis://`) and TLS (`rediss://` / `redis_tls = true`) with `AUTH`.
 #[cfg(feature = "redis-queue")]
+const DEFAULT_REDIS_STREAM_MAXLEN: usize = 100_000;
+
+#[cfg(feature = "redis-queue")]
 #[derive(Clone)]
 pub struct RedisStreamsBroker {
     endpoint: RedisEndpoint,
     stream_key: String,
     consumer_group: String,
     consumer_name: String,
+    max_stream_len: usize,
     io_timeout: Duration,
     tls_config: Option<Arc<rustls::ClientConfig>>,
     cmd_conn: Arc<tokio::sync::Mutex<Option<RedisConnection>>>,
@@ -647,12 +651,19 @@ impl RedisStreamsBroker {
             stream_key,
             consumer_group,
             consumer_name,
+            max_stream_len: DEFAULT_REDIS_STREAM_MAXLEN,
             io_timeout: Duration::from_secs(5),
             tls_config: None,
             cmd_conn: Arc::new(tokio::sync::Mutex::new(None)),
             read_conn: Arc::new(tokio::sync::Mutex::new(None)),
             group_ensured: Arc::new(tokio::sync::Mutex::new(false)),
         })
+    }
+
+    /// Overrides the approximate `MAXLEN ~ <cap>` trim limit passed on every `XADD`.
+    pub fn with_max_stream_len(mut self, max_stream_len: usize) -> Self {
+        self.max_stream_len = max_stream_len.max(1);
+        self
     }
 
     /// Builds a [`RedisStreamsBroker`] from [`QueueConfig`].
@@ -868,12 +879,16 @@ impl QueueBrokerTransport for RedisStreamsBroker {
     }
 
     async fn publish_job(&self, msg: &BrokerJobMessage) -> CoreResult<()> {
+        let maxlen_str = self.max_stream_len.to_string();
         let resp = self
             .exec_on(
                 &self.cmd_conn,
                 &[
                     b"XADD",
                     self.stream_key.as_bytes(),
+                    b"MAXLEN",
+                    b"~",
+                    maxlen_str.as_bytes(),
                     b"*",
                     b"job_id",
                     msg.job_id.as_bytes(),
@@ -963,7 +978,17 @@ impl QueueBrokerTransport for RedisStreamsBroker {
             )
             .await?;
         match resp {
-            RespValue::Integer(_) => Ok(()),
+            RespValue::Integer(_) => {
+                // Best-effort XDEL reclaims processed stream entries immediately after XACK.
+                let _ = self
+                    .exec_on(
+                        &self.cmd_conn,
+                        &[b"XDEL", self.stream_key.as_bytes(), trimmed.as_bytes()],
+                        self.io_timeout,
+                    )
+                    .await;
+                Ok(())
+            }
             RespValue::Error(msg) => Err(CoreError::External(format!("Redis XACK failed: {msg}"))),
             other => Err(CoreError::External(format!(
                 "unexpected Redis XACK reply: {other:?}"
@@ -1722,5 +1747,80 @@ mod tests {
         let job_id = queue.enqueue("vid_fb", 3).await.unwrap();
         let claimed = queue.claim_next("worker-fb", 60).await.unwrap();
         assert_eq!(claimed.unwrap().id, job_id);
+    }
+
+    #[cfg(feature = "redis-queue")]
+    #[tokio::test]
+    async fn redis_publish_uses_maxlen_and_ack_deletes() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = sock.into_split();
+            let mut reader = BufReader::new(read_half);
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let argc: usize = hdr.trim().trim_start_matches('*').parse().unwrap_or(0);
+                if argc == 0 {
+                    continue;
+                }
+                let mut parts = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    let mut len_line = String::new();
+                    reader.read_line(&mut len_line).await.unwrap();
+                    let len: usize = len_line.trim().trim_start_matches('$').parse().unwrap();
+                    let mut buf = vec![0u8; len + 2];
+                    reader.read_exact(&mut buf).await.unwrap();
+                    parts.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                }
+                let cmd_name = parts.first().map(|s| s.as_str()).unwrap_or("");
+                seen_srv.lock().unwrap().push(parts.clone());
+                let reply: &[u8] = match cmd_name {
+                    "XADD" => b"$3\r\n1-0\r\n",
+                    "XACK" | "XDEL" => b":1\r\n",
+                    _ => b"+OK\r\n",
+                };
+                write_half.write_all(reply).await.unwrap();
+            }
+        });
+
+        let broker = RedisStreamsBroker::new(
+            format!("redis://{addr}"),
+            "stream:jobs",
+            "workers",
+            "w1",
+            false,
+        )
+        .unwrap()
+        .with_max_stream_len(500);
+
+        broker
+            .publish_job(&BrokerJobMessage {
+                job_id: "j1".into(),
+                video_id: "v1".into(),
+                receipt_handle: None,
+            })
+            .await
+            .unwrap();
+        broker.ack_job("1-0").await.unwrap();
+        drop(broker);
+        let _ = tokio::time::timeout(Duration::from_millis(200), srv_task).await;
+
+        let cmds = seen.lock().unwrap();
+        assert_eq!(
+            cmds[0],
+            vec!["XADD", "stream:jobs", "MAXLEN", "~", "500", "*", "job_id", "j1", "video_id", "v1"]
+        );
+        assert_eq!(cmds[1], vec!["XACK", "stream:jobs", "workers", "1-0"]);
+        assert_eq!(cmds[2], vec!["XDEL", "stream:jobs", "1-0"]);
     }
 }

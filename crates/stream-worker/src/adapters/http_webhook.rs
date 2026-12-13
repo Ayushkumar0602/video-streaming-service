@@ -68,6 +68,11 @@ impl ExternalWebhookExecutor {
         })
     }
 
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
     /// Configures an optional HMAC-SHA256 signing secret (`X-Stream-Signature` / `X-Stream-Timestamp`).
     pub fn with_hmac_secret(mut self, secret: Option<String>) -> Self {
         self.hmac_secret = secret
@@ -217,7 +222,7 @@ mod tests {
             .with_signed_envelope_config(
                 Some("signed_stateless".into()),
                 Some("https://cp.example.com".into()),
-                Some("master-secret-0123456789abcdef".into()),
+                Some("master-secret-0123456789abcdef01".into()),
             );
 
         let receipt = exec
@@ -226,6 +231,7 @@ mod tests {
                 video_id: "vid_fn_1".into(),
                 storage_location: "r2".into(),
                 tenant_id: Some("t1".into()),
+                attempt: None,
             })
             .await
             .unwrap();
@@ -240,7 +246,7 @@ mod tests {
         );
         let tok = env.job_token.as_deref().unwrap();
         let claims = verify_job_token(
-            "master-secret-0123456789abcdef",
+            "master-secret-0123456789abcdef01",
             tok,
             "job_fn_1",
             Utc::now().timestamp(),

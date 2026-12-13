@@ -16,10 +16,19 @@ export function escapeHtml(raw) {
 
 export function normalizeBaseUrl(raw) {
   const trimmed = String(raw || '').trim();
+  const fallback = typeof window !== 'undefined' && window.location ? window.location.origin : '';
   if (!trimmed) {
-    return typeof window !== 'undefined' && window.location ? window.location.origin : '';
+    return fallback;
   }
-  return trimmed.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(trimmed, fallback || undefined);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('API Base URL must use http:// or https://');
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch (err) {
+    throw new Error(err?.message || 'Invalid API Base URL');
+  }
 }
 
 export function looksLikeJwt(token) {
@@ -127,7 +136,10 @@ export class AdminApiClient {
   async request(method, path, body = null, { rawText = false } = {}) {
     const { apiBase, token } = this.getSession();
     const url = `${normalizeBaseUrl(apiBase)}${path}`;
-    const headers = { ...buildAuthHeaders(token) };
+    const headers = {
+      'X-Requested-With': 'XMLHttpRequest',
+      ...buildAuthHeaders(token),
+    };
     let payload;
     if (body !== null && body !== undefined) {
       if (typeof body === 'string') {
@@ -138,7 +150,10 @@ export class AdminApiClient {
         payload = JSON.stringify(body);
       }
     }
-    const res = await fetch(url, { method, headers, body: payload });
+    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(15000)
+      : undefined;
+    const res = await fetch(url, { method, headers, body: payload, signal });
     const text = await res.text();
     let parsed = null;
     if (text) {

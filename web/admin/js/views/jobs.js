@@ -91,7 +91,7 @@ function jobBadgeClass(job) {
 function renderJobsTable(jobs, whoami) {
   const tbody = el('jobs-tbody');
   if (!tbody) return;
-  const canOperate = whoami?.permissions?.operate_jobs !== false;
+  const canOperate = whoami?.permissions?.manage_jobs === true;
 
   if (!jobs.length) {
     tbody.innerHTML = `<tr><td colspan="7" class="muted center-cell">No transcode jobs matching current filter.</td></tr>`;

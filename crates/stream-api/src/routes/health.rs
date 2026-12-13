@@ -26,15 +26,24 @@ const MAX_DIAGNOSTICS_LOGS_LIMIT: usize = 500;
 #[derive(Debug, Serialize)]
 pub struct HealthResponse {
     pub status: &'static str,
-    pub mode: &'static str,
-    pub worker_enabled: bool,
-    pub storage_backend: &'static str,
-    pub ffmpeg_available: bool,
-    pub ffprobe_available: bool,
-    pub shaka_available: bool,
-    pub encoder: &'static str,
-    pub max_concurrent_jobs: usize,
-    pub profiles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffprobe_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shaka_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_jobs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<String>>,
 }
 
 /// Query parameters for `GET /v1/diagnostics/logs`.
@@ -76,19 +85,46 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
     )
 }
 
-/// `GET /healthz` liveness and runtime capability probe.
-pub async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
+/// `GET /healthz` liveness and (in non-hardened or operator-authenticated requests) runtime capability probe.
+pub async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Json<HealthResponse> {
+    let expose_details = if state.config.security.hardened {
+        match authorize_admin_or_request(&state, &headers, None).await {
+            Ok(scope) => {
+                crate::state::require_operator_access(&state, &headers, &scope, "inspect healthz")
+                    .is_ok()
+            }
+            Err(_) => false,
+        }
+    } else {
+        true
+    };
+
+    if !expose_details {
+        return Json(HealthResponse {
+            status: "ok",
+            mode: None,
+            worker_enabled: None,
+            storage_backend: None,
+            ffmpeg_available: None,
+            ffprobe_available: None,
+            shaka_available: None,
+            encoder: None,
+            max_concurrent_jobs: None,
+            profiles: None,
+        });
+    }
+
     Json(HealthResponse {
         status: "ok",
-        mode: state.config.server.mode.as_str(),
-        worker_enabled: state.config.server.mode != ServerMode::Api,
-        storage_backend: state.config.storage.backend.as_str(),
-        ffmpeg_available: state.capabilities.ffmpeg_available,
-        ffprobe_available: state.capabilities.ffprobe_available,
-        shaka_available: state.capabilities.shaka_available,
-        encoder: state.capabilities.encoder.as_str(),
-        max_concurrent_jobs: state.config.transcoder.max_concurrent_jobs,
-        profiles: state.config.transcoder.profiles.clone(),
+        mode: Some(state.config.server.mode.as_str()),
+        worker_enabled: Some(state.config.server.mode != ServerMode::Api),
+        storage_backend: Some(state.config.storage.backend.as_str()),
+        ffmpeg_available: Some(state.capabilities.ffmpeg_available),
+        ffprobe_available: Some(state.capabilities.ffprobe_available),
+        shaka_available: Some(state.capabilities.shaka_available),
+        encoder: Some(state.capabilities.encoder.as_str()),
+        max_concurrent_jobs: Some(state.config.transcoder.max_concurrent_jobs),
+        profiles: Some(state.config.transcoder.profiles.clone()),
     })
 }
 

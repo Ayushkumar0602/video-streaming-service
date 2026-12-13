@@ -49,6 +49,7 @@ async fn spawn_harness(redirect_segments: bool) -> TestHarness {
     };
     cfg.transcoder.raw_staging_dir = dir.path().join("staging").to_string_lossy().into_owned();
     fs::create_dir_all(&cfg.transcoder.raw_staging_dir).expect("staging dir");
+    cfg.storage.allow_private_endpoints = true;
     cfg.webhooks.allow_private_urls = true;
     cfg.security.public_expose_admin = true;
     cfg.security.allow_unauthenticated_admin = false;
@@ -432,9 +433,9 @@ async fn diff_apply_idempotent_zero_drift_rollback_and_secret_redaction() {
 
     let raw_secret = "SUPER_SECRET_R2_KEY_DO_NOT_ECHO_847261";
     let raw_access_key = "AKIA_TEST_ACCESS_KEY_12345";
-    std::env::set_var("STREAMCTL_IT_R2_EP_1", &s3_ep);
-    std::env::set_var("STREAMCTL_IT_R2_AK_1", raw_access_key);
-    std::env::set_var("STREAMCTL_IT_R2_SK_1", raw_secret);
+    std::env::set_var("STREAM_IT_R2_EP_1", &s3_ep);
+    std::env::set_var("STREAM_IT_R2_AK_1", raw_access_key);
+    std::env::set_var("STREAM_IT_R2_SK_1", raw_secret);
 
     let manifests_dir = h._dir.path().join("gitops");
     fs::create_dir_all(manifests_dir.join("nested")).expect("mkdir");
@@ -447,11 +448,11 @@ metadata:
 spec:
   id: r2_main
   provider: r2
-  endpoint: ${STREAMCTL_IT_R2_EP_1}
+  endpoint: ${STREAM_IT_R2_EP_1}
   bucket: stream-it-bucket
   region: auto
-  access_key_id: ${STREAMCTL_IT_R2_AK_1}
-  secret_access_key: ${STREAMCTL_IT_R2_SK_1}
+  access_key_id: ${STREAM_IT_R2_AK_1}
+  secret_access_key: ${STREAM_IT_R2_SK_1}
   delete_raw_after_ready: true
   is_default_upload: true
   enabled: true
@@ -484,8 +485,8 @@ spec:
       endpoint: {s3_ep}
       bucket: stream-it-bucket
       region: auto
-      access_key_id: ${{STREAMCTL_IT_R2_AK_1}}
-      secret_access_key: ${{STREAMCTL_IT_R2_SK_1}}
+      access_key_id: ${{STREAM_IT_R2_AK_1}}
+      secret_access_key: ${{STREAM_IT_R2_SK_1}}
       delete_raw_after_ready: true
       is_default_upload: true
       enabled: true
@@ -622,7 +623,17 @@ spec:
     assert_eq!(ap2_code, 0, "apply v2 failed: {ap2_err}");
     assert_eq!(h.resolver.default_upload_location(), "local");
 
-    let (rb_code, rb_out, rb_err) = run_ctl(&h.cfg_path, &["-o", "json", "rollback", "1"]).await;
+    // Rollback without --yes fails safely without mutating, while --yes succeeds cleanly.
+    let (rb_cancel_code, _, rb_cancel_err) =
+        run_ctl(&h.cfg_path, &["-o", "json", "rollback", "1"]).await;
+    assert_ne!(
+        rb_cancel_code, 0,
+        "rollback without --yes must prompt/abort"
+    );
+    assert!(rb_cancel_err.contains("--yes"));
+
+    let (rb_code, rb_out, rb_err) =
+        run_ctl(&h.cfg_path, &["-o", "json", "rollback", "1", "--yes"]).await;
     assert_eq!(rb_code, 0, "rollback 1 failed: {rb_err}");
     let rb_json: Value = serde_json::from_str(&rb_out).expect("rollback json");
     assert_eq!(rb_json["revision"]["version"], 3);
@@ -1537,4 +1548,78 @@ spec:
         .expect("quota persisted");
     assert_eq!(persisted_q.max_active_jobs, Some(6));
     assert_eq!(persisted_q.max_concurrent_uploads, Some(5));
+}
+
+#[tokio::test]
+async fn tls_insecure_and_http_guards_persist_correctly() {
+    let h = spawn_harness(false).await;
+    let tok_file = h._dir.path().join("admin.token");
+    fs::write(&tok_file, format!("{ADMIN_TOKEN}\n")).unwrap();
+
+    // 1. Login via --token-file and --environment production persists production=true so future --tls-insecure fails.
+    let (login_code, _, login_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "login",
+            "--server",
+            &h.server_url,
+            "--token-file",
+            tok_file.to_str().unwrap(),
+            "--environment",
+            "production",
+            "--context",
+            "prod-ctx",
+        ],
+    )
+    .await;
+    assert_eq!(login_code, 0, "login failed: {login_err}");
+
+    let loaded = streamctl::config::load_config(&h.cfg_path).unwrap();
+    assert!(loaded.contexts["prod-ctx"].production);
+
+    let (ins_code, _, ins_err) = run_ctl(
+        &h.cfg_path,
+        &["--context", "prod-ctx", "--tls-insecure", "get", "overview"],
+    )
+    .await;
+    assert_ne!(ins_code, 0);
+    assert!(ins_err.contains("production"));
+
+    // 2. Non-loopback http:// rejected unless --allow-insecure-http is supplied.
+    let (http_code, _, http_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "--server",
+            "http://stream.example.com",
+            "--token",
+            ADMIN_TOKEN,
+            "get",
+            "overview",
+        ],
+    )
+    .await;
+    assert_ne!(http_code, 0);
+    assert!(http_err.contains("--allow-insecure-http"));
+
+    // 3. `blueprint env --out .env` writes with 0o600 permissions on Unix.
+    let env_out = h._dir.path().join("prod.env");
+    let (bp_code, _, bp_err) = run_ctl(
+        &h.cfg_path,
+        &[
+            "--context",
+            "prod-ctx",
+            "blueprint",
+            "env",
+            "--out",
+            env_out.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(bp_code, 0, "blueprint env failed: {bp_err}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&env_out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600 on .env output, got {:o}", mode);
+    }
 }

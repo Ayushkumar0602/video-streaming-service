@@ -6,7 +6,8 @@ use std::time::Duration;
 use chrono::{Duration as ChronoDuration, Utc};
 use stream_core::{ComputeDispatchRequest, ComputeExecutor, CoreError};
 use stream_worker::adapters::{
-    EcsTaskExecutor, KubernetesJobExecutor, KubernetesJobTemplate, KubernetesTokenSource,
+    EcsTaskExecutor, EcsTaskRuntimeConfig, KubernetesJobExecutor, KubernetesJobTemplate,
+    KubernetesTokenSource,
 };
 use stream_worker::dispatch::aws_creds::{AwsCredentialChain, ResolvedAwsCredentials};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -217,6 +218,10 @@ async fn ecs_adapter_uses_container_credentials_and_attaches_security_token() {
     let exec = EcsTaskExecutor::new(ecs_url, "prod-cluster", "worker-def:5", "worker", true)
         .unwrap()
         .with_region("us-east-1")
+        .with_runtime_config(EcsTaskRuntimeConfig {
+            subnets: vec!["subnet-auth-1".into()],
+            ..Default::default()
+        })
         .with_credential_chain(chain);
 
     let receipt = exec
@@ -225,6 +230,7 @@ async fn ecs_adapter_uses_container_credentials_and_attaches_security_token() {
             video_id: "vid_container_1".into(),
             storage_location: "s3".into(),
             tenant_id: None,
+            attempt: None,
         })
         .await
         .expect("ECS dispatch via container credentials should succeed");
@@ -537,6 +543,10 @@ async fn ecs_adapter_fails_closed_when_no_credentials_resolve() {
     let exec = EcsTaskExecutor::new(ecs_url, "prod-cluster", "worker:1", "worker", true)
         .unwrap()
         .with_region("us-east-1")
+        .with_runtime_config(EcsTaskRuntimeConfig {
+            subnets: vec!["subnet-auth-2".into()],
+            ..Default::default()
+        })
         .with_credential_chain(chain);
 
     let err = exec
@@ -545,6 +555,7 @@ async fn ecs_adapter_fails_closed_when_no_credentials_resolve() {
             video_id: "vid_fail_closed".into(),
             storage_location: "s3".into(),
             tenant_id: None,
+            attempt: None,
         })
         .await
         .expect_err("ECS dispatch must fail closed when no credentials resolve");
@@ -592,6 +603,7 @@ async fn k8s_adapter_reads_incluster_token_and_ca_file() {
         video_id: "vid_1".into(),
         storage_location: "s3".into(),
         tenant_id: None,
+        attempt: None,
     })
     .await
     .unwrap();
@@ -604,6 +616,7 @@ async fn k8s_adapter_reads_incluster_token_and_ca_file() {
         video_id: "vid_2".into(),
         storage_location: "s3".into(),
         tenant_id: None,
+        attempt: None,
     })
     .await
     .unwrap();

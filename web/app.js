@@ -22,6 +22,7 @@
     telemetryTimer: null,
     jwtCountdownTimer: null,
     jwtWarningDismissedForToken: null,
+    authRequiredNotified: false,
     transcodePollTimer: null,
     serverLogsPollTimer: null,
     serverLogsAutoPoll: false,
@@ -90,7 +91,34 @@
 
   function normalizeBaseUrl(raw) {
     const trimmed = (raw || '').trim().replace(/\/+$/, '');
-    return trimmed || defaultApiBase();
+    const candidate = trimmed || defaultApiBase();
+    try {
+      const parsed = new URL(candidate, window.location.origin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return defaultApiBase();
+      }
+      return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    } catch {
+      return defaultApiBase();
+    }
+  }
+
+  function sanitizeMediaCssUrl(rawUrl) {
+    const candidate = String(rawUrl || '').trim();
+    if (!candidate) return null;
+    try {
+      const parsed = new URL(candidate, window.location.origin);
+      if (!['http:', 'https:', 'blob:'].includes(parsed.protocol)) {
+        return null;
+      }
+      const href = parsed.href;
+      if (/["'\\\r\n]/.test(href)) {
+        return null;
+      }
+      return href;
+    } catch {
+      return null;
+    }
   }
 
   function apiUrl(path) {
@@ -112,7 +140,7 @@
   }
 
   function authHeaders(extra = {}) {
-    const headers = { ...extra };
+    const headers = { 'X-Requested-With': 'XMLHttpRequest', ...extra };
     if (state.authToken) {
       headers.Authorization = `Bearer ${state.authToken}`;
     }
@@ -671,9 +699,10 @@
       'nav-tab-watch', 'nav-tab-library', 'nav-tab-lab', 'nav-library-badge',
       'tab-panel-watch', 'tab-panel-library', 'tab-panel-lab',
       'toggle-settings-btn', 'connection-drawer',
-      'api-base-input', 'auth-token-input', 'apply-config-btn', 'auto-refresh-toggle',
+      'api-base-input', 'auth-token-input', 'apply-config-btn', 'clear-token-btn', 'auto-refresh-toggle',
       'refresh-now-btn', 'token-expiry-pill', 'jwt-expiry-banner',
       'jwt-expiry-banner-text', 'jwt-banner-refresh-btn', 'jwt-banner-dismiss-btn',
+      'studio-auth-banner', 'studio-auth-banner-text', 'auth-banner-open-btn',
       'header-storage-pill', 'connection-pill', 'health-updated-at', 'health-mode',
       'health-storage', 'health-encoder', 'health-concurrency', 'health-tools',
       'health-profiles', 'count-uploading', 'count-queued', 'count-processing',
@@ -827,7 +856,14 @@
           ? apiFetch('/v1/storage/status').catch(() => null)
           : Promise.resolve(null),
       ]);
-      if ((profilesRes && profilesRes.status === 404) || (statusRes && statusRes.status === 404)) {
+      if (
+        profilesRes && (profilesRes.status === 401 || profilesRes.status === 403 || profilesRes.status === 404)
+      ) {
+        storageAdminEndpointsExposed = false;
+      }
+      if (
+        statusRes && (statusRes.status === 401 || statusRes.status === 403 || statusRes.status === 404)
+      ) {
         storageAdminEndpointsExposed = false;
       }
 
@@ -848,6 +884,8 @@
       state.storageStatus = storageStatus;
 
       if (videosRes.ok) {
+        state.authRequiredNotified = false;
+        if (dom.studioAuthBanner) dom.studioAuthBanner.classList.add('hidden');
         const data = await videosRes.json();
         state.videos = Array.isArray(data.videos) ? data.videos : [];
         renderStorageTargetDropdown(health, state.storageProfiles, state.storageStatus, state.videos);
@@ -855,17 +893,27 @@
         renderVideoLibrary(state.videos);
         renderWatchQueue(state.videos);
         syncSelectedVideoFromList();
+        setConnectionPill('ready', `Connected (${health.mode || 'protected'})`);
+      } else if (videosRes.status === 401) {
+        renderStorageTargetDropdown(health, state.storageProfiles, state.storageStatus, state.videos || []);
+        setConnectionPill('warn', 'Auth Required');
+        if (dom.studioAuthBanner) dom.studioAuthBanner.classList.remove('hidden');
+        if (!state.authRequiredNotified || manual) {
+          state.authRequiredNotified = true;
+          logEvent('warn', 'GET /v1/videos -> 401 Unauthorized (enter API Key / Bearer JWT in Settings)', 'network');
+          if (manual) toggleSettingsDrawer(true);
+        }
       } else {
         renderStorageTargetDropdown(health, state.storageProfiles, state.storageStatus, state.videos || []);
         const errText = await safeReadErrorMessage(videosRes);
+        setConnectionPill('warn', `HTTP ${videosRes.status}`);
         logEvent('warn', `GET /v1/videos -> ${videosRes.status}: ${errText}`, 'network');
       }
 
-      setConnectionPill('ready', `Connected (${health.mode})`);
       if (dom.healthUpdatedAt) {
         dom.healthUpdatedAt.textContent = `Last poll: ${new Date().toLocaleTimeString('en-GB', { hour12: false })}`;
       }
-      if (manual) {
+      if (manual && videosRes.ok) {
         logEvent('ok', `Refreshed /healthz & /v1/videos (${state.videos.length} videos)`, 'network');
       }
     } catch (err) {
@@ -875,12 +923,13 @@
   }
 
   function renderHealth(health) {
-    dom.healthMode.textContent = `${health.status || 'ok'} / ${health.mode || '—'}`;
-    dom.healthStorage.textContent = health.storage_backend || '—';
+    const modeLabel = health.mode || 'protected';
+    const backendLabel = health.storage_backend || 'restricted';
+    dom.healthMode.textContent = `${health.status || 'ok'} / ${modeLabel}`;
+    dom.healthStorage.textContent = backendLabel;
     if (dom.headerStoragePill) {
-      const backend = health.storage_backend || 'local';
       dom.headerStoragePill.className = 'status-pill status-neutral';
-      dom.headerStoragePill.textContent = `Storage: ${backend}`;
+      dom.headerStoragePill.textContent = `Storage: ${backendLabel}`;
     }
 
     if (health.worker_enabled === false) {
@@ -888,6 +937,12 @@
       dom.healthConcurrency.textContent = 'disabled';
       dom.healthTools.replaceChildren(
         el('span', 'badge badge-info', 'worker: disabled (api mode)'),
+      );
+    } else if (health.encoder === undefined && health.ffmpeg_available === undefined) {
+      dom.healthEncoder.textContent = 'protected';
+      dom.healthConcurrency.textContent = 'protected';
+      dom.healthTools.replaceChildren(
+        el('span', 'badge badge-neutral', 'hardened healthz'),
       );
     } else {
       dom.healthEncoder.textContent = health.encoder || '—';
@@ -1666,8 +1721,8 @@
     if (dom.scrubThumb) {
       dom.scrubThumb.style.width = `${cue.w}px`;
       dom.scrubThumb.style.height = `${cue.h}px`;
-      const bgUrl = state.storyboard.spriteUrl || cue.spriteUrl;
-      dom.scrubThumb.style.backgroundImage = `url("${bgUrl}")`;
+      const safeBgUrl = sanitizeMediaCssUrl(state.storyboard.spriteUrl || cue.spriteUrl);
+      dom.scrubThumb.style.backgroundImage = safeBgUrl ? `url("${safeBgUrl}")` : 'none';
       dom.scrubThumb.style.backgroundPosition = `-${cue.x}px -${cue.y}px`;
     }
     if (dom.scrubTooltipTime) {
@@ -2622,6 +2677,8 @@
   async function uploadViaMultipartPresigned(created, file) {
     const selectedChunk = Number(dom.chunkSizeSelect?.value || (8 * 1024 * 1024));
     const PART_BYTES = Math.max(5 * 1024 * 1024, selectedChunk);
+    const controller = new AbortController();
+    state.upload.abortController = controller;
     const result = await window.StreamUploadManager.uploadMultipartPartsConcurrently({
       file,
       created,
@@ -2629,10 +2686,12 @@
       concurrency: 4,
       maxAttemptsPerPart: 3,
       apiFetchFn: apiFetch,
-      putPartFn: (target, blob) => fetch(target.url, {
+      signal: controller.signal,
+      putPartFn: (target, blob, opts = {}) => fetch(target.url, {
         method: target.method || 'PUT',
         headers: target.headers || {},
         body: blob,
+        signal: opts.signal,
       }),
       onProgress: (uploadedBytes, totalBytes, label) => {
         state.upload.offset = uploadedBytes;
@@ -2733,11 +2792,12 @@
 
   function uploadViaSinglePut(uploadUrl, file, videoId) {
     return new Promise((resolve, reject) => {
+      const targetUrl = apiUrl(uploadUrl);
       const xhr = new XMLHttpRequest();
       state.upload.xhr = xhr;
-      xhr.open('PUT', apiUrl(uploadUrl), true);
+      xhr.open('PUT', targetUrl, true);
       xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-      if (state.authToken) {
+      if (state.authToken && isApiOriginUrl(targetUrl)) {
         xhr.setRequestHeader('Authorization', `Bearer ${state.authToken}`);
       }
 
@@ -2849,6 +2909,9 @@
     state.upload.paused = true;
     if (state.upload.abortController) {
       state.upload.abortController.abort();
+    }
+    if (state.upload.xhr) {
+      state.upload.xhr.abort();
     }
     updateUploadButtons();
   }
@@ -3200,7 +3263,14 @@
     dom.applyConfigBtn.addEventListener('click', () => {
       state.apiBase = normalizeBaseUrl(dom.apiBaseInput.value);
       dom.apiBaseInput.value = state.apiBase;
-      state.authToken = dom.authTokenInput.value.trim();
+      const enteredToken = dom.authTokenInput.value.trim();
+      if (enteredToken) {
+        state.authToken = enteredToken;
+        dom.authTokenInput.value = '';
+        dom.authTokenInput.placeholder = 'Credential configured in memory';
+      }
+      storageAdminEndpointsExposed = true;
+      state.authRequiredNotified = false;
       state.jwtWarningDismissedForToken = null;
       updateJwtExpiryIndicator();
       logEvent('info', `API Base set to ${state.apiBase}`, 'general');
@@ -3210,6 +3280,26 @@
       }
       toggleSettingsDrawer(false);
     });
+
+    if (dom.clearTokenBtn) {
+      dom.clearTokenBtn.addEventListener('click', () => {
+        state.authToken = '';
+        state.authRequiredNotified = false;
+        dom.authTokenInput.value = '';
+        dom.authTokenInput.placeholder = 'sk_live_... or Bearer JWT';
+        updateJwtExpiryIndicator();
+        pollSystemState(true);
+      });
+    }
+
+    if (dom.authBannerOpenBtn) {
+      dom.authBannerOpenBtn.addEventListener('click', () => {
+        toggleSettingsDrawer(true);
+        if (dom.authTokenInput) {
+          dom.authTokenInput.focus();
+        }
+      });
+    }
 
     if (dom.jwtBannerRefreshBtn) {
       dom.jwtBannerRefreshBtn.addEventListener('click', () => {

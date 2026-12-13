@@ -515,7 +515,7 @@ fn default_database_connect_retry_max_wait_secs() -> u64 {
 }
 
 /// Metadata & queue database configuration (`[database]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DatabaseConfig {
     pub url: String,
@@ -529,6 +529,32 @@ pub struct DatabaseConfig {
     pub statement_timeout_secs: u64,
     #[serde(default = "default_database_connect_retry_max_wait_secs")]
     pub connect_retry_max_wait_secs: u64,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &redact_db_url(&self.url))
+            .field("max_connections", &self.max_connections)
+            .field("worker_max_connections", &self.worker_max_connections)
+            .field("acquire_timeout_secs", &self.acquire_timeout_secs)
+            .field("statement_timeout_secs", &self.statement_timeout_secs)
+            .field(
+                "connect_retry_max_wait_secs",
+                &self.connect_retry_max_wait_secs,
+            )
+            .finish()
+    }
+}
+
+fn redact_db_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme_user, rest)) = trimmed.split_once("://") {
+        if let Some((_, host_part)) = rest.split_once('@') {
+            return format!("{scheme_user}://[redacted]@{host_part}");
+        }
+    }
+    trimmed.to_string()
 }
 
 impl Default for DatabaseConfig {
@@ -734,7 +760,7 @@ impl Default for TranscoderConfig {
 }
 
 /// Webhook notification delivery configuration (`[webhooks]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebhookConfig {
     pub url: Option<String>,
@@ -743,6 +769,18 @@ pub struct WebhookConfig {
     pub max_retries: u32,
     #[serde(default)]
     pub allow_private_urls: bool,
+}
+
+impl std::fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookConfig")
+            .field("url", &self.url)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .field("allow_private_urls", &self.allow_private_urls)
+            .finish()
+    }
 }
 
 impl Default for WebhookConfig {
@@ -1043,12 +1081,22 @@ impl FromStr for AuthMode {
 }
 
 /// Configured static API key entry mapping a secret key to a tenant and role set.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApiKeyEntry {
     pub key: String,
     pub tenant_id: Option<String>,
     pub roles: Vec<String>,
+}
+
+impl std::fmt::Debug for ApiKeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyEntry")
+            .field("key", &"[redacted]")
+            .field("tenant_id", &self.tenant_id)
+            .field("roles", &self.roles)
+            .finish()
+    }
 }
 
 fn default_allow_public_streams() -> bool {
@@ -1063,7 +1111,7 @@ fn default_playback_token_ttl_secs() -> u64 {
 pub const MIN_HMAC_SECRET_BYTES: usize = 32;
 
 /// Multi-tenant authentication and signed playback token configuration (`[auth]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
     pub mode: AuthMode,
@@ -1078,6 +1126,29 @@ pub struct AuthConfig {
     pub playback_signing_secret: Option<String>,
     #[serde(default = "default_playback_token_ttl_secs")]
     pub playback_token_ttl_secs: u64,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("mode", &self.mode)
+            .field("api_keys", &self.api_keys)
+            .field(
+                "jwt_hs256_secret",
+                &self.jwt_hs256_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("jwt_issuer", &self.jwt_issuer)
+            .field("jwt_audience", &self.jwt_audience)
+            .field("oidc_jwks_uri", &self.oidc_jwks_uri)
+            .field("oidc_tenant_claim", &self.oidc_tenant_claim)
+            .field("allow_public_streams", &self.allow_public_streams)
+            .field(
+                "playback_signing_secret",
+                &self.playback_signing_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("playback_token_ttl_secs", &self.playback_token_ttl_secs)
+            .finish()
+    }
 }
 
 impl Default for AuthConfig {
@@ -1125,7 +1196,7 @@ fn default_service_name() -> String {
 }
 
 /// Metrics and distributed tracing configuration (`[observability]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ObservabilityConfig {
     #[serde(default = "default_metrics_enabled")]
@@ -1135,6 +1206,24 @@ pub struct ObservabilityConfig {
     #[serde(default = "default_service_name")]
     pub service_name: String,
     pub worker_metrics_listen_addr: Option<String>,
+}
+
+impl std::fmt::Debug for ObservabilityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservabilityConfig")
+            .field("metrics_enabled", &self.metrics_enabled)
+            .field(
+                "metrics_auth_token",
+                &self.metrics_auth_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("service_name", &self.service_name)
+            .field(
+                "worker_metrics_listen_addr",
+                &self.worker_metrics_listen_addr,
+            )
+            .finish()
+    }
 }
 
 impl Default for ObservabilityConfig {
@@ -1280,9 +1369,9 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Returns whether private/internal storage endpoints are permitted (decoupled from webhooks with legacy fallback).
+    /// Returns whether private/internal storage endpoints are permitted (strictly decoupled from webhooks).
     pub fn effective_allow_private_storage_endpoints(&self) -> bool {
-        self.storage.allow_private_endpoints || self.webhooks.allow_private_urls
+        self.storage.allow_private_endpoints
     }
 
     /// Loads configuration from built-in defaults, optional TOML file, and `STREAM_*` env vars.
@@ -1405,6 +1494,16 @@ impl AppConfig {
             }
         }
 
+        if let Some(ep) = &self.storage.s3_endpoint {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() {
+                validate_webhook_target_url(
+                    "storage.s3_endpoint",
+                    trimmed,
+                    self.storage.allow_private_endpoints,
+                )?;
+            }
+        }
         if let Some(url) = &self.storage.public_base_url {
             validate_http_url("storage.public_base_url", url)?;
         }
@@ -1480,7 +1579,15 @@ impl AppConfig {
             .to_ascii_lowercase()
             .as_str()
         {
-            "none" | "aes128" | "aes-128" => {}
+            "none" => {}
+            "aes128" | "aes-128" => {
+                if self.transcoder.packager == PackagerMode::Shaka {
+                    return Err(CoreError::Validation(
+                        "transcoder.packager = 'shaka' does not support AES-128 key URI encryption; configure packager = 'auto' or 'ffmpeg'"
+                            .to_string(),
+                    ));
+                }
+            }
             "cenc_clear_key" => {
                 return Err(CoreError::Validation(
                     "transcoder.encryption_mode 'cenc_clear_key' is not yet implemented; use 'aes128' or 'none'"
@@ -1623,11 +1730,16 @@ impl AppConfig {
                                 .to_string(),
                         )
                     })?;
-                validate_webhook_target_url(
+                let parsed_jwks = validate_webhook_target_url(
                     "auth.oidc_jwks_uri",
                     jwks_uri,
                     self.webhooks.allow_private_urls,
                 )?;
+                if !parsed_jwks.is_https && !is_loopback_host(&parsed_jwks.host) {
+                    return Err(CoreError::Validation(
+                        "auth.oidc_jwks_uri must use https:// for non-loopback hosts".to_string(),
+                    ));
+                }
             }
         }
 
@@ -1733,27 +1845,26 @@ impl AppConfig {
                 }
             }
             EdgeSigningMode::CloudFrontSignedUrl | EdgeSigningMode::CloudFrontPrefix => {
-                if self
+                let key_pair_id = self
                     .storage
                     .cloudfront_key_pair_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                    || self
-                        .storage
-                        .cloudfront_private_key_pem
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_none()
-                {
-                    return Err(CoreError::Validation(
-                        format!(
-                            "storage.cloudfront_key_pair_id and storage.cloudfront_private_key_pem are required when storage.edge_signing_mode = '{}'",
-                            self.storage.edge_signing_mode.as_str()
-                        ),
-                    ));
+                    .filter(|s| !s.is_empty());
+                let pem = self
+                    .storage
+                    .cloudfront_private_key_pem
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if key_pair_id.is_none() || pem.is_none() {
+                    return Err(CoreError::Validation(format!(
+                        "storage.cloudfront_key_pair_id and storage.cloudfront_private_key_pem are required when storage.edge_signing_mode = '{}'",
+                        self.storage.edge_signing_mode.as_str()
+                    )));
+                }
+                if let Some(pem_body) = pem {
+                    validate_pem_private_key("storage.cloudfront_private_key_pem", pem_body)?;
                 }
             }
             EdgeSigningMode::Auto | EdgeSigningMode::PresignedGet | EdgeSigningMode::None => {}
@@ -1806,7 +1917,50 @@ impl AppConfig {
                 ));
             }
         }
+        if let Some(pem_body) = self
+            .storage
+            .cloudfront_private_key_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_pem_private_key("storage.cloudfront_private_key_pem", pem_body)?;
+        }
+        validate_csp_values(
+            "security.embed_frame_ancestors",
+            &self.security.embed_frame_ancestors,
+        )?;
+        validate_csp_values(
+            "security.csp_extra_media_origins",
+            &self.security.csp_extra_media_origins,
+        )?;
+
         if self.security.hardened {
+            if self.security.public_expose_admin {
+                return Err(CoreError::Validation(
+                    "security.public_expose_admin cannot be enabled when security.hardened = true"
+                        .to_string(),
+                ));
+            }
+            if self.storage.allow_private_endpoints {
+                return Err(CoreError::Validation(
+                    "storage.allow_private_endpoints cannot be enabled when security.hardened = true"
+                        .to_string(),
+                ));
+            }
+            if self.webhooks.allow_private_urls {
+                return Err(CoreError::Validation(
+                    "webhooks.allow_private_urls cannot be enabled when security.hardened = true"
+                        .to_string(),
+                ));
+            }
+            if self.kms.allow_private_endpoints {
+                return Err(CoreError::Validation(
+                    "kms.allow_private_endpoints cannot be enabled when security.hardened = true"
+                        .to_string(),
+                ));
+            }
+            validate_hardened_postgres_tls(&self.database.url)?;
             if self.security.allow_plaintext_dev_secrets {
                 return Err(CoreError::Validation(
                     "security.allow_plaintext_dev_secrets cannot be enabled when security.hardened = true"
@@ -2036,7 +2190,16 @@ impl AppConfig {
         }
 
         if let Some(url) = &self.kms.endpoint {
-            validate_webhook_target_url("kms.endpoint", url, self.kms.allow_private_endpoints)?;
+            let parsed_kms = validate_webhook_target_url(
+                "kms.endpoint",
+                url,
+                self.kms.allow_private_endpoints,
+            )?;
+            if !parsed_kms.is_https && !is_loopback_host(&parsed_kms.host) {
+                return Err(CoreError::Validation(
+                    "kms.endpoint must use https:// for non-loopback hosts".to_string(),
+                ));
+            }
         }
 
         match self.kms.provider {
@@ -2097,6 +2260,76 @@ impl AppConfig {
 
         Ok(())
     }
+}
+
+pub fn validate_csp_values(field: &str, values: &[String]) -> CoreResult<()> {
+    for (idx, raw) in values.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "{field}[{idx}] must not be empty"
+            )));
+        }
+        if trimmed.bytes().any(|b| {
+            matches!(b, b';' | b',' | b'\r' | b'\n' | b'\0')
+                || b.is_ascii_control()
+                || b.is_ascii_whitespace()
+        }) || trimmed.chars().any(char::is_whitespace)
+        {
+            return Err(CoreError::Validation(format!(
+                "{field}[{idx}] contains forbidden CSP characters (';', whitespace, or control chars)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_pem_private_key(field: &str, raw: &str) -> CoreResult<()> {
+    let trimmed = raw.trim();
+    if !trimmed.contains("-----BEGIN ")
+        || !trimmed.contains("PRIVATE KEY-----")
+        || !trimmed.contains("-----END ")
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} must be a valid PEM-encoded private key"
+        )));
+    }
+    let body: String = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----BEGIN ") && !line.starts_with("-----END "))
+        .collect();
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} contains an invalid PEM private key body"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_hardened_postgres_tls(db_url: &str) -> CoreResult<()> {
+    let lower = db_url.trim().to_ascii_lowercase();
+    if !lower.starts_with("postgres://") && !lower.starts_with("postgresql://") {
+        return Ok(());
+    }
+    let query = lower.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let has_tls = query.split('&').any(|pair| {
+        let mut parts = pair.splitn(2, '=');
+        let k = parts.next().unwrap_or("").trim();
+        let v = parts.next().unwrap_or("").trim();
+        k == "sslmode" && matches!(v, "require" | "verify-ca" | "verify-full")
+    });
+    if !has_tls {
+        return Err(CoreError::Validation(
+            "database.url Postgres connections require sslmode=require|verify-ca|verify-full when security.hardened = true"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_redis_url(field: &str, value: &str) -> CoreResult<()> {
@@ -2373,11 +2606,38 @@ fn is_forbidden_ssrf_ipv4(v4: Ipv4Addr) -> bool {
         || (addr & 0xf000_0000) == 0xf000_0000
 }
 
+fn nat64_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 -> lowest 32 bits embed IPv4
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    None
+}
+
 fn is_forbidden_ssrf_ipv6(v6: Ipv6Addr) -> bool {
     let segs = v6.segments();
+    if let Some(v4) = nat64_embedded_ipv4(v6) {
+        if is_forbidden_ssrf_ipv4(v4) {
+            return true;
+        }
+    }
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
+        // Deprecated IPv4-compatible ::/96 and IPv4-mapped ::ffff:0:0/96
+        || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && (segs[5] == 0 || segs[5] == 0xffff))
         // Unique local address fc00::/7
         || (segs[0] & 0xfe00) == 0xfc00
         // Link-local unicast fe80::/10
@@ -2422,17 +2682,25 @@ pub async fn resolve_validated_socket_addrs(
             format!("DNS resolution returned no addresses for '{host}'"),
         ));
     }
-    if !allow_private_urls {
-        for addr in &addrs {
-            if is_forbidden_ssrf_ip(addr.ip()) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "target host '{host}' resolved to disallowed IP {}",
-                        addr.ip()
-                    ),
-                ));
-            }
+    for addr in &addrs {
+        // Cloud metadata endpoints (IMDS) are ALWAYS blocked even when allow_private_urls = true.
+        if is_cloud_metadata_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "target host '{host}' resolved to forbidden cloud metadata IP {}",
+                    addr.ip()
+                ),
+            ));
+        }
+        if !allow_private_urls && is_forbidden_ssrf_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "target host '{host}' resolved to disallowed IP {}",
+                    addr.ip()
+                ),
+            ));
         }
     }
     Ok(addrs)
@@ -2536,6 +2804,12 @@ pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
             v4.is_link_local() || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = nat64_embedded_ipv4(v6) {
+                let o = v4.octets();
+                if v4.is_link_local() || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200) {
+                    return true;
+                }
+            }
             let segs = v6.segments();
             // Link-local fe80::/10 or AWS IPv6 IMDS fd00:ec2::254
             (segs[0] & 0xffc0) == 0xfe80
@@ -3215,6 +3489,7 @@ audio_kbps = 128
     fn security_hardened_and_edge_signing_validation_enforced() {
         let mut cfg = AppConfig::default();
         cfg.security.hardened = true;
+        cfg.security.public_expose_admin = false;
         // No auth, no bootstrap token, and allow_unauthenticated_admin = false -> fail closed.
         assert!(cfg.validate().is_err());
 
@@ -3243,7 +3518,10 @@ audio_kbps = 128
         cfg.storage.edge_signing_mode = EdgeSigningMode::CloudFrontSignedUrl;
         assert!(cfg.validate().is_err());
         cfg.storage.cloudfront_key_pair_id = Some("K2JCJMDEHXQW5F".into());
-        cfg.storage.cloudfront_private_key_pem = Some("-----BEGIN PRIVATE KEY-----\nabc".into());
+        cfg.storage.cloudfront_private_key_pem = Some("invalid-not-a-pem".into());
+        assert!(cfg.validate().is_err());
+        cfg.storage.cloudfront_private_key_pem =
+            Some("-----BEGIN PRIVATE KEY-----\nYWJjZA==\n-----END PRIVATE KEY-----".into());
         cfg.validate().unwrap();
     }
 
@@ -3372,6 +3650,7 @@ audio_kbps = 128
     fn hardened_rejects_disabled_data_auth_without_explicit_opt_in() {
         let mut cfg = AppConfig::default();
         cfg.security.hardened = true;
+        cfg.security.public_expose_admin = false;
         cfg.security.admin_bootstrap_token = Some("x".repeat(24));
         cfg.auth.mode = AuthMode::Disabled;
         cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
@@ -3388,6 +3667,7 @@ audio_kbps = 128
     fn hardened_allows_disabled_data_auth_only_when_explicitly_opted_in() {
         let mut cfg = AppConfig::default();
         cfg.security.hardened = true;
+        cfg.security.public_expose_admin = false;
         cfg.security.admin_bootstrap_token = Some("x".repeat(24));
         cfg.auth.mode = AuthMode::Disabled;
         cfg.security.allow_unauthenticated_ingest = true;
@@ -3402,6 +3682,7 @@ audio_kbps = 128
     fn hardened_rejects_unmetered_without_explicit_opt_in() {
         let mut cfg = AppConfig::default();
         cfg.security.hardened = true;
+        cfg.security.public_expose_admin = false;
         cfg.security.admin_bootstrap_token = Some("x".repeat(24));
         cfg.auth.mode = AuthMode::Disabled;
         cfg.security.allow_unauthenticated_ingest = true;
@@ -3419,6 +3700,7 @@ audio_kbps = 128
     fn hardened_allows_unmetered_when_explicitly_opted_in() {
         let mut cfg = AppConfig::default();
         cfg.security.hardened = true;
+        cfg.security.public_expose_admin = false;
         cfg.security.admin_bootstrap_token = Some("x".repeat(24));
         cfg.auth.mode = AuthMode::Disabled;
         cfg.security.allow_unauthenticated_ingest = true;
@@ -3557,5 +3839,125 @@ audio_kbps = 128
             validate_max_fps(Some(241)),
             Err(CoreError::Validation(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_validated_socket_addrs_blocks_imds_even_when_allow_private_true_and_debug_redacts_secrets() {
+        // SEC-11: allow_private_urls = true must STILL block cloud metadata endpoints & NAT64/mapped IPs.
+        assert!(resolve_validated_socket_addrs("169.254.169.254", true)
+            .await
+            .is_err());
+        assert!(is_forbidden_ssrf_ip(
+            "64:ff9b::169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_cloud_metadata_ip(
+            "64:ff9b::169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_cloud_metadata_ip(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
+
+        // SEC-11: Non-loopback plaintext HTTP rejected on OIDC JWKS & external KMS.
+        let mut oidc_cfg = AppConfig::default();
+        oidc_cfg.auth.mode = AuthMode::Oidc;
+        oidc_cfg.auth.oidc_jwks_uri = Some("http://idp.example.com/.well-known/jwks.json".into());
+        assert!(oidc_cfg.validate().is_err());
+
+        let mut kms_cfg = AppConfig::default();
+        kms_cfg.kms.provider = KmsProviderKind::VaultTransit;
+        kms_cfg.kms.endpoint = Some("http://vault.example.com:8200".into());
+        kms_cfg.kms.key_id = Some("k1".into());
+        assert!(kms_cfg.validate().is_err());
+
+        // SEC-10: Secret fields must be redacted in Debug output.
+        let db_cfg = DatabaseConfig {
+            url: "postgres://user:super_secret_pw@db.internal:5432/vss".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{db_cfg:?}").contains("super_secret_pw"));
+
+        let wh_cfg = WebhookConfig {
+            secret: Some("wh_super_secret_12345".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{wh_cfg:?}").contains("wh_super_secret_12345"));
+
+        let api_key = ApiKeyEntry {
+            key: "sk_live_secret_value".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{api_key:?}").contains("sk_live_secret_value"));
+
+        let auth_cfg = AuthConfig {
+            jwt_hs256_secret: Some("jwt_secret_value_32_bytes_abcdef!".into()),
+            playback_signing_secret: Some("pb_secret_value_32_bytes_abcdef!!".into()),
+            ..Default::default()
+        };
+        let auth_dbg = format!("{auth_cfg:?}");
+        assert!(!auth_dbg.contains("jwt_secret_value"));
+        assert!(!auth_dbg.contains("pb_secret_value"));
+
+        let obs_cfg = ObservabilityConfig {
+            metrics_auth_token: Some("metrics_secret_token".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{obs_cfg:?}").contains("metrics_secret_token"));
+    }
+
+    #[test]
+    fn shaka_packager_with_aes128_rejected_by_config_validate() {
+        let mut cfg = AppConfig::default();
+        cfg.transcoder.packager = PackagerMode::Shaka;
+        cfg.transcoder.encryption_mode = "aes128".to_string();
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)));
+    }
+
+    #[test]
+    fn hardened_config_rejects_public_admin_non_tls_pg_and_private_ssrf() {
+        let mut base = AppConfig::default();
+        base.security.hardened = true;
+        base.security.public_expose_admin = false;
+        base.security.admin_bootstrap_token = Some("x".repeat(24));
+        base.auth.mode = AuthMode::ApiKey;
+        base.auth.api_keys = vec![ApiKeyEntry {
+            key: "sk-hard".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        }];
+        base.auth.playback_signing_secret = Some("0123456789abcdef0123456789abcdef".into());
+        base.server.rate_limit_rps = 100;
+        base.server.cors_allowed_origins = vec!["https://player.example.com".into()];
+        base.validate().expect("clean hardened baseline passes");
+
+        let mut pub_admin = base.clone();
+        pub_admin.security.public_expose_admin = true;
+        assert!(pub_admin.validate().is_err());
+
+        let mut priv_storage = base.clone();
+        priv_storage.storage.allow_private_endpoints = true;
+        assert!(priv_storage.validate().is_err());
+
+        let mut priv_webhooks = base.clone();
+        priv_webhooks.webhooks.allow_private_urls = true;
+        assert!(priv_webhooks.validate().is_err());
+        assert!(!priv_webhooks.effective_allow_private_storage_endpoints());
+
+        let mut non_tls_pg = base.clone();
+        non_tls_pg.database.url = "postgres://user:pass@db.example.com:5432/vss".into();
+        assert!(non_tls_pg.validate().is_err());
+
+        non_tls_pg.database.url =
+            "postgres://user:pass@db.example.com:5432/vss?sslmode=require".into();
+        non_tls_pg.validate().expect("TLS Postgres passes hardened");
+
+        let mut bad_s3 = base.clone();
+        bad_s3.storage.s3_endpoint = Some("http://127.0.0.1:9000".into());
+        assert!(bad_s3.validate().is_err());
+
+        let mut bad_csp = base;
+        bad_csp.security.csp_extra_media_origins =
+            vec!["https://cdn.example.com; script-src 'unsafe-inline'".into()];
+        assert!(bad_csp.validate().is_err());
     }
 }

@@ -17,7 +17,8 @@ pub use auth::{
 };
 pub use cache::{BoundedManifestCache, BoundedReadyStatusCache, ManifestInflightSlot};
 pub use common::{
-    apply_http_layers, auth_context_from_headers, build_cors_layer, build_playback_signer,
+    apply_http_layers, auth_context_from_headers, build_cors_layer, build_cors_layer_with_security,
+    build_playback_signer,
     build_worker_metrics_router, dynamic_auth, effective_allow_public_streams, effective_auth_mode,
     effective_playback_signer, healthz_live, http_metrics_middleware, is_https_request,
     is_trusted_proxy_ip, probe_readiness, public_metrics_exposed, redact_uri_for_logs,
@@ -28,9 +29,10 @@ pub use common::{
 pub use error::{json_error_response, ApiError};
 pub use manifest::{
     collect_media_playlist_uris, collect_storyboard_vtt_targets, filter_and_rewrite_m3u8,
-    propagate_playback_token_to_hls, propagate_playback_token_to_vtt, rewrite_media_playlist_m3u8,
-    rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url, rewrite_storyboard_vtt,
-    rewrite_storyboard_vtt_with_map,
+    propagate_playback_token_to_hls, propagate_playback_token_to_mpd,
+    propagate_playback_token_to_vtt, rewrite_media_playlist_m3u8,
+    rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url, rewrite_mpd_base_url_with_query,
+    rewrite_storyboard_vtt, rewrite_storyboard_vtt_with_map,
 };
 pub use metrics::PrometheusMetricsRecorder;
 pub use range::{parse_http_range, RangeError};

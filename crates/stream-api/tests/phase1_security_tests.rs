@@ -2099,3 +2099,239 @@ async fn trace_layer_redacts_playback_query_token_in_spans() {
         "TraceLayer logged raw playback token instead of redacting: {uris:?}"
     );
 }
+
+#[tokio::test]
+async fn playback_session_cookie_secure_flag_cannot_be_downgraded_by_http_origin() {
+    use std::net::SocketAddr;
+    use stream_core::{ApiKeyEntry, AuthConfig, AuthMode};
+
+    let mut cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "sk-tenant-a".into(),
+                tenant_id: Some("tenant-a".into()),
+                roles: vec!["viewer".into()],
+            }],
+            allow_public_streams: false,
+            playback_signing_secret: Some("0123456789abcdef0123456789abcdef".into()),
+            playback_token_ttl_secs: 300,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.server.trusted_proxies = vec!["10.0.0.0/8".into()];
+    cfg.server.cors_allowed_origins = vec!["*".into()];
+
+    let (_dir, state, app, metadata) = setup_private_auth_test_env(cfg, None).await;
+    seed_private_playback_fixture(&metadata, &state.storage, "vid-p1-sec-origin", Some("tenant-a"))
+        .await;
+
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/videos/vid-p1-sec-origin/playback-session")
+        .header("x-api-key", "sk-tenant-a")
+        .header(header::HOST, "cdn.example.com")
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, "http://attacker.example")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo::<SocketAddr>(
+            "10.1.2.3:443".parse().unwrap(),
+        ));
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let set_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        set_cookie.contains("; Secure"),
+        "forged http:// Origin over HTTPS must NOT downgrade Secure cookie flag: {set_cookie}"
+    );
+}
+
+#[tokio::test]
+async fn hardened_mode_hides_healthz_inventory_denies_empty_cors_and_scrubs_500_errors() {
+    use stream_core::{ApiKeyEntry, AuthConfig, AuthMode};
+
+    let mut cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![
+                ApiKeyEntry {
+                    key: "sk-ops-global".into(),
+                    tenant_id: None,
+                    roles: vec!["operator".into()],
+                },
+                ApiKeyEntry {
+                    key: "sk-viewer".into(),
+                    tenant_id: Some("tenant-a".into()),
+                    roles: vec!["viewer".into()],
+                },
+            ],
+            allow_public_streams: false,
+            playback_signing_secret: Some("0123456789abcdef0123456789abcdef".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.security.hardened = true;
+    cfg.server.cors_allowed_origins = Vec::new();
+    cfg.server.rate_limit_rps = 100;
+    cfg.server.rate_limit_burst = 100;
+
+    let (_dir, _state, app, _metadata) = setup_private_auth_test_env(cfg, None).await;
+
+    // 1. Unauthenticated /healthz returns minimal { status: "ok" } + strict script-src 'self' CSP + closed CORS.
+    let unauth_health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_health.status(), StatusCode::OK);
+    assert!(
+        unauth_health
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "empty cors_allowed_origins in hardened mode must fail closed"
+    );
+    let csp = unauth_health
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        csp.contains("script-src 'self';") && !csp.contains("cdn.jsdelivr.net"),
+        "CSP must self-host scripts without cdn.jsdelivr.net: {csp}"
+    );
+    let body: serde_json::Value = serde_json::from_slice(
+        &unauth_health.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(body, serde_json::json!({ "status": "ok" }));
+
+    // 2. Global operator authenticated /healthz still returns runtime inventory.
+    let ops_health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header("x-api-key", "sk-ops-global")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops_health.status(), StatusCode::OK);
+    let ops_body: serde_json::Value =
+        serde_json::from_slice(&ops_health.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ops_body["status"], "ok");
+    assert!(ops_body.get("storage_backend").is_some());
+
+    // 3. Hardened mode blocks non-operator /v1/storage/status with 403 Forbidden.
+    let viewer_storage_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/storage/status")
+                .header("x-api-key", "sk-viewer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_storage_status.status(), StatusCode::FORBIDDEN);
+
+    // 4. ApiError scrubs internal details on 500 Internal Server Error.
+    use axum::response::IntoResponse;
+    let err_resp = stream_http_core::ApiError(stream_core::CoreError::Database(
+        "SELECT secret_hash FROM secret_table WHERE password='leaked'".into(),
+    ))
+    .into_response();
+    assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err_json: serde_json::Value =
+        serde_json::from_slice(&err_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err_json["message"], "internal database error");
+}
+
+#[tokio::test]
+async fn json_complete_upload_enforces_2mib_body_limit_while_put_streams_larger() {
+    use stream_core::{ApiKeyEntry, AuthMode};
+
+    let mut cfg = AppConfig::default();
+    cfg.auth.mode = AuthMode::ApiKey;
+    cfg.auth.api_keys = vec![ApiKeyEntry {
+        key: "sk-admin".into(),
+        tenant_id: None,
+        roles: vec!["admin".into()],
+    }];
+    let (_tmp, _state, app, _metadata) = setup_private_auth_test_env(cfg, None).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos")
+                .header("x-api-key", "sk-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"title":"body-limit","upload_strategy":"tus","size_bytes":2500000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created: Value =
+        serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let upload_id = created["upload_id"].as_str().unwrap();
+
+    // POST /v1/uploads/{id}/complete with > 2 MiB JSON fails with 413 Payload Too Large.
+    let huge_json = format!(r#"{{"parts":[],"padding":"{}"}}"#, "x".repeat(2_500_000));
+    let complete_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/uploads/{upload_id}/complete"))
+                .header("x-api-key", "sk-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(huge_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(complete_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // PUT /v1/uploads/{id} with > 2 MiB raw binary bypasses 2 MiB JSON cap cleanly.
+    let large_payload = vec![b'a'; 2_500_000];
+    let put_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/v1/uploads/{upload_id}"))
+                .header("x-api-key", "sk-admin")
+                .body(Body::from(large_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+}

@@ -185,19 +185,26 @@ async function refreshActiveSection() {
 }
 
 async function signIn(apiBase, token, remember) {
-  state.apiBase = normalizeBaseUrl(apiBase);
-  state.token = String(token || '').trim();
-  state.rememberSession = Boolean(remember);
-
   const errBox = el('login-error');
   errBox.textContent = '';
   errBox.classList.add('hidden');
+
+  try {
+    state.apiBase = normalizeBaseUrl(apiBase);
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+    return;
+  }
+  state.token = String(token || '').trim();
+  state.rememberSession = Boolean(remember);
 
   try {
     await loadWhoamiAndPermissions();
     await refreshCoreTelemetry();
     saveStoredSession(state.rememberSession, state.apiBase, state.token);
     state.authenticated = true;
+    el('login-token').value = '';
     el('hdr-api-base').textContent = state.apiBase;
     el('login-gate').classList.add('hidden');
     el('admin-dashboard').classList.remove('hidden');
@@ -209,12 +216,24 @@ async function signIn(apiBase, token, remember) {
   }
 }
 
+function handleSessionUnauthorized(message) {
+  signOut();
+  const errBox = el('login-error');
+  if (errBox) {
+    errBox.textContent = message || 'Session expired or unauthorized (401). Please sign in again.';
+    errBox.classList.remove('hidden');
+  }
+}
+
 function signOut() {
   stopPolling();
   clearStoredSession();
   state.authenticated = false;
   state.token = '';
   state.whoami = null;
+  if (el('hdr-poll-status')) {
+    el('hdr-poll-status').textContent = state.pollEnabled ? 'Live 5s' : 'Paused';
+  }
   el('admin-dashboard').classList.add('hidden');
   el('login-gate').classList.remove('hidden');
   el('login-token').value = '';
@@ -223,10 +242,21 @@ function signOut() {
 function startPolling() {
   stopPolling();
   if (!state.pollEnabled) return;
+  if (el('hdr-poll-status')) {
+    el('hdr-poll-status').textContent = 'Live 5s';
+  }
   state.pollTimerId = setInterval(() => {
     if (!state.authenticated || !state.pollEnabled) return;
     if (AUTO_POLL_SECTIONS.has(state.activeSection)) {
-      refreshActiveSection().catch(() => {});
+      refreshActiveSection().catch((err) => {
+        if (err && err.status === 401) {
+          handleSessionUnauthorized('Session expired or token revoked (401). Please sign in again.');
+          return;
+        }
+        if (el('hdr-poll-status')) {
+          el('hdr-poll-status').textContent = 'Poll Error';
+        }
+      });
     }
   }, POLL_INTERVAL_MS);
 }
@@ -301,7 +331,6 @@ function bootstrap() {
   const saved = loadStoredSession();
   if (saved) {
     el('login-api-base').value = saved.apiBase;
-    el('login-token').value = saved.token;
     el('login-remember-session').checked = true;
     signIn(saved.apiBase, saved.token, true);
   }

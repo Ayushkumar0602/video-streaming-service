@@ -205,7 +205,10 @@ impl VideoStatus {
                     | Self::Deleting
                     | Self::Deleted
             ) | (Self::Ready, Self::Deleting | Self::Deleted)
-                | (Self::Failed, Self::Deleting | Self::Deleted)
+                | (
+                    Self::Failed,
+                    Self::Queued | Self::Processing | Self::Deleting | Self::Deleted,
+                )
                 | (Self::Deleting, Self::Deleted)
         )
     }
@@ -1022,12 +1025,14 @@ pub struct ManifestDryRunReport {
 }
 
 /// Request dispatched to a pluggable [`crate::ComputeExecutor`] (K8s Job, ECS RunTask, webhook, or local).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputeDispatchRequest {
     pub job_id: String,
     pub video_id: String,
     pub storage_location: String,
     pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 /// Execution handle / receipt returned by a [`crate::ComputeExecutor`].
@@ -1051,7 +1056,7 @@ pub struct SignedJobClaims {
 }
 
 /// Stateless signed execution envelope sent to HTTP/serverless compute workers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedExecutionEnvelope {
     pub dispatch: ComputeDispatchRequest,
     pub envelope_mode: String,
@@ -1063,6 +1068,18 @@ pub struct SignedExecutionEnvelope {
     pub completion_callback_url: Option<String>,
 }
 
+impl std::fmt::Debug for SignedExecutionEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedExecutionEnvelope")
+            .field("dispatch", &self.dispatch)
+            .field("envelope_mode", &self.envelope_mode)
+            .field("job_token", &self.job_token.as_ref().map(|_| "[redacted]"))
+            .field("progress_callback_url", &self.progress_callback_url)
+            .field("completion_callback_url", &self.completion_callback_url)
+            .finish()
+    }
+}
+
 /// Mints a constant-time-verifiable HMAC-SHA256 `job_token` for remote/serverless workers.
 pub fn mint_job_token(secret: &str, claims: &SignedJobClaims) -> CoreResult<String> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1071,10 +1088,11 @@ pub fn mint_job_token(secret: &str, claims: &SignedJobClaims) -> CoreResult<Stri
     use sha2::Sha256;
 
     let trimmed = secret.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::Validation(
-            "job_token signing secret must not be empty".into(),
-        ));
+    if trimmed.len() < crate::MIN_HMAC_SECRET_BYTES {
+        return Err(CoreError::Validation(format!(
+            "job_token signing secret must be at least {} bytes",
+            crate::MIN_HMAC_SECRET_BYTES
+        )));
     }
     let payload_bytes = serde_json::to_vec(claims)
         .map_err(|err| CoreError::External(format!("failed serializing job claims: {err}")))?;
@@ -1124,10 +1142,11 @@ pub fn verify_job_token(
     use subtle::ConstantTimeEq;
 
     let trimmed = secret.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::Unauthorized(
-            "missing job token verifier secret".into(),
-        ));
+    if trimmed.len() < crate::MIN_HMAC_SECRET_BYTES {
+        return Err(CoreError::Unauthorized(format!(
+            "job token verifier secret must be at least {} bytes",
+            crate::MIN_HMAC_SECRET_BYTES
+        )));
     }
     let Some((payload_b64, sig_b64)) = token.trim().split_once('.') else {
         return Err(CoreError::Unauthorized("malformed job token".into()));
@@ -2236,8 +2255,11 @@ mod tests {
         assert!(!VideoStatus::Ready.can_transition_to(VideoStatus::Failed));
         assert!(!VideoStatus::Ready.can_transition_to(VideoStatus::Ready));
 
+        assert!(VideoStatus::Failed.can_transition_to(VideoStatus::Queued));
+        assert!(VideoStatus::Failed.can_transition_to(VideoStatus::Processing));
         assert!(VideoStatus::Failed.can_transition_to(VideoStatus::Deleted));
         assert!(!VideoStatus::Failed.can_transition_to(VideoStatus::Ready));
+        assert!(!VideoStatus::Failed.can_transition_to(VideoStatus::Uploading));
 
         let err = VideoStatus::Deleted
             .transition_to(VideoStatus::Ready)

@@ -241,11 +241,7 @@ pub struct WorkerCallbackAck {
 }
 
 fn resolve_job_token_secret(_state: &AppState) -> Option<String> {
-    for env_key in [
-        "STREAM_MASTER_KEY",
-        "STREAM_DISPATCH_WEBHOOK_SECRET",
-        "STREAM_WORKER_CONTROL_TOKEN",
-    ] {
+    for env_key in ["STREAM_DISPATCH_WEBHOOK_SECRET", "STREAM_WORKER_CONTROL_TOKEN"] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();
             if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
@@ -265,11 +261,7 @@ fn resolve_job_token_secret(_state: &AppState) -> Option<String> {
 
 fn resolve_worker_control_secrets(_state: &AppState) -> Vec<String> {
     let mut secrets = Vec::new();
-    for env_key in [
-        "STREAM_WORKER_CONTROL_TOKEN",
-        "STREAM_DISPATCH_WEBHOOK_SECRET",
-        "STREAM_MASTER_KEY",
-    ] {
+    for env_key in ["STREAM_WORKER_CONTROL_TOKEN", "STREAM_DISPATCH_WEBHOOK_SECRET"] {
         if let Ok(v) = std::env::var(env_key) {
             let trimmed = v.trim();
             if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
@@ -545,6 +537,7 @@ async fn notify_dispatch_bridge_for_jobs(
                 video_id: job.video_id.clone(),
                 storage_location: video.storage_location.clone(),
                 tenant_id: video.tenant_id.clone(),
+                attempt: Some(job.attempts.max(1)),
             },
         );
     }
@@ -621,18 +614,31 @@ async fn resolve_control_plane_base_url(
     state: &AppState,
     headers: &HeaderMap,
     uri: &Uri,
+    peer_addr: Option<std::net::SocketAddr>,
 ) -> String {
-    let forwarded_host = headers
-        .get("x-forwarded-host")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && !s.contains('/')
-                && !s.contains('@')
-                && !s.chars().any(char::is_whitespace)
-        });
+    if let Ok(env_url) = std::env::var("STREAM_CONTROL_PLANE_URL") {
+        let trimmed = env_url.trim().trim_end_matches('/');
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return trimmed.to_string();
+        }
+    }
+
+    let trust_proxy = super::is_trusted_proxy_ip(peer_addr, &state.config.server.trusted_proxies);
+    let forwarded_host = if trust_proxy {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.contains('/')
+                    && !s.contains('@')
+                    && !s.chars().any(char::is_whitespace)
+            })
+    } else {
+        None
+    };
     let host_header = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -645,26 +651,23 @@ async fn resolve_control_plane_base_url(
         });
 
     if let Some(host) = forwarded_host.or(host_header) {
-        let forwarded_proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
-            .map(|s| s.to_ascii_lowercase());
+        let forwarded_proto = if trust_proxy {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+                .map(|s| s.to_ascii_lowercase())
+        } else {
+            None
+        };
         let scheme = match uri.scheme_str() {
             Some("https") => "https".to_string(),
             Some("http") => "http".to_string(),
             _ => forwarded_proto.unwrap_or_else(|| "http".to_string()),
         };
         return format!("{scheme}://{host}");
-    }
-
-    if let Ok(env_url) = std::env::var("STREAM_CONTROL_PLANE_URL") {
-        let trimmed = env_url.trim().trim_end_matches('/');
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return trimmed.to_string();
-        }
     }
 
     let fallback_host = match state.config.server.host.trim() {
@@ -1223,6 +1226,7 @@ async fn claim_worker_job(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
+    connect_info: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     verify_worker_control_bearer(&state, &headers)?;
@@ -1251,7 +1255,9 @@ async fn claim_worker_job(
         .lease_secs
         .unwrap_or(DEFAULT_WORKER_LEASE_SECS)
         .clamp(MIN_WORKER_LEASE_SECS, MAX_WORKER_LEASE_SECS);
-    let base_url = resolve_control_plane_base_url(&state, &headers, &uri).await;
+    let peer_addr =
+        connect_info.map(|axum::extract::Extension(axum::extract::ConnectInfo(addr))| addr);
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri, peer_addr).await;
 
     if let Some(target_job_id) = req
         .job_id
@@ -1346,15 +1352,54 @@ async fn heartbeat_worker_job(
     }
 
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
-    let worker_id = if !req.worker_id.trim().is_empty() {
-        req.worker_id.trim().to_string()
-    } else if let Some(ref claimed) = job_record.as_ref().and_then(|j| j.claimed_by.clone()) {
-        claimed.clone()
-    } else {
-        return Err(ApiError(CoreError::Validation(
-            "worker_id is required on heartbeat".into(),
-        )));
+    let verified = match verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        (!req.worker_id.trim().is_empty()).then_some(req.worker_id.trim()),
+        None,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            if let Some(ref j) = job_record {
+                if j.status.eq_ignore_ascii_case("cancelled") {
+                    let owner_matches = match &auth {
+                        WorkerCallerAuth::JobToken { claims, .. } => {
+                            let active_attempt = i32::try_from(j.attempt).unwrap_or(i32::MAX);
+                            let claim_worker_ok = claims
+                                .worker_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|w| !w.is_empty())
+                                && j.claimed_by
+                                    .as_deref()
+                                    .is_none_or(|c| Some(c) == claims.worker_id.as_deref());
+                            let req_worker_ok = req.worker_id.trim().is_empty()
+                                || Some(req.worker_id.trim()) == claims.worker_id.as_deref();
+                            claim_worker_ok
+                                && req_worker_ok
+                                && claims.attempt == Some(active_attempt)
+                        }
+                        WorkerCallerAuth::ControlSecret => {
+                            req.worker_id.trim().is_empty()
+                                || j.claimed_by
+                                    .as_deref()
+                                    .is_none_or(|c| c == req.worker_id.trim())
+                        }
+                    };
+                    if owner_matches {
+                        return Ok(Json(WorkerHeartbeatResponse {
+                            status: WorkerHeartbeatStatus::Cancel,
+                            lease_expires_at: None,
+                        }));
+                    }
+                }
+            }
+            return Err(err);
+        }
     };
+    let worker_id = verified.worker_id;
 
     let lease_secs = i64::try_from(req.lease_secs)
         .unwrap_or(DEFAULT_WORKER_LEASE_SECS)
@@ -1491,7 +1536,7 @@ async fn presign_worker_uploads(
     .await?;
 
     let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
-    let base_url = resolve_control_plane_base_url(&state, &headers, &uri).await;
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri, None).await;
     let mut fallback_token: Option<String> = None;
     let mut targets = Vec::with_capacity(validated_keys.len());
 
@@ -1620,7 +1665,7 @@ async fn presign_worker_downloads(
     .await?;
 
     let presign_ttl = state.config.effective_presigned_ttl_secs().max(600);
-    let base_url = resolve_control_plane_base_url(&state, &headers, &uri).await;
+    let base_url = resolve_control_plane_base_url(&state, &headers, &uri, None).await;
     let mut fallback_token: Option<String> = None;
     let mut targets = Vec::with_capacity(validated_keys.len());
 
@@ -1680,21 +1725,19 @@ async fn download_worker_source(
     validate_job_id_segment(&job_id)?;
     let claims =
         verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
-    if claims.worker_id.is_some() || claims.attempt.is_some() {
-        let job_record = state.metadata.get_admin_job(&job_id).await?;
-        let token_auth = WorkerCallerAuth::JobToken {
-            claims: claims.clone(),
-            raw_token: String::new(),
-        };
-        let _ = verify_active_lease_ownership(
-            &job_id,
-            job_record.as_ref(),
-            &token_auth,
-            None,
-            None,
-            false,
-        )?;
-    }
+    let job_record = state.metadata.get_admin_job(&job_id).await?;
+    let token_auth = WorkerCallerAuth::JobToken {
+        claims: claims.clone(),
+        raw_token: String::new(),
+    };
+    let _ = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &token_auth,
+        None,
+        None,
+        false,
+    )?;
 
     let video = state.metadata.get_video(&claims.video_id).await?;
     if matches!(video.status, VideoStatus::Deleting | VideoStatus::Deleted) {
@@ -1766,21 +1809,19 @@ async fn download_worker_object(
     validate_job_id_segment(&job_id)?;
     let claims =
         verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
-    if claims.worker_id.is_some() || claims.attempt.is_some() {
-        let job_record = state.metadata.get_admin_job(&job_id).await?;
-        let token_auth = WorkerCallerAuth::JobToken {
-            claims: claims.clone(),
-            raw_token: String::new(),
-        };
-        let _ = verify_active_lease_ownership(
-            &job_id,
-            job_record.as_ref(),
-            &token_auth,
-            None,
-            None,
-            false,
-        )?;
-    }
+    let job_record = state.metadata.get_admin_job(&job_id).await?;
+    let token_auth = WorkerCallerAuth::JobToken {
+        claims: claims.clone(),
+        raw_token: String::new(),
+    };
+    let _ = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &token_auth,
+        None,
+        None,
+        false,
+    )?;
 
     if key.contains("..") {
         return Err(ApiError(CoreError::Validation(format!(
@@ -1837,21 +1878,19 @@ async fn upload_worker_object(
     validate_job_id_segment(&job_id)?;
     let claims =
         verify_scoped_job_token_header_or_query(&state, &headers, query.token.as_deref(), &job_id)?;
-    if claims.worker_id.is_some() || claims.attempt.is_some() {
-        let job_record = state.metadata.get_admin_job(&job_id).await?;
-        let token_auth = WorkerCallerAuth::JobToken {
-            claims: claims.clone(),
-            raw_token: String::new(),
-        };
-        let _ = verify_active_lease_ownership(
-            &job_id,
-            job_record.as_ref(),
-            &token_auth,
-            None,
-            None,
-            false,
-        )?;
-    }
+    let job_record = state.metadata.get_admin_job(&job_id).await?;
+    let token_auth = WorkerCallerAuth::JobToken {
+        claims: claims.clone(),
+        raw_token: String::new(),
+    };
+    let _ = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &token_auth,
+        None,
+        None,
+        false,
+    )?;
 
     if key.contains("..") {
         return Err(ApiError(CoreError::Validation(format!(
@@ -2847,6 +2886,14 @@ async fn cleanup_worker_job(
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let _ = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        body.worker_id.as_deref(),
+        None,
+        !body.cancel,
+    )?;
 
     let video = state.metadata.get_video(&video_id).await?;
     if video.status != VideoStatus::Ready {
@@ -3142,6 +3189,7 @@ mod tests {
                 video_id: "vid_1".into(),
                 storage_location: "s3".into(),
                 tenant_id: None,
+                attempt: None,
             },
             envelope_mode: "signed_stateless".into(),
             job_token: Some(expired_tok),

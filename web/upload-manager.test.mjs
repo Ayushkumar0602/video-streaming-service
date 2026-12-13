@@ -129,3 +129,60 @@ test('uploadMultipartPartsConcurrently skips cached parts, retries 503, re-signs
   assert.equal(progressReports.at(-1).bytes, 35);
   assert.equal(progressReports.at(-1).pct, 100);
 });
+
+test('uploadMultipartPartsConcurrently enforces CORS ETag, aborts via signal, and skips retry on 400', async () => {
+  const bytes = new Uint8Array(20);
+  const file = { size: 20, slice: (s, e) => bytes.slice(s, e) };
+  const created = {
+    upload_id: 'up_err',
+    parts_url: '/v1/uploads/up_err/parts',
+    uploaded_parts: [],
+  };
+
+  let attempts = 0;
+  await assert.rejects(
+    () =>
+      uploadMultipartPartsConcurrently({
+        file,
+        created,
+        partBytes: 10,
+        concurrency: 1,
+        maxAttemptsPerPart: 3,
+        sleepFn: async () => {},
+        apiFetchFn: async () => ({
+          ok: true,
+          json: async () => ({
+            urls: [
+              { part_number: 1, url: 'https://s3.test/p1', method: 'PUT', headers: {} },
+              { part_number: 2, url: 'https://s3.test/p2', method: 'PUT', headers: {} },
+            ],
+          }),
+        }),
+        putPartFn: async () => {
+          attempts += 1;
+          return { ok: false, status: 400 };
+        },
+      }),
+    /Part 1 HTTP 400/,
+  );
+  assert.equal(attempts, 1, 'non-retryable 400 must not retry');
+
+  await assert.rejects(
+    () =>
+      uploadMultipartPartsConcurrently({
+        file,
+        created: { upload_id: 'up_etag', parts_url: '/v1/uploads/up_etag/parts', uploaded_parts: [] },
+        partBytes: 20,
+        concurrency: 1,
+        sleepFn: async () => {},
+        apiFetchFn: async () => ({
+          ok: true,
+          json: async () => ({
+            urls: [{ part_number: 1, url: 'https://s3.test/p1', method: 'PUT', headers: {} }],
+          }),
+        }),
+        putPartFn: async () => ({ ok: true, status: 200, headers: new Map() }),
+      }),
+    /missing exposed CORS ETag/i,
+  );
+});

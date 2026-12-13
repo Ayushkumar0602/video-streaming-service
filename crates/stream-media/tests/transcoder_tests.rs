@@ -127,7 +127,7 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
     )
     .join(" ");
     assert!(nvenc
-        .contains("-c:v h264_nvenc -preset p2 -cq 24 -maxrate 800k -bufsize 1600k -rc vbr -b:v 0 -spatial-aq 1"));
+        .contains("-c:v h264_nvenc -preset p2 -cq 24 -maxrate 800k -bufsize 1600k -rc vbr -b:v 0 -spatial-aq 1 -no-scenecut 1 -forced-idr 1"));
 
     let x264 = build_ffmpeg_args(
         Path::new("/tmp/in.mp4"),
@@ -148,7 +148,8 @@ fn ffmpeg_args_map_hardware_encoders_with_expected_rate_control() {
     assert!(vaapi_single.contains("-vaapi_device /dev/dri/renderD128 -i /tmp/in.mp4"));
     assert!(vaapi_single
         .contains("[0:v]setpts=PTS-STARTPTS,format=yuv420p,scale=640:360:flags=lanczos,format=nv12,hwupload[v0]"));
-    assert!(vaapi_single.contains("-c:v h264_vaapi -qp 24 -maxrate 800k -bufsize 1600k"));
+    assert!(vaapi_single.contains("-c:v h264_vaapi -rc_mode VBR -b:v 600k -maxrate 800k -bufsize 1600k"));
+    assert!(!vaapi_single.contains("-qp "));
     assert!(!vaapi_single.contains("-pix_fmt yuv420p"));
 
     let two_rung_plan = test_plan_two_rungs_no_audio();

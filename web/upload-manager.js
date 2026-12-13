@@ -136,6 +136,7 @@
     onProgress,
     reportProgressFn,
     isPausedFn = () => false,
+    signal = null,
     sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   }) {
     if (!file || !created || !created.parts_url) {
@@ -143,8 +144,23 @@
     }
     const totalBytes = file.size;
     const totalParts = Math.max(1, Math.ceil(totalBytes / partBytes));
+    const priorRecords = Array.isArray(created.uploaded_part_records)
+      ? created.uploaded_part_records
+      : [];
+    const partResultsMap = new Map();
+    for (const rec of priorRecords) {
+      if (rec && Number.isInteger(rec.part_number) && rec.etag) {
+        partResultsMap.set(rec.part_number, {
+          part_number: rec.part_number,
+          etag: String(rec.etag),
+          size_bytes: Number(rec.size_bytes) || 0,
+        });
+      }
+    }
     const completedSet = new Set(Array.isArray(created.uploaded_parts) ? created.uploaded_parts : []);
-    const partResults = [];
+    for (const pn of partResultsMap.keys()) {
+      completedSet.add(pn);
+    }
     const missing = [];
     for (let p = 1; p <= totalParts; p += 1) {
       if (!completedSet.has(p)) {
@@ -229,16 +245,24 @@
           let lastErr = null;
           let etag = null;
           for (let attempt = 1; attempt <= maxAttemptsPerPart; attempt += 1) {
-            if (isPausedFn()) {
+            if (isPausedFn() || (signal && signal.aborted)) {
               throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
             }
             try {
-              const putRes = await putPartFn(target, blob);
+              const putRes = await putPartFn(target, blob, { signal });
               if (putRes.ok) {
-                etag =
-                  (putRes.headers && typeof putRes.headers.get === 'function'
+                const rawEtag =
+                  putRes.headers && typeof putRes.headers.get === 'function'
                     ? putRes.headers.get('etag') || putRes.headers.get('ETag')
-                    : null) || `part-${pn}`;
+                    : null;
+                const cleanEtag = rawEtag ? String(rawEtag).trim() : '';
+                if (!cleanEtag) {
+                  throw Object.assign(
+                    new Error(`Part ${pn} response is missing exposed CORS ETag header`),
+                    { nonRetryable: true },
+                  );
+                }
+                etag = cleanEtag;
                 lastErr = null;
                 break;
               }
@@ -248,9 +272,23 @@
                   target = refreshed.get(pn);
                 }
               }
-              lastErr = new Error(`Part ${pn} HTTP ${putRes.status}`);
+              const retryable =
+                putRes.status >= 500 ||
+                putRes.status === 403 ||
+                putRes.status === 408 ||
+                putRes.status === 429;
+              lastErr = Object.assign(
+                new Error(`Part ${pn} HTTP ${putRes.status}`),
+                { nonRetryable: !retryable },
+              );
+              if (!retryable) {
+                break;
+              }
             } catch (err) {
               lastErr = err;
+              if (err && (err.name === 'AbortError' || err.nonRetryable)) {
+                break;
+              }
             }
             if (attempt < maxAttemptsPerPart) {
               await sleepFn(400 * (2 ** (attempt - 1)));
@@ -260,13 +298,21 @@
             throw lastErr;
           }
 
-          partResults.push({ part_number: pn, etag, size_bytes: partSize });
+          const record = { part_number: pn, etag, size_bytes: partSize };
+          partResultsMap.set(pn, record);
+          if (Array.isArray(created.uploaded_parts) && !created.uploaded_parts.includes(pn)) {
+            created.uploaded_parts.push(pn);
+          }
+          if (!Array.isArray(created.uploaded_part_records)) {
+            created.uploaded_part_records = [];
+          }
+          created.uploaded_part_records.push(record);
           uploadedBytes = Math.min(totalBytes, uploadedBytes + partSize);
           if (typeof onProgress === 'function') {
             onProgress(
               uploadedBytes,
               totalBytes,
-              `Uploaded part ${partResults.length + completedSet.size}/${totalParts} (${workerCount}x concurrent)…`,
+              `Uploaded part ${partResultsMap.size}/${totalParts} (${workerCount}x concurrent)…`,
             );
           }
           await maybeReportServerProgress(false, `multipart_part_${pn}`);
@@ -276,7 +322,7 @@
       await Promise.all(Array.from({ length: Math.min(workerCount, batch.length) }, () => workerFn()));
     }
 
-    partResults.sort((a, b) => a.part_number - b.part_number);
+    const partResults = Array.from(partResultsMap.values()).sort((a, b) => a.part_number - b.part_number);
     await maybeReportServerProgress(true, 'finalizing_multipart');
     return {
       parts: partResults,

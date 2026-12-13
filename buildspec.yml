@@ -11,6 +11,7 @@ env:
     AWS_DEFAULT_REGION: us-east-1
     ECR_REPO: video-streaming-service
     TARGETS: "control-plane playback worker all-in-one"
+    PLATFORMS: "linux/amd64,linux/arm64"
     GHCR_REGISTRY: ghcr.io
     GHCR_OWNER: ayushkumar0602
 
@@ -22,6 +23,14 @@ phases:
       - ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
       - IMAGE_TAG="${IMAGE_TAG:-${CODEBUILD_RESOLVED_SOURCE_VERSION:-latest}}"
       - SHORT_TAG="$(printf '%s' "$IMAGE_TAG" | cut -c1-12)"
+      - HEAD_REF="${CODEBUILD_WEBHOOK_HEAD_REF:-}"
+      - GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+      - GIT_TAGS="$(git tag --points-at HEAD 2>/dev/null || true)"
+      - |
+        IS_MAIN_OR_RELEASE=false
+        if [ "${HEAD_REF}" = "refs/heads/main" ] || [[ "${HEAD_REF}" == refs/tags/* ]] || [ "${GIT_BRANCH}" = "main" ] || [ -n "${GIT_TAGS}" ] || [ "${PUBLISH_LATEST:-false}" = "true" ]; then
+          IS_MAIN_OR_RELEASE=true
+        fi
       - echo "Logging in to Amazon ECR (${ECR_REGISTRY})..."
       - aws ecr get-login-password --region "${AWS_DEFAULT_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
       - |
@@ -29,29 +38,33 @@ phases:
           echo "Logging in to GitHub Container Registry (${GHCR_REGISTRY})..."
           printf '%s' "${GHCR_TOKEN}" | docker login "${GHCR_REGISTRY}" -u "${GHCR_USERNAME}" --password-stdin
         fi
+      - echo "Bootstrapping multi-arch docker buildx builder (${PLATFORMS})..."
+      - docker buildx inspect vssbuilder >/dev/null 2>&1 || docker buildx create --name vssbuilder --driver docker-container --bootstrap
+      - docker buildx use vssbuilder
 
   build:
     commands:
       - set -euo pipefail
       - |
         for target in ${TARGETS}; do
-          echo "=== Building Docker target: ${target} ==="
+          echo "=== Building Multi-Arch Docker target (${PLATFORMS}): ${target} ==="
           ecr_base="${ECR_REGISTRY}/${ECR_REPO}"
-          docker build \
-            --file Dockerfile \
-            --target "${target}" \
-            --tag "${ecr_base}:${target}-${SHORT_TAG}" \
-            --tag "${ecr_base}:${target}-latest" \
-            .
-          docker push "${ecr_base}:${target}-${SHORT_TAG}"
-          docker push "${ecr_base}:${target}-latest"
+          tag_args=(--tag "${ecr_base}:${target}-${SHORT_TAG}")
+          if [ "${IS_MAIN_OR_RELEASE}" = "true" ]; then
+            tag_args+=(--tag "${ecr_base}:${target}-latest")
+          fi
           if [ -n "${GHCR_TOKEN:-}" ] && [ -n "${GHCR_USERNAME:-}" ]; then
             ghcr_base="${GHCR_REGISTRY}/${GHCR_OWNER}/video-streaming-service-${target}"
-            docker tag "${ecr_base}:${target}-${SHORT_TAG}" "${ghcr_base}:sha-${SHORT_TAG}"
-            docker tag "${ecr_base}:${target}-${SHORT_TAG}" "${ghcr_base}:main"
-            docker tag "${ecr_base}:${target}-${SHORT_TAG}" "${ghcr_base}:latest"
-            docker push "${ghcr_base}:sha-${SHORT_TAG}"
-            docker push "${ghcr_base}:main"
-            docker push "${ghcr_base}:latest"
+            tag_args+=(--tag "${ghcr_base}:sha-${SHORT_TAG}")
+            if [ "${IS_MAIN_OR_RELEASE}" = "true" ]; then
+              tag_args+=(--tag "${ghcr_base}:main" --tag "${ghcr_base}:latest")
+            fi
           fi
+          docker buildx build \
+            --platform "${PLATFORMS}" \
+            --file Dockerfile \
+            --target "${target}" \
+            "${tag_args[@]}" \
+            --push \
+            .
         done

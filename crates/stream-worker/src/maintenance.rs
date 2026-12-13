@@ -140,6 +140,7 @@ impl MaintenanceCoordinator {
                             video_id: video_id.clone(),
                             storage_location: video.storage_location,
                             tenant_id: video.tenant_id,
+                            attempt: None,
                         },
                     );
                 }
@@ -327,6 +328,13 @@ impl MaintenanceCoordinator {
                             .await
                         {
                             warn!(error = %err, "idempotency key pruning failed");
+                        }
+                        if let Err(err) = self
+                            .metadata
+                            .reconcile_tenant_usage_counters(Utc::now())
+                            .await
+                        {
+                            warn!(error = %err, "tenant usage counter reconciliation failed");
                         }
                     }
 

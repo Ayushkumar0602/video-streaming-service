@@ -55,25 +55,7 @@ impl LocalAesGcmCipher {
 
     /// Parses a master key encoded as 64 hex chars or 32-byte base64 string.
     pub fn from_encoded_key(key_id: impl Into<String>, encoded: &str) -> CoreResult<Self> {
-        let trimmed = encoded.trim();
-        let bytes = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            hex::decode(trimmed)
-                .map_err(|err| CoreError::Validation(format!("invalid hex master key: {err}")))?
-        } else {
-            BASE64_STANDARD.decode(trimmed).map_err(|err| {
-                CoreError::Validation(format!(
-                    "master key must be 64-char hex or base64-encoded 32 bytes: {err}"
-                ))
-            })?
-        };
-        if bytes.len() != AES_256_KEY_LEN {
-            return Err(CoreError::Validation(format!(
-                "master key must decode to exactly {AES_256_KEY_LEN} bytes (got {})",
-                bytes.len()
-            )));
-        }
-        let mut raw = [0u8; AES_256_KEY_LEN];
-        raw.copy_from_slice(&bytes);
+        let raw = stream_core::decode_master_key_32(encoded)?;
         Ok(Self::from_key_bytes(key_id, raw))
     }
 

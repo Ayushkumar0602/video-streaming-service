@@ -29,8 +29,19 @@ pub struct AbrPlan {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AbrLadderPlanner;
 
+/// Optional deep codec/rate/GOP metadata inspected before permitting `-c copy` remux.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RemuxConstraints {
+    /// H.264 level scaled by 10 (`40` = L4.0, `41` = L4.1, `42` = L4.2, `51` = L5.1).
+    pub h264_level: Option<u32>,
+    /// Source video stream bitrate in kbps (or estimated total container bitrate fallback).
+    pub video_bitrate_kbps: Option<u32>,
+    /// Source average GOP duration in seconds (between keyframes).
+    pub avg_gop_secs: Option<f64>,
+}
+
 /// Returns `true` when `rung` matches the exact unrotated source resolution and compatible
-/// H.264 + AAC (or silent) streams, allowing lossless `-c copy` remux instead of re-encoding.
+/// H.264 (`yuv420p`) + AAC (or silent) streams, allowing lossless `-c copy` remux instead of re-encoding.
 pub fn can_remux_compatible_rung(probe: &MediaProbe, rung: &PlannedRung) -> bool {
     if probe.rotation_deg.rem_euclid(360) != 0 {
         return false;
@@ -38,6 +49,9 @@ pub fn can_remux_compatible_rung(probe: &MediaProbe, rung: &PlannedRung) -> bool
     let video_ok = probe.video_codec.eq_ignore_ascii_case("h264")
         || probe.video_codec.eq_ignore_ascii_case("avc1");
     if !video_ok {
+        return false;
+    }
+    if probe.pix_fmt.as_deref() != Some("yuv420p") {
         return false;
     }
     if probe.has_audio
@@ -53,6 +67,36 @@ pub fn can_remux_compatible_rung(probe: &MediaProbe, rung: &PlannedRung) -> bool
         && rung.target_height == probe.height
         && rung.target_width == probe.display_width
         && rung.target_height == probe.display_height
+}
+
+/// Enforces `can_remux_compatible_rung` plus deep H.264 level (`<= 42`), source bitrate
+/// (`<= rung.profile.maxrate_kbps`), and GOP duration (`<= segment_duration_secs`) checks.
+pub fn can_remux_compatible_rung_with_constraints(
+    probe: &MediaProbe,
+    rung: &PlannedRung,
+    constraints: Option<RemuxConstraints>,
+    segment_duration_secs: u32,
+) -> bool {
+    if !can_remux_compatible_rung(probe, rung) {
+        return false;
+    }
+    if let Some(c) = constraints {
+        if c.h264_level.is_some_and(|lvl| lvl > 42) {
+            return false;
+        }
+        if c.video_bitrate_kbps
+            .is_some_and(|kbps| kbps > rung.profile.maxrate_kbps)
+        {
+            return false;
+        }
+        if segment_duration_secs > 0
+            && c.avg_gop_secs
+                .is_some_and(|gop| gop.is_finite() && gop > f64::from(segment_duration_secs))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl AbrLadderPlanner {
@@ -276,8 +320,58 @@ mod remux_tests {
         hevc.video_codec = "hevc".into();
         assert!(!can_remux_compatible_rung(&hevc, top));
 
-        let mut opus_audio = probe;
+        let mut opus_audio = probe.clone();
         opus_audio.audio_codec = Some("opus".into());
         assert!(!can_remux_compatible_rung(&opus_audio, top));
+
+        let mut ten_bit = probe.clone();
+        ten_bit.pix_fmt = Some("yuv420p10le".into());
+        assert!(!can_remux_compatible_rung(&ten_bit, top));
+
+        let mut full_range = probe.clone();
+        full_range.pix_fmt = Some("yuvj420p".into());
+        assert!(!can_remux_compatible_rung(&full_range, top));
+
+        let mut unknown_pix = probe.clone();
+        unknown_pix.pix_fmt = None;
+        assert!(!can_remux_compatible_rung(&unknown_pix, top));
+
+        assert!(can_remux_compatible_rung_with_constraints(
+            &probe,
+            top,
+            Some(RemuxConstraints {
+                h264_level: Some(41),
+                video_bitrate_kbps: Some(top.profile.maxrate_kbps),
+                avg_gop_secs: Some(4.0),
+            }),
+            4,
+        ));
+        assert!(!can_remux_compatible_rung_with_constraints(
+            &probe,
+            top,
+            Some(RemuxConstraints {
+                h264_level: Some(51),
+                ..Default::default()
+            }),
+            4,
+        ));
+        assert!(!can_remux_compatible_rung_with_constraints(
+            &probe,
+            top,
+            Some(RemuxConstraints {
+                video_bitrate_kbps: Some(top.profile.maxrate_kbps + 1),
+                ..Default::default()
+            }),
+            4,
+        ));
+        assert!(!can_remux_compatible_rung_with_constraints(
+            &probe,
+            top,
+            Some(RemuxConstraints {
+                avg_gop_secs: Some(8.5),
+                ..Default::default()
+            }),
+            4,
+        ));
     }
 }

@@ -13,8 +13,9 @@ pub use auth::{
 pub use cache::{BoundedManifestCache, BoundedReadyStatusCache};
 pub use error::ApiError;
 pub use manifest::{
-    filter_and_rewrite_m3u8, propagate_playback_token_to_hls, propagate_playback_token_to_vtt,
-    rewrite_media_playlist_m3u8, rewrite_mpd_base_url, rewrite_storyboard_vtt,
+    filter_and_rewrite_m3u8, propagate_playback_token_to_hls, propagate_playback_token_to_mpd,
+    propagate_playback_token_to_vtt, rewrite_media_playlist_m3u8, rewrite_mpd_base_url,
+    rewrite_storyboard_vtt,
 };
 pub use metrics::PrometheusMetricsRecorder;
 pub use range::{parse_http_range, RangeError};

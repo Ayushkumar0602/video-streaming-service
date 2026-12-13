@@ -210,12 +210,16 @@ fn maybe_generate_ephemeral_admin_token(cfg: &mut AppConfig) -> CoreResult<()> {
             .filter(|s| !s.is_empty())
             .is_none()
     {
+        if cfg.security.hardened {
+            return Err(CoreError::Validation(
+                "security.hardened = true requires explicit security.admin_bootstrap_token or [auth] mode != 'disabled' when listening non-loopback".into(),
+            ));
+        }
         let token = generate_random_token("stream_adm_")?;
         tracing::warn!(
-            admin_bootstrap_token = %token,
             host = %cfg.server.host,
             admin_listen_addr = ?cfg.security.admin_listen_addr,
-            "non-loopback bind without [auth] detected: generated ephemeral admin bootstrap token for /v1/storage/*, /v1/diagnostics/logs, and /v1/audit/events (pass via X-Admin-Token or Bearer header)"
+            "non-loopback bind without [auth] detected: generated ephemeral admin bootstrap token (value redacted from logs; configure security.admin_bootstrap_token explicitly in production)"
         );
         cfg.security.admin_bootstrap_token = Some(token);
     }
@@ -255,8 +259,7 @@ fn build_dispatch_bridge(
     let dispatch_webhook_secret = std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg.webhooks.secret.clone());
+        .filter(|s| !s.is_empty());
     Arc::new(
         ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
             .with_webhook_secret(dispatch_webhook_secret)
@@ -712,6 +715,12 @@ fn build_secret_cipher(
     if cfg.security.hardened {
         return Err(CoreError::Validation(
             "security.hardened = true requires STREAM_MASTER_KEY env var or [kms] provider for encrypting stored credentials".into(),
+        ));
+    }
+    let db_lower = cfg.database.url.trim().to_ascii_lowercase();
+    if db_lower.starts_with("postgres://") || db_lower.starts_with("postgresql://") {
+        return Err(CoreError::Validation(
+            "PostgreSQL mode requires explicit STREAM_MASTER_KEY env var or [kms] provider (cannot auto-write local ./data/.master.key)".into(),
         ));
     }
     let keyfile_path = r2_config_path
@@ -1475,6 +1484,8 @@ struct BoundHttpListeners {
     admin_listener: Option<(TcpListener, Router)>,
 }
 
+const WATCHDOG_LEADER_LOCK_ID: i64 = 0x5653_5744;
+
 fn spawn_api_stale_job_watchdog(
     state: &AppState,
     shutdown: CancellationToken,
@@ -1487,18 +1498,36 @@ fn spawn_api_stale_job_watchdog(
         );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_dispatched: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let mut tick_count: u64 = 0;
 
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
                 _ = interval.tick() => {
+                    let guard = match state
+                        .metadata
+                        .try_acquire_maintenance_leader(WATCHDOG_LEADER_LOCK_ID)
+                        .await
+                    {
+                        Ok(Some(g)) => g,
+                        Ok(None) | Err(_) => continue,
+                    };
+                    tick_count = tick_count.wrapping_add(1);
+                    if tick_count % 10 == 0 {
+                        let _ = state
+                            .metadata
+                            .reconcile_tenant_usage_counters(Utc::now())
+                            .await;
+                    }
                     let dispatch_policy = state.runtime_policy.get().await.dispatch;
                     let exec_kind = dispatch_policy.worker_executor.trim().to_ascii_lowercase();
                     if exec_kind.is_empty() || exec_kind == "embedded" || exec_kind == "none" {
+                        guard.release().await;
                         continue;
                     }
-                    let Ok(queued) = state.metadata.list_admin_jobs(Some("queued"), 50).await else {
+                    let Ok(queued) = state.metadata.list_admin_jobs(Some("queued"), 500).await else {
+                        guard.release().await;
                         continue;
                     };
                     let now = Utc::now();
@@ -1527,9 +1556,11 @@ fn spawn_api_stale_job_watchdog(
                                 video_id: job.video_id,
                                 storage_location,
                                 tenant_id,
+                                attempt: Some(job.attempt.max(1)),
                             },
                         );
                     }
+                    guard.release().await;
                 }
             }
         }
@@ -2478,6 +2509,7 @@ mod tests {
         cfg.server.rate_limit_rps = 100;
         cfg.server.cors_allowed_origins = vec!["https://player.example.com".into()];
         cfg.security.hardened = true;
+        cfg.security.public_expose_admin = false;
         cfg.security.allow_plaintext_dev_secrets = false;
         cfg.security.admin_bootstrap_token = Some("bootstrap-secret-at-least-32-bytes!".into());
         cfg.auth.mode = AuthMode::ApiKey;
@@ -2756,6 +2788,7 @@ mod tests {
         hardened_worker_cfg.server.rate_limit_rps = 100;
         hardened_worker_cfg.server.cors_allowed_origins = vec!["https://player.example.com".into()];
         hardened_worker_cfg.security.hardened = true;
+        hardened_worker_cfg.security.public_expose_admin = false;
         hardened_worker_cfg.security.allow_plaintext_dev_secrets = false;
         hardened_worker_cfg.security.admin_bootstrap_token =
             Some("bootstrap-secret-at-least-32-bytes!".into());
@@ -2851,6 +2884,7 @@ mod tests {
         cfg.server.rate_limit_rps = 50;
         cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
         cfg.security.hardened = true;
+        cfg.security.public_expose_admin = false;
         cfg.security.allow_plaintext_dev_secrets = false;
         cfg.security.admin_bootstrap_token = Some("bootstrap-secret-at-least-32-bytes!".into());
         cfg.auth.mode = AuthMode::ApiKey;
@@ -2907,5 +2941,27 @@ mod tests {
             }
         });
         assert!(run_local_healthcheck(port_503).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hardened_non_loopback_rejects_ephemeral_token_and_postgres_avoids_keyfile_write() {
+        let dir = TempDir::new().unwrap();
+        let mut hardened_cfg = test_config(&dir, ServerMode::Api, "hardened_ephemeral.db");
+        hardened_cfg.security.hardened = true;
+        hardened_cfg.server.host = "0.0.0.0".into();
+        hardened_cfg.security.admin_bootstrap_token = None;
+        hardened_cfg.auth.mode = AuthMode::Disabled;
+        assert!(
+            maybe_generate_ephemeral_admin_token(&mut hardened_cfg).is_err(),
+            "hardened non-loopback must fail closed instead of minting ephemeral admin token"
+        );
+
+        let mut pg_cfg = AppConfig::default();
+        pg_cfg.database.url = "postgres://user:pass@localhost:5432/vss".into();
+        pg_cfg.security.hardened = false;
+        assert!(
+            build_secret_cipher(&pg_cfg, &dir.path().join("ro_dir/r2-runtime.json")).is_err(),
+            "Postgres mode without STREAM_MASTER_KEY or [kms] must not auto-write ./data/.master.key"
+        );
     }
 }

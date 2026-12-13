@@ -21,7 +21,7 @@ use stream_core::{
 use tracing::{debug, info};
 
 use crate::{
-    check_tenant_quota_admission, compute_oldest_queued_age_secs, compute_upload_stalled_expired,
+    compute_oldest_queued_age_secs, compute_upload_stalled_expired,
     deserialize_auth_policy_json, deserialize_roles_json, deserialize_runtime_policy_parts,
     i64_to_u64, is_lease_expired_at, map_sqlx_err, merge_stage_timing_json,
     normalize_admin_job_status, normalize_admin_upload_status_filter, normalize_log_level,
@@ -123,6 +123,19 @@ impl PostgresMetadataStore {
     }
 
     async fn commit_upload_chunk_inner(&self, commit: PgChunkCommit<'_>) -> CoreResult<()> {
+        for attempt in 0..3u32 {
+            match self.commit_upload_chunk_once(&commit).await {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt < 2 && is_pg_transient_core_err(&err) => {
+                    tokio::time::sleep(Duration::from_millis(15 * u64::from(attempt + 1))).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns before exit")
+    }
+
+    async fn commit_upload_chunk_once(&self, commit: &PgChunkCommit<'_>) -> CoreResult<()> {
         let PgChunkCommit {
             upload_id,
             writer_token,
@@ -132,7 +145,7 @@ impl PostgresMetadataStore {
             part,
             release_lease,
             enforce_storage_quota,
-        } = commit;
+        } = *commit;
 
         if writer_token.trim().is_empty() {
             return Err(CoreError::Validation(
@@ -156,63 +169,56 @@ impl PostgresMetadataStore {
         let now = Utc::now();
         let mut tx = self.begin_tx().await?;
 
-        if enforce_storage_quota {
-            let row = sqlx::query(
-                "SELECT u.total_bytes, u.received_bytes, v.tenant_id
-                 FROM upload_sessions u
-                 INNER JOIN videos v ON v.id = u.video_id
-                 WHERE u.id = $1
-                 FOR UPDATE OF u",
+        // Lock hierarchy: tenant_usage_counters -> videos -> upload_sessions -> upload_parts.
+        // Read current upload offset without FOR UPDATE first, then lock/increment the counter row.
+        let mut tenant_for_counter: Option<String> = None;
+        let mut delta_storage_bytes: u64 = 0;
+        let row = sqlx::query(
+            "SELECT u.total_bytes, u.received_bytes, v.tenant_id
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE u.id = $1",
+        )
+        .bind(upload_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if let Some(r) = row {
+            let prev_total = i64_to_u64(
+                r.try_get("total_bytes").map_err(map_sqlx_err)?,
+                "total_bytes",
+            )?;
+            let prev_recv = i64_to_u64(
+                r.try_get("received_bytes").map_err(map_sqlx_err)?,
+                "received_bytes",
+            )?;
+            let tenant_opt: Option<String> = r.try_get("tenant_id").map_err(map_sqlx_err)?;
+            tenant_for_counter = tenant_opt;
+            let prev_reserved = prev_total.max(prev_recv);
+            delta_storage_bytes = new_offset.saturating_sub(prev_reserved);
+        }
+
+        if delta_storage_bytes > 0 {
+            let scoped = tenant_for_counter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let max_bytes = if enforce_storage_quota {
+                resolve_effective_tenant_quota_pg_tx(&mut tx, scoped)
+                    .await?
+                    .and_then(|p| p.max_storage_bytes)
+            } else {
+                None
+            };
+            adjust_tenant_storage_pg_tx(
+                &mut tx,
+                scoped,
+                i64::try_from(delta_storage_bytes).unwrap_or(i64::MAX),
+                max_bytes,
+                now,
             )
-            .bind(upload_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-
-            if let Some(r) = row {
-                let prev_total = i64_to_u64(
-                    r.try_get("total_bytes").map_err(map_sqlx_err)?,
-                    "total_bytes",
-                )?;
-                let prev_recv = i64_to_u64(
-                    r.try_get("received_bytes").map_err(map_sqlx_err)?,
-                    "received_bytes",
-                )?;
-                let tenant_opt: Option<String> = r.try_get("tenant_id").map_err(map_sqlx_err)?;
-                let prev_reserved = prev_total.max(prev_recv);
-                let additional_bytes = new_offset.saturating_sub(prev_reserved);
-                if additional_bytes > 0 {
-                    let scoped = tenant_opt
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let lock_key = scoped.unwrap_or("*");
-                    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
-                        .bind(lock_key)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(map_sqlx_err)?;
-
-                    if let Some(policy) =
-                        resolve_effective_tenant_quota_pg_tx(&mut tx, scoped).await?
-                    {
-                        if let Some(max_bytes) = policy.max_storage_bytes {
-                            let usage = get_tenant_usage_pg_tx(&mut tx, scoped, now).await?;
-                            let projected =
-                                usage.used_storage_bytes.saturating_add(additional_bytes);
-                            if projected > max_bytes {
-                                return Err(CoreError::QuotaExceeded(format!(
-                                    "tenant '{}' storage usage ({} + {} = {} bytes) exceeds max_storage_bytes ({max_bytes} bytes)",
-                                    usage.tenant_id,
-                                    usage.used_storage_bytes,
-                                    additional_bytes,
-                                    projected
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
+            .await?;
         }
 
         let result = sqlx::query(
@@ -679,16 +685,44 @@ impl MetadataStore for PostgresMetadataStore {
         }
 
         let mut tx = self.begin_tx().await?;
-        let exists: Option<String> =
+        let vrow = sqlx::query("SELECT tenant_id, status FROM videos WHERE id = $1")
+            .bind(video_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("video '{video_id}'")))?;
+
+        let tenant_id: Option<String> = vrow.try_get("tenant_id").map_err(map_sqlx_err)?;
+        let status: String = vrow.try_get("status").map_err(map_sqlx_err)?;
+        let old_rend_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0)::BIGINT FROM renditions WHERE video_id = $1",
+        )
+        .bind(video_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let new_rend_bytes: i64 = renditions
+            .iter()
+            .filter_map(|r| r.size_bytes)
+            .filter_map(|b| i64::try_from(b).ok())
+            .fold(0i64, i64::saturating_add);
+        if !matches!(status.as_str(), "deleting" | "deleted") {
+            let delta = new_rend_bytes.saturating_sub(old_rend_bytes);
+            if delta != 0 {
+                let scoped = tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                adjust_tenant_storage_pg_tx(&mut tx, scoped, delta, None, Utc::now()).await?;
+            }
+        }
+
+        let _exists: Option<String> =
             sqlx::query_scalar("SELECT id FROM videos WHERE id = $1 FOR UPDATE")
                 .bind(video_id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
-
-        if exists.is_none() {
-            return Err(CoreError::NotFound(format!("video '{video_id}'")));
-        }
 
         sqlx::query("DELETE FROM renditions WHERE video_id = $1")
             .bind(video_id)
@@ -1297,68 +1331,41 @@ impl MetadataStore for PostgresMetadataStore {
         limit: u32,
     ) -> CoreResult<Vec<WebhookOutboxEntry>> {
         let claim_until = now + chrono::Duration::seconds(OUTBOX_LEASE_SECS);
-        let mut tx = self.begin_tx().await?;
-
-        sqlx::query(
-            "UPDATE webhook_outbox
-            SET status = 'dead_letter',
-                lease_token = NULL,
-                last_error = 'video deleted',
-                updated_at = $1
-            WHERE status = 'pending'
-              AND video_id IN (SELECT id FROM videos WHERE status IN ('deleted', 'deleting'))",
-        )
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
+        let batch_token = new_id();
         let rows = sqlx::query(
-            "SELECT
-                w.id, w.video_id, w.event_type, w.target_url, w.payload_json, w.status,
-                w.attempts, w.max_attempts, w.next_attempt_at, w.lease_token, w.last_error,
-                w.created_at, w.updated_at
-            FROM webhook_outbox w
-            INNER JOIN videos v ON v.id = w.video_id
-            WHERE w.status = 'pending'
-              AND w.next_attempt_at <= $1
-              AND v.status NOT IN ('deleted', 'deleting')
-            ORDER BY w.next_attempt_at ASC, w.created_at ASC, w.id ASC
-            FOR UPDATE OF w SKIP LOCKED
-            LIMIT $2",
+            "WITH picked AS (
+                SELECT w.id
+                FROM webhook_outbox w
+                INNER JOIN videos v ON v.id = w.video_id
+                WHERE w.status = 'pending'
+                  AND w.next_attempt_at <= $1
+                  AND v.status NOT IN ('deleted', 'deleting')
+                ORDER BY w.next_attempt_at ASC, w.created_at ASC, w.id ASC
+                FOR UPDATE OF w SKIP LOCKED
+                LIMIT $2
+            )
+            UPDATE webhook_outbox u
+            SET next_attempt_at = $3,
+                lease_token = $4 || ':' || u.id,
+                updated_at = $1
+            FROM picked
+            WHERE u.id = picked.id
+            RETURNING u.id, u.video_id, u.event_type, u.target_url, u.payload_json, u.status,
+                      u.attempts, u.max_attempts, u.next_attempt_at, u.lease_token, u.last_error,
+                      u.created_at, u.updated_at",
         )
         .bind(now)
         .bind(i64::from(limit))
-        .fetch_all(&mut *tx)
+        .bind(claim_until)
+        .bind(&batch_token)
+        .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
 
         let mut entries = Vec::with_capacity(rows.len());
         for row in &rows {
-            let mut entry = row_to_webhook_outbox(row)?;
-            let lease_token = new_id();
-            sqlx::query(
-                "UPDATE webhook_outbox
-                SET next_attempt_at = $1,
-                    lease_token = $2,
-                    updated_at = $3
-                WHERE id = $4 AND status = 'pending'",
-            )
-            .bind(claim_until)
-            .bind(&lease_token)
-            .bind(now)
-            .bind(&entry.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-
-            entry.next_attempt_at = claim_until;
-            entry.lease_token = Some(lease_token);
-            entry.updated_at = now;
-            entries.push(entry);
+            entries.push(row_to_webhook_outbox(row)?);
         }
-
-        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(entries)
     }
 
@@ -2683,6 +2690,51 @@ impl MetadataStore for PostgresMetadataStore {
         Ok(())
     }
 
+    async fn upsert_multipart_parts_batch(&self, parts: &[UploadPartRecord]) -> CoreResult<()> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let mut tx = self.begin_tx().await?;
+        for chunk in parts.chunks(2000) {
+            let mut upload_ids = Vec::with_capacity(chunk.len());
+            let mut part_nums = Vec::with_capacity(chunk.len());
+            let mut storage_keys = Vec::with_capacity(chunk.len());
+            let mut offsets = Vec::with_capacity(chunk.len());
+            let mut sizes = Vec::with_capacity(chunk.len());
+            for part in chunk {
+                let pn = i32::try_from(part.part_number)
+                    .map_err(|_| CoreError::Validation("part_number out of i32 range".into()))?;
+                upload_ids.push(part.upload_id.as_str());
+                part_nums.push(pn);
+                storage_keys.push(part.storage_key.as_str());
+                offsets.push(u64_to_i64(part.offset_start, "offset_start")?);
+                sizes.push(u64_to_i64(part.size_bytes, "size_bytes")?);
+            }
+            sqlx::query(
+                "INSERT INTO upload_parts (upload_id, part_number, storage_key, offset_start, size_bytes, created_at)
+                 SELECT u_id, p_num, s_key, off_s, sz_b, $6
+                 FROM UNNEST($1::text[], $2::int4[], $3::text[], $4::int8[], $5::int8[])
+                    AS t(u_id, p_num, s_key, off_s, sz_b)
+                 ON CONFLICT(upload_id, part_number) DO UPDATE SET
+                     storage_key = EXCLUDED.storage_key,
+                     offset_start = EXCLUDED.offset_start,
+                     size_bytes = EXCLUDED.size_bytes",
+            )
+            .bind(&upload_ids)
+            .bind(&part_nums)
+            .bind(&storage_keys)
+            .bind(&offsets)
+            .bind(&sizes)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
     async fn enqueue_video_deletion(&self, job: &DeletionJobRecord) -> CoreResult<()> {
         let mut tx = self.begin_tx().await?;
         let status: Option<String> =
@@ -2702,11 +2754,61 @@ impl MetadataStore for PostgresMetadataStore {
         let reclaimed_i64 = u64_to_i64(job.reclaimed_bytes, "reclaimed_bytes")?;
         let attempts_i32 = i32::try_from(job.attempts).unwrap_or(i32::MAX);
 
+        if !matches!(status.as_str(), "deleting" | "deleted") {
+            let scoped_tenant: Option<String> =
+                sqlx::query_scalar("SELECT tenant_id FROM videos WHERE id = $1")
+                    .bind(&job.video_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .flatten();
+            let src_b: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(
+                    (SELECT GREATEST(COALESCE(total_bytes, 0), COALESCE(received_bytes, 0))
+                     FROM upload_sessions WHERE video_id = $1 ORDER BY created_at DESC LIMIT 1),
+                    0
+                )::BIGINT",
+            )
+            .bind(&job.video_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            let rend_b: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0)::BIGINT FROM renditions WHERE video_id = $1",
+            )
+            .bind(&job.video_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            let freed = src_b.saturating_add(rend_b);
+            if freed > 0 {
+                let scoped = scoped_tenant
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                adjust_tenant_storage_pg_tx(&mut tx, scoped, -freed, None, job.updated_at).await?;
+            }
+        }
+
         sqlx::query(
             "UPDATE videos
              SET status = 'deleting',
                  updated_at = $1
              WHERE id = $2 AND status NOT IN ('deleted', 'deleting')",
+        )
+        .bind(job.updated_at)
+        .bind(&job.video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "UPDATE webhook_outbox
+             SET status = 'dead_letter',
+                 lease_token = NULL,
+                 last_error = COALESCE(last_error, 'video deleted'),
+                 updated_at = $1
+             WHERE video_id = $2 AND status = 'pending'",
         )
         .bind(job.updated_at)
         .bind(&job.video_id)
@@ -3573,7 +3675,77 @@ impl MetadataStore for PostgresMetadataStore {
         idempotency: Option<&IdempotencyRecord>,
     ) -> CoreResult<Option<IdempotencyRecord>> {
         validate_create_video_inputs(asset, upload)?;
+        for attempt in 0..3u32 {
+            match self
+                .check_and_reserve_tenant_quota_once(asset, upload, idempotency)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err) if attempt < 2 && is_pg_transient_core_err(&err) => {
+                    tokio::time::sleep(Duration::from_millis(15 * u64::from(attempt + 1))).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns before exit")
+    }
 
+    async fn reconcile_tenant_usage_counters(&self, now: DateTime<Utc>) -> CoreResult<()> {
+        let mut tx = self.begin_tx().await?;
+        sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 0, updated_at = $1")
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+             SELECT
+                scoped_tenant,
+                COALESCE(SUM(video_bytes), 0)::BIGINT,
+                $1
+             FROM (
+                SELECT
+                    COALESCE(NULLIF(BTRIM(v.tenant_id), ''), '*') AS scoped_tenant,
+                    (
+                        COALESCE(
+                            (SELECT GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))
+                             FROM upload_sessions u
+                             WHERE u.video_id = v.id
+                             ORDER BY u.created_at DESC
+                             LIMIT 1),
+                            0
+                        )
+                        + COALESCE(
+                            (SELECT SUM(COALESCE(r.size_bytes, 0))
+                             FROM renditions r
+                             WHERE r.video_id = v.id),
+                            0
+                        )
+                    ) AS video_bytes
+                FROM videos v
+                WHERE v.status NOT IN ('deleting', 'deleted')
+             ) sub
+             GROUP BY scoped_tenant
+             ON CONFLICT (tenant_id) DO UPDATE SET
+                used_storage_bytes = EXCLUDED.used_storage_bytes,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+}
+
+impl PostgresMetadataStore {
+    async fn check_and_reserve_tenant_quota_once(
+        &self,
+        asset: &VideoAsset,
+        upload: &UploadSession,
+        idempotency: Option<&IdempotencyRecord>,
+    ) -> CoreResult<Option<IdempotencyRecord>> {
         let now = Utc::now();
         let mut tx = self.begin_tx().await?;
 
@@ -3582,12 +3754,9 @@ impl MetadataStore for PostgresMetadataStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let lock_key = scoped_tenant.unwrap_or("*");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
-            .bind(lock_key)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+        let additional_bytes = upload.total_bytes.max(upload.received_bytes);
+        let policy_opt = resolve_effective_tenant_quota_pg_tx(&mut tx, scoped_tenant).await?;
+        let max_storage_bytes = policy_opt.as_ref().and_then(|p| p.max_storage_bytes);
 
         if let Some(idem) = idempotency {
             let existing_row = sqlx::query(
@@ -3625,12 +3794,28 @@ impl MetadataStore for PostgresMetadataStore {
             }
         }
 
-        if let Some(policy) = resolve_effective_tenant_quota_pg_tx(&mut tx, scoped_tenant).await? {
-            let usage = get_tenant_usage_pg_tx(&mut tx, scoped_tenant, now).await?;
-            let additional_bytes = upload.total_bytes.max(upload.received_bytes);
-            let additional_uploads =
-                u32::from(asset.status == VideoStatus::Uploading && !upload.completed);
-            check_tenant_quota_admission(&policy, &usage, additional_bytes, additional_uploads)?;
+        if additional_bytes > 0 {
+            adjust_tenant_storage_pg_tx(
+                &mut tx,
+                scoped_tenant,
+                i64::try_from(additional_bytes).unwrap_or(i64::MAX),
+                max_storage_bytes,
+                now,
+            )
+            .await?;
+        }
+        if let Some(policy) = policy_opt {
+            if let Some(max_uploads) = policy.max_concurrent_uploads {
+                let additional_uploads =
+                    u32::from(asset.status == VideoStatus::Uploading && !upload.completed);
+                let active_uploads = count_active_uploads_pg_tx(&mut tx, scoped_tenant, now).await?;
+                if active_uploads.saturating_add(additional_uploads) > max_uploads {
+                    return Err(CoreError::QuotaExceeded(format!(
+                        "tenant '{}' active uploads ({}) + {} exceeds max_concurrent_uploads ({max_uploads})",
+                        policy.tenant_id, active_uploads, additional_uploads
+                    )));
+                }
+            }
         }
 
         if let Some(idem) = idempotency {
@@ -3657,6 +3842,164 @@ impl MetadataStore for PostgresMetadataStore {
         debug!(video_id = %asset.id, upload_id = %upload.id, "created video and upload session (pg)");
         Ok(None)
     }
+}
+
+fn is_pg_transient_core_err(err: &CoreError) -> bool {
+    match err {
+        CoreError::Database(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("deadlock detected")
+                || lower.contains("40p01")
+                || lower.contains("40001")
+                || lower.contains("could not serialize access")
+        }
+        _ => false,
+    }
+}
+
+async fn count_active_uploads_pg_tx(
+    conn: &mut PgConnection,
+    scoped: Option<&str>,
+    now: DateTime<Utc>,
+) -> CoreResult<u32> {
+    let cnt: i64 = if let Some(tid) = scoped {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE v.tenant_id = $1
+               AND v.status = 'uploading'
+               AND u.completed = FALSE
+               AND (u.expires_at IS NULL OR u.expires_at > $2)",
+        )
+        .bind(tid)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT
+             FROM upload_sessions u
+             INNER JOIN videos v ON v.id = u.video_id
+             WHERE v.tenant_id IS NULL
+               AND v.status = 'uploading'
+               AND u.completed = FALSE
+               AND (u.expires_at IS NULL OR u.expires_at > $1)",
+        )
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    Ok(u32::try_from(cnt.max(0)).unwrap_or(u32::MAX))
+}
+
+async fn ensure_tenant_counter_pg_tx(
+    conn: &mut PgConnection,
+    scoped: Option<&str>,
+    now: DateTime<Utc>,
+) -> CoreResult<String> {
+    let label = scoped
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .unwrap_or("*")
+        .to_string();
+    sqlx::query(
+        "INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+         SELECT
+            $1,
+            COALESCE(SUM(
+                COALESCE(
+                    (SELECT GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))
+                     FROM upload_sessions u
+                     WHERE u.video_id = v.id
+                     ORDER BY u.created_at DESC
+                     LIMIT 1),
+                    0
+                ) + COALESCE(
+                    (SELECT SUM(COALESCE(r.size_bytes, 0))
+                     FROM renditions r
+                     WHERE r.video_id = v.id),
+                    0
+                )
+            ), 0)::BIGINT,
+            $2
+         FROM videos v
+         WHERE COALESCE(NULLIF(BTRIM(v.tenant_id), ''), '*') = $1
+           AND v.status NOT IN ('deleting', 'deleted')
+         ON CONFLICT (tenant_id) DO NOTHING",
+    )
+    .bind(&label)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(label)
+}
+
+async fn get_counter_storage_bytes_pg_tx(
+    conn: &mut PgConnection,
+    label: &str,
+) -> CoreResult<u64> {
+    let v: Option<i64> = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = $1",
+    )
+    .bind(label)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(v.unwrap_or(0).max(0) as u64)
+}
+
+async fn adjust_tenant_storage_pg_tx(
+    conn: &mut PgConnection,
+    scoped: Option<&str>,
+    delta_bytes: i64,
+    max_storage_bytes: Option<u64>,
+    now: DateTime<Utc>,
+) -> CoreResult<()> {
+    let label = ensure_tenant_counter_pg_tx(conn, scoped, now).await?;
+    if delta_bytes > 0 {
+        let max_i64 = max_storage_bytes.map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+        let updated: Option<i64> = sqlx::query_scalar(
+            "UPDATE tenant_usage_counters
+             SET used_storage_bytes = used_storage_bytes + $1,
+                 updated_at = $2
+             WHERE tenant_id = $3
+               AND ($4::BIGINT IS NULL OR used_storage_bytes + $1 <= $4)
+             RETURNING used_storage_bytes",
+        )
+        .bind(delta_bytes)
+        .bind(now)
+        .bind(&label)
+        .bind(max_i64)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+        if updated.is_none() {
+            let current = get_counter_storage_bytes_pg_tx(conn, &label).await?;
+            let max_bytes = max_storage_bytes.unwrap_or(0);
+            let projected = current.saturating_add(delta_bytes as u64);
+            return Err(CoreError::QuotaExceeded(format!(
+                "tenant '{label}' storage usage ({current} + {delta_bytes} = {projected} bytes) exceeds max_storage_bytes ({max_bytes} bytes)"
+            )));
+        }
+    } else if delta_bytes < 0 {
+        sqlx::query(
+            "UPDATE tenant_usage_counters
+             SET used_storage_bytes = GREATEST(0, used_storage_bytes + $1),
+                 updated_at = $2
+             WHERE tenant_id = $3",
+        )
+        .bind(delta_bytes)
+        .bind(now)
+        .bind(&label)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+    }
+    Ok(())
 }
 
 fn row_to_tenant_quota_pg(row: &PgRow) -> CoreResult<TenantQuotaPolicy> {

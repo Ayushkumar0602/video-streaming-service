@@ -64,7 +64,7 @@ function renderUploadSummaryStrip(uploads) {
 function renderUploadsTable(uploads, whoami) {
   const tbody = el('uploads-tbody');
   if (!tbody) return;
-  const canOperate = whoami?.permissions?.operate_jobs !== false;
+  const canOperate = whoami?.permissions?.manage_jobs === true;
 
   if (!uploads.length) {
     tbody.innerHTML = `<tr><td colspan="8" class="muted center-cell">No upload sessions match this filter.</td></tr>`;

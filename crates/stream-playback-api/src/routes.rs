@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
@@ -27,11 +27,11 @@ use stream_http_core::{
     apply_http_layers, auth_context_from_headers, collect_media_playlist_uris,
     collect_storyboard_vtt_targets, extract_client_ip, filter_and_rewrite_m3u8, healthz_live,
     http_metrics_middleware, json_error_response, parse_http_range, probe_readiness,
-    propagate_playback_token_to_hls, propagate_playback_token_to_vtt, public_metrics_exposed,
-    render_prometheus_response, resolve_storage_with_sync, rewrite_media_playlist_m3u8,
-    rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url, rewrite_storyboard_vtt,
-    rewrite_storyboard_vtt_with_map, ApiError, BoundedManifestCache, ManifestInflightSlot,
-    RangeError, ReadinessResponse,
+    propagate_playback_token_to_hls, propagate_playback_token_to_mpd,
+    propagate_playback_token_to_vtt, public_metrics_exposed, render_prometheus_response,
+    resolve_storage_with_sync, rewrite_media_playlist_m3u8, rewrite_media_playlist_m3u8_with_map,
+    rewrite_mpd_base_url_with_query, rewrite_storyboard_vtt, rewrite_storyboard_vtt_with_map,
+    ApiError, BoundedManifestCache, ManifestInflightSlot, RangeError, ReadinessResponse,
 };
 
 use crate::PlaybackState;
@@ -189,19 +189,58 @@ pub async fn get_manifest_mpd(
         artifact_path: "manifest.mpd".to_string(),
         variant_key: scoped_manifest_variant_key(&state, "", rewrite_base.as_deref()),
     };
-    let policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
-    let (resp, status, bytes_served, cache_hit) = serve_cached_or_render_manifest(
+    let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
+    let prefix_query = if let Some(ref base) = rewrite_base {
+        if delivery.requires_dynamic_segment_signing(&state)
+            && !delivery.is_presigned_forced()
+            && matches!(
+                delivery.edge_signing_mode,
+                EdgeSigningMode::CloudFrontPrefix
+                    | EdgeSigningMode::CloudflareHmac
+                    | EdgeSigningMode::Auto
+            )
+        {
+            let wildcard = format!("{}/videos/{id}/cmaf/*", base.trim_end_matches('/'));
+            state
+                .url_signer
+                .sign_prefix_query(
+                    &wildcard,
+                    delivery.signed_url_ttl_secs,
+                    delivery.cloudfront_prefix_bucket_secs,
+                )
+                .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_policy = if prefix_query.is_some() {
+        redirect_cache_policy_with_ttl(&state, &stream_auth, &delivery)
+    } else {
+        base_policy
+    };
+    let (template, cache_hit) = fetch_or_render_manifest_template(
         &state,
         &storage,
-        &headers,
         video.manifest_mode,
-        &policy,
         cache_key,
         &key,
         "application/dash+xml",
-        |raw| Ok(rewrite_mpd_base_url(raw, rewrite_base.as_deref(), &id)),
+        |raw| {
+            Ok(rewrite_mpd_base_url_with_query(
+                raw,
+                rewrite_base.as_deref(),
+                &id,
+                prefix_query.as_deref(),
+            ))
+        },
     )
     .await?;
+    let final_cached =
+        apply_query_token_post_cache(template, &stream_auth, propagate_playback_token_to_mpd);
+    let (resp, status, bytes_served) =
+        cached_manifest_response(&headers, &final_cached, &effective_policy)?;
 
     log_stream_delivery(
         &id,
@@ -273,6 +312,7 @@ pub async fn get_encryption_key(
 /// with `ETag` / `If-None-Match` (`304`) and RFC 9110 `Range` support.
 pub async fn get_stream_artifact(
     State(state): State<PlaybackState>,
+    method: Method,
     AxumPath((id, path)): AxumPath<(String, String)>,
     Query(query): Query<StreamAuthQuery>,
     headers: HeaderMap,
@@ -551,79 +591,98 @@ pub async fn get_stream_artifact(
         return Ok((StatusCode::NOT_MODIFIED, resp_headers, Body::empty()).into_response());
     }
 
-    if let Some(range_header) = headers.get(header::RANGE) {
-        let range_str = range_header
-            .to_str()
-            .map_err(|_| ApiError(CoreError::Validation("invalid HTTP Range header".into())))?;
+    if method == Method::HEAD {
+        let resp_headers = artifact_headers(content_type, meta.size, &policy, &etag)?;
+        log_stream_delivery(&id, &path, StatusCode::OK, "-", 0, false, started);
+        return Ok((StatusCode::OK, resp_headers, Body::empty()).into_response());
+    }
 
-        let (start, end) = match parse_http_range(range_str, meta.size) {
-            Ok(bounds) => bounds,
-            Err(RangeError::Unsatisfiable) => {
-                let mut resp = json_error_response(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    "range_not_satisfiable",
-                    format!(
-                        "requested byte range is not satisfiable for resource size {}",
-                        meta.size
-                    ),
-                );
-                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{}", meta.size)) {
-                    resp.headers_mut().insert(header::CONTENT_RANGE, val);
+    let if_range_allows = headers
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|val| {
+            let trimmed = val.trim();
+            !trimmed.starts_with("W/") && trimmed == etag
+        })
+        .unwrap_or(true);
+
+    if if_range_allows {
+        if let Some(range_header) = headers.get(header::RANGE) {
+            let range_str = range_header
+                .to_str()
+                .map_err(|_| ApiError(CoreError::Validation("invalid HTTP Range header".into())))?;
+
+            let (start, end) = match parse_http_range(range_str, meta.size) {
+                Ok(bounds) => bounds,
+                Err(RangeError::Unsatisfiable) => {
+                    let mut resp = json_error_response(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "range_not_satisfiable",
+                        format!(
+                            "requested byte range is not satisfiable for resource size {}",
+                            meta.size
+                        ),
+                    );
+                    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{}", meta.size)) {
+                        resp.headers_mut().insert(header::CONTENT_RANGE, val);
+                    }
+                    log_stream_delivery(
+                        &id,
+                        &path,
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        range_str,
+                        0,
+                        false,
+                        started,
+                    );
+                    return Ok(resp);
                 }
-                log_stream_delivery(
-                    &id,
-                    &path,
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    range_str,
-                    0,
-                    false,
-                    started,
-                );
-                return Ok(resp);
-            }
-            Err(RangeError::Malformed) => {
-                return Err(ApiError(CoreError::Validation(
-                    "malformed HTTP Range header".into(),
-                )));
-            }
-        };
+                Err(RangeError::Malformed) => {
+                    return Err(ApiError(CoreError::Validation(
+                        "malformed HTTP Range header".into(),
+                    )));
+                }
+            };
 
-        let byte_stream = match storage
-            .open_read_known_size(&storage_key, meta.size, Some(start..=end))
-            .await
-        {
-            Ok(stream) => stream,
-            Err(err) => {
-                record_storage_error_if_unexpected(&state.metrics, "open_read", &err);
-                return Err(ApiError(err));
-            }
-        };
-        let metrics = Arc::clone(&state.metrics);
-        let body = Body::from_stream(byte_stream.map(move |res| {
-            res.map_err(|err| {
-                record_storage_error_if_unexpected(&metrics, "read_chunk", &err);
-                std::io::Error::other(err.to_string())
-            })
-        }));
-        let content_len = end - start + 1;
+            let byte_stream = match storage
+                .open_read_known_size(&storage_key, meta.size, Some(start..=end))
+                .await
+            {
+                Ok(stream) => stream,
+                Err(err) => {
+                    record_storage_error_if_unexpected(&state.metrics, "open_read", &err);
+                    return Err(ApiError(err));
+                }
+            };
+            let metrics = Arc::clone(&state.metrics);
+            let body = Body::from_stream(byte_stream.map(move |res| {
+                res.map_err(|err| {
+                    record_storage_error_if_unexpected(&metrics, "read_chunk", &err);
+                    std::io::Error::other(err.to_string())
+                })
+            }));
+            let content_len = end - start + 1;
 
-        let mut resp_headers = artifact_headers(content_type, content_len, &policy, &etag)?;
-        if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", meta.size)) {
-            resp_headers.insert(header::CONTENT_RANGE, val);
+            let mut resp_headers = artifact_headers(content_type, content_len, &policy, &etag)?;
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", meta.size)) {
+                resp_headers.insert(header::CONTENT_RANGE, val);
+            }
+
+            log_stream_delivery(
+                &id,
+                &path,
+                StatusCode::PARTIAL_CONTENT,
+                range_str,
+                content_len,
+                false,
+                started,
+            );
+
+            return Ok((StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response());
         }
+    }
 
-        log_stream_delivery(
-            &id,
-            &path,
-            StatusCode::PARTIAL_CONTENT,
-            range_str,
-            content_len,
-            false,
-            started,
-        );
-
-        Ok((StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response())
-    } else {
+    {
         let byte_stream = match storage
             .open_read_known_size(&storage_key, meta.size, None)
             .await

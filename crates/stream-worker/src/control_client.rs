@@ -853,6 +853,7 @@ impl DirectSqlWorkerClient {
                     video_id: job.video_id.clone(),
                     storage_location: ctx.storage_location.clone(),
                     tenant_id: ctx.tenant_id.clone(),
+                    attempt: Some(job.attempts.max(1)),
                 },
             );
         }

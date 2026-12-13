@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -353,6 +353,8 @@ struct JwkSetDoc {
 #[derive(Debug, Deserialize)]
 struct JwkEntry {
     kty: String,
+    #[serde(default, rename = "use")]
+    key_use: Option<String>,
     #[serde(default)]
     kid: Option<String>,
     #[serde(default)]
@@ -363,7 +365,7 @@ struct JwkEntry {
     e: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct JwksCache {
     keys: HashMap<String, RsaPublicKey>,
     fetched_at: Option<Instant>,
@@ -371,14 +373,14 @@ struct JwksCache {
     consecutive_misses_without_hit: u32,
 }
 
-/// OIDC JWKS [`AuthPolicy`] validating RS256 JWT signatures with JWKS caching and key-rotation refresh.
+/// OIDC JWKS [`AuthPolicy`] validating RS256 JWT signatures with lock-free atomic snapshot reads and key-rotation refresh.
 pub struct OidcJwksAuthPolicy {
     jwks_uri: String,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
     tenant_claim: String,
     http: reqwest::Client,
-    cache: RwLock<JwksCache>,
+    cache: StdRwLock<Arc<JwksCache>>,
     refresh_lock: Mutex<()>,
 }
 
@@ -437,7 +439,7 @@ impl OidcJwksAuthPolicy {
                     CoreError::External(format!("failed building OIDC client: {err}"))
                 })?
             },
-            cache: RwLock::new(JwksCache::default()),
+            cache: StdRwLock::new(Arc::new(JwksCache::default())),
             refresh_lock: Mutex::new(()),
         })
     }
@@ -445,21 +447,21 @@ impl OidcJwksAuthPolicy {
     async fn resolve_public_key(&self, kid: Option<&str>) -> CoreResult<RsaPublicKey> {
         let target_kid = kid.unwrap_or(JWKS_DEFAULT_KEY_ID);
         {
-            let guard = self.cache.read().await;
-            let fresh = guard
+            let snap = Arc::clone(&*self.cache.read().unwrap_or_else(|p| p.into_inner()));
+            let fresh = snap
                 .fetched_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(JWKS_CACHE_TTL_SECS));
             if fresh {
-                if let Some(key) = guard.keys.get(target_kid) {
+                if let Some(key) = snap.keys.get(target_kid) {
                     return Ok(key.clone());
                 }
-                if kid.is_none() && guard.keys.len() == 1 {
-                    if let Some(only) = guard.keys.values().next() {
+                if kid.is_none() && snap.keys.len() == 1 {
+                    if let Some(only) = snap.keys.values().next() {
                         return Ok(only.clone());
                     }
                 }
-                if guard.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
-                    && guard.last_miss_fetch_at.is_some_and(|t| {
+                if snap.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
+                    && snap.last_miss_fetch_at.is_some_and(|t| {
                         t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
                     })
                 {
@@ -471,18 +473,17 @@ impl OidcJwksAuthPolicy {
         }
 
         let _refresh_guard = self.refresh_lock.lock().await;
-        // Re-check after acquiring lock in case a concurrent caller just refreshed JWKS.
         {
-            let guard = self.cache.read().await;
-            if guard
+            let snap = Arc::clone(&*self.cache.read().unwrap_or_else(|p| p.into_inner()));
+            if snap
                 .fetched_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(JWKS_CACHE_TTL_SECS))
             {
-                if let Some(key) = guard.keys.get(target_kid) {
+                if let Some(key) = snap.keys.get(target_kid) {
                     return Ok(key.clone());
                 }
-                if guard.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
-                    && guard.last_miss_fetch_at.is_some_and(|t| {
+                if snap.consecutive_misses_without_hit >= MAX_CONSECUTIVE_MISS_REFRESHES
+                    && snap.last_miss_fetch_at.is_some_and(|t| {
                         t.elapsed() < Duration::from_secs(JWKS_MISS_REFRESH_COOLDOWN_SECS)
                     })
                 {
@@ -493,37 +494,65 @@ impl OidcJwksAuthPolicy {
             }
         }
 
+        let record_miss = || {
+            let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+            let mut next = (**guard).clone();
+            next.last_miss_fetch_at = Some(Instant::now());
+            next.consecutive_misses_without_hit =
+                next.consecutive_misses_without_hit.saturating_add(1);
+            *guard = Arc::new(next);
+        };
+
         let resp = match self.http.get(&self.jwks_uri).send().await {
             Ok(resp) => resp,
             Err(err) => {
-                let mut guard = self.cache.write().await;
-                guard.last_miss_fetch_at = Some(Instant::now());
-                guard.consecutive_misses_without_hit =
-                    guard.consecutive_misses_without_hit.saturating_add(1);
+                record_miss();
                 return Err(CoreError::Unauthorized(format!(
                     "failed fetching JWKS: {err}"
                 )));
             }
         };
         if !resp.status().is_success() {
-            let mut guard = self.cache.write().await;
-            guard.last_miss_fetch_at = Some(Instant::now());
-            guard.consecutive_misses_without_hit =
-                guard.consecutive_misses_without_hit.saturating_add(1);
+            record_miss();
             return Err(CoreError::Unauthorized(format!(
                 "JWKS endpoint returned HTTP {}",
                 resp.status()
             )));
         }
-        let doc: JwkSetDoc = resp
-            .json()
+        const MAX_JWKS_BODY_BYTES: usize = 262_144;
+        if let Some(len) = resp.content_length() {
+            if len > MAX_JWKS_BODY_BYTES as u64 {
+                return Err(CoreError::Unauthorized(format!(
+                    "JWKS document exceeds {MAX_JWKS_BODY_BYTES} bytes limit"
+                )));
+            }
+        }
+        let mut resp = resp;
+        let mut raw_body = Vec::with_capacity(16 * 1024);
+        while let Some(chunk) = resp
+            .chunk()
             .await
+            .map_err(|err| CoreError::Unauthorized(format!("failed reading JWKS body: {err}")))?
+        {
+            if raw_body.len().saturating_add(chunk.len()) > MAX_JWKS_BODY_BYTES {
+                return Err(CoreError::Unauthorized(format!(
+                    "JWKS document exceeds {MAX_JWKS_BODY_BYTES} bytes limit"
+                )));
+            }
+            raw_body.extend_from_slice(&chunk);
+        }
+        let doc: JwkSetDoc = serde_json::from_slice(&raw_body)
             .map_err(|err| CoreError::Unauthorized(format!("invalid JWKS JSON: {err}")))?;
 
         let mut parsed_keys = HashMap::new();
         for entry in doc.keys {
             if !entry.kty.eq_ignore_ascii_case("RSA") {
                 continue;
+            }
+            if let Some(ref key_use) = entry.key_use {
+                if !key_use.eq_ignore_ascii_case("sig") {
+                    continue;
+                }
             }
             if let Some(ref alg) = entry.alg {
                 if !alg.eq_ignore_ascii_case("RS256") {
@@ -540,6 +569,9 @@ impl OidcJwksAuthPolicy {
                 continue;
             };
             let n = BigUint::from_bytes_be(&n_bytes);
+            if n.bits() < 2048 {
+                continue;
+            }
             let e = BigUint::from_bytes_be(&e_bytes);
             if let Ok(rsa_pub) = RsaPublicKey::new(n, e) {
                 let id = entry
@@ -553,22 +585,25 @@ impl OidcJwksAuthPolicy {
             }
         }
 
-        {
-            let mut guard = self.cache.write().await;
-            guard.keys = parsed_keys;
-            guard.fetched_at = Some(Instant::now());
-            if let Some(key) = guard.keys.get(target_kid) {
-                return Ok(key.clone());
-            }
-            if kid.is_none() && guard.keys.len() == 1 {
-                if let Some(only) = guard.keys.values().next() {
-                    return Ok(only.clone());
-                }
-            }
-            guard.last_miss_fetch_at = Some(Instant::now());
-            guard.consecutive_misses_without_hit =
-                guard.consecutive_misses_without_hit.saturating_add(1);
+        let mut next = (*Arc::clone(&*self.cache.read().unwrap_or_else(|p| p.into_inner()))).clone();
+        next.keys = parsed_keys;
+        next.fetched_at = Some(Instant::now());
+        if let Some(key) = next.keys.get(target_kid).cloned() {
+            next.consecutive_misses_without_hit = 0;
+            *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+            return Ok(key);
         }
+        if kid.is_none() && next.keys.len() == 1 {
+            if let Some(only) = next.keys.values().next().cloned() {
+                next.consecutive_misses_without_hit = 0;
+                *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+                return Ok(only);
+            }
+        }
+        next.last_miss_fetch_at = Some(Instant::now());
+        next.consecutive_misses_without_hit =
+            next.consecutive_misses_without_hit.saturating_add(1);
+        *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
 
         Err(CoreError::Unauthorized(format!(
             "unknown OIDC key id '{target_kid}' in JWKS"
@@ -614,9 +649,11 @@ impl AuthPolicy for OidcJwksAuthPolicy {
         verifying_key
             .verify(signing_input.as_bytes(), &sig)
             .map_err(|_| CoreError::Unauthorized("invalid OIDC JWT signature".to_string()))?;
-        {
-            let mut guard = self.cache.write().await;
-            guard.consecutive_misses_without_hit = 0;
+        if self.cache.read().unwrap_or_else(|p| p.into_inner()).consecutive_misses_without_hit > 0 {
+            let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+            let mut next = (**guard).clone();
+            next.consecutive_misses_without_hit = 0;
+            *guard = Arc::new(next);
         }
 
         let payload_bytes = decode_b64_url(payload_b64)
@@ -834,10 +871,13 @@ struct DynamicHashedKey {
     expires_at: Option<DateTime<Utc>>,
 }
 
+const API_KEY_TOUCH_DEBOUNCE: Duration = Duration::from_secs(60);
+
 /// [`AuthPolicy`] checking both static TOML keys and database-managed dynamic API keys.
 pub struct CombinedApiKeyAuthPolicy {
     entries: Vec<DynamicHashedKey>,
     metadata: Arc<dyn MetadataStore>,
+    last_touched: StdMutex<HashMap<String, Instant>>,
 }
 
 impl std::fmt::Debug for CombinedApiKeyAuthPolicy {
@@ -895,7 +935,11 @@ impl CombinedApiKeyAuthPolicy {
                 }
             }
         }
-        Ok(Self { entries, metadata })
+        Ok(Self {
+            entries,
+            metadata,
+            last_touched: StdMutex::new(HashMap::new()),
+        })
     }
 }
 
@@ -926,10 +970,26 @@ impl AuthPolicy for CombinedApiKeyAuthPolicy {
             }
         }
         if let Some(key_id) = entry.id.clone() {
-            let metadata = Arc::clone(&self.metadata);
-            tokio::spawn(async move {
-                let _ = metadata.touch_api_key_last_used(&key_id, Utc::now()).await;
-            });
+            let should_touch = {
+                let now = Instant::now();
+                let mut guard = self.last_touched.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.len() > 4096 {
+                    guard.retain(|_, ts| now.saturating_duration_since(*ts) < API_KEY_TOUCH_DEBOUNCE);
+                }
+                let due = guard
+                    .get(&key_id)
+                    .is_none_or(|ts| now.saturating_duration_since(*ts) >= API_KEY_TOUCH_DEBOUNCE);
+                if due {
+                    guard.insert(key_id.clone(), now);
+                }
+                due
+            };
+            if should_touch {
+                let metadata = Arc::clone(&self.metadata);
+                tokio::spawn(async move {
+                    let _ = metadata.touch_api_key_last_used(&key_id, Utc::now()).await;
+                });
+            }
         }
         Ok(TenantScope {
             tenant_id: entry.tenant_id.clone(),

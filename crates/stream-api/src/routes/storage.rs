@@ -514,6 +514,21 @@ pub async fn set_default_storage_profile(
         .await?
         .ok_or_else(|| ApiError(CoreError::NotFound(format!("storage profile '{id}'"))))?;
     let target_tenant = if state.auth.is_enforced() && !scope.is_admin() {
+        let caller_tid = scope
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError(CoreError::Forbidden(
+                    "tenant-scoped caller required to set default storage profile".into(),
+                ))
+            })?;
+        if existing.tenant_id.as_deref() != Some(caller_tid) {
+            return Err(ApiError(CoreError::NotFound(format!(
+                "storage profile '{id}'"
+            ))));
+        }
         resolve_profile_tenant_scope(
             &state,
             &headers,
@@ -951,6 +966,9 @@ pub async fn get_storage_status(
         cached_scope.as_ref().map(|Extension(s)| s),
     )
     .await?;
+    if state.config.security.hardened {
+        crate::state::require_operator_access(&state, &headers, &scope, "inspect storage status")?;
+    }
 
     let mut status = state.storage_resolver.status();
     let has_admin = require_admin_access(&state, &headers, &scope, "inspect R2 details").is_ok();

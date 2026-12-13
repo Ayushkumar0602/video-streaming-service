@@ -25,6 +25,19 @@ use crate::{compute_future_ts, map_sqlx_err, validate_non_empty};
 
 const JOB_ENQUEUED_CHANNEL: &str = "job_enqueued";
 
+fn is_pg_transient_core_err(err: &CoreError) -> bool {
+    match err {
+        CoreError::Database(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("deadlock detected")
+                || lower.contains("40p01")
+                || lower.contains("40001")
+                || lower.contains("could not serialize access")
+        }
+        _ => false,
+    }
+}
+
 struct PgJobSignal {
     wake: Notify,
     pending: AtomicBool,
@@ -161,6 +174,27 @@ impl PostgresJobQueue {
         max_attempts: u32,
         enforce_admission_quota: bool,
     ) -> CoreResult<Option<String>> {
+        for attempt in 0..3u32 {
+            match self
+                .enqueue_inner_once(video_id, max_attempts, enforce_admission_quota)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err) if attempt < 2 && is_pg_transient_core_err(&err) => {
+                    tokio::time::sleep(Duration::from_millis(15 * u64::from(attempt + 1))).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns before exit")
+    }
+
+    async fn enqueue_inner_once(
+        &self,
+        video_id: &str,
+        max_attempts: u32,
+        enforce_admission_quota: bool,
+    ) -> CoreResult<Option<String>> {
         validate_non_empty(video_id, "video_id")?;
         if max_attempts == 0 {
             return Err(CoreError::Validation(
@@ -170,6 +204,28 @@ impl PostgresJobQueue {
         let max_attempts_i32 = u32_to_i32(max_attempts, "max_attempts")?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        if enforce_admission_quota {
+            let tenant_peek: Option<Option<String>> =
+                sqlx::query_scalar("SELECT tenant_id FROM videos WHERE id = $1")
+                    .bind(video_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            let Some(tenant_id_opt) = tenant_peek else {
+                return Err(CoreError::NotFound(format!("video '{video_id}'")));
+            };
+            let lock_key = tenant_id_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*");
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
+                .bind(lock_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        }
+
         let video_row = sqlx::query(
             "SELECT status, source_key, tenant_id FROM videos WHERE id = $1 FOR UPDATE",
         )
@@ -212,17 +268,6 @@ impl PostgresJobQueue {
                 }
                 VideoStatus::Uploading => {}
             }
-
-            let lock_key = tenant_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("*");
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
-                .bind(lock_key)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
 
             check_tenant_active_jobs_quota_pg_tx(&mut tx, tenant_id.as_deref()).await?;
 

@@ -500,6 +500,44 @@ async fn master_m3u8_returns_202_while_processing_and_206_range_for_m4s_when_rea
         "video/mp4"
     );
 
+    // HEAD /streams/vid-ready/v_360p/init.mp4 -> 200 OK + Content-Length: 11 + empty body
+    let head_res = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/streams/vid-ready/v_360p/init.mp4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_res.status(), StatusCode::OK);
+    assert_eq!(head_res.headers().get(header::CONTENT_LENGTH).unwrap(), "11");
+    assert!(head_res.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+    // Mismatched If-Range + Range -> 200 OK full entity instead of 206 Partial Content
+    let if_range_mismatch = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid-ready/v_360p/seg_00001.m4s")
+                .header(header::IF_RANGE, "\"stale-etag\"")
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(if_range_mismatch.status(), StatusCode::OK);
+    assert_eq!(
+        if_range_mismatch.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"0123456789"
+    );
+
     // Unsatisfiable range -> 416 Range Not Satisfiable + Content-Range: bytes */10
     let unsat_res = h
         .router

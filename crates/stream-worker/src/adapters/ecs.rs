@@ -42,6 +42,7 @@ impl fmt::Debug for AwsSigV4Config {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EcsTaskRuntimeConfig {
     pub launch_type: Option<String>,
+    pub spot_fallback: bool,
     pub subnets: Vec<String>,
     pub security_groups: Vec<String>,
     pub assign_public_ip: bool,
@@ -76,6 +77,11 @@ impl EcsTaskExecutor {
         let cluster = cluster.into().trim().to_string();
         let task_definition = task_definition.into().trim().to_string();
         let container_name = container_name.into().trim().to_string();
+        let container_name = if container_name.is_empty() {
+            "worker".to_string()
+        } else {
+            container_name
+        };
         if endpoint_url.is_empty() || cluster.is_empty() || task_definition.is_empty() {
             return Err(CoreError::Validation(
                 "EcsTaskExecutor requires endpoint_url, cluster, and task_definition".into(),
@@ -114,6 +120,11 @@ impl EcsTaskExecutor {
         self
     }
 
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
     pub fn with_credential_chain(mut self, chain: Arc<AwsCredentialChain>) -> Self {
         self.credential_chain = chain;
         self
@@ -131,8 +142,40 @@ impl EcsTaskExecutor {
         self
     }
 
+    fn effective_launch_type(&self) -> &str {
+        self.runtime
+            .launch_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("FARGATE")
+    }
+
+    /// Validates runtime configuration before calling ECS `RunTask`.
+    pub fn validate_runtime(&self) -> CoreResult<()> {
+        let launch_type = self.effective_launch_type();
+        let requires_awsvpc_subnets = launch_type.eq_ignore_ascii_case("FARGATE")
+            || launch_type.eq_ignore_ascii_case("FARGATE_SPOT");
+        let has_subnets = self.runtime.subnets.iter().any(|s| !s.trim().is_empty());
+        if requires_awsvpc_subnets && !has_subnets {
+            return Err(CoreError::Validation(format!(
+                "ECS launch_type '{launch_type}' requires at least one subnet in ecs_subnets"
+            )));
+        }
+        Ok(())
+    }
+
     /// Builds the `RunTask` JSON request body cleanly for tests and dispatch.
     pub fn build_runtask_payload(&self, req: &ComputeDispatchRequest) -> Value {
+        self.build_runtask_payload_with_override(req, None, "")
+    }
+
+    fn build_runtask_payload_with_override(
+        &self,
+        req: &ComputeDispatchRequest,
+        launch_type_override: Option<&str>,
+        token_suffix: &str,
+    ) -> Value {
         let mut env_vars = vec![
             json!({ "name": "STREAM_VIDEO_ID", "value": req.video_id }),
             json!({ "name": "STREAM_STORAGE_LOCATION", "value": req.storage_location }),
@@ -176,20 +219,25 @@ impl EcsTaskExecutor {
             }
         }
 
+        let attempt = req.attempt.unwrap_or(1).max(1);
+        let client_token = if token_suffix.is_empty() {
+            ecs_client_token(&req.job_id, attempt)
+        } else {
+            let mut combined = ecs_client_token(&req.job_id, attempt);
+            let max_prefix = 64usize.saturating_sub(token_suffix.len());
+            if combined.len() > max_prefix {
+                combined.truncate(max_prefix);
+            }
+            format!("{combined}{token_suffix}")
+        };
         let mut body = json!({
             "cluster": self.cluster,
             "taskDefinition": self.task_definition,
-            "clientToken": ecs_client_token(&req.job_id),
+            "clientToken": client_token,
             "overrides": overrides
         });
 
-        let launch_type = self
-            .runtime
-            .launch_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("FARGATE");
+        let launch_type = launch_type_override.unwrap_or_else(|| self.effective_launch_type());
         if launch_type.eq_ignore_ascii_case("FARGATE_SPOT") {
             body["capacityProviderStrategy"] =
                 json!([{ "capacityProvider": "FARGATE_SPOT", "weight": 1 }]);
@@ -212,16 +260,21 @@ impl EcsTaskExecutor {
     }
 }
 
-fn ecs_client_token(job_id: &str) -> String {
-    let mut tok: String = job_id
+fn ecs_client_token(job_id: &str, attempt: u32) -> String {
+    let suffix = format!("-a{}", attempt.max(1));
+    let max_prefix = 64usize.saturating_sub(suffix.len());
+    let mut prefix: String = job_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(64)
+        .take(max_prefix)
         .collect();
-    if tok.is_empty() {
-        tok = "stream-job".to_string();
+    while prefix.ends_with('-') || prefix.ends_with('_') {
+        prefix.pop();
     }
-    tok
+    if prefix.is_empty() {
+        prefix = "stream-job".to_string();
+    }
+    format!("{prefix}{suffix}")
 }
 
 fn extract_host_from_url(url: &str) -> CoreResult<String> {
@@ -304,44 +357,23 @@ fn build_ecs_sigv4_headers(
     Ok((amz_date, payload_hash, authorization))
 }
 
-#[async_trait]
-impl ComputeExecutor for EcsTaskExecutor {
-    fn executor_name(&self) -> &'static str {
-        "ecs"
-    }
-
-    async fn dispatch_job(
+impl EcsTaskExecutor {
+    async fn send_runtask(
         &self,
-        req: ComputeDispatchRequest,
-    ) -> CoreResult<ComputeDispatchReceipt> {
-        let sigv4 = if let Some(ref static_cfg) = self.sigv4 {
-            static_cfg.clone()
-        } else {
-            let resolved = self
-                .credential_chain
-                .resolve_for_region(&self.region)
-                .await
-                .map_err(|err| {
-                    CoreError::External(format!(
-                        "ECS RunTask aborted (fail-closed, no AWS credentials resolved): {err}"
-                    ))
-                })?;
-            AwsSigV4Config {
-                region: self.region.clone(),
-                access_key_id: resolved.access_key_id,
-                secret_access_key: resolved.secret_access_key,
-                session_token: resolved.session_token,
-            }
-        };
-
-        let payload_val = self.build_runtask_payload(&req);
+        sigv4: &AwsSigV4Config,
+        req: &ComputeDispatchRequest,
+        launch_type_override: Option<&str>,
+        token_suffix: &str,
+    ) -> CoreResult<(Vec<String>, Vec<String>)> {
+        let payload_val =
+            self.build_runtask_payload_with_override(req, launch_type_override, token_suffix);
         let payload = serde_json::to_vec(&payload_val).map_err(|err| {
             CoreError::External(format!("failed serializing ECS RunTask payload: {err}"))
         })?;
         let amz_target = "AmazonECSV20141113.RunTask";
 
         let (amz_date, _, auth_hdr) =
-            build_ecs_sigv4_headers(&sigv4, &self.endpoint_url, amz_target, &payload)?;
+            build_ecs_sigv4_headers(sigv4, &self.endpoint_url, amz_target, &payload)?;
 
         let mut builder = self
             .http
@@ -371,16 +403,105 @@ impl ComputeExecutor for EcsTaskExecutor {
                 "ECS RunTask rejected ({status}): {txt}"
             )));
         }
-        let val: Value = resp.json().await.unwrap_or_default();
-        let task_arn = val
-            .pointer("/tasks/0/taskArn")
-            .and_then(|v| v.as_str())
-            .unwrap_or("dispatched")
-            .to_string();
-        Ok(ComputeDispatchReceipt {
-            executor: self.executor_name().to_string(),
-            execution_ref: task_arn,
-        })
+        let val: Value = resp.json().await.map_err(|err| {
+            CoreError::External(format!("invalid ECS RunTask JSON response: {err}"))
+        })?;
+        let task_arns: Vec<String> = val
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("taskArn").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let failures: Vec<String> = val
+            .get("failures")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|f| {
+                        f.get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((task_arns, failures))
+    }
+}
+
+#[async_trait]
+impl ComputeExecutor for EcsTaskExecutor {
+    fn executor_name(&self) -> &'static str {
+        "ecs"
+    }
+
+    async fn dispatch_job(
+        &self,
+        req: ComputeDispatchRequest,
+    ) -> CoreResult<ComputeDispatchReceipt> {
+        self.validate_runtime()?;
+
+        let sigv4 = if let Some(ref static_cfg) = self.sigv4 {
+            static_cfg.clone()
+        } else {
+            let resolved = self
+                .credential_chain
+                .resolve_for_region(&self.region)
+                .await
+                .map_err(|err| {
+                    CoreError::External(format!(
+                        "ECS RunTask aborted (fail-closed, no AWS credentials resolved): {err}"
+                    ))
+                })?;
+            AwsSigV4Config {
+                region: self.region.clone(),
+                access_key_id: resolved.access_key_id,
+                secret_access_key: resolved.secret_access_key,
+                session_token: resolved.session_token,
+            }
+        };
+
+        let (task_arns, failures) = self.send_runtask(&sigv4, &req, None, "").await?;
+        if let Some(task_arn) = task_arns.into_iter().next() {
+            return Ok(ComputeDispatchReceipt {
+                executor: self.executor_name().to_string(),
+                execution_ref: task_arn,
+            });
+        }
+
+        let is_capacity_failure = failures.iter().any(|r| {
+            let upper = r.to_ascii_uppercase();
+            upper.starts_with("RESOURCE:") || upper.contains("CAPACITY")
+        });
+        if self.runtime.spot_fallback
+            && self.effective_launch_type().eq_ignore_ascii_case("FARGATE_SPOT")
+            && is_capacity_failure
+        {
+            if let Ok((fallback_arns, _)) = self
+                .send_runtask(&sigv4, &req, Some("FARGATE"), "-od")
+                .await
+            {
+                if let Some(task_arn) = fallback_arns.into_iter().next() {
+                    return Ok(ComputeDispatchReceipt {
+                        executor: self.executor_name().to_string(),
+                        execution_ref: task_arn,
+                    });
+                }
+            }
+        }
+
+        let failure_detail = if failures.is_empty() {
+            "RunTask returned empty tasks list".to_string()
+        } else {
+            failures.join(", ")
+        };
+        Err(CoreError::External(format!(
+            "ECS RunTask failed without launching a task: {failure_detail}"
+        )))
     }
 }
 
@@ -401,6 +522,7 @@ mod tests {
             .unwrap()
             .with_runtime_config(EcsTaskRuntimeConfig {
                 launch_type: Some("FARGATE_SPOT".into()),
+                spot_fallback: false,
                 subnets: vec!["subnet-111".into(), "subnet-222".into()],
                 security_groups: vec!["sg-999".into()],
                 assign_public_ip: false,
@@ -421,6 +543,7 @@ mod tests {
                 video_id: "vid_42".into(),
                 storage_location: "s3".into(),
                 tenant_id: None,
+                attempt: None,
             })
             .await
             .unwrap();
@@ -444,7 +567,7 @@ mod tests {
         );
         assert_eq!(
             body.pointer("/clientToken").and_then(Value::as_str),
-            Some("job_ecs_42")
+            Some("job_ecs_42-a1")
         );
         assert_eq!(
             body.pointer("/networkConfiguration/awsvpcConfiguration/subnets/0")
@@ -456,5 +579,84 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(50)
         );
+    }
+
+    #[tokio::test]
+    async fn ecs_runtask_fails_on_partial_failures_and_scopes_client_token_by_attempt() {
+        let (url, _rx) = spawn_mock_http_server(
+            "200 OK",
+            r#"{"tasks":[],"failures":[{"reason":"RESOURCE:CPU"}]}"#,
+        )
+        .await;
+
+        let exec = EcsTaskExecutor::new(url, "prod-ecs", "stream-worker:7", "transcoder-c", true)
+            .unwrap()
+            .with_runtime_config(EcsTaskRuntimeConfig {
+                launch_type: Some("FARGATE".into()),
+                subnets: vec!["subnet-111".into()],
+                ..Default::default()
+            })
+            .with_sigv4(Some(AwsSigV4Config {
+                region: "us-east-1".into(),
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                session_token: None,
+            }));
+
+        assert_ne!(ecs_client_token("job-1", 2), ecs_client_token("job-1", 1));
+        assert!(!ecs_client_token(&"a".repeat(80), 2).ends_with("--a2"));
+
+        let payload = exec.build_runtask_payload(&ComputeDispatchRequest {
+            job_id: "job-1".into(),
+            video_id: "vid-1".into(),
+            storage_location: "s3".into(),
+            tenant_id: None,
+            attempt: Some(2),
+        });
+        assert_eq!(
+            payload
+                .pointer("/overrides/containerOverrides/0/name")
+                .and_then(Value::as_str),
+            Some("transcoder-c")
+        );
+        assert_eq!(
+            payload.pointer("/clientToken").and_then(Value::as_str),
+            Some("job-1-a2")
+        );
+
+        let err = exec
+            .dispatch_job(ComputeDispatchRequest {
+                job_id: "job-1".into(),
+                video_id: "vid-1".into(),
+                storage_location: "s3".into(),
+                tenant_id: None,
+                attempt: Some(2),
+            })
+            .await
+            .expect_err("HTTP 200 with empty tasks and failures[] must fail");
+        assert!(matches!(err, CoreError::External(_)));
+        assert!(err.to_string().contains("RESOURCE:CPU"));
+
+        // Missing subnets validation for FARGATE.
+        let missing_subnet_exec =
+            EcsTaskExecutor::new("https://ecs.us-east-1.amazonaws.com", "c", "td:1", "worker", false)
+                .unwrap()
+                .with_sigv4(Some(AwsSigV4Config {
+                    region: "us-east-1".into(),
+                    access_key_id: "AKIA".into(),
+                    secret_access_key: "SECRET".into(),
+                    session_token: None,
+                }));
+        let err = missing_subnet_exec
+            .dispatch_job(ComputeDispatchRequest {
+                job_id: "j1".into(),
+                video_id: "v1".into(),
+                storage_location: "s3".into(),
+                tenant_id: None,
+                attempt: None,
+            })
+            .await
+            .expect_err("FARGATE without subnets must fail validation");
+        assert!(matches!(err, CoreError::Validation(_)));
     }
 }

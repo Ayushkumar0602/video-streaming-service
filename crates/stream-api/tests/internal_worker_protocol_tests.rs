@@ -1712,6 +1712,94 @@ async fn stale_worker_token_fenced_after_lease_expiry_and_reclaim() {
         .unwrap();
     assert_eq!(stale_release.status(), StatusCode::CONFLICT);
 
+    // Stale Worker A also CANNOT bypass lease fencing via /cleanup, /heartbeat, /source, or /objects/*
+    let stale_cleanup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/cleanup"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"cancel":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_cleanup.status(), StatusCode::CONFLICT);
+
+    let stale_hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/heartbeat"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "worker_id": "worker-B", "lease_secs": 300 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_hb.status(), StatusCode::CONFLICT);
+
+    let stale_obj_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/v1/internal/workers/jobs/{job_id}/object/cmaf/hijack.txt"
+                ))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", manifest_a.lease_token),
+                )
+                .body(Body::from("pwned"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_obj_put.status(), StatusCode::CONFLICT);
+
+    // Unsigned-lease token (worker_id: None, attempt: None) must ALSO be fenced on /source and /objects/*.
+    let no_lease_claims_tok = mint_job_token(
+        WORKER_SECRET,
+        &SignedJobClaims {
+            job_id: job_id.clone(),
+            video_id: "vid_fence_1".into(),
+            tenant_id: None,
+            exp_unix: Utc::now().timestamp() + 300,
+            worker_id: None,
+            attempt: None,
+        },
+    )
+    .unwrap();
+    let no_lease_src = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/source"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {no_lease_claims_tok}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_lease_src.status(), StatusCode::CONFLICT);
+
     // Worker B's lease and video Processing state remain intact
     let mid_job = metadata.get_admin_job(&job_id).await.unwrap().unwrap();
     assert_eq!(mid_job.status, "running");
@@ -2971,4 +3059,94 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
         .await
         .unwrap();
     assert_eq!(bad_profile_cc.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn worker_protocol_blocks_forwarded_host_spoofing_and_master_key_fallback() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let dir = TempDir::new().unwrap();
+    let (state, _metadata, storage, app) = setup_control_plane(&dir, true, "none").await;
+
+    let _job_id = seed_queued_job(
+        &state,
+        storage.as_ref(),
+        "vid_xff_sec",
+        None,
+        3,
+        b"raw-xff-bytes",
+    )
+    .await;
+
+    // 1. SEC-07: Untrusted peer X-Forwarded-Host must never appear in claimed worker URLs.
+    let mut claim_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/internal/workers/jobs/claim")
+        .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-host", "attacker.evil")
+        .header("x-forwarded-proto", "https")
+        .body(Body::from(
+            serde_json::to_vec(&WorkerCapabilities {
+                worker_id: "worker-xff".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ))
+        .unwrap();
+    claim_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            "203.0.113.99:4444".parse().unwrap(),
+        ));
+    let claim_res = app.clone().oneshot(claim_req).await.unwrap();
+    assert_eq!(claim_res.status(), StatusCode::OK);
+    let body_text = String::from_utf8(
+        claim_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !body_text.contains("attacker.evil"),
+        "untrusted X-Forwarded-Host must not inject attacker host into worker URLs: {body_text}"
+    );
+
+    // 2. SEC-09: STREAM_MASTER_KEY alone must NOT authenticate /v1/internal/workers/*.
+    std::env::remove_var("STREAM_WORKER_CONTROL_TOKEN");
+    std::env::remove_var("STREAM_DISPATCH_WEBHOOK_SECRET");
+    let master_secret = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    std::env::set_var("STREAM_MASTER_KEY", master_secret);
+    let master_claim = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {master_secret}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    std::env::remove_var("STREAM_MASTER_KEY");
+    assert_eq!(master_claim.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. SEC-09: Short HMAC secrets rejected on mint_job_token.
+    let short_res = mint_job_token(
+        "too-short",
+        &SignedJobClaims {
+            job_id: "j1".into(),
+            video_id: "v1".into(),
+            tenant_id: None,
+            exp_unix: Utc::now().timestamp() + 300,
+            worker_id: Some("w1".into()),
+            attempt: Some(1),
+        },
+    );
+    assert!(short_res.is_err(), "mint_job_token must reject < 32-byte secrets");
 }

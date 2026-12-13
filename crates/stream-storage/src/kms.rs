@@ -538,7 +538,6 @@ impl KmsKeyWrapper for AwsKmsHttpWrapper {
         }
         let req_body = json!({
             "CiphertextBlob": BASE64_STANDARD.encode(wrapped_dek),
-            "KeyId": self.key_id,
             "EncryptionContext": { "stream_context": context },
         });
         let resp = self.call_kms("TrentService.Decrypt", &req_body).await?;

@@ -87,6 +87,25 @@ impl EdgeUrlSigner for CloudflareHmacSigner {
         self.sign_at(raw_url, exp)
     }
 
+    async fn sign_prefix_query(
+        &self,
+        raw_prefix_wildcard_url: &str,
+        expires_in_secs: u64,
+        bucket_secs: u64,
+    ) -> CoreResult<Option<String>> {
+        let exp = CloudFrontSignedUrlSigner::quantized_bucket_expiry(
+            Utc::now().timestamp(),
+            expires_in_secs,
+            bucket_secs,
+        );
+        let signed = self.sign_at(raw_prefix_wildcard_url, exp)?;
+        let query = signed
+            .split_once('?')
+            .map(|(_, q)| q.to_string())
+            .ok_or_else(|| CoreError::External("missing HMAC prefix query string".into()))?;
+        Ok(Some(query))
+    }
+
     fn is_per_request_signed(&self) -> bool {
         true
     }
@@ -304,7 +323,7 @@ pub fn build_edge_url_signer(cfg: &StorageConfig) -> CoreResult<Arc<dyn EdgeUrlS
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty())
             {
-                return build_cloudfront_signer(cfg, false);
+                return build_cloudfront_signer(cfg, true);
             }
             Ok(Arc::new(NoopEdgeUrlSigner))
         }
@@ -444,5 +463,51 @@ mod tests {
         assert!(signer
             .sign_prefix_at("https://cdn.example.com/a\",\"evil\":1", 1_900_000_000)
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn edge_signing_auto_cloudfront_uses_quantized_prefix_and_cloudflare_prefix_quantizes() {
+        let mut rng = rand::thread_rng();
+        let private_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let pem = private_key
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+
+        let cfg = StorageConfig {
+            edge_signing_mode: EdgeSigningMode::Auto,
+            cloudfront_key_pair_id: Some("KAUTO123".into()),
+            cloudfront_private_key_pem: Some(pem),
+            ..Default::default()
+        };
+        let signer = build_edge_url_signer(&cfg).unwrap();
+        // Auto CloudFront now defaults to cacheable quantized prefix signing (not per-request).
+        assert!(!signer.is_per_request_signed());
+        let q1 = signer
+            .sign_prefix_query("https://cdn.example.com/videos/v1/cmaf/*", 60, 900)
+            .await
+            .unwrap()
+            .expect("prefix query expected");
+        let q2 = signer
+            .sign_prefix_query("https://cdn.example.com/videos/v1/cmaf/*", 60, 900)
+            .await
+            .unwrap()
+            .expect("prefix query expected");
+        assert_eq!(q1, q2);
+
+        let hmac_signer =
+            CloudflareHmacSigner::new(b"0123456789abcdef0123456789abcdef").unwrap();
+        let hq1 = hmac_signer
+            .sign_prefix_query("https://cdn.example.com/videos/v1/cmaf/*", 60, 900)
+            .await
+            .unwrap()
+            .unwrap();
+        let hq2 = hmac_signer
+            .sign_prefix_query("https://cdn.example.com/videos/v1/cmaf/*", 60, 900)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hq1, hq2);
+        assert!(hq1.contains("exp=") && hq1.contains("&sig="));
     }
 }

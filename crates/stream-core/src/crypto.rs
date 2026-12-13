@@ -135,9 +135,56 @@ impl fmt::Debug for StaticAes128KeyProvider {
     }
 }
 
+/// Decodes a canonical 32-byte AES-256 master key encoded as 64 hex chars or 32-byte base64.
+pub fn decode_master_key_32(encoded: &str) -> CoreResult<[u8; 32]> {
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
+
+    let trimmed = encoded.trim();
+    let mut bytes = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(trimmed)
+            .map_err(|err| CoreError::Validation(format!("invalid hex master key: {err}")))?
+    } else {
+        BASE64_STANDARD.decode(trimmed).map_err(|err| {
+            CoreError::Validation(format!(
+                "master key must be 64-char hex or base64-encoded 32 bytes: {err}"
+            ))
+        })?
+    };
+    if bytes.len() != 32 {
+        bytes.zeroize();
+        return Err(CoreError::Validation(format!(
+            "master key must decode to exactly 32 bytes (got {})",
+            bytes.len()
+        )));
+    }
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&bytes);
+    bytes.zeroize();
+    Ok(raw)
+}
+
 impl StaticAes128KeyProvider {
+    /// Creates an AES-128 key provider from either a canonical 64-hex / 32-byte base64 master key
+    /// or a >=32-byte shared secret string.
+    pub fn from_encoded_or_secret(secret: &str) -> CoreResult<Self> {
+        let trimmed = secret.trim();
+        if let Ok(decoded) = decode_master_key_32(trimmed) {
+            return Self::new(decoded);
+        }
+        Self::new(trimmed.as_bytes())
+    }
+
     pub fn new(master_secret: impl AsRef<[u8]>) -> CoreResult<Self> {
         let bytes = master_secret.as_ref();
+        if let Ok(as_str) = std::str::from_utf8(bytes) {
+            let trimmed = as_str.trim();
+            if let Ok(decoded) = decode_master_key_32(trimmed) {
+                return Ok(Self {
+                    master_secret: decoded.to_vec(),
+                });
+            }
+        }
         if bytes.len() < MIN_HMAC_SECRET_BYTES {
             return Err(CoreError::Validation(format!(
                 "AES-128 master key derivation secret must be at least {MIN_HMAC_SECRET_BYTES} bytes"
@@ -283,5 +330,19 @@ mod tests {
         assert!(!reg.is_registered("vid_1"));
 
         reg.cancel("nonexistent");
+    }
+
+    #[test]
+    fn decode_master_key_32_matches_hex_and_base64_for_aes128_provider() {
+        use base64::Engine as _;
+        let raw = [0x42u8; 32];
+        let hex_key = hex::encode(raw);
+        let b64_key = base64::engine::general_purpose::STANDARD.encode(raw);
+        assert_eq!(decode_master_key_32(&hex_key).unwrap(), raw);
+        assert_eq!(decode_master_key_32(&b64_key).unwrap(), raw);
+
+        let p_hex = StaticAes128KeyProvider::from_encoded_or_secret(&hex_key).unwrap();
+        let p_b64 = StaticAes128KeyProvider::from_encoded_or_secret(&b64_key).unwrap();
+        assert_eq!(p_hex.derive_raw_key("vid-1"), p_b64.derive_raw_key("vid-1"));
     }
 }

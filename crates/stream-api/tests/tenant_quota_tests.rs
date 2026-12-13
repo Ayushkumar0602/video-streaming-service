@@ -85,7 +85,7 @@ async fn setup_quota_routers(
         },
         ApiKeyEntry {
             key: KEY_OPERATOR.into(),
-            tenant_id: Some("ops".into()),
+            tenant_id: None,
             roles: vec!["operator".into()],
         },
     ];

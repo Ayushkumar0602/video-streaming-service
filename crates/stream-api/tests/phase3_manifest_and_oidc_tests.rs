@@ -36,6 +36,7 @@ async fn setup_test_state(
 ) -> (AppState, Arc<SqliteMetadataStore>) {
     cfg.storage.backend = StorageBackendKind::Local;
     cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.storage.allow_private_endpoints = true;
     cfg.webhooks.allow_private_urls = true;
     cfg.security.allow_unauthenticated_admin = false;
     cfg.security.admin_bootstrap_token = Some("admin-bootstrap-test-secret-012345".into());
@@ -1467,248 +1468,259 @@ spec:
     assert!(metadata.get_runtime_policy().await.unwrap().is_none());
 }
 
+#[derive(Debug)]
+struct FailingBatchMeta {
+    inner: Arc<SqliteMetadataStore>,
+    fail_upsert_runtime_policy: std::sync::atomic::AtomicBool,
+    fail_save_deployment_manifest: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MetadataStore for FailingBatchMeta {
+    async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> stream_core::CoreResult<()> {
+        self.inner.create_video(asset, upload).await
+    }
+    async fn get_video(&self, video_id: &str) -> stream_core::CoreResult<VideoAsset> {
+        self.inner.get_video(video_id).await
+    }
+    async fn list_videos(&self, limit: u32, offset: u32) -> stream_core::CoreResult<Vec<VideoAsset>> {
+        self.inner.list_videos(limit, offset).await
+    }
+    async fn transition_video_status(
+        &self,
+        video_id: &str,
+        next: VideoStatus,
+        progress_pct: Option<u8>,
+        error_message: Option<&str>,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .transition_video_status(video_id, next, progress_pct, error_message)
+            .await
+    }
+    async fn set_video_metadata(
+        &self,
+        video_id: &str,
+        duration_secs: f64,
+        width: u32,
+        height: u32,
+        has_dash: bool,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .set_video_metadata(video_id, duration_secs, width, height, has_dash)
+            .await
+    }
+    async fn save_renditions(
+        &self,
+        video_id: &str,
+        renditions: &[stream_core::Rendition],
+    ) -> stream_core::CoreResult<()> {
+        self.inner.save_renditions(video_id, renditions).await
+    }
+    async fn get_renditions(&self, video_id: &str) -> stream_core::CoreResult<Vec<stream_core::Rendition>> {
+        self.inner.get_renditions(video_id).await
+    }
+    async fn get_upload_session(&self, upload_id: &str) -> stream_core::CoreResult<UploadSession> {
+        self.inner.get_upload_session(upload_id).await
+    }
+    async fn get_upload_by_video(&self, video_id: &str) -> stream_core::CoreResult<Option<UploadSession>> {
+        self.inner.get_upload_by_video(video_id).await
+    }
+    async fn update_upload_offset(
+        &self,
+        upload_id: &str,
+        bytes_received: u64,
+        completed_at: Option<chrono::DateTime<Utc>>,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .update_upload_offset(upload_id, bytes_received, completed_at)
+            .await
+    }
+    async fn acquire_upload_writer(
+        &self,
+        upload_id: &str,
+        expected_offset: u64,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .acquire_upload_writer(upload_id, expected_offset, writer_token, lease_secs)
+            .await
+    }
+    async fn renew_upload_writer(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        lease_secs: i64,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .renew_upload_writer(upload_id, writer_token, lease_secs)
+            .await
+    }
+    async fn record_upload_chunk(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        part: Option<&stream_core::UploadPartRecord>,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .record_upload_chunk(upload_id, writer_token, expected_offset, new_offset, part)
+            .await
+    }
+    async fn commit_upload_chunk_and_release(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+        expected_offset: u64,
+        new_offset: u64,
+        completed_at: Option<chrono::DateTime<Utc>>,
+        part: Option<&stream_core::UploadPartRecord>,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .commit_upload_chunk_and_release(
+                upload_id,
+                writer_token,
+                expected_offset,
+                new_offset,
+                completed_at,
+                part,
+            )
+            .await
+    }
+    async fn release_upload_writer(
+        &self,
+        upload_id: &str,
+        writer_token: &str,
+    ) -> stream_core::CoreResult<()> {
+        self.inner
+            .release_upload_writer(upload_id, writer_token)
+            .await
+    }
+    async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> stream_core::CoreResult<()> {
+        self.inner
+            .mark_upload_expired(upload_id, writer_token)
+            .await
+    }
+    async fn list_upload_parts(&self, upload_id: &str) -> stream_core::CoreResult<Vec<stream_core::UploadPartRecord>> {
+        self.inner.list_upload_parts(upload_id).await
+    }
+    async fn find_expired_uploads(
+        &self,
+        older_than: chrono::DateTime<Utc>,
+        limit: u32,
+    ) -> stream_core::CoreResult<Vec<UploadSession>> {
+        self.inner.find_expired_uploads(older_than, limit).await
+    }
+    async fn list_storage_profiles(&self) -> stream_core::CoreResult<Vec<stream_core::StorageProfileRecord>> {
+        self.inner.list_storage_profiles().await
+    }
+    async fn get_storage_profile(&self, id: &str) -> stream_core::CoreResult<Option<stream_core::StorageProfileRecord>> {
+        self.inner.get_storage_profile(id).await
+    }
+    async fn upsert_storage_profile(
+        &self,
+        profile: &stream_core::StorageProfileRecord,
+        expected_version: Option<i64>,
+    ) -> stream_core::CoreResult<stream_core::StorageProfileRecord> {
+        self.inner
+            .upsert_storage_profile(profile, expected_version)
+            .await
+    }
+    async fn set_default_storage_profile(
+        &self,
+        id: &str,
+        tenant_id: Option<&str>,
+    ) -> stream_core::CoreResult<stream_core::StorageProfileRecord> {
+        self.inner.set_default_storage_profile(id, tenant_id).await
+    }
+    async fn delete_storage_profile(&self, id: &str) -> stream_core::CoreResult<bool> {
+        self.inner.delete_storage_profile(id).await
+    }
+    async fn list_deployment_manifests(
+        &self,
+        limit: u32,
+    ) -> stream_core::CoreResult<Vec<stream_core::DeploymentManifestRecord>> {
+        self.inner.list_deployment_manifests(limit).await
+    }
+    async fn get_deployment_manifest(
+        &self,
+        version: i64,
+    ) -> stream_core::CoreResult<Option<stream_core::DeploymentManifestRecord>> {
+        self.inner.get_deployment_manifest(version).await
+    }
+    async fn get_active_deployment_manifest(
+        &self,
+    ) -> stream_core::CoreResult<Option<stream_core::DeploymentManifestRecord>> {
+        self.inner.get_active_deployment_manifest().await
+    }
+    async fn save_deployment_manifest(
+        &self,
+        checksum_sha256: &str,
+        manifest_yaml: &str,
+        applied_by: Option<&str>,
+    ) -> stream_core::CoreResult<stream_core::DeploymentManifestRecord> {
+        if self
+            .fail_save_deployment_manifest
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(stream_core::CoreError::Database(
+                "simulated save_deployment_manifest failure".into(),
+            ));
+        }
+        self.inner
+            .save_deployment_manifest(checksum_sha256, manifest_yaml, applied_by)
+            .await
+    }
+    async fn get_runtime_policy(&self) -> stream_core::CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
+        self.inner.get_runtime_policy().await
+    }
+    async fn upsert_runtime_policy(
+        &self,
+        policy: &stream_core::RuntimePolicySnapshot,
+    ) -> stream_core::CoreResult<stream_core::RuntimePolicySnapshot> {
+        if self
+            .fail_upsert_runtime_policy
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(stream_core::CoreError::Database(
+                "simulated upsert_runtime_policy failure".into(),
+            ));
+        }
+        self.inner.upsert_runtime_policy(policy).await
+    }
+    async fn get_auth_policy_state(&self) -> stream_core::CoreResult<Option<stream_core::AuthPolicyState>> {
+        self.inner.get_auth_policy_state().await
+    }
+    async fn upsert_auth_policy_state(
+        &self,
+        policy: &stream_core::AuthPolicyState,
+    ) -> stream_core::CoreResult<stream_core::AuthPolicyState> {
+        self.inner.upsert_auth_policy_state(policy).await
+    }
+    async fn get_tenant_quota(
+        &self,
+        tenant_id: &str,
+    ) -> stream_core::CoreResult<Option<stream_core::TenantQuotaPolicy>> {
+        self.inner.get_tenant_quota(tenant_id).await
+    }
+    async fn list_tenant_quotas(&self) -> stream_core::CoreResult<Vec<stream_core::TenantQuotaPolicy>> {
+        self.inner.list_tenant_quotas().await
+    }
+    async fn upsert_tenant_quota(
+        &self,
+        policy: &stream_core::TenantQuotaPolicy,
+    ) -> stream_core::CoreResult<stream_core::TenantQuotaPolicy> {
+        self.inner.upsert_tenant_quota(policy).await
+    }
+    async fn delete_tenant_quota(&self, tenant_id: &str) -> stream_core::CoreResult<bool> {
+        self.inner.delete_tenant_quota(tenant_id).await
+    }
+}
+
 #[tokio::test]
 async fn batch_apply_step4_failure_compensates_profiles_untouched_default_and_manifest() {
-    use async_trait::async_trait;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use stream_core::{
-        CoreError, CoreResult, DeploymentManifestRecord, Rendition, RuntimePolicySnapshot,
-        StorageProfileRecord, UploadPartRecord,
-    };
-
-    struct FailingBatchMeta {
-        inner: Arc<SqliteMetadataStore>,
-        fail_upsert_runtime_policy: AtomicBool,
-        fail_save_deployment_manifest: AtomicBool,
-    }
-
-    #[async_trait]
-    impl MetadataStore for FailingBatchMeta {
-        async fn create_video(&self, asset: &VideoAsset, upload: &UploadSession) -> CoreResult<()> {
-            self.inner.create_video(asset, upload).await
-        }
-        async fn get_video(&self, video_id: &str) -> CoreResult<VideoAsset> {
-            self.inner.get_video(video_id).await
-        }
-        async fn list_videos(&self, limit: u32, offset: u32) -> CoreResult<Vec<VideoAsset>> {
-            self.inner.list_videos(limit, offset).await
-        }
-        async fn transition_video_status(
-            &self,
-            video_id: &str,
-            next: VideoStatus,
-            progress_pct: Option<u8>,
-            error_message: Option<&str>,
-        ) -> CoreResult<()> {
-            self.inner
-                .transition_video_status(video_id, next, progress_pct, error_message)
-                .await
-        }
-        async fn set_video_metadata(
-            &self,
-            video_id: &str,
-            duration_secs: f64,
-            width: u32,
-            height: u32,
-            has_dash: bool,
-        ) -> CoreResult<()> {
-            self.inner
-                .set_video_metadata(video_id, duration_secs, width, height, has_dash)
-                .await
-        }
-        async fn save_renditions(
-            &self,
-            video_id: &str,
-            renditions: &[Rendition],
-        ) -> CoreResult<()> {
-            self.inner.save_renditions(video_id, renditions).await
-        }
-        async fn get_renditions(&self, video_id: &str) -> CoreResult<Vec<Rendition>> {
-            self.inner.get_renditions(video_id).await
-        }
-        async fn get_upload_session(&self, upload_id: &str) -> CoreResult<UploadSession> {
-            self.inner.get_upload_session(upload_id).await
-        }
-        async fn get_upload_by_video(&self, video_id: &str) -> CoreResult<Option<UploadSession>> {
-            self.inner.get_upload_by_video(video_id).await
-        }
-        async fn update_upload_offset(
-            &self,
-            upload_id: &str,
-            bytes_received: u64,
-            completed_at: Option<chrono::DateTime<Utc>>,
-        ) -> CoreResult<()> {
-            self.inner
-                .update_upload_offset(upload_id, bytes_received, completed_at)
-                .await
-        }
-        async fn acquire_upload_writer(
-            &self,
-            upload_id: &str,
-            expected_offset: u64,
-            writer_token: &str,
-            lease_secs: i64,
-        ) -> CoreResult<()> {
-            self.inner
-                .acquire_upload_writer(upload_id, expected_offset, writer_token, lease_secs)
-                .await
-        }
-        async fn renew_upload_writer(
-            &self,
-            upload_id: &str,
-            writer_token: &str,
-            lease_secs: i64,
-        ) -> CoreResult<()> {
-            self.inner
-                .renew_upload_writer(upload_id, writer_token, lease_secs)
-                .await
-        }
-        async fn record_upload_chunk(
-            &self,
-            upload_id: &str,
-            writer_token: &str,
-            expected_offset: u64,
-            new_offset: u64,
-            part: Option<&UploadPartRecord>,
-        ) -> CoreResult<()> {
-            self.inner
-                .record_upload_chunk(upload_id, writer_token, expected_offset, new_offset, part)
-                .await
-        }
-        async fn commit_upload_chunk_and_release(
-            &self,
-            upload_id: &str,
-            writer_token: &str,
-            expected_offset: u64,
-            new_offset: u64,
-            completed_at: Option<chrono::DateTime<Utc>>,
-            part: Option<&UploadPartRecord>,
-        ) -> CoreResult<()> {
-            self.inner
-                .commit_upload_chunk_and_release(
-                    upload_id,
-                    writer_token,
-                    expected_offset,
-                    new_offset,
-                    completed_at,
-                    part,
-                )
-                .await
-        }
-        async fn release_upload_writer(
-            &self,
-            upload_id: &str,
-            writer_token: &str,
-        ) -> CoreResult<()> {
-            self.inner
-                .release_upload_writer(upload_id, writer_token)
-                .await
-        }
-        async fn mark_upload_expired(&self, upload_id: &str, writer_token: &str) -> CoreResult<()> {
-            self.inner
-                .mark_upload_expired(upload_id, writer_token)
-                .await
-        }
-        async fn list_upload_parts(&self, upload_id: &str) -> CoreResult<Vec<UploadPartRecord>> {
-            self.inner.list_upload_parts(upload_id).await
-        }
-        async fn find_expired_uploads(
-            &self,
-            older_than: chrono::DateTime<Utc>,
-            limit: u32,
-        ) -> CoreResult<Vec<UploadSession>> {
-            self.inner.find_expired_uploads(older_than, limit).await
-        }
-        async fn list_storage_profiles(&self) -> CoreResult<Vec<StorageProfileRecord>> {
-            self.inner.list_storage_profiles().await
-        }
-        async fn get_storage_profile(&self, id: &str) -> CoreResult<Option<StorageProfileRecord>> {
-            self.inner.get_storage_profile(id).await
-        }
-        async fn upsert_storage_profile(
-            &self,
-            profile: &StorageProfileRecord,
-            expected_version: Option<i64>,
-        ) -> CoreResult<StorageProfileRecord> {
-            self.inner
-                .upsert_storage_profile(profile, expected_version)
-                .await
-        }
-        async fn set_default_storage_profile(
-            &self,
-            id: &str,
-            tenant_id: Option<&str>,
-        ) -> CoreResult<StorageProfileRecord> {
-            self.inner.set_default_storage_profile(id, tenant_id).await
-        }
-        async fn delete_storage_profile(&self, id: &str) -> CoreResult<bool> {
-            self.inner.delete_storage_profile(id).await
-        }
-        async fn list_deployment_manifests(
-            &self,
-            limit: u32,
-        ) -> CoreResult<Vec<DeploymentManifestRecord>> {
-            self.inner.list_deployment_manifests(limit).await
-        }
-        async fn get_deployment_manifest(
-            &self,
-            version: i64,
-        ) -> CoreResult<Option<DeploymentManifestRecord>> {
-            self.inner.get_deployment_manifest(version).await
-        }
-        async fn get_active_deployment_manifest(
-            &self,
-        ) -> CoreResult<Option<DeploymentManifestRecord>> {
-            self.inner.get_active_deployment_manifest().await
-        }
-        async fn save_deployment_manifest(
-            &self,
-            checksum_sha256: &str,
-            manifest_yaml: &str,
-            applied_by: Option<&str>,
-        ) -> CoreResult<DeploymentManifestRecord> {
-            if self.fail_save_deployment_manifest.load(Ordering::SeqCst) {
-                return Err(CoreError::Database(
-                    "simulated save_deployment_manifest failure".into(),
-                ));
-            }
-            self.inner
-                .save_deployment_manifest(checksum_sha256, manifest_yaml, applied_by)
-                .await
-        }
-        async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
-            self.inner.get_runtime_policy().await
-        }
-        async fn upsert_runtime_policy(
-            &self,
-            policy: &RuntimePolicySnapshot,
-        ) -> CoreResult<RuntimePolicySnapshot> {
-            if self.fail_upsert_runtime_policy.load(Ordering::SeqCst) {
-                return Err(CoreError::Database(
-                    "simulated upsert_runtime_policy failure".into(),
-                ));
-            }
-            self.inner.upsert_runtime_policy(policy).await
-        }
-        async fn get_tenant_quota(
-            &self,
-            tenant_id: &str,
-        ) -> CoreResult<Option<stream_core::TenantQuotaPolicy>> {
-            self.inner.get_tenant_quota(tenant_id).await
-        }
-        async fn list_tenant_quotas(&self) -> CoreResult<Vec<stream_core::TenantQuotaPolicy>> {
-            self.inner.list_tenant_quotas().await
-        }
-        async fn upsert_tenant_quota(
-            &self,
-            policy: &stream_core::TenantQuotaPolicy,
-        ) -> CoreResult<stream_core::TenantQuotaPolicy> {
-            self.inner.upsert_tenant_quota(policy).await
-        }
-        async fn delete_tenant_quota(&self, tenant_id: &str) -> CoreResult<bool> {
-            self.inner.delete_tenant_quota(tenant_id).await
-        }
-    }
 
     let s3_ep = spawn_mock_s3_endpoint().await;
     let dir = TempDir::new().unwrap();
@@ -1726,6 +1738,7 @@ async fn batch_apply_step4_failure_compensates_profiles_untouched_default_and_ma
     };
     cfg.storage.backend = StorageBackendKind::Local;
     cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.storage.allow_private_endpoints = true;
     cfg.webhooks.allow_private_urls = true;
     cfg.security.allow_unauthenticated_admin = false;
     cfg.security.admin_bootstrap_token = Some("admin-bootstrap-test-secret-012345".into());
@@ -2943,5 +2956,161 @@ spec:
     assert!(
         !state.runtime_policy.get().await.abr_player.cookie_enabled,
         "v1alpha1 RuntimePolicy omitting playback_plane must preserve rolling v1alpha2 Deployment cookie_enabled=false in same batch"
+    );
+}
+
+#[tokio::test]
+async fn batch_manifest_rollback_restores_auth_policy_state() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use stream_api::HotReloadableAuthPolicy;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            jwt_hs256_secret: Some("0123456789abcdef0123456789abcdef".into()),
+            playback_signing_secret: Some("fedcba9876543210fedcba9876543210".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.storage.backend = StorageBackendKind::Local;
+    cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+    cfg.security.admin_bootstrap_token = Some("admin-bootstrap-test-secret-012345".into());
+
+    let raw_meta = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("auth-rollback.db").display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let failing_meta = Arc::new(FailingBatchMeta {
+        inner: Arc::clone(&raw_meta),
+        fail_upsert_runtime_policy: AtomicBool::new(false),
+        fail_save_deployment_manifest: AtomicBool::new(false),
+    });
+    let metadata: Arc<dyn MetadataStore> = failing_meta.clone();
+    let queue = Arc::new(SqliteJobQueue::new(raw_meta.pool().clone()));
+    let primary: Arc<dyn stream_core::StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+    let cipher: Arc<dyn stream_core::SecretCipher> =
+        Arc::new(LocalAesGcmCipher::from_key_bytes("auth-rb", [7u8; 32]));
+    let control_bus = Arc::new(InProcessControlBus::default());
+    let resolver: Arc<dyn StorageResolver> = Arc::new(
+        ClusterStorageResolver::new(
+            StorageBackendKind::Local,
+            Arc::clone(&primary),
+            Arc::clone(&metadata),
+            Arc::clone(&cipher),
+            Some(control_bus.clone()),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+    let dyn_auth = Arc::new(
+        HotReloadableAuthPolicy::new(cfg.auth.clone(), Arc::clone(&metadata), cipher)
+            .await
+            .unwrap(),
+    );
+    let auth: Arc<dyn stream_core::AuthPolicy> = dyn_auth.clone();
+
+    let state = AppState {
+        config: cfg.clone(),
+        storage: primary,
+        storage_resolver: resolver,
+        metadata: Arc::clone(&metadata),
+        queue,
+        auth,
+        cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus,
+        runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
+        capabilities: MediaCapabilities::default(),
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: AppState::build_playback_signer(&cfg.auth),
+        metrics: Arc::new(PrometheusMetricsRecorder::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+    };
+    let app = build_router(state.clone(), None);
+
+    // Seed initial auth_policy_state + runtime_policy with `api_key`.
+    let seed = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: seed-auth-api-key
+spec:
+  auth_idp:
+    mode: api_key
+"#;
+    let seed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(seed))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_resp.status(), StatusCode::OK);
+    assert_eq!(dyn_auth.snapshot().await.mode, AuthMode::ApiKey);
+
+    // Fail step 4 at save_deployment_manifest AFTER sync_auth_policy_from_manifest switched to jwt!
+    failing_meta
+        .fail_save_deployment_manifest
+        .store(true, Ordering::SeqCst);
+    let next = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: fail-switch-jwt
+spec:
+  auth_idp:
+    mode: jwt
+    issuer: https://issuer.example.com
+    audience: vss-api
+"#;
+    let fail_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(next))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    assert_eq!(state.runtime_policy.get().await.auth.mode, "api_key");
+    assert_eq!(dyn_auth.snapshot().await.mode, AuthMode::ApiKey);
+    assert_eq!(
+        raw_meta
+            .get_auth_policy_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        "api_key"
     );
 }

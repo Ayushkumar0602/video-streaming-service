@@ -68,5 +68,5 @@ phases:
             --target "${target}" \
             "${tag_args[@]}" \
             --push \
-            .
+            . || exit 1
         done

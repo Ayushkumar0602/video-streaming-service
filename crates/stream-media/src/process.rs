@@ -447,8 +447,13 @@ pub async fn run_sandboxed_command(
     }
 }
 
+#[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
+type UnixRlimitResource = libc::__rlimit_resource_t;
+#[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
+type UnixRlimitResource = libc::c_int;
+
 #[cfg(unix)]
-fn apply_unix_rlimit(resource: libc::c_int, desired_soft: libc::rlim_t) {
+fn apply_unix_rlimit(resource: UnixRlimitResource, desired_soft: libc::rlim_t) {
     // SAFETY: zeroed `rlimit` is immediately populated by `libc::getrlimit`.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut cur = unsafe { std::mem::zeroed::<libc::rlimit>() };

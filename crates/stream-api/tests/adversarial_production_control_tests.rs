@@ -871,7 +871,7 @@ async fn adversarial_cloudfront_prefix_vtt_fragment_dash_mpd_and_proxy_override(
         "fragment must appear after signed query string: {sprite_line}"
     );
 
-    // 3. DASH MPD with signed CDN does NOT inject <BaseURL> with query (keeps relative + 307 redirect)
+    // 3. DASH MPD with CloudFront prefix signing emits signed <BaseURL> post-cache without leaking stale signatures into manifest_cache
     let mpd_res = app
         .clone()
         .oneshot(
@@ -893,7 +893,10 @@ async fn adversarial_cloudfront_prefix_vtt_fragment_dash_mpd_and_proxy_override(
             .to_vec(),
     )
     .unwrap();
-    assert!(!mpd_body.contains("<BaseURL>"));
+    assert!(
+        mpd_body.contains("<BaseURL>https://d123.cloudfront.net/videos/vid_cf_pref/cmaf/?Policy="),
+        "expected signed CloudFront prefix BaseURL in manifest.mpd, got: {mpd_body}"
+    );
 
     // 4. Profile edge_delivery="proxy" hard-locks proxy mode even with direct_segment_uris=true + redirect=true
     *hints_resolver.hints.write().unwrap() = Some(StorageDeliveryHints {

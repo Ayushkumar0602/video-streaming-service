@@ -1106,6 +1106,7 @@ async fn distributed_chunk_honors_split_target_fps_geometry_and_rejects_traversa
         source_width: Some(1280),
         source_height: Some(720),
         target_fps: Some(30),
+        target_fps_rational: Some((30000, 1001)),
         profiles: stream_core::built_in_profiles()
             .into_iter()
             .filter(|p| p.name == "720p")
@@ -1172,9 +1173,11 @@ async fn distributed_chunk_honors_split_target_fps_geometry_and_rejects_traversa
 
     let reqs = capturer.captured_reqs.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
-    assert_eq!(
-        reqs[0].probe.fps, 30.0,
-        "chunk must use split-planned target_fps"
+    let expected_ntsc_fps = 30000.0 / 1001.0;
+    assert!(
+        (reqs[0].probe.fps - expected_ntsc_fps).abs() < 1e-6,
+        "chunk must preserve exact rational target_fps ({expected_ntsc_fps}), got {}",
+        reqs[0].probe.fps
     );
     assert_eq!(
         reqs[0].max_fps,

@@ -790,7 +790,7 @@ pub(crate) async fn handle_rollback(
         );
         let _ = stderr.flush();
         let mut answer = String::new();
-        BufReader::new(stdin).read_line(&mut answer)?;
+        BufReader::new(std::io::Read::take(&mut *stdin, 256)).read_line(&mut answer)?;
         let confirmed = matches!(
             answer
                 .lines()

@@ -353,6 +353,7 @@ async fn http_worker_protocol_full_lifecycle() {
                         total_staging_bytes: 20_000_000,
                         lease_secs: 60,
                         lease_token: Some(job_token.clone()),
+                        attempt: None,
                     })
                     .unwrap(),
                 ))
@@ -2350,6 +2351,7 @@ impl TranscodeEngine for DistributedStubTranscoder {
             storyboard_vtt_path: None,
             planned_profiles,
             target_fps: 30,
+            target_fps_rational: Some((30, 1)),
             include_audio: true,
         })
     }
@@ -3165,4 +3167,161 @@ async fn worker_protocol_blocks_forwarded_host_spoofing_and_master_key_fallback(
         short_res.is_err(),
         "mint_job_token must reject < 32-byte secrets"
     );
+}
+
+#[tokio::test]
+async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_owner() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
+    let dir = TempDir::new().unwrap();
+    let (state, metadata, storage, app) = setup_control_plane(&dir, true, "none").await;
+
+    let job_id = seed_queued_job(&state, storage.as_ref(), "vid_r3_cs", None, 3, b"raw-r3").await;
+    let claim_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "cs-worker-1".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_res.status(), StatusCode::OK);
+    let manifest: WorkerJobManifest =
+        serde_json::from_slice(&claim_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(manifest.attempt, 1);
+
+    // ControlSecret /progress and /stage-timing without attempt MUST be rejected (409),
+    // and WITH matching worker_id + attempt MUST succeed (200).
+    let prog_missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/progress"))
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "progress_pct": 25,
+                        "stage_detail": "transcoding",
+                        "worker_id": "cs-worker-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prog_missing.status(), StatusCode::CONFLICT);
+
+    let prog_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/progress"))
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "progress_pct": 30,
+                        "stage_detail": "transcoding",
+                        "worker_id": "cs-worker-1",
+                        "attempt": manifest.attempt
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prog_ok.status(), StatusCode::OK);
+
+    let timing_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/stage-timing"))
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "stage": "probe",
+                        "elapsed_ms": 42,
+                        "worker_id": "cs-worker-1",
+                        "attempt": manifest.attempt
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timing_ok.status(), StatusCode::OK);
+
+    // Admin cancelling a leased job preserves claimed_by so cleanup { cancel: true } succeeds (200)
+    // and stale-attempt callers still get 409.
+    let cancelled = metadata
+        .cancel_admin_job(&job_id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert_eq!(cancelled.claimed_by.as_deref(), Some("cs-worker-1"));
+
+    let bad_cleanup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/cleanup"))
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "cancel": true,
+                        "cmaf_only": false,
+                        "worker_id": "cs-worker-1",
+                        "attempt": 99
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_cleanup.status(), StatusCode::CONFLICT);
+
+    let ok_cleanup = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/cleanup"))
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "cancel": true,
+                        "cmaf_only": false,
+                        "worker_id": "cs-worker-1",
+                        "attempt": manifest.attempt
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_cleanup.status(), StatusCode::OK);
 }

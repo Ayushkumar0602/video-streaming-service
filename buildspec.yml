@@ -40,7 +40,7 @@ phases:
           printf '%s' "${GHCR_TOKEN}" | docker login "${GHCR_REGISTRY}" -u "${GHCR_USERNAME}" --password-stdin
         fi
       - echo "Installing QEMU binfmt handlers and bootstrapping multi-arch docker buildx builder (${PLATFORMS})..."
-      - docker run --privileged --rm tonistiigi/binfmt --install arm64,amd64 || true
+      - docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64,amd64
       - docker buildx inspect vssbuilder >/dev/null 2>&1 || docker buildx create --name vssbuilder --driver docker-container --bootstrap
       - docker buildx use vssbuilder
 

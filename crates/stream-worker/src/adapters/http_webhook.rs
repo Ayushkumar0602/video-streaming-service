@@ -13,7 +13,16 @@ use stream_core::{
 use super::build_compute_http_client_with_timeout;
 use crate::webhook::{HttpWebhookNotifier, SIGNATURE_HEADER, TIMESTAMP_HEADER};
 
-const DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_SECS: u64 = 120;
+pub(crate) const DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_SECS: u64 = 120;
+
+pub(crate) fn configured_webhook_timeout_secs() -> u64 {
+    std::env::var("STREAM_DISPATCH_WEBHOOK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_SECS)
+        .min(900)
+}
 
 /// Dispatches job requests to an external HTTP webhook / serverless orchestrator
 /// (`db_poll` payload or stateless `signed_stateless` envelope with scoped `job_token`).
@@ -58,12 +67,7 @@ impl ExternalWebhookExecutor {
             &endpoint_url,
             allow_private_endpoints,
         )?;
-        let timeout_secs = std::env::var("STREAM_DISPATCH_WEBHOOK_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_WEBHOOK_DISPATCH_TIMEOUT_SECS)
-            .min(900);
+        let timeout_secs = configured_webhook_timeout_secs();
         Ok(Self {
             endpoint_url,
             bearer_token,

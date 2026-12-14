@@ -804,10 +804,22 @@ fn qsv_preset_mapping_and_hdr_tonemap_filtergraph() {
     )
     .join(" ");
     assert!(hdr_args.contains(
-        "[0:V:0]setpts=PTS-STARTPTS,tonemap=hable:desat=0,format=yuv420p,split=2[v0_in][v1_in]"
+        "[0:V:0]setpts=PTS-STARTPTS,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,split=2[v0_in][v1_in]"
     ));
     assert!(hdr_args.contains("-color_primaries bt709 -color_trc bt709 -colorspace bt709"));
     assert!(!hdr_args.contains("scale_cuda"));
+
+    assert!(!stream_media::FfprobeInspector::is_hdr_stream_json(
+        r#"{"streams":[{"codec_type":"video","pix_fmt":"yuv420p10le","color_transfer":"bt709","color_primaries":"bt709","color_space":"bt709"}]}"#
+    ));
+    assert!(stream_media::FfprobeInspector::is_hdr_stream_json(
+        r#"{"streams":[{"codec_type":"video","pix_fmt":"yuv420p10le","color_transfer":"smpte2084","color_primaries":"bt2020","color_space":"bt2020nc"}]}"#
+    ));
+    assert!(stream_media::has_filter(
+        " .S zscale V->V scale via libzimg",
+        "zscale"
+    ));
+    assert!(!stream_media::has_filter(" .S scale V->V scale", "zscale"));
 }
 
 #[tokio::test]

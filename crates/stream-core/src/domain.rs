@@ -683,6 +683,8 @@ pub struct DistributedChunkMeta {
     pub source_width: Option<u32>,
     pub source_height: Option<u32>,
     pub target_fps: Option<u32>,
+    #[serde(default)]
+    pub target_fps_rational: Option<(u32, u32)>,
     pub include_audio: bool,
     pub profiles: Vec<AbrProfile>,
     pub chunk_output_keys: Vec<ChunkOutputTrack>,
@@ -2058,6 +2060,8 @@ pub struct WorkerHeartbeatRequest {
     pub total_staging_bytes: u64,
     pub lease_secs: u64,
     pub lease_token: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i32>,
 }
 
 impl fmt::Debug for WorkerHeartbeatRequest {

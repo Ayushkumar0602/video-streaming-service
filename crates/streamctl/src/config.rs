@@ -344,12 +344,24 @@ pub(crate) const MAX_SECRET_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Reads a secret or token file after verifying POSIX `0o600` permissions and a 1 MiB cap.
 pub(crate) fn read_secret_file(flag_label: &str, path: &Path) -> CliResult<String> {
-    let meta = fs::metadata(path).map_err(|err| {
+    let file = fs::File::open(path).map_err(|err| {
         CliError::Validation(format!(
             "failed reading `{flag_label}` '{}': {err}",
             path.display()
         ))
     })?;
+    let meta = file.metadata().map_err(|err| {
+        CliError::Validation(format!(
+            "failed reading `{flag_label}` '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(CliError::Validation(format!(
+            "refusing to read `{flag_label}` '{}': not a regular file",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -368,12 +380,20 @@ pub(crate) fn read_secret_file(flag_label: &str, path: &Path) -> CliResult<Strin
             path.display()
         )));
     }
-    let raw = fs::read_to_string(path).map_err(|err| {
+    let mut raw = String::new();
+    let mut limited = std::io::Read::take(file, MAX_SECRET_FILE_BYTES + 1);
+    std::io::Read::read_to_string(&mut limited, &mut raw).map_err(|err| {
         CliError::Validation(format!(
             "failed reading `{flag_label}` '{}': {err}",
             path.display()
         ))
     })?;
+    if raw.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(CliError::Validation(format!(
+            "`{flag_label}` '{}' exceeds 1 MiB limit",
+            path.display()
+        )));
+    }
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
         return Err(CliError::Validation(format!(

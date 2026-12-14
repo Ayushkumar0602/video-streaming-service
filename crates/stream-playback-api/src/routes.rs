@@ -182,36 +182,36 @@ pub async fn get_manifest_mpd(
 
     let runtime_policy = state.runtime_policy.get().await;
     let delivery = resolve_effective_delivery(&state, &video.storage_location, &runtime_policy);
-    let rewrite_base = delivery.master_or_mpd_rewrite_base(&state);
+    let template_rewrite_base = delivery.master_or_mpd_rewrite_base(&state);
     let key = StorageKeys::cmaf_manifest_dash(&id)?;
     let cache_key = ManifestCacheKey {
         video_id: id.clone(),
         artifact_path: "manifest.mpd".to_string(),
-        variant_key: scoped_manifest_variant_key(&state, "", rewrite_base.as_deref()),
+        variant_key: scoped_manifest_variant_key(&state, "", template_rewrite_base.as_deref()),
     };
     let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
-    let prefix_query = if let Some(ref base) = rewrite_base {
-        if delivery.requires_dynamic_segment_signing(&state)
-            && !delivery.is_presigned_forced()
-            && matches!(
-                delivery.edge_signing_mode,
-                EdgeSigningMode::CloudFrontPrefix
-                    | EdgeSigningMode::CloudflareHmac
-                    | EdgeSigningMode::Auto
+    let prefix_base = (delivery.requires_dynamic_segment_signing(&state)
+        && !delivery.is_presigned_forced()
+        && matches!(
+            delivery.edge_signing_mode,
+            EdgeSigningMode::CloudFrontPrefix
+                | EdgeSigningMode::CloudflareHmac
+                | EdgeSigningMode::Auto
+        ))
+    .then(|| delivery.public_base_url.as_deref())
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+    let prefix_query = if let Some(base) = prefix_base {
+        let wildcard = format!("{}/videos/{id}/cmaf/*", base.trim_end_matches('/'));
+        state
+            .url_signer
+            .sign_prefix_query(
+                &wildcard,
+                delivery.signed_url_ttl_secs,
+                delivery.cloudfront_prefix_bucket_secs,
             )
-        {
-            let wildcard = format!("{}/videos/{id}/cmaf/*", base.trim_end_matches('/'));
-            state
-                .url_signer
-                .sign_prefix_query(
-                    &wildcard,
-                    delivery.signed_url_ttl_secs,
-                    delivery.cloudfront_prefix_bucket_secs,
-                )
-                .await?
-        } else {
-            None
-        }
+            .await?
     } else {
         None
     };
@@ -220,6 +220,7 @@ pub async fn get_manifest_mpd(
     } else {
         base_policy
     };
+    let template_base_opt = template_rewrite_base.as_deref();
     let (template, cache_hit) = fetch_or_render_manifest_template(
         &state,
         &storage,
@@ -232,19 +233,16 @@ pub async fn get_manifest_mpd(
             // prefix signatures are never frozen across bucket rollovers.
             Ok(rewrite_mpd_base_url_with_query(
                 raw,
-                rewrite_base.as_deref(),
+                template_base_opt,
                 &id,
                 None,
             ))
         },
     )
     .await?;
-    let template = apply_mpd_prefix_query_post_cache(
-        template,
-        rewrite_base.as_deref(),
-        &id,
-        prefix_query.as_deref(),
-    );
+    let post_cache_base = prefix_base.or(template_base_opt);
+    let template =
+        apply_mpd_prefix_query_post_cache(template, post_cache_base, &id, prefix_query.as_deref());
     let final_cached =
         apply_query_token_post_cache(template, &stream_auth, propagate_playback_token_to_mpd);
     let (resp, status, bytes_served) =

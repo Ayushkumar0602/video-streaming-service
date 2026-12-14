@@ -1087,7 +1087,7 @@ impl MediaPipelineRunner {
         let probe = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(RunnerFailure::plain(CoreError::Cancelled)),
-            res = self.inspector.probe(&input_path) => res.map_err(RunnerFailure::plain)?,
+            res = self.inspector.probe_with_cancel(&input_path, cancel.clone()) => res.map_err(RunnerFailure::plain)?,
         };
         let probe_ms = u64::try_from(probe_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("probe".to_string(), probe_ms);
@@ -1596,6 +1596,7 @@ impl MediaPipelineRunner {
             source_width: Some(probe.display_width),
             source_height: Some(probe.display_height),
             target_fps: Some(split_artifacts.target_fps),
+            target_fps_rational: split_artifacts.target_fps_rational,
             include_audio: split_artifacts.include_audio,
             profiles: split_artifacts.planned_profiles.clone(),
             chunk_output_keys: Vec::new(),
@@ -1612,6 +1613,7 @@ impl MediaPipelineRunner {
                 source_width: Some(probe.display_width),
                 source_height: Some(probe.display_height),
                 target_fps: Some(split_artifacts.target_fps),
+                target_fps_rational: split_artifacts.target_fps_rational,
                 include_audio: false,
                 profiles: split_artifacts.planned_profiles.clone(),
                 ..Default::default()
@@ -1700,7 +1702,7 @@ impl MediaPipelineRunner {
         let mut probe = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(RunnerFailure::plain(CoreError::Cancelled)),
-            res = self.inspector.probe(&chunk_path) => res.map_err(RunnerFailure::plain)?,
+            res = self.inspector.probe_with_cancel(&chunk_path, cancel.clone()) => res.map_err(RunnerFailure::plain)?,
         };
         stage_timings_ms.insert(
             "probe".to_string(),
@@ -1709,8 +1711,13 @@ impl MediaPipelineRunner {
 
         // Lock target FPS and target display geometry to split's authoritative plan so every
         // chunk encodes identical timebase/GOP/dimensions even on VFR or short-tail sources.
+        let planned_rational_fps = chunk_meta
+            .and_then(|m| m.target_fps_rational)
+            .filter(|&(n, d)| n > 0 && d > 0);
         let planned_fps = chunk_meta.and_then(|m| m.target_fps).filter(|&f| f > 0);
-        if let Some(fps) = planned_fps {
+        if let Some((num, den)) = planned_rational_fps {
+            probe.fps = f64::from(num) / f64::from(den);
+        } else if let Some(fps) = planned_fps {
             probe.fps = f64::from(fps);
         }
         if let (Some(w), Some(h)) = (
@@ -1721,8 +1728,11 @@ impl MediaPipelineRunner {
             probe.display_height = h;
         }
         let mut effective_transcoder = self.build_effective_transcoder_config(manifest, probe.fps);
-        if let Some(fps) = planned_fps {
-            effective_transcoder.max_fps = Some(fps);
+        if let Some(fps) = planned_fps.or_else(|| {
+            planned_rational_fps.map(|(n, d)| (f64::from(n) / f64::from(d)).round().max(1.0) as u32)
+        }) {
+            effective_transcoder.max_fps =
+                Some(planned_rational_fps.map_or(fps, |(n, d)| fps.max(n.div_ceil(d))));
         }
         let profiles = chunk_meta
             .filter(|m| !m.profiles.is_empty())
@@ -2628,6 +2638,7 @@ impl RunnerHeartbeatGuard {
                                 .unwrap_or(0),
                             lease_secs: manifest.lease_secs.max(1),
                             lease_token: Some(manifest.lease_token.clone()),
+                            attempt: i32::try_from(manifest.attempt).ok(),
                         };
                         match control.heartbeat(&manifest.job_id, &req).await {
                             Ok(resp) if resp.status == WorkerHeartbeatStatus::Continue => {

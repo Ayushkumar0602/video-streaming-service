@@ -592,12 +592,23 @@ fn parse_xreadgroup_response(resp: RespValue) -> CoreResult<Option<BrokerJobMess
 }
 
 #[cfg(feature = "redis-queue")]
-fn parse_xautoclaim_response(
-    resp: RespValue,
-) -> CoreResult<(Option<String>, Option<BrokerJobMessage>)> {
+struct ParsedAutoclaimResponse {
+    next_cursor: Option<String>,
+    message: Option<BrokerJobMessage>,
+    poison_ids: Vec<String>,
+}
+
+#[cfg(feature = "redis-queue")]
+fn parse_xautoclaim_response(resp: RespValue) -> CoreResult<ParsedAutoclaimResponse> {
     let items = match resp {
         RespValue::Array(Some(items)) if items.len() >= 2 => items,
-        RespValue::Array(None) | RespValue::BulkString(None) => return Ok((None, None)),
+        RespValue::Array(None) | RespValue::BulkString(None) => {
+            return Ok(ParsedAutoclaimResponse {
+                next_cursor: None,
+                message: None,
+                poison_ids: Vec::new(),
+            });
+        }
         RespValue::Error(msg) => {
             return Err(CoreError::External(format!(
                 "Redis XAUTOCLAIM failed: {msg}"
@@ -623,12 +634,51 @@ fn parse_xautoclaim_response(
             )));
         }
     };
+    let mut poison_ids = Vec::new();
     for entry in entries {
-        if let Some(msg) = parse_stream_entry(entry)? {
-            return Ok((Some(next_cursor), Some(msg)));
+        let peek_id = match &entry {
+            RespValue::Array(Some(parts)) if !parts.is_empty() => match &parts[0] {
+                RespValue::BulkString(Some(bytes)) => std::str::from_utf8(bytes)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                RespValue::SimpleString(text) => {
+                    Some(text.trim().to_string()).filter(|s| !s.is_empty())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match parse_stream_entry(entry) {
+            Ok(Some(msg)) => {
+                return Ok(ParsedAutoclaimResponse {
+                    next_cursor: Some(next_cursor),
+                    message: Some(msg),
+                    poison_ids,
+                });
+            }
+            Ok(None) => {
+                if let Some(id) = peek_id {
+                    poison_ids.push(id);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    msg_id = ?peek_id,
+                    "skipping and acknowledging malformed Redis PEL entry from XAUTOCLAIM"
+                );
+                if let Some(id) = peek_id {
+                    poison_ids.push(id);
+                }
+            }
         }
     }
-    Ok((Some(next_cursor), None))
+    Ok(ParsedAutoclaimResponse {
+        next_cursor: Some(next_cursor),
+        message: None,
+        poison_ids,
+    })
 }
 
 /// Hardened Redis Streams RESP2 transport (`XGROUP CREATE`, `XADD`, `XREADGROUP`, `XACK`)
@@ -984,11 +1034,25 @@ impl RedisStreamsBroker {
         }
 
         match parse_xautoclaim_response(resp) {
-            Ok((next_cursor, msg_opt)) => {
-                if let Some(next) = next_cursor {
+            Ok(parsed) => {
+                if let Some(next) = parsed.next_cursor {
                     *self.autoclaim_cursor.lock().await = next;
                 }
-                Ok(msg_opt)
+                for poison_id in parsed.poison_ids {
+                    let _ = self
+                        .exec_on(
+                            &self.cmd_conn,
+                            &[
+                                b"XACK",
+                                self.stream_key.as_bytes(),
+                                self.consumer_group.as_bytes(),
+                                poison_id.as_bytes(),
+                            ],
+                            self.io_timeout,
+                        )
+                        .await;
+                }
+                Ok(parsed.message)
             }
             Err(err) => {
                 tracing::debug!(error = %err, "failed parsing Redis XAUTOCLAIM response");

@@ -19,8 +19,9 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{
-    harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
-    SubprocessLimits, DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT,
+    harden_user_media_input_args, run_sandboxed_command, validate_existing_media_input_path,
+    validate_local_media_input_path, SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
+    DEFAULT_TRANSCODE_TIMEOUT,
 };
 
 const DEFAULT_AUDIO_KBPS: u32 = 128;
@@ -250,16 +251,17 @@ impl Packager for FfmpegHlsFallbackPackager {
         }
         drop(aes_key_guard);
 
-        let mut h264_profiles = Vec::with_capacity(req.tracks.len());
+        let mut h264_profile_levels = Vec::with_capacity(req.tracks.len());
         for track in &req.tracks {
-            let profile = probe_track_h264_profile(&track.file_path, self.timeout, &cancel).await?;
-            h264_profiles.push(profile);
+            let profile_level =
+                probe_track_h264_profile_and_level(&track.file_path, self.timeout, &cancel).await?;
+            h264_profile_levels.push(profile_level);
         }
 
-        let master_playlist = build_hls_master_playlist_with_profiles(
+        let master_playlist = build_hls_master_playlist_with_profile_levels(
             &req.tracks,
             audio_path.is_some(),
-            &h264_profiles,
+            &h264_profile_levels,
         );
         let master_path = req.output_dir.join("master.m3u8");
         tokio::fs::write(&master_path, master_playlist.as_bytes())
@@ -919,8 +921,26 @@ pub fn h264_codec_tag_for_profile(
     fps: Option<f64>,
     h264_profile: Option<&str>,
 ) -> String {
+    h264_codec_tag_for_profile_and_level(width, height, fps, h264_profile, None)
+}
+
+/// Computes the RFC 6381 H.264 `CODECS` attribute preserving both the probed H.264 profile and
+/// integer `level_idc` (e.g., `30` -> `1e`, `31` -> `1f`, `40` -> `28`), falling back to macroblock
+/// estimation when `h264_level` is absent or invalid.
+pub fn h264_codec_tag_for_profile_and_level(
+    width: u32,
+    height: u32,
+    fps: Option<f64>,
+    h264_profile: Option<&str>,
+    h264_level: Option<i32>,
+) -> String {
     let profile_hex = h264_profile_idc_hex(h264_profile);
-    let level_hex = h264_level_hex(width, height, fps);
+    let probed_level_hex = h264_level
+        .filter(|&lvl| (9..=62).contains(&lvl))
+        .map(|lvl| format!("{lvl:02x}"));
+    let level_hex = probed_level_hex
+        .as_deref()
+        .unwrap_or_else(|| h264_level_hex(width, height, fps));
     format!("avc1.{profile_hex}{level_hex}")
 }
 
@@ -936,11 +956,32 @@ pub fn build_hls_master_playlist_with_profiles(
     has_audio: bool,
     h264_profiles: &[Option<String>],
 ) -> String {
+    let pairs: Vec<(Option<String>, Option<i32>)> =
+        h264_profiles.iter().map(|p| (p.clone(), None)).collect();
+    build_hls_master_playlist_with_profile_levels(tracks, has_audio, &pairs)
+}
+
+/// Generates an HLS v7 multivariant `master.m3u8` referencing `v_{profile}/playlist.m3u8`
+/// using per-track probed `(profile, level)` pairs when supplied.
+pub fn build_hls_master_playlist_with_profile_levels(
+    tracks: &[EncodedTrack],
+    has_audio: bool,
+    h264_profile_levels: &[(Option<String>, Option<i32>)],
+) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
 
     for (idx, track) in tracks.iter().enumerate() {
-        let profile = h264_profiles.get(idx).and_then(|p| p.as_deref());
-        let v_codec = h264_codec_tag_for_profile(track.width, track.height, track.fps, profile);
+        let (profile, level) = h264_profile_levels
+            .get(idx)
+            .map(|(p, l)| (p.as_deref(), *l))
+            .unwrap_or((None, None));
+        let v_codec = h264_codec_tag_for_profile_and_level(
+            track.width,
+            track.height,
+            track.fps,
+            profile,
+            level,
+        );
         let codecs = if has_audio {
             format!("{v_codec},mp4a.40.2")
         } else {
@@ -961,11 +1002,11 @@ pub fn build_hls_master_playlist_with_profiles(
     out
 }
 
-async fn probe_track_h264_profile(
+async fn probe_track_h264_profile_and_level(
     track_path: &Path,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> CoreResult<Option<String>> {
+) -> CoreResult<(Option<String>, Option<i32>)> {
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
@@ -975,9 +1016,9 @@ async fn probe_track_h264_profile(
         "-select_streams".to_string(),
         "V:0".to_string(),
         "-show_entries".to_string(),
-        "stream=profile".to_string(),
+        "stream=profile,level".to_string(),
         "-of".to_string(),
-        "default=noprint_wrappers=1:nokey=1".to_string(),
+        "default=noprint_wrappers=1".to_string(),
         "-i".to_string(),
         track_path.to_string_lossy().into_owned(),
     ];
@@ -994,16 +1035,28 @@ async fn probe_track_h264_profile(
     .await
     {
         Ok(out) if out.status.success() => {
-            let profile = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
-                .map(ToOwned::to_owned);
-            Ok(profile)
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut profile = None;
+            let mut level = None;
+            for line in stdout.lines() {
+                let line = line.trim();
+                if let Some(val) = line.strip_prefix("profile=") {
+                    let v = val.trim();
+                    if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
+                        profile = Some(v.to_string());
+                    }
+                } else if let Some(val) = line.strip_prefix("level=") {
+                    if let Ok(parsed) = val.trim().parse::<i32>() {
+                        if (9..=62).contains(&parsed) {
+                            level = Some(parsed);
+                        }
+                    }
+                }
+            }
+            Ok((profile, level))
         }
         Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
-        _ => Ok(None),
+        _ => Ok((None, None)),
     }
 }
 
@@ -1061,8 +1114,11 @@ fn validate_package_request(req: &PackageRequest) -> CoreResult<()> {
             &format!("v_{}/playlist.m3u8", track.profile_name),
         )?;
     }
+    for track in &req.tracks {
+        validate_existing_media_input_path(&track.file_path)?;
+    }
     if let Some(audio) = resolve_existing_audio_path(&req.tracks) {
-        validate_local_media_input_path(&audio)?;
+        validate_existing_media_input_path(&audio)?;
     }
     Ok(())
 }

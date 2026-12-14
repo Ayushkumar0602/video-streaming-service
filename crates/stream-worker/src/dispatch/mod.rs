@@ -17,8 +17,10 @@ use tokio::sync::Semaphore;
 pub use aws_creds::{AwsCredentialChain, ResolvedAwsCredentials};
 
 use crate::adapters::{
-    build_compute_http_client, EcsTaskExecutor, EcsTaskRuntimeConfig, ExternalWebhookExecutor,
-    KubernetesJobExecutor, KubernetesJobTemplate, KubernetesTokenSource,
+    build_compute_http_client, build_compute_http_client_with_timeout,
+    http_webhook::configured_webhook_timeout_secs, http_webhook::ExternalWebhookExecutor,
+    kubernetes::KubernetesJobExecutor, kubernetes::KubernetesJobTemplate, EcsTaskExecutor,
+    EcsTaskRuntimeConfig, KubernetesTokenSource,
 };
 use crate::compute::EmbeddedWorkerExecutor;
 
@@ -38,6 +40,8 @@ pub struct ComputeDispatchBridge {
     aws_creds: Arc<AwsCredentialChain>,
     k8s_token_source: KubernetesTokenSource,
     shared_http: Arc<reqwest::Client>,
+    webhook_http: Arc<reqwest::Client>,
+    incluster_http: Option<Arc<reqwest::Client>>,
 }
 
 impl fmt::Debug for ComputeDispatchBridge {
@@ -65,6 +69,18 @@ impl ComputeDispatchBridge {
     pub fn new(allow_private_endpoints: bool) -> Self {
         let shared_http = build_compute_http_client(allow_private_endpoints, None)
             .unwrap_or_else(|_| reqwest::Client::new());
+        let webhook_timeout_secs = configured_webhook_timeout_secs();
+        let webhook_http = build_compute_http_client_with_timeout(
+            allow_private_endpoints,
+            None,
+            webhook_timeout_secs,
+        )
+        .unwrap_or_else(|_| shared_http.clone());
+        let incluster_http = if !allow_private_endpoints {
+            build_compute_http_client(true, None).ok().map(Arc::new)
+        } else {
+            None
+        };
         Self {
             allow_private_endpoints,
             webhook_signing_secret: env_non_empty("STREAM_DISPATCH_WEBHOOK_SECRET"),
@@ -74,6 +90,8 @@ impl ComputeDispatchBridge {
             aws_creds: Arc::new(AwsCredentialChain::new()),
             k8s_token_source: KubernetesTokenSource::in_cluster_default(),
             shared_http: Arc::new(shared_http),
+            webhook_http: Arc::new(webhook_http),
+            incluster_http,
         }
     }
 
@@ -184,7 +202,7 @@ impl ComputeDispatchBridge {
                 };
 
                 let reused_http = if trusted_incluster && !self.allow_private_endpoints {
-                    build_compute_http_client(true, None).ok()
+                    self.incluster_http.as_ref().map(|c| c.as_ref().clone())
                 } else {
                     Some(self.shared_http.as_ref().clone())
                 };
@@ -283,7 +301,7 @@ impl ComputeDispatchBridge {
                     bearer_token,
                     self.allow_private_endpoints,
                 )?
-                .with_http_client(self.shared_http.as_ref().clone())
+                .with_http_client(self.webhook_http.as_ref().clone())
                 .with_hmac_secret(self.webhook_signing_secret.clone())
                 .with_signed_envelope_config(
                     spec.webhook_envelope_mode.clone(),

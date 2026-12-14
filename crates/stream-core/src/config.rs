@@ -414,6 +414,8 @@ pub struct StorageConfig {
     pub cloudfront_private_key_pem: Option<String>,
     #[serde(default)]
     pub allow_private_endpoints: bool,
+    #[serde(default)]
+    pub s3_virtual_host_style: bool,
 }
 
 impl fmt::Debug for StorageConfig {
@@ -432,6 +434,8 @@ impl fmt::Debug for StorageConfig {
             )
             .field("signed_url_ttl_secs", &self.signed_url_ttl_secs)
             .field("edge_signing_mode", &self.edge_signing_mode)
+            .field("allow_private_endpoints", &self.allow_private_endpoints)
+            .field("s3_virtual_host_style", &self.s3_virtual_host_style)
             .field(
                 "edge_hmac_secret",
                 &self.edge_hmac_secret.as_ref().map(|_| "[redacted]"),
@@ -465,6 +469,7 @@ impl Default for StorageConfig {
             cloudfront_key_pair_id: None,
             cloudfront_private_key_pem: None,
             allow_private_endpoints: false,
+            s3_virtual_host_style: false,
         }
     }
 }
@@ -2306,24 +2311,18 @@ fn validate_pem_private_key(field: &str, raw: &str) -> CoreResult<()> {
 }
 
 fn validate_hardened_postgres_tls(db_url: &str) -> CoreResult<()> {
-    let lower = db_url.trim().to_ascii_lowercase();
+    let trimmed = db_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("postgres://") && !lower.starts_with("postgresql://") {
         return Ok(());
     }
-    let query = lower
-        .split_once('?')
-        .map(|(_, q)| q.split('#').next().unwrap_or(q))
-        .unwrap_or("");
+    let parsed = url::Url::parse(trimmed).map_err(|err| {
+        CoreError::Validation(format!("database.url is not a valid Postgres URL: {err}"))
+    })?;
     let mut sslmodes = Vec::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let mut parts = pair.splitn(2, '=');
-        let k = parts.next().unwrap_or("").trim();
-        let v = parts.next().unwrap_or("").trim();
-        if k == "sslmode" {
-            sslmodes.push(v);
+    for (k, v) in parsed.query_pairs() {
+        if k.trim().eq_ignore_ascii_case("sslmode") {
+            sslmodes.push(v.trim().to_ascii_lowercase());
         }
     }
     if sslmodes.len() > 1 {
@@ -2333,7 +2332,7 @@ fn validate_hardened_postgres_tls(db_url: &str) -> CoreResult<()> {
     }
     let has_tls = sslmodes
         .first()
-        .is_some_and(|v| matches!(*v, "require" | "verify-ca" | "verify-full"));
+        .is_some_and(|v| matches!(v.as_str(), "require" | "verify-ca" | "verify-full"));
     if !has_tls {
         return Err(CoreError::Validation(
             "database.url Postgres connections require sslmode=require|verify-ca|verify-full when security.hardened = true"
@@ -2839,9 +2838,29 @@ pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
                 }
             }
             let segs = v6.segments();
-            // Link-local fe80::/10 or AWS IPv6 IMDS fd00:ec2::254
-            (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254)
+            // Deprecated IPv4-compatible ::/96 (e.g. ::169.254.169.254)
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                let o = embedded.octets();
+                if embedded.is_link_local()
+                    || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+                {
+                    return true;
+                }
+            }
+            // Link-local fe80::/10 or AWS IPv6 metadata prefix fd00:ec2::/32 (fd00:ec2::254, fd00:ec2::23, ...)
+            (segs[0] & 0xffc0) == 0xfe80 || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
         }
     }
 }
@@ -3984,6 +4003,20 @@ audio_kbps = 128
         dup_sslmode_pg.database.url =
             "postgres://user:pass@db.example.com:5432/vss?sslmode=require&sslmode=disable".into();
         assert!(dup_sslmode_pg.validate().is_err());
+
+        let mut pct_sslmode_pg = base.clone();
+        pct_sslmode_pg.database.url =
+            "postgres://user:pass@db.example.com:5432/vss?sslmode=require&ssl%6dode=disable".into();
+        assert!(pct_sslmode_pg.validate().is_err());
+
+        let mut pct_only_sslmode_pg = base.clone();
+        pct_only_sslmode_pg.database.url =
+            "postgres://user:pass@db.example.com:5432/vss?ssl%6dode=disable".into();
+        assert!(pct_only_sslmode_pg.validate().is_err());
+
+        assert!(is_cloud_metadata_ip("fd00:ec2::23".parse().unwrap()));
+        assert!(is_cloud_metadata_ip("fd00:ec2::254".parse().unwrap()));
+        assert!(is_cloud_metadata_ip("::169.254.169.254".parse().unwrap()));
 
         let mut frag_sslmode_pg = base.clone();
         frag_sslmode_pg.database.url =

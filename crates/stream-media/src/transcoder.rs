@@ -18,13 +18,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hw::{
     cuda_device_index, has_encoder, probe_encoder_usable_with_cancel,
-    probe_hw_scale_support_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY,
+    probe_hw_scale_support_with_cancel, probe_zscale_filter_support_with_cancel, vaapi_device,
+    AUTO_ENCODER_PRIORITY,
 };
 use crate::process::{
-    harden_user_media_input_args, run_sandboxed_command, validate_local_media_input_path,
-    StdoutLineCallback, SubprocessLimits, DEFAULT_PROBE_TIMEOUT, DEFAULT_TRANSCODE_TIMEOUT,
-    FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_ANALYZE_DURATION_US, USER_MEDIA_FORMAT_WHITELIST,
-    USER_MEDIA_PROBE_SIZE_BYTES,
+    harden_user_media_input_args, run_sandboxed_command, validate_existing_media_input_path,
+    validate_local_media_input_path, StdoutLineCallback, SubprocessLimits, DEFAULT_PROBE_TIMEOUT,
+    DEFAULT_TRANSCODE_TIMEOUT, FILE_PIPE_PROTOCOL_WHITELIST, USER_MEDIA_ANALYZE_DURATION_US,
+    USER_MEDIA_FORMAT_WHITELIST, USER_MEDIA_PROBE_SIZE_BYTES,
 };
 use crate::splitter::{
     build_audio_extract_args_with_start_offset, build_chunk_video_args_with_hw_options,
@@ -911,7 +912,7 @@ async fn chunk_has_video_packets(
     probe_timeout: Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<bool> {
-    validate_local_media_input_path(path)?;
+    validate_existing_media_input_path(path)?;
     let mut args = vec![
         "-v".to_string(),
         "error".to_string(),
@@ -982,7 +983,7 @@ impl FfmpegTranscoder {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        validate_local_media_input_path(&req.input_path)?;
+        validate_existing_media_input_path(&req.input_path)?;
 
         let mut plan = AbrLadderPlanner::plan_from_params_with_max_fps(
             &req.probe,
@@ -1184,7 +1185,7 @@ impl TranscodeEngine for FfmpegTranscoder {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        validate_local_media_input_path(&req.input_path)?;
+        validate_existing_media_input_path(&req.input_path)?;
 
         let plan = AbrLadderPlanner::plan_from_params_with_max_fps(
             &req.probe,
@@ -1219,6 +1220,7 @@ impl TranscodeEngine for FfmpegTranscoder {
                 storyboard_vtt_path: None,
                 planned_profiles,
                 target_fps: plan.target_fps,
+                target_fps_rational: plan.target_fps_rational,
                 include_audio: plan.include_audio,
             });
         }
@@ -1258,6 +1260,7 @@ impl TranscodeEngine for FfmpegTranscoder {
                     storyboard_vtt_path: None,
                     planned_profiles,
                     target_fps: plan.target_fps,
+                    target_fps_rational: plan.target_fps_rational,
                     include_audio: plan.include_audio,
                 });
             }
@@ -1286,6 +1289,7 @@ impl TranscodeEngine for FfmpegTranscoder {
                 storyboard_vtt_path: None,
                 planned_profiles,
                 target_fps: plan.target_fps,
+                target_fps_rational: plan.target_fps_rational,
                 include_audio: plan.include_audio,
             });
         }
@@ -1337,6 +1341,7 @@ impl TranscodeEngine for FfmpegTranscoder {
             storyboard_vtt_path,
             planned_profiles,
             target_fps: plan.target_fps,
+            target_fps_rational: plan.target_fps_rational,
             include_audio: plan.include_audio,
         })
     }
@@ -1485,16 +1490,28 @@ async fn resolve_tonemap_hdr(
     probe_timeout: Duration,
     cancel: &CancellationToken,
 ) -> bool {
-    if is_10bit_or_hdr_pix_fmt(req.probe.pix_fmt.as_deref()) {
-        return true;
+    if !req.input_path.is_file() {
+        return false;
     }
-    if req.input_path.is_file() {
-        return FfprobeInspector::new()
-            .with_timeout(probe_timeout)
-            .probe_is_hdr(&req.input_path, cancel)
-            .await;
+    let is_hdr = FfprobeInspector::new()
+        .with_timeout(probe_timeout)
+        .probe_is_hdr(&req.input_path, cancel)
+        .await;
+    if !is_hdr {
+        return false;
     }
-    false
+    match probe_zscale_filter_support_with_cancel(probe_timeout, cancel).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::warn!(
+                video_id = %req.video_id,
+                input = %req.input_path.display(),
+                "HDR color metadata detected, but ffmpeg does not support `zscale` (libzimg); skipping linear-light tonemap filter"
+            );
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 fn validate_concat_rel_paths_no_symlinks(
@@ -2200,7 +2217,7 @@ fn build_filter_complex(
         String::new()
     };
     let tonemap_filter = if tonemap_hdr {
-        ",tonemap=hable:desat=0"
+        ",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
     } else {
         ""
     };

@@ -587,3 +587,123 @@ async fn warm_manifest_cache_emits_updated_prefix_signatures_after_bucket_rollov
         "served stale sig1: {vtt2_text}"
     );
 }
+
+#[tokio::test]
+async fn warm_manifest_cache_updates_dash_mpd_prefix_signatures_after_rollover() {
+    let (_dir, mut state, storage) = setup_playback_state(true, AuthMode::Disabled, None).await;
+    let video_id = "vid_mpd_rollover";
+    let mut video = VideoAsset::new_vod(
+        video_id,
+        Some("DASH Rollover Test".into()),
+        Some("sample.mp4".into()),
+        None,
+    );
+    video.status = VideoStatus::Ready;
+    video.has_dash = true;
+    video.storage_location = "local".to_string();
+    let upload = UploadSession {
+        id: format!("upl_{video_id}"),
+        video_id: video_id.to_string(),
+        target_key: StorageKeys::raw_source(video_id, "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 128,
+        received_bytes: 128,
+        completed: true,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    state.metadata.create_video(&video, &upload).await.unwrap();
+
+    let mpd_key = StorageKeys::cmaf_manifest_dash(video_id).unwrap();
+    let mpd_raw = r#"<?xml version="1.0" encoding="utf-8"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v_720p"/></AdaptationSet></Period></MPD>"#;
+    storage
+        .put_bytes(&mpd_key, bytes::Bytes::from_static(mpd_raw.as_bytes()))
+        .await
+        .unwrap();
+
+    let signer = Arc::new(RolloverPrefixSigner {
+        bucket: std::sync::atomic::AtomicU64::new(1),
+    });
+    state.config.storage.public_base_url = Some("https://cdn.example.com".to_string());
+    state.config.storage.edge_signing_mode = stream_core::EdgeSigningMode::CloudFrontPrefix;
+    state.url_signer = signer.clone();
+    let mut policy = state.runtime_policy.get().await;
+    policy.abr_player.direct_segment_uris = true;
+    state.runtime_policy.set(policy).await;
+
+    let manifest_cache = Arc::clone(&state.manifest_cache);
+    let app = build_playback_router(state);
+
+    let mpd1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_mpd_rollover/manifest.mpd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mpd1.status(), StatusCode::OK);
+    let mpd1_etag = mpd1
+        .headers()
+        .get(axum::http::header::ETAG)
+        .unwrap()
+        .clone();
+    let mpd1_text = String::from_utf8(
+        mpd1.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        mpd1_text.contains(
+            "<BaseURL>https://cdn.example.com/videos/vid_mpd_rollover/cmaf/?Policy=p1&amp;Signature=sig1"
+        ) || mpd1_text.contains(
+            "<BaseURL>https://cdn.example.com/videos/vid_mpd_rollover/cmaf/?Policy=p1&Signature=sig1"
+        ),
+        "expected signed BaseURL in mpd1: {mpd1_text}"
+    );
+
+    let cached_mpd = manifest_cache
+        .get(&stream_core::ManifestCacheKey {
+            video_id: video_id.to_string(),
+            artifact_path: "manifest.mpd".to_string(),
+            variant_key: String::new(),
+        })
+        .expect("mpd template should be cached");
+    assert!(!cached_mpd.body.contains("sig1"));
+
+    signer.bucket.store(2, std::sync::atomic::Ordering::SeqCst);
+
+    let mpd2 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_mpd_rollover/manifest.mpd")
+                .header(axum::http::header::IF_NONE_MATCH, mpd1_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mpd2.status(), StatusCode::OK);
+    let mpd2_text = String::from_utf8(
+        mpd2.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(mpd2_text.contains("Signature=sig2"), "got: {mpd2_text}");
+    assert!(
+        !mpd2_text.contains("sig1"),
+        "served stale sig1: {mpd2_text}"
+    );
+}

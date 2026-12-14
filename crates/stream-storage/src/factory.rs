@@ -4,7 +4,6 @@
 //! uniform [`stream_core::StorageBackend`] contract (Liskov Substitution Principle).
 
 use std::fmt;
-#[cfg(any(feature = "azblob", feature = "gcs"))]
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -27,7 +26,6 @@ use rsa::signature::{SignatureEncoding, Signer};
 use rsa::RsaPrivateKey;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-#[cfg(any(feature = "azblob", feature = "gcs"))]
 use stream_core::StorageBackendKind;
 use stream_core::{
     validate_webhook_target_url, CompletedPartSpec, CoreError, CoreResult, PresignedUploadTarget,
@@ -37,8 +35,9 @@ use zeroize::Zeroize;
 
 #[cfg(any(feature = "azblob", feature = "gcs"))]
 use crate::map_opendal_err;
+use crate::ssrf::build_ssrf_safe_http_client;
 #[cfg(any(feature = "azblob", feature = "gcs"))]
-use crate::ssrf::{build_ssrf_safe_http_client, build_ssrf_safe_http_transporter};
+use crate::ssrf::build_ssrf_safe_http_transporter;
 #[cfg(any(feature = "azblob", feature = "gcs"))]
 use crate::upload::UploadCoordinator;
 use crate::OpenDalStorage;
@@ -103,6 +102,7 @@ pub struct AzureBlobSasSigner {
     container: String,
     account_name: String,
     account_key: Vec<u8>,
+    allow_private_endpoints: bool,
 }
 
 impl Drop for AzureBlobSasSigner {
@@ -144,7 +144,13 @@ impl AzureBlobSasSigner {
             container: container.into().trim_matches('/').to_string(),
             account_name: account_name.into().trim().to_string(),
             account_key: key,
+            allow_private_endpoints: false,
         })
+    }
+
+    pub fn with_allow_private_endpoints(mut self, allow: bool) -> Self {
+        self.allow_private_endpoints = allow;
+        self
     }
 
     pub fn build_sas_string_to_sign(
@@ -283,9 +289,10 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
         let xml = crate::multipart::build_azblob_block_list_xml(parts)?;
         let sas_url = self.sign_sas(key, "cw", Utc::now(), 300)?;
         let commit_url = format!("{sas_url}&comp=blocklist");
-        let allow_private = self.endpoint.starts_with("http://");
-        let client =
-            build_ssrf_safe_http_client(Some(std::time::Duration::from_secs(30)), allow_private)?;
+        let client = build_ssrf_safe_http_client(
+            Some(std::time::Duration::from_secs(30)),
+            self.allow_private_endpoints,
+        )?;
         let resp = client
             .put(commit_url)
             .header("Content-Type", "application/xml")
@@ -540,6 +547,7 @@ pub(crate) fn default_endpoint_and_region(
     Ok((endpoint, region))
 }
 
+#[allow(dead_code)]
 fn env_non_empty_storage(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
@@ -547,6 +555,7 @@ fn env_non_empty_storage(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[allow(dead_code)]
 fn resolve_azblob_env_creds(
     endpoint_opt: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
@@ -671,6 +680,7 @@ pub(crate) fn build_gcs_operator_from_config(_cfg: &StorageConfig) -> CoreResult
 pub(crate) fn build_custom_presigner_from_config(
     cfg: &StorageConfig,
 ) -> CoreResult<Option<Arc<dyn CustomObjectPresigner>>> {
+    #[allow(unused_variables)]
     let Some(bucket) = cfg
         .s3_bucket
         .as_deref()
@@ -697,7 +707,8 @@ pub(crate) fn build_custom_presigner_from_config(
                 });
                 if let (Some(ep), Some(acct), Some(key)) = (resolved_ep, account_name, account_key)
                 {
-                    let signer = AzureBlobSasSigner::new(ep, bucket, acct, &key)?;
+                    let signer = AzureBlobSasSigner::new(ep, bucket, acct, &key)?
+                        .with_allow_private_endpoints(cfg.allow_private_endpoints);
                     return Ok(Some(Arc::new(signer)));
                 }
             }
@@ -776,12 +787,10 @@ impl OpenDalStorage {
             .layer(LoggingLayer::default())
             .layer(RetryLayer::default());
         let upload = UploadCoordinator::new(StorageBackendKind::Azblob, op.clone(), None)?;
-        let presigner: Arc<dyn CustomObjectPresigner> = Arc::new(AzureBlobSasSigner::new(
-            endpoint,
-            container,
-            account_name,
-            account_key,
-        )?);
+        let presigner: Arc<dyn CustomObjectPresigner> = Arc::new(
+            AzureBlobSasSigner::new(endpoint, container, account_name, account_key)?
+                .with_allow_private_endpoints(allow_private_endpoints),
+        );
         Ok(Self {
             op,
             local_root: None,

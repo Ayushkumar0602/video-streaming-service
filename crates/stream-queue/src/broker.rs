@@ -686,9 +686,11 @@ fn parse_xautoclaim_response(resp: RespValue) -> CoreResult<ParsedAutoclaimRespo
 #[cfg(feature = "redis-queue")]
 const DEFAULT_REDIS_STREAM_MAXLEN: usize = 100_000;
 #[cfg(feature = "redis-queue")]
-const DEFAULT_REDIS_AUTOCLAIM_MIN_IDLE: Duration = Duration::from_secs(60);
+const DEFAULT_REDIS_AUTOCLAIM_MIN_IDLE: Duration = Duration::from_secs(300);
 #[cfg(feature = "redis-queue")]
-const DEFAULT_REDIS_AUTOCLAIM_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_REDIS_AUTOCLAIM_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(feature = "http-bridge")]
+const MAX_HTTP_BRIDGE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(feature = "redis-queue")]
 #[derive(Clone)]
@@ -1364,12 +1366,27 @@ impl QueueBrokerTransport for HttpQueueBridgeBroker {
         if resp.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let resp = resp.error_for_status().map_err(|err| {
+        let mut resp = resp.error_for_status().map_err(|err| {
             CoreError::External(format!("HTTP queue bridge receive status error: {err}"))
         })?;
-        let bytes = resp.bytes().await.map_err(|err| {
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_HTTP_BRIDGE_BODY_BYTES as u64 {
+                return Err(CoreError::External(format!(
+                    "HTTP queue bridge response body ({cl} bytes) exceeds {MAX_HTTP_BRIDGE_BODY_BYTES} byte limit"
+                )));
+            }
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
             CoreError::External(format!("HTTP queue bridge receive body error: {err}"))
-        })?;
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_HTTP_BRIDGE_BODY_BYTES {
+                return Err(CoreError::External(format!(
+                    "HTTP queue bridge response body exceeds {MAX_HTTP_BRIDGE_BODY_BYTES} byte limit"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if bytes.is_empty() {
             return Ok(None);
         }

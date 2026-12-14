@@ -768,6 +768,16 @@ async fn adversarial_cloudfront_prefix_vtt_fragment_dash_mpd_and_proxy_override(
         "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n",
     )
     .await;
+    state
+        .storage
+        .put_bytes(
+            &StorageKeys::cmaf_manifest_dash("vid_cf_pref").unwrap(),
+            Bytes::from_static(
+                b"<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period id=\"0\"><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"720p\"><SegmentTemplate initialization=\"v_720p/init.mp4\" media=\"v_720p/seg_$Number%05d$.m4s\"/></Representation></AdaptationSet></Period></MPD>",
+            ),
+        )
+        .await
+        .unwrap();
 
     // 1. Media playlist uses deterministic CloudFront Custom Policy & capped Cache-Control
     let pl_res = app
@@ -871,7 +881,7 @@ async fn adversarial_cloudfront_prefix_vtt_fragment_dash_mpd_and_proxy_override(
         "fragment must appear after signed query string: {sprite_line}"
     );
 
-    // 3. DASH MPD with CloudFront prefix signing emits signed <BaseURL> post-cache without leaking stale signatures into manifest_cache
+    // 3. DASH MPD with CloudFront prefix signing keeps <BaseURL> query-free and signs <SegmentTemplate> post-cache without leaking stale signatures into manifest_cache
     let mpd_res = app
         .clone()
         .oneshot(
@@ -894,8 +904,14 @@ async fn adversarial_cloudfront_prefix_vtt_fragment_dash_mpd_and_proxy_override(
     )
     .unwrap();
     assert!(
-        mpd_body.contains("<BaseURL>https://d123.cloudfront.net/videos/vid_cf_pref/cmaf/?Policy="),
-        "expected signed CloudFront prefix BaseURL in manifest.mpd, got: {mpd_body}"
+        mpd_body
+            .contains("<BaseURL>https://d123.cloudfront.net/videos/vid_cf_pref/cmaf/</BaseURL>"),
+        "expected query-free BaseURL in manifest.mpd, got: {mpd_body}"
+    );
+    assert!(
+        mpd_body.contains("v_720p/init.mp4?Policy=")
+            && mpd_body.contains("v_720p/seg_$Number%05d$.m4s?Policy="),
+        "expected signed CloudFront prefix SegmentTemplate attributes in manifest.mpd, got: {mpd_body}"
     );
 
     // 4. Profile edge_delivery="proxy" hard-locks proxy mode even with direct_segment_uris=true + redirect=true

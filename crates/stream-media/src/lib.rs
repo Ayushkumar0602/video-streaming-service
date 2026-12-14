@@ -16,11 +16,12 @@ pub use hw::{
 };
 pub use packager::{
     build_ffmpeg_packager_args, build_ffmpeg_packager_args_for_layout,
-    build_ffmpeg_packager_args_with_encryption, build_hls_master_playlist,
-    build_hls_master_playlist_with_profile_levels, build_hls_master_playlist_with_profiles,
-    build_shaka_args, build_shaka_args_for_layout, h264_codec_tag, h264_codec_tag_for_profile,
-    h264_codec_tag_for_profile_and_level, normalize_shaka_mpd_base_urls, select_packager,
-    AutoPackager, FfmpegHlsFallbackPackager, ShakaPackager,
+    build_ffmpeg_packager_args_for_manifest_mode, build_ffmpeg_packager_args_with_encryption,
+    build_hls_master_playlist, build_hls_master_playlist_with_profile_levels,
+    build_hls_master_playlist_with_profiles, build_shaka_args, build_shaka_args_for_layout,
+    h264_codec_tag, h264_codec_tag_for_profile, h264_codec_tag_for_profile_and_level,
+    normalize_shaka_mpd_base_urls, select_packager, AutoPackager, FfmpegHlsFallbackPackager,
+    ShakaPackager,
 };
 pub use planner::{
     can_remux_compatible_rung, can_remux_compatible_rung_with_constraints, AbrLadderPlanner,
@@ -35,9 +36,9 @@ pub use process::{
 pub use splitter::{
     build_audio_extract_args, build_audio_extract_args_with_start_offset, build_chunk_video_args,
     build_chunk_video_args_with_hw_options, build_chunk_video_args_with_options, build_concat_args,
-    build_concat_list_content, build_direct_cmaf_concat_args, build_gop_split_args,
-    build_gop_split_args_with_reset, should_split_for_gop_density, should_split_for_probed_gop,
-    should_split_transcode,
+    build_concat_list_content, build_concat_list_content_in_dir, build_direct_cmaf_concat_args,
+    build_gop_split_args, build_gop_split_args_with_reset, should_split_for_gop_density,
+    should_split_for_probed_gop, should_split_transcode,
 };
 pub use transcoder::{
     build_ffmpeg_args, build_ffmpeg_args_with_hw_options, build_ffmpeg_args_with_options,

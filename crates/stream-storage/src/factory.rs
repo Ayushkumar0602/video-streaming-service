@@ -103,6 +103,7 @@ pub struct AzureBlobSasSigner {
     account_name: String,
     account_key: Vec<u8>,
     allow_private_endpoints: bool,
+    http_client: reqwest::Client,
 }
 
 impl Drop for AzureBlobSasSigner {
@@ -139,16 +140,24 @@ impl AzureBlobSasSigner {
                 "Azure account_key must decode to non-empty bytes".into(),
             ));
         }
+        let http_client =
+            build_ssrf_safe_http_client(Some(std::time::Duration::from_secs(30)), false)?;
         Ok(Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
             container: container.into().trim_matches('/').to_string(),
             account_name: account_name.into().trim().to_string(),
             account_key: key,
             allow_private_endpoints: false,
+            http_client,
         })
     }
 
     pub fn with_allow_private_endpoints(mut self, allow: bool) -> Self {
+        if let Ok(client) =
+            build_ssrf_safe_http_client(Some(std::time::Duration::from_secs(30)), allow)
+        {
+            self.http_client = client;
+        }
         self.allow_private_endpoints = allow;
         self
     }
@@ -289,11 +298,8 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
         let xml = crate::multipart::build_azblob_block_list_xml(parts)?;
         let sas_url = self.sign_sas(key, "cw", Utc::now(), 300)?;
         let commit_url = format!("{sas_url}&comp=blocklist");
-        let client = build_ssrf_safe_http_client(
-            Some(std::time::Duration::from_secs(30)),
-            self.allow_private_endpoints,
-        )?;
-        let resp = client
+        let resp = self
+            .http_client
             .put(commit_url)
             .header("Content-Type", "application/xml")
             .body(xml)

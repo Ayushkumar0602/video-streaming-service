@@ -337,16 +337,21 @@ pub async fn record_control_audit_event(
     scope: &TenantScope,
     input: AuditRecordInput<'_>,
 ) {
-    let source_ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let trusted_cidrs: Vec<stream_core::IpCidr> = state
+        .config
+        .server
+        .trusted_proxies
+        .iter()
+        .filter_map(|raw| raw.trim().parse().ok())
+        .collect();
+    let source_ip = stream_http_core::extract_client_ip_from_parts(
+        headers,
+        stream_http_core::current_request_peer_addr(),
+        &trusted_cidrs,
+    );
 
-    let actor_role = if scope.is_admin() || bootstrap_token_matches(state, headers).unwrap_or(false)
-    {
+    let is_bootstrap = bootstrap_token_matches(state, headers).unwrap_or(false);
+    let actor_role = if scope.is_admin() || is_bootstrap {
         "admin".to_string()
     } else if !scope.roles.is_empty() {
         scope.roles.join(",")
@@ -357,7 +362,11 @@ pub async fn record_control_audit_event(
     let event = AuditEvent {
         id: new_id(),
         occurred_at: Utc::now(),
-        actor_subject: scope.tenant_id.clone(),
+        actor_subject: scope
+            .subject
+            .clone()
+            .or_else(|| is_bootstrap.then(|| "bootstrap-admin".to_string()))
+            .or_else(|| scope.tenant_id.clone()),
         actor_role,
         tenant_id: scope.tenant_id.clone(),
         action: input.action.to_string(),

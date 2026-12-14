@@ -123,6 +123,8 @@ export STREAM_AUTH__ALLOW_PUBLIC_STREAMS="false"
 export STREAM_AUTH__PLAYBACK_SIGNING_SECRET="$(openssl rand -hex 32)"
 export STREAM_AUTH__PLAYBACK_TOKEN_TTL_SECS="3600"
 export STREAM_SECURITY__HARDENED="true"
+export STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN="false"
+export STREAM_SECURITY__ADMIN_LISTEN_ADDR="0.0.0.0:9090"
 export STREAM_SECURITY__PROTECT_ADMIN_ROUTES="true"
 export STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 export STREAM_MASTER_KEY="$(openssl rand -hex 32)"
@@ -152,6 +154,7 @@ export STREAM_AUTH__OIDC_TENANT_CLAIM="custom:tenant_id"
 export STREAM_AUTH__ALLOW_PUBLIC_STREAMS="false"
 export STREAM_AUTH__PLAYBACK_SIGNING_SECRET="<SAME_AS_CONTROL_PLANE>"
 export STREAM_SECURITY__HARDENED="true"
+export STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN="false"
 export STREAM_MASTER_KEY="<SAME_AS_CONTROL_PLANE>"
 ```
 
@@ -162,6 +165,9 @@ export STREAM_CONTROL_PLANE_URL="https://cp.example.com"
 export STREAM_WORKER_CONTROL_TOKEN="<SAME_AS_CONTROL_PLANE>"
 export STREAM_WORKER__EXECUTOR_KIND="ecs-fargate-cpu"
 export STREAM_TRANSCODER__MAX_CONCURRENT_JOBS="2"
+# Optional: cap HTTP source/intermediate download size (default 64 GiB = 68719476736 bytes).
+# Even if source_size is omitted by upstream storage, workers enforce a staging disk floor derived from min_free_staging_bytes.
+export STREAM_WORKER__MAX_DOWNLOAD_BYTES="68719476736"
 ```
 
 ---
@@ -298,7 +304,7 @@ Note: Most pipeline fields can be overridden live without restart via `RuntimePo
 | `allow_unauthenticated_ingest` | `bool` | `false` | Explicit opt-in required if running `hardened = true` with `auth.mode = "disabled"`. |
 | `allow_unmetered_hardened` | `bool` | `false` | Explicit opt-in required if running `hardened = true` with `server.rate_limit_rps = 0`. |
 | `allow_plaintext_dev_secrets` | `bool` | `false` | **Dev only.** Permits `NoopDevCipher` when `STREAM_MASTER_KEY` is unset. |
-| `hardened` | `bool` | `false` | **Recommended in production.** Fails startup (and rejects persisted DB `"disabled"` auth rows on reload) if `auth.mode = "disabled"` without `allow_unauthenticated_ingest = true`, if `rate_limit_rps = 0` without `allow_unmetered_hardened = true`, if wildcard `"*"` CORS is paired with auth, if admin routes are unauthenticated, or if plaintext dev secrets are enabled. |
+| `hardened` | `bool` | `false` | **Recommended in production.** Fails startup (and rejects persisted DB `"disabled"` auth rows on reload) if `public_expose_admin` is not `false`, `database.url` Postgres lacks `?sslmode=require|verify-ca|verify-full`, `redis_streams` allows private endpoints or lacks TLS, `auth.mode = "disabled"` without `allow_unauthenticated_ingest = true`, `rate_limit_rps = 0` without `allow_unmetered_hardened = true`, wildcard `"*"` CORS is paired with auth, admin routes lack auth, or plaintext dev secrets are enabled. |
 | `admin_listen_addr` | `Option<String>` | `None` | Dedicated internal socket address (e.g. `"127.0.0.1:9090"`) serving `/admin` & `/v1/admin/*` routes. |
 | `public_expose_admin` | `bool` | `true` | Set `false` together with `admin_listen_addr` so public traffic returns `404` on `/admin/*`, `/v1/admin/*`, `/v1/storage/*`, `/v1/audit/events`. |
 | `embed_frame_ancestors` | `Vec<String>` | `[]` (`'self'`) | Allowed CSP `frame-ancestors` origins for `/watch/{id}` embeds. Overridable via `RuntimePolicy.security`. |

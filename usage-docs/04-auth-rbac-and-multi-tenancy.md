@@ -31,9 +31,11 @@ Allowed role strings (normalized lowercase): `"admin"`, `"operator"`, `"uploader
 
 ### Tenant Isolation Rules
 - Every video, upload session, and BYOS storage profile can carry a `tenant_id`.
+- **Global Admin vs. Tenant-Scoped Admin:** Only a **global admin** (`roles` contains `"admin"` **and** `tenant_id` is absent/`null`, verified via `TenantScope::is_global_admin()`) can read or mutate cross-tenant videos, uploads, or global storage profiles. A **tenant-scoped admin** (`roles: ["admin"]` with `tenant_id: Some("acme")`) is strictly isolated to `"acme"`'s resources and cannot read/delete other tenants' assets or list/delete global profiles.
 - Non-admin callers (`scope.is_admin() == false`) must carry a `tenant_id` claim/scope.
   - Stream delivery (`/streams/{id}/*`, `/v1/videos/{id}/abr-config`) hides cross-tenant videos behind **`404 Not Found`** (prevents resource ID enumeration).
   - Control-plane operations on another tenant's resource or global storage profile return **`403 Forbidden`**.
+- **Audit Attribution & Diagnostics Scrubbing:** Control-plane audit events record `actor_subject` (`sub` claim, key subject, `"bootstrap-admin"`, or tenant fallback) and resolve `source_ip` solely from trusted proxy hops matching `[server].trusted_proxies` (`ConnectInfo` + right-to-left `X-Forwarded-For`). Diagnostic ring logs scrub `Cookie`, `Set-Cookie`, `Authorization` (`Bearer`/`Basic`), `X-API-Key`, and `stream_pb=` tokens automatically before buffering.
 
 ---
 

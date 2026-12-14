@@ -73,7 +73,7 @@ pub struct AuthPolicyView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct UpdateAuthPolicyRequest {
     pub mode: String,
     #[serde(default = "default_true")]
@@ -96,6 +96,33 @@ pub struct UpdateAuthPolicyRequest {
     pub clear_jwt_hs256_secret: bool,
     #[serde(default)]
     pub clear_playback_signing_secret: bool,
+}
+
+impl std::fmt::Debug for UpdateAuthPolicyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateAuthPolicyRequest")
+            .field("mode", &self.mode)
+            .field("allow_public_streams", &self.allow_public_streams)
+            .field("playback_token_ttl_secs", &self.playback_token_ttl_secs)
+            .field("jwt_issuer", &self.jwt_issuer)
+            .field("jwt_audience", &self.jwt_audience)
+            .field("oidc_jwks_uri", &self.oidc_jwks_uri)
+            .field("oidc_tenant_claim", &self.oidc_tenant_claim)
+            .field(
+                "jwt_hs256_secret",
+                &self.jwt_hs256_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "playback_signing_secret",
+                &self.playback_signing_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("clear_jwt_hs256_secret", &self.clear_jwt_hs256_secret)
+            .field(
+                "clear_playback_signing_secret",
+                &self.clear_playback_signing_secret,
+            )
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -156,11 +183,21 @@ pub struct CreateApiKeyRequest {
     pub ttl_days: Option<u32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct CreateApiKeyResponse {
     pub key: String,
     pub secret: String,
     pub api_key: ApiKeyView,
+}
+
+impl std::fmt::Debug for CreateApiKeyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateApiKeyResponse")
+            .field("key", &"[redacted]")
+            .field("secret", &"[redacted]")
+            .field("api_key", &self.api_key)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]

@@ -89,21 +89,13 @@ impl EdgeUrlSigner for CloudflareHmacSigner {
 
     async fn sign_prefix_query(
         &self,
-        raw_prefix_wildcard_url: &str,
-        expires_in_secs: u64,
-        bucket_secs: u64,
+        _raw_prefix_wildcard_url: &str,
+        _expires_in_secs: u64,
+        _bucket_secs: u64,
     ) -> CoreResult<Option<String>> {
-        let exp = CloudFrontSignedUrlSigner::quantized_bucket_expiry(
-            Utc::now().timestamp(),
-            expires_in_secs,
-            bucket_secs,
-        );
-        let signed = self.sign_at(raw_prefix_wildcard_url, exp)?;
-        let query = signed
-            .split_once('?')
-            .map(|(_, q)| q.to_string())
-            .ok_or_else(|| CoreError::External("missing HMAC prefix query string".into()))?;
-        Ok(Some(query))
+        // CloudflareHmacSigner::sign_at verifies exact object paths; it cannot issue wildcard `/*`
+        // prefix signatures. Return None so callers fall back to per-object URL signing/redirects.
+        Ok(None)
     }
 
     fn is_per_request_signed(&self) -> bool {
@@ -215,6 +207,9 @@ impl EdgeUrlSigner for CloudFrontSignedUrlSigner {
         expires_in_secs: u64,
         bucket_secs: u64,
     ) -> CoreResult<Option<String>> {
+        if !self.prefix_mode {
+            return Ok(None);
+        }
         let exp =
             Self::quantized_bucket_expiry(Utc::now().timestamp(), expires_in_secs, bucket_secs);
         let query = self.sign_prefix_at(raw_prefix_wildcard_url, exp)?;
@@ -223,6 +218,10 @@ impl EdgeUrlSigner for CloudFrontSignedUrlSigner {
 
     fn is_per_request_signed(&self) -> bool {
         !self.prefix_mode
+    }
+
+    fn supports_prefix_signing(&self) -> bool {
+        self.prefix_mode
     }
 }
 
@@ -496,17 +495,11 @@ mod tests {
         assert_eq!(q1, q2);
 
         let hmac_signer = CloudflareHmacSigner::new(b"0123456789abcdef0123456789abcdef").unwrap();
-        let hq1 = hmac_signer
+        assert!(!hmac_signer.supports_prefix_signing());
+        assert!(hmac_signer
             .sign_prefix_query("https://cdn.example.com/videos/v1/cmaf/*", 60, 900)
             .await
             .unwrap()
-            .unwrap();
-        let hq2 = hmac_signer
-            .sign_prefix_query("https://cdn.example.com/videos/v1/cmaf/*", 60, 900)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(hq1, hq2);
-        assert!(hq1.contains("exp=") && hq1.contains("&sig="));
+            .is_none());
     }
 }

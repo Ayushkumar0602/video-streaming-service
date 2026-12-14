@@ -601,8 +601,22 @@ impl PipelineOrchestrator {
                 "worker drain grace expired; cancelling active jobs and releasing leases"
             );
             force_abort.cancel();
-            while let Some(res) = tasks.join_next().await {
-                log_spawned_job_exit(res);
+            let post_abort_timeout = Duration::from_secs(10);
+            if tokio::time::timeout(post_abort_timeout, async {
+                while let Some(res) = tasks.join_next().await {
+                    log_spawned_job_exit(res);
+                }
+            })
+            .await
+            .is_err()
+            {
+                let remaining = tasks.len();
+                warn!(
+                    remaining_tasks = remaining,
+                    timeout_secs = post_abort_timeout.as_secs(),
+                    "post-abort worker drain timed out; aborting remaining tasks to avoid SIGKILL stall"
+                );
+                tasks.abort_all();
             }
         }
 

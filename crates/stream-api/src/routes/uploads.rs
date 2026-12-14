@@ -2054,7 +2054,7 @@ async fn finalize_and_queue_upload_inner(
     Ok(())
 }
 
-fn map_stream_read_err(
+pub(crate) fn map_stream_read_err(
     err: CoreError,
     exceeded: &AtomicBool,
     timed_out: &AtomicBool,
@@ -2082,7 +2082,7 @@ async fn cleanup_deleted_upload(
     }
 }
 
-fn bounded_body_reader(
+pub(crate) fn bounded_body_reader(
     body: Body,
     max_bytes: u64,
     idle_timeout: Duration,
@@ -2314,7 +2314,10 @@ fn parse_required_u64_header(headers: &HeaderMap, name: &str) -> Result<u64, Api
     })
 }
 
-fn parse_optional_u64_header(headers: &HeaderMap, name: &str) -> Result<Option<u64>, ApiError> {
+pub(crate) fn parse_optional_u64_header(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Option<u64>, ApiError> {
     let Some(val) = headers.get(name) else {
         return Ok(None);
     };

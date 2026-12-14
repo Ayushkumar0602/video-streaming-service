@@ -161,7 +161,7 @@ export async function refreshStorage(ctx) {
 }
 
 export function renderStorage(profiles, status, whoami) {
-  const canManage = whoami?.permissions?.manage_storage !== false;
+  const canManage = whoami?.permissions?.manage_storage === true;
   el('sp-new-btn')?.classList.toggle('hidden', !canManage);
   el('sp-active-target').textContent = status?.active_upload_target || 'local';
 

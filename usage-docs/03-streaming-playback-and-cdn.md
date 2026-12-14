@@ -10,7 +10,7 @@ This document explains how manifests, CMAF segments, thumbnails, AES-128 encrypt
 | :--- | :--- | :--- | :--- | :--- |
 | `/streams/{id}/master.m3u8` | `GET` | `stream-playback` | HLS multivariant master playlist (`?profiles=360p,720p` filter optional; `?token=` auth optional). | `public, max-age=300` (if public) or token-bounded `private` |
 | `/streams/{id}/manifest.mpd` | `GET` | `stream-playback` | MPEG-DASH MPD (`404` when `has_dash = false`). | Same as above |
-| `/streams/{id}/encryption.key` | `GET` | `stream-playback` | 16-byte raw AES-128 decryption key. | **`private, no-store, max-age=0`** (`Pragma: no-cache`) |
+| `/streams/{id}/encryption.key` | `GET` | `stream-playback` | 16-byte raw AES-128 decryption key. | **`private, no-store, max-age=0`** (`Pragma: no-cache`, `Vary: Origin, Authorization, Cookie, X-API-Key, X-Playback-Token`) |
 | `/streams/{id}/{*path}` | `GET` | `stream-playback` | Variant playlists (`v_720p/playlist.m3u8`), init/media segments (`media.mp4`, `init.mp4`, `seg_00001.m4s`), `poster.jpg`, `sprite.jpg`, `storyboard.vtt`. | Dynamic based on delivery & signing mode (see §3) |
 | `/v1/videos/{id}/abr-config` | `GET` | `stream-playback` | JSON ABR player tuning (`strategy`, `default_bandwidth_bps`, `min_buffer_secs`, `max_buffer_secs`, `direct_segment_uris`, sorted `renditions`). | `private, max-age=30` |
 | `/v1/videos/{id}/playback-session` | `POST` | `stream-control-plane` / `stream-playback` | Mints an `HttpOnly`, `SameSite=Lax` signed cookie (`stream_pb`, with `; Secure` on non-loopback HTTPS) scoped to `/streams/{id}` so browser players work without repeating `?token=` in query strings. | `no-store` |
@@ -59,9 +59,11 @@ When `auth.allow_public_streams = false`, `/streams/{id}/*` and `/v1/videos/{id}
 3. `?token=<playback_token>` query parameter (propagated automatically onto relative child playlist/init/key/sprite URIs post-cache, and redacted in `TraceLayer` spans as `token=REDACTED`)
 4. Standard `Authorization: Bearer` or `X-API-Key` credentials
 
-> **Browser `hls.js` Cross-Origin Warning:**
-> 1. If the SPA and Playback ALB run on **distinct HTTP domains** (e.g. local test without HTTPS), browsers do not send cross-origin `HttpOnly` cookies and `withCredentials = true` breaks CORS if preflight headers are strict. Pass `?token=${playback_token}` on `master.m3u8` with `xhr.withCredentials = false` so child playlists automatically inherit `?token=` and direct presigned S3 segment GETs receive **no** extra credentials or headers.
+> **Browser `hls.js` Cross-Origin & Strict CSP Guide:**
+> 1. If the SPA and Playback ALB run on **distinct HTTP domains** (e.g. local test without HTTPS), browsers do not send cross-origin `HttpOnly` cookies and `withCredentials = true` breaks CORS if preflight headers are strict. Pass `?token=${playback_token}` on `master.m3u8` (or send `X-Playback-Token` — permitted in CORS `Access-Control-Allow-Headers`) with `xhr.withCredentials = false` so child playlists automatically inherit `?token=` and direct presigned S3 segment GETs receive **no** extra credentials or headers.
 > 2. Never re-run `hls.loadSource(...)` when background polling fetches a fresh `playback_token` from `GET /v1/videos` — key your player lifecycle on `(videoId, status === 'ready')` only.
+> 3. Built-in strict CSP includes `worker-src 'self' blob:` so `hls.js` transmuxing Web Workers start without browser CSP errors; reverse proxies terminating headers should forward the server CSP or include `worker-src 'self' blob:`.
+> 4. Forward `X-Forwarded-Proto` (or RFC 7239 `Forwarded: proto=https`) strictly from `[server].trusted_proxies` CIDRs so HSTS, `__Secure-stream_pb` cookie `; Secure` flags, and callback URLs resolve accurately without header spoofing.
 
 ### Optional Query Parameters & Delivery Rate Limiting on Stream Endpoints
 - `?token=<signed_token>`: Required on private streams when callers omit Cookie / `X-Playback-Token` / `Authorization` headers.
@@ -100,7 +102,10 @@ You have **full live control** over the performance vs. per-chunk revocation tra
        #EXT-X-BYTERANGE:25098@1109
        https://s3.us-east-1.amazonaws.com/bucket/videos/01a25.../cmaf/v_360p/media.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&...
        ```
-     - **Important Security Invariant:** `master.m3u8` and `manifest.mpd` stay pointed at Playback/Control Plane whenever dynamic signing is active, and `#EXT-X-KEY` lines (`URI="/streams/{id}/encryption.key"`) are **never rewritten or sent to CDN**.
+     - **Important Security & MPEG-DASH Signing Invariants:**
+       - `master.m3u8` and `manifest.mpd` stay pointed at Playback/Control Plane whenever dynamic signing is active, and `#EXT-X-KEY` lines (`URI="/streams/{id}/encryption.key"`) are **never rewritten or sent to CDN**.
+       - For **MPEG-DASH (`manifest.mpd`) with prefix signing** (`cloudfront_prefix`), `<BaseURL>https://cdn.example.com/videos/{id}/cmaf/</BaseURL>` stays **query-free** (RFC 3986 §5.2.2) so `shaka-player` and `dash.js` do not drop or mis-resolve query tokens during relative URL resolution; signed policy parameters (`?Policy=...&Signature=...&Key-Pair-Id=...`) are attached directly to `<SegmentTemplate initialization= media=>`, `sourceURL`, and nested segment-level `<BaseURL>` elements post-cache.
+       - Setting `manifest_mode = "live_sliding_window"` switches FFmpeg HLS fallback packaging to `-hls_playlist_type event` (`"vod"` for `ManifestMode::Vod`).
    - **`false` (Strict Per-Chunk Gate Mode):**
      - Playlists keep relative paths (`/streams/{id}/v_720p/media.mp4` or `seg_00001.m4s`).
      - Every chunk request hits Playback auth/tenant/token checks first, then either returns `307 Temporary Redirect` (when `redirect_segments_to_public_url = true`) or proxies bytes through API (`false`).
@@ -109,9 +114,9 @@ You have **full live control** over the performance vs. per-chunk revocation tra
 
 | Mode | Scope & Mechanism | CDN Cacheable? | Requirements |
 | :--- | :--- | :--- | :--- |
-| `cloudfront_prefix` | Generates CloudFront **Custom Policy** on `https://<cdn>/videos/<id>/cmaf/*` (`Policy=...&Signature=...&Key-Pair-Id=...`) with expiry quantized to `cloudfront_prefix_bucket_secs`. | **Yes!** Every viewer in the same time bucket gets the exact same `Policy` & `Signature` (`Cache-Control: private, max-age=min(ttl/4, bucket, 30)`). | `cloudfront_key_pair_id`, `cloudfront_private_key_pem`, `public_base_url`. |
-| `cloudfront_signed_url` | Per-object CloudFront Canned Policy (`Expires`, `Signature`, `Key-Pair-Id`). | Per-request unique (`Cache-Control: private, no-store`). | `cloudfront_key_pair_id`, `cloudfront_private_key_pem`, `public_base_url`. |
-| `cloudflare_hmac` | HMAC-SHA256 per-URL token (`?exp=<unix>&sig=<hex>`). | Per-request unique (`Cache-Control: private, no-store`). | `edge_hmac_secret` + `public_base_url` (and edge Worker verifier). |
+| `cloudfront_prefix` | Generates CloudFront **Custom Policy** on `https://<cdn>/videos/<id>/cmaf/*` (`Policy=...&Signature=...&Key-Pair-Id=...`) with expiry quantized to `cloudfront_prefix_bucket_secs` (`supports_prefix_signing() == true`). | **Yes!** Every viewer in the same time bucket gets the exact same `Policy` & `Signature` (`Cache-Control: private, max-age=min(ttl/4, bucket, 30)`). | `cloudfront_key_pair_id`, `cloudfront_private_key_pem`, `public_base_url`. |
+| `cloudfront_signed_url` | Per-object CloudFront Canned Policy (`Expires`, `Signature`, `Key-Pair-Id`). Does not emit prefix queries. | Per-request unique (`Cache-Control: private, no-store`). | `cloudfront_key_pair_id`, `cloudfront_private_key_pem`, `public_base_url`. |
+| `cloudflare_hmac` | HMAC-SHA256 per-URL token (`?exp=<unix>&sig=<hex>`) signed individually on each media URI (`supports_prefix_signing() == false`). | Per-request unique (`Cache-Control: private, no-store`). | `edge_hmac_secret` + `public_base_url` (and Cloudflare Worker verifier). |
 | `presigned_get` | Native object-store SigV4 / GCS V4 / Azure SAS presigned GET per unique segment/sprite. | No (`private, no-store`). | S3/R2/GCS/AzBlob storage backend. |
 | `none` | Unsigned direct `public_base_url` (or `307` without signature). | Yes (long `max-age`). | `public_base_url` (public CDN/edge). |
 | `auto` | Uses HMAC if `edge_hmac_secret` set, else CloudFront RSA if PEM set, else `NoopEdgeUrlSigner`. | Depends on active signer. | — |

@@ -424,12 +424,91 @@ pub fn is_trusted_proxy_ip(
     })
 }
 
-fn request_peer_is_trusted_proxy(req: &Request<Body>, trusted_proxy_cidrs: &[String]) -> bool {
-    let peer_addr = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|axum::extract::ConnectInfo(addr)| *addr);
-    is_trusted_proxy_ip(peer_addr, trusted_proxy_cidrs)
+tokio::task_local! {
+    static REQUEST_PEER_ADDR: Option<std::net::SocketAddr>;
+}
+
+/// Returns the remote socket address of the current Axum request when inside `security_headers_middleware`.
+pub fn current_request_peer_addr() -> Option<std::net::SocketAddr> {
+    REQUEST_PEER_ADDR.try_with(|addr| *addr).ok().flatten()
+}
+
+fn parse_rfc7239_forwarded_proto(raw: &str) -> Option<&'static str> {
+    // Parse RFC 7239 Forwarded elements right-to-left (rightmost proxy hop first).
+    for element in raw.rsplit(',') {
+        let mut rest = element.trim();
+        while !rest.is_empty() {
+            // Split on `;` outside double quotes cleanly.
+            let mut in_quotes = false;
+            let mut escaped = false;
+            let mut split_at = rest.len();
+            for (idx, ch) in rest.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                match ch {
+                    '\\' if in_quotes => escaped = true,
+                    '"' => in_quotes = !in_quotes,
+                    ';' if !in_quotes => {
+                        split_at = idx;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let param = rest[..split_at].trim();
+            rest = if split_at < rest.len() {
+                rest[split_at + 1..].trim()
+            } else {
+                ""
+            };
+            if let Some((key, val)) = param.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("proto") {
+                    let clean = val.trim().trim_matches('"');
+                    if clean.eq_ignore_ascii_case("https") {
+                        return Some("https");
+                    }
+                    if clean.eq_ignore_ascii_case("http") {
+                        return Some("http");
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the rightmost valid forwarding protocol (`"http"` or `"https"`) when
+/// `trust_proxy_headers` is `true`, parsing `X-Forwarded-Proto` and RFC 7239 `Forwarded`.
+pub fn extract_forwarded_proto(
+    headers: &HeaderMap,
+    trust_proxy_headers: bool,
+) -> Option<&'static str> {
+    if !trust_proxy_headers {
+        return None;
+    }
+    for value in headers.get_all("x-forwarded-proto").iter().rev() {
+        if let Ok(raw) = value.to_str() {
+            for hop in raw.rsplit(',') {
+                let clean = hop.trim();
+                if clean.eq_ignore_ascii_case("https") {
+                    return Some("https");
+                }
+                if clean.eq_ignore_ascii_case("http") {
+                    return Some("http");
+                }
+            }
+        }
+    }
+    for value in headers.get_all("forwarded").iter().rev() {
+        if let Ok(raw) = value.to_str() {
+            if let Some(proto) = parse_rfc7239_forwarded_proto(raw) {
+                return Some(proto);
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` when the request URI or trusted forwarding headers indicate HTTPS.
@@ -444,25 +523,7 @@ pub fn is_https_request(
     {
         return true;
     }
-    if !trust_proxy_headers {
-        return false;
-    }
-    if headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .next()
-                .map(str::trim)
-                .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
-        })
-    {
-        return true;
-    }
-    headers
-        .get("forwarded")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("proto=https"))
+    extract_forwarded_proto(headers, trust_proxy_headers) == Some("https")
 }
 
 async fn security_headers_middleware(
@@ -470,12 +531,16 @@ async fn security_headers_middleware(
     req: Request<Body>,
     next: Next,
 ) -> AxumResponse {
+    let peer_addr = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| *addr);
     let path = req.uri().path().to_string();
-    let trust_proxy = request_peer_is_trusted_proxy(&req, &state.config.server.trusted_proxies);
+    let trust_proxy = is_trusted_proxy_ip(peer_addr, &state.config.server.trusted_proxies);
     let is_https = is_https_request(req.headers(), req.uri(), trust_proxy);
     let policy_snap = state.runtime_policy.get().await;
     let policy_sec = &policy_snap.security;
-    let mut response = next.run(req).await;
+    let mut response = REQUEST_PEER_ADDR.scope(peer_addr, next.run(req)).await;
     let headers = response.headers_mut();
 
     if path.starts_with("/streams/") && !headers.contains_key("timing-allow-origin") {
@@ -579,7 +644,7 @@ async fn security_headers_middleware(
             format!(" {}", origins.join(" "))
         };
         let csp = format!(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{origin_suffix}; media-src 'self' blob:{origin_suffix}; connect-src 'self'{origin_suffix}; object-src 'none'; frame-ancestors {frame_ancestors_val}"
+            "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{origin_suffix}; media-src 'self' blob:{origin_suffix}; connect-src 'self'{origin_suffix}; object-src 'none'; frame-ancestors {frame_ancestors_val}"
         );
         if let Ok(val) = HeaderValue::from_str(&csp) {
             headers.insert(header::CONTENT_SECURITY_POLICY, val);
@@ -732,6 +797,7 @@ pub fn build_cors_layer_with_security(allowed_origins: &[String], hardened: bool
             header::IF_NONE_MATCH,
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("x-admin-token"),
+            HeaderName::from_static("x-playback-token"),
             HeaderName::from_static("x-requested-with"),
             HeaderName::from_static("idempotency-key"),
             HeaderName::from_static("tus-resumable"),

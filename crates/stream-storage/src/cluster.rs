@@ -248,7 +248,14 @@ impl ClusterStorageResolver {
         &self,
         input: &StorageProfileInput,
     ) -> CoreResult<ValidatedProfileParts> {
-        let id = normalize_profile_id(&input.id)?;
+        let trimmed_id = normalize_profile_id(&input.id)?;
+        if trimmed_id == "r2" && normalize_opt_tenant(input.tenant_id.as_deref()).is_some() {
+            return Err(CoreError::Validation(
+                "'r2' profile id is reserved for global runtime storage; choose a tenant-scoped id"
+                    .into(),
+            ));
+        }
+        let id = trimmed_id;
         let provider = normalize_provider(&input.provider)?;
         let delivery = normalize_profile_delivery_options(
             &id,
@@ -1061,10 +1068,13 @@ fn normalize_profile_id(raw: &str) -> CoreResult<String> {
             "storage profile id must be 1..={PROFILE_ID_MAX_LEN} characters"
         )));
     }
-    if trimmed == "local" {
-        return Err(CoreError::Validation(
-            "'local' is reserved for the server primary storage backend".into(),
-        ));
+    if matches!(
+        trimmed.as_str(),
+        "local" | "s3" | "azblob" | "gcs" | "memory"
+    ) {
+        return Err(CoreError::Validation(format!(
+            "'{trimmed}' is reserved for a built-in server storage backend"
+        )));
     }
     if !trimmed
         .bytes()

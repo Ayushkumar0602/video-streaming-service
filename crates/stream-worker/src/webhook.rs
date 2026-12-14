@@ -54,26 +54,42 @@ pub struct HttpWebhookNotifier {
 impl HttpWebhookNotifier {
     /// Creates a new [`HttpWebhookNotifier`] using default exponential backoff (`1s`, `3s`, `9s`, ...).
     pub fn new(cfg: WebhookConfig) -> Self {
-        Self::with_backoff(cfg, DEFAULT_BASE_DELAY_MS)
+        Self::try_new(cfg).expect("failed to initialize HttpWebhookNotifier")
+    }
+
+    /// Fallible constructor for [`HttpWebhookNotifier`] using default exponential backoff.
+    pub fn try_new(cfg: WebhookConfig) -> CoreResult<Self> {
+        Self::try_with_backoff(cfg, DEFAULT_BASE_DELAY_MS)
     }
 
     /// Creates a new [`HttpWebhookNotifier`] with a custom base backoff delay in milliseconds.
     pub fn with_backoff(cfg: WebhookConfig, base_delay_ms: u64) -> Self {
+        Self::try_with_backoff(cfg, base_delay_ms)
+            .expect("failed to initialize HttpWebhookNotifier")
+    }
+
+    /// Fallible constructor for [`HttpWebhookNotifier`] failing closed if the SSRF-safe HTTP client cannot be built.
+    pub fn try_with_backoff(cfg: WebhookConfig, base_delay_ms: u64) -> CoreResult<Self> {
         let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-        let builder = Client::builder()
+        let client = Client::builder()
             .timeout(timeout)
             .no_proxy()
             .redirect(redirect::Policy::none())
             .dns_resolver(Arc::new(SsrfSafeDnsResolver {
                 allow_private: cfg.allow_private_urls,
-            }));
-        let client = builder.build().unwrap_or_else(|_| Client::new());
+            }))
+            .build()
+            .map_err(|err| {
+                CoreError::External(format!(
+                    "failed to build SSRF-safe webhook HTTP client: {err}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             cfg,
             client,
             base_delay_ms,
-        }
+        })
     }
 
     /// Computes `"sha256=<lowercase_hex>"` HMAC-SHA256 signature over raw `body` using `secret`.

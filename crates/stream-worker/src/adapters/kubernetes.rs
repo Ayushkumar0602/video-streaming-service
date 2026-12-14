@@ -531,6 +531,7 @@ impl KubernetesJobExecutor {
             "args": ["--mode", "worker-once", "--job-id", req.job_id],
             "env": env_vars,
             "securityContext": {
+                "readOnlyRootFilesystem": true,
                 "allowPrivilegeEscalation": false,
                 "capabilities": { "drop": ["ALL"] }
             },
@@ -642,6 +643,8 @@ impl KubernetesJobExecutor {
         };
         let active_deadline = self.template.active_deadline_secs.unwrap_or(3600).max(60);
 
+        let label_job_id = sanitize_k8s_label_value(&req.job_id);
+        let label_video_id = sanitize_k8s_label_value(&req.video_id);
         json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -649,8 +652,8 @@ impl KubernetesJobExecutor {
                 "name": job_name,
                 "labels": {
                     "app": "stream-server",
-                    "streamstudio.io/job-id": req.job_id,
-                    "streamstudio.io/video-id": req.video_id,
+                    "streamstudio.io/job-id": label_job_id,
+                    "streamstudio.io/video-id": label_video_id,
                 }
             },
             "spec": {
@@ -980,5 +983,108 @@ mod tests {
             .await
             .expect_err("missing SA bearer token file must fail closed");
         assert!(matches!(err, CoreError::External(_)));
+    }
+
+    #[test]
+    fn k8s_job_manifest_hardens_rootfs_and_sanitizes_labels() {
+        let exec = KubernetesJobExecutor::with_template_options(
+            "https://kubernetes.default.svc",
+            "stream",
+            "worker:v1",
+            Some("tok".into()),
+            None,
+            KubernetesJobTemplate {
+                scratch_mount_path: Some("/var/tmp/scratch".into()),
+                scratch_dir_env: Some("/var/tmp/scratch".into()),
+                ..Default::default()
+            },
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let long_id = format!("vid/{}-{}", "X".repeat(60), "tail");
+        let manifest = exec.build_job_manifest(&ComputeDispatchRequest {
+            job_id: "job:invalid/chars".repeat(5),
+            video_id: long_id,
+            storage_location: "s3".into(),
+            tenant_id: None,
+            attempt: Some(1),
+            dispatch_generation: None,
+        });
+
+        assert_eq!(
+            manifest
+                .pointer("/spec/template/spec/containers/0/securityContext/readOnlyRootFilesystem")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            manifest
+                .pointer("/spec/template/spec/containers/0/volumeMounts/0/mountPath")
+                .and_then(Value::as_str),
+            Some("/var/tmp/scratch")
+        );
+        for key in ["streamstudio.io/job-id", "streamstudio.io/video-id"] {
+            let v = manifest
+                .pointer(&format!("/metadata/labels/{}", key.replace('/', "~1")))
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(!v.is_empty() && v.len() <= 63, "{key}={v}");
+            assert!(
+                v.chars().next().unwrap().is_ascii_alphanumeric(),
+                "{key}={v}"
+            );
+            assert!(
+                v.chars().last().unwrap().is_ascii_alphanumeric(),
+                "{key}={v}"
+            );
+            assert!(
+                v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+                "{key}={v}"
+            );
+        }
+    }
+}
+
+fn sanitize_k8s_label_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while cleaned.starts_with(['-', '_', '.']) {
+        cleaned.remove(0);
+    }
+    while cleaned.ends_with(['-', '_', '.']) {
+        cleaned.pop();
+    }
+    if cleaned == trimmed && !cleaned.is_empty() && cleaned.len() <= 63 {
+        return cleaned;
+    }
+    use sha2::Digest as _;
+    let suffix = format!(
+        "{:08x}",
+        sha2::Sha256::digest(trimmed.as_bytes())[..4]
+            .iter()
+            .fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
+    );
+    let max_prefix = 63 - 1 - suffix.len();
+    let mut prefix: String = cleaned.chars().take(max_prefix).collect();
+    while prefix.ends_with(['-', '_', '.']) {
+        prefix.pop();
+    }
+    if prefix.is_empty() {
+        format!("id-{suffix}")
+    } else {
+        format!("{prefix}-{suffix}")
     }
 }

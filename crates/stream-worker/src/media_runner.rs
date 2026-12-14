@@ -1047,12 +1047,16 @@ impl MediaPipelineRunner {
             WorkerActiveState::Active => {}
         }
 
-        if let Some(source_bytes) = self.transfer.source_size(manifest).await {
-            self.check_staging_headroom(
-                source_bytes,
-                &format!("source '{}'", manifest.source_key),
-            )?;
-        }
+        let unknown_source_floor = self.config.min_free_staging_bytes / 4;
+        let est_source_bytes = self
+            .transfer
+            .source_size(manifest)
+            .await
+            .unwrap_or(unknown_source_floor);
+        self.check_staging_headroom(
+            est_source_bytes,
+            &format!("source '{}'", manifest.source_key),
+        )?;
 
         let input_ext = sanitize_extension(&manifest.source_ext);
         let input_path = staging_dir.join(format!("input.{input_ext}"));
@@ -1325,7 +1329,7 @@ impl MediaPipelineRunner {
             .package(
                 PackageRequest {
                     video_id: manifest.video_id.clone(),
-                    tracks: transcode_artifacts.tracks,
+                    tracks: transcode_artifacts.tracks.clone(),
                     output_dir: cmaf_dir,
                     manifest_mode: manifest.transcode.manifest_mode,
                     packager: manifest.transcode.packager,
@@ -1346,6 +1350,10 @@ impl MediaPipelineRunner {
                 return Err(RunnerFailure::plain(err));
             }
         };
+        // Eagerly reclaim intermediate transcoded MP4 tracks before Stage 5 uploads to lower peak staging disk usage.
+        for track in &transcode_artifacts.tracks {
+            let _ = tokio::fs::remove_file(&track.file_path).await;
+        }
         let pkg_ms = u64::try_from(package_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("package".to_string(), pkg_ms);
         let _ = self
@@ -1452,6 +1460,7 @@ impl MediaPipelineRunner {
             .report_progress(&manifest.job_id, 14, "splitting_chunks")
             .await;
         let split_dir = staging_dir.join("split");
+        let split_dir_cleanup = split_dir.clone();
         let split_started = std::time::Instant::now();
         let split_artifacts = tokio::select! {
             biased;
@@ -1473,6 +1482,7 @@ impl MediaPipelineRunner {
             ) => res.map_err(RunnerFailure::plain)?,
         };
         if split_artifacts.chunk_paths.len() <= 1 {
+            let _ = tokio::fs::remove_dir_all(&split_dir_cleanup).await;
             return Ok(false);
         }
         let split_ms = u64::try_from(split_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1579,6 +1589,7 @@ impl MediaPipelineRunner {
             }
         }
         uploader.finish().await.map_err(RunnerFailure::plain)?;
+        let _ = tokio::fs::remove_dir_all(&split_dir_cleanup).await;
         let split_upload_ms =
             u64::try_from(upload_started_inst.elapsed().as_millis()).unwrap_or(u64::MAX);
         stage_timings_ms.insert("split_upload".to_string(), split_upload_ms);
@@ -1670,7 +1681,12 @@ impl MediaPipelineRunner {
         }
 
         let chunk_meta = manifest.chunk_meta.as_ref();
-        let est_chunk_bytes = self.transfer.source_size(manifest).await.unwrap_or(0);
+        let unknown_chunk_floor = self.config.min_free_staging_bytes / 4;
+        let est_chunk_bytes = self
+            .transfer
+            .source_size(manifest)
+            .await
+            .unwrap_or(unknown_chunk_floor);
         self.check_staging_headroom(est_chunk_bytes, &format!("chunk '{}'", manifest.source_key))?;
         let chunk_idx = manifest
             .chunk_index
@@ -1812,6 +1828,7 @@ impl MediaPipelineRunner {
                 height: track.height,
                 bitrate_kbps: track.bitrate_kbps,
                 fps: track.fps.map(|f| f.round().max(1.0) as u32),
+                fps_rational: planned_rational_fps,
             });
             upload_items.push(ArtifactUploadItem {
                 key,
@@ -2060,6 +2077,7 @@ impl MediaPipelineRunner {
                 bitrate_kbps: sample.bitrate_kbps,
                 audio_kbps: meta.include_audio.then_some(profile.audio_kbps),
                 fps: sample.fps.or(meta.target_fps),
+                fps_rational: sample.fps_rational.or(meta.target_fps_rational),
                 chunk_rel_paths: rel_paths,
             });
         }

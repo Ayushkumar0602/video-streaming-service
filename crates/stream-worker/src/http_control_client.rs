@@ -186,6 +186,7 @@ impl HttpWorkerControlClient {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 CoreError::External(format!("failed building HTTP worker control client: {err}"))

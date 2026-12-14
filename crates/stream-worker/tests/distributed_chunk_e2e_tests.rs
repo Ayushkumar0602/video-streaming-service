@@ -693,6 +693,7 @@ async fn distributed_chunk_concurrent_cas_fan_in_race_creates_exactly_one_stitch
                 height: 360,
                 bitrate_kbps: 800,
                 fps: Some(24),
+                fps_rational: None,
             }],
             ..Default::default()
         })
@@ -963,6 +964,7 @@ async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_
             height: 360,
             bitrate_kbps: 800,
             fps: Some(24),
+            fps_rational: None,
         }],
         ..Default::default()
     })
@@ -983,6 +985,7 @@ async fn distributed_chunk_rejects_duplicate_chunk_index_and_uses_authoritative_
             height: 360,
             bitrate_kbps: 800,
             fps: Some(24),
+            fps_rational: None,
         }],
         ..Default::default()
     })
@@ -1211,6 +1214,7 @@ async fn distributed_chunk_honors_split_target_fps_geometry_and_rejects_traversa
                         bitrate_kbps: 800,
                         audio_kbps: None,
                         fps: Some(30),
+                        fps_rational: None,
                         chunk_rel_paths: vec![std::path::PathBuf::from("out_0000/video_360p.mp4")],
                     }],
                 },

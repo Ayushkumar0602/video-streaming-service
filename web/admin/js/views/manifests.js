@@ -28,7 +28,7 @@ export function bindManifestsView(ctx) {
 }
 
 export async function refreshManifestsAndAudit(ctx) {
-  const canManifest = ctx.state.whoami?.permissions?.manage_manifests !== false;
+  const canManifest = ctx.state.whoami?.permissions?.manage_manifests === true;
   const tasks = [ctx.api.listAuditEvents(80)];
   if (canManifest) {
     tasks.push(ctx.api.getManifestYaml(), ctx.api.listRevisions());
@@ -68,7 +68,7 @@ async function submitYamlManifest(ctx, dryRun) {
 function renderRevisions(revs, whoami) {
   const tbody = el('mf-revisions-tbody');
   if (!tbody) return;
-  const canManage = whoami?.permissions?.manage_manifests !== false;
+  const canManage = whoami?.permissions?.manage_manifests === true;
   if (!revs.length) {
     tbody.innerHTML = `<tr><td colspan="5" class="muted center-cell">No manifest revisions stored yet.</td></tr>`;
     return;

@@ -67,32 +67,37 @@ impl ComputeDispatchBridge {
     /// Creates a [`ComputeDispatchBridge`] enforcing `allow_private_endpoints` on all
     /// outbound executor endpoints and bounded to [`DEFAULT_MAX_CONCURRENT_DISPATCHES`].
     pub fn new(allow_private_endpoints: bool) -> Self {
-        let shared_http = build_compute_http_client(allow_private_endpoints, None)
-            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::try_new(allow_private_endpoints)
+            .expect("failed to initialize SSRF-safe ComputeDispatchBridge")
+    }
+
+    /// Fallible constructor for [`ComputeDispatchBridge`], failing closed on HTTP client errors.
+    pub fn try_new(allow_private_endpoints: bool) -> CoreResult<Self> {
+        let shared_http = build_compute_http_client(allow_private_endpoints, None)?;
         let webhook_timeout_secs = configured_webhook_timeout_secs();
         let webhook_http = build_compute_http_client_with_timeout(
             allow_private_endpoints,
             None,
             webhook_timeout_secs,
-        )
-        .unwrap_or_else(|_| shared_http.clone());
+        )?;
         let incluster_http = if !allow_private_endpoints {
-            build_compute_http_client(true, None).ok().map(Arc::new)
+            Some(Arc::new(build_compute_http_client(true, None)?))
         } else {
             None
         };
-        Self {
+        let aws_creds = Arc::new(AwsCredentialChain::try_new()?);
+        Ok(Self {
             allow_private_endpoints,
             webhook_signing_secret: env_non_empty("STREAM_DISPATCH_WEBHOOK_SECRET"),
             semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DISPATCHES)),
             metrics: Arc::new(NoopMetricsRecorder),
             diagnostics_logs: None,
-            aws_creds: Arc::new(AwsCredentialChain::new()),
+            aws_creds,
             k8s_token_source: KubernetesTokenSource::in_cluster_default(),
             shared_http: Arc::new(shared_http),
             webhook_http: Arc::new(webhook_http),
             incluster_http,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -189,7 +194,12 @@ impl ComputeDispatchBridge {
                     memory_limit: spec.k8s_memory_limit.clone(),
                     ephemeral_storage_request: spec.k8s_ephemeral_storage_request.clone(),
                     ephemeral_storage_limit: spec.k8s_ephemeral_storage_limit.clone(),
-                    scratch_mount_path: None,
+                    scratch_mount_path: spec
+                        .k8s_scratch_dir_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
                     scratch_dir_env: spec.k8s_scratch_dir_env.clone(),
                     scratch_size_limit: spec.k8s_scratch_size_limit.clone(),
                     node_selector: spec.k8s_node_selector.clone(),

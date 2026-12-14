@@ -503,12 +503,7 @@ impl StorageBackend for OpenDalStorage {
     }
 
     async fn delete_prefix(&self, prefix: &str) -> CoreResult<()> {
-        let normalized = prefix.trim_start_matches('/');
-        if normalized.is_empty() {
-            return Err(CoreError::Validation(
-                "storage delete prefix must not be empty".into(),
-            ));
-        }
+        let normalized = normalize_delete_prefix(prefix)?;
         self.op
             .delete_with(normalized)
             .recursive(true)
@@ -824,12 +819,7 @@ impl StorageBackend for OpenDalStorage {
     }
 
     async fn delete_prefix_reclaimed_bytes(&self, prefix: &str) -> CoreResult<u64> {
-        let normalized = prefix.trim_start_matches('/');
-        if normalized.is_empty() {
-            return Err(CoreError::Validation(
-                "storage delete prefix must not be empty".into(),
-            ));
-        }
+        let normalized = normalize_delete_prefix(prefix)?;
         let mut reclaimed: u64 = 0;
         if let Ok(mut lister) = self.op.lister_with(normalized).recursive(true).await {
             while let Some(entry_res) = lister.next().await {
@@ -945,6 +935,25 @@ pub(crate) fn validate_read_range(
             }
         }
     }
+}
+
+pub(crate) fn normalize_delete_prefix(prefix: &str) -> CoreResult<&str> {
+    let trimmed = prefix.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed
+            .split(['/', '\\'])
+            .any(|seg| seg == ".." || seg == ".")
+        || trimmed.bytes().any(|b| {
+            matches!(b, b'\\' | b'?' | b'#' | b'&' | b'=')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        })
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid object storage delete prefix: '{prefix}'"
+        )));
+    }
+    Ok(trimmed)
 }
 
 pub(crate) fn normalize_key(key: &str) -> CoreResult<&str> {

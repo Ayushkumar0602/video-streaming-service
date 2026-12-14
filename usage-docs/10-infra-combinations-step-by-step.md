@@ -51,13 +51,16 @@ This guide gives **12 complete, step-by-step infrastructure combinations** rangi
 **Architecture:** Single beefy VM (`c7i.2xlarge` or DigitalOcean/Hetzner host) running isolated non-root containers (`10001:10001`), read-only filesystems, shared PostgreSQL 16, MinIO/S3, and Nginx TLS termination.
 
 ### Step-by-Step Setup
-1. **Export shared 32-byte secrets and TLS Postgres DSN (must match across `control-plane` and `playback`):**
+1. **Provision PostgreSQL TLS certs (or point `STREAM_DATABASE__URL` at RDS) and export matching 32-byte secrets (must match across `control-plane` and `playback`):**
    ```bash
+   mkdir -p certs && openssl req -x509 -nodes -newkey rsa:2048 -keyout certs/server.key \
+     -out certs/server.crt -days 365 -subj '/CN=postgres' && chmod 600 certs/server.key && chown 70:70 certs/server.key
    export STREAM_MASTER_KEY="$(openssl rand -hex 32)"
    export STREAM_WORKER_CONTROL_TOKEN="$(openssl rand -hex 32)"
    export STREAM_AUTH__PLAYBACK_SIGNING_SECRET="$(openssl rand -hex 32)"
-   # Enforce TLS when connecting to managed/external PostgreSQL in hardened Compose deployments:
-   export STREAM_DATABASE__URL="postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require"
+   export STREAM_ADMIN_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
+   # Enforce TLS Postgres in hardened Compose deployments:
+   export STREAM_DATABASE_URL="postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require"
    ```
 2. **Launch the 3-plane hardened compose stack:**
    ```bash
@@ -69,10 +72,7 @@ This guide gives **12 complete, step-by-step infrastructure combinations** rangi
      listen 443 ssl http2;
      server_name video.example.com;
 
-     location ~ ^/streams/.*/encryption\.key$ {
-       proxy_pass http://control-plane:8080;
-     }
-     location ~ ^/(streams/|watch/|v1/videos/[^/]+/abr-config) {
+     location ~ ^/(streams/|watch/|v1/videos/[^/]+/abr-config$) {
        proxy_pass http://playback:8080;
      }
      location / {
@@ -120,7 +120,7 @@ flowchart TB
    - `control-plane` image: `ghcr.io/ayushkumar0602/video-streaming-service-control-plane:main`
    - `playback` image: `ghcr.io/ayushkumar0602/video-streaming-service-playback:main`
    - `worker` image: `ghcr.io/ayushkumar0602/video-streaming-service-worker:main` with `command: ["--mode", "worker"]` (do **not** repeat `"stream-worker"`).
-   - Set `STREAM_STORAGE__EDGE_SIGNING_MODE=presigned_get`, `STREAM_AUTH__ALLOW_PUBLIC_STREAMS=false`, `STREAM_SECURITY__HARDENED=true`, `STREAM_SERVER__RATE_LIMIT_RPS=60`.
+   - Set `STREAM_STORAGE__EDGE_SIGNING_MODE=presigned_get`, `STREAM_AUTH__ALLOW_PUBLIC_STREAMS=false`, `STREAM_SECURITY__HARDENED=true`, `STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN=false`, `STREAM_SERVER__RATE_LIMIT_RPS=60`.
 4. **Configure ALB Listener Rules:**
    - Rule priority 1: `/streams/*` (including `/streams/*/encryption.key`), `/watch/*`, `/v1/videos/*/abr-config` -> Playback Target Group
    - Default action: -> Control Plane Target Group (keep Admin ALB internal/VPN-protected when `public_expose_admin=false`).

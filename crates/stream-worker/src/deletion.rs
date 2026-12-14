@@ -70,7 +70,13 @@ impl VideoDeletionSubService {
         match self.execute_purge(&job).await {
             Ok(reclaimed_bytes) => {
                 self.metadata
-                    .complete_deletion_job(&job.id, &job.video_id, reclaimed_bytes, now)
+                    .complete_deletion_job_fenced(
+                        &job.id,
+                        &job.video_id,
+                        reclaimed_bytes,
+                        job.attempts,
+                        now,
+                    )
                     .await?;
                 self.metrics
                     .record_deletion_job("completed", reclaimed_bytes);
@@ -130,7 +136,7 @@ impl VideoDeletionSubService {
                         "video deletion job exhausted retries; moving to dead_letter"
                     );
                     self.metadata
-                        .dead_letter_deletion_job(&job.id, &err_msg, now)
+                        .dead_letter_deletion_job_fenced(&job.id, job.attempts, &err_msg, now)
                         .await?;
                     self.metrics.record_deletion_job("dead_letter", 0);
                     let _ = self
@@ -191,7 +197,7 @@ impl VideoDeletionSubService {
                         "video deletion job failed transiently; scheduling exponential backoff"
                     );
                     self.metadata
-                        .fail_deletion_job(&job.id, &err_msg, next_retry, now)
+                        .fail_deletion_job_fenced(&job.id, job.attempts, &err_msg, next_retry, now)
                         .await?;
                     self.metrics.record_deletion_job("failed", 0);
                     let _ = self

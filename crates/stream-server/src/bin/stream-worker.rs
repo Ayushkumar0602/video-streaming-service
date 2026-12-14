@@ -17,7 +17,7 @@ use stream_worker::resolve_worker_control_token_from_env;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "stream-worker",
     version,
@@ -51,6 +51,23 @@ struct Cli {
     /// Worker control bearer token for Control Plane `/v1/internal/workers/*` (`STREAM_WORKER_CONTROL_TOKEN`).
     #[arg(long)]
     control_token: Option<String>,
+}
+
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("config", &self.config)
+            .field("mode", &self.mode)
+            .field("job_id", &self.job_id)
+            .field("claim_next", &self.claim_next)
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("control_plane_url", &self.control_plane_url)
+            .field(
+                "control_token",
+                &self.control_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 fn parse_worker_mode(raw: &str) -> Result<ServerMode, String> {

@@ -6,7 +6,7 @@ import {
   normalizeBaseUrl,
   saveStoredSession,
 } from './api.js';
-import { bindTimelineDrawer } from './components/drawer.js';
+import { bindTimelineDrawer, closeTimelineDrawer } from './components/drawer.js';
 import { bindAccessView, refreshAccessData } from './views/access.js';
 import { bindComputeView, refreshCompute } from './views/compute.js';
 import { bindDiagnosticsView, refreshDiagnostics } from './views/diagnostics.js';
@@ -49,6 +49,7 @@ const state = {
   workers: [],
   tenantQuotas: [],
   confirmCallback: null,
+  refreshSeq: 0,
 };
 
 const api = new AdminApiClient(() => ({ apiBase: state.apiBase, token: state.token }), {
@@ -90,6 +91,7 @@ function openConfirmModal(title, body, onConfirm) {
 
 function switchSection(name) {
   state.activeSection = name;
+  state.refreshSeq += 1;
   document.querySelectorAll('.side-nav-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-section') === name);
   });
@@ -132,7 +134,7 @@ function updateLivePulseBar(overview) {
   el('pulse-outbox-btn')?.classList.toggle('pulse-alert', outFailed > 0);
 }
 
-async function refreshCoreTelemetry() {
+async function refreshCoreTelemetry(reqSeq = state.refreshSeq) {
   const [overview, jobs, storageStatus, uploadsRes, workersRes] = await Promise.allSettled([
     api.getOverview(),
     api.listJobs('', 40),
@@ -140,6 +142,7 @@ async function refreshCoreTelemetry() {
     api.listUploads('active', 12),
     api.listWorkers(100),
   ]);
+  if (reqSeq !== state.refreshSeq || !state.authenticated) return false;
   if (overview.status !== 'fulfilled') {
     throw overview.reason;
   }
@@ -157,11 +160,17 @@ async function refreshCoreTelemetry() {
 
   updateLivePulseBar(ov);
   renderOverview(ctx, ov, state.jobs, state.uploads, state.workers);
+  return true;
 }
 
 async function refreshActiveSection() {
-  await refreshCoreTelemetry();
-  switch (state.activeSection) {
+  const reqSeq = ++state.refreshSeq;
+  const section = state.activeSection;
+  const fresh = await refreshCoreTelemetry(reqSeq);
+  if (!fresh || reqSeq !== state.refreshSeq || section !== state.activeSection || !state.authenticated) {
+    return;
+  }
+  switch (section) {
     case 'uploads':
       await refreshUploads(ctx);
       break;
@@ -238,9 +247,30 @@ function handleSessionUnauthorized(message) {
 function signOut() {
   stopPolling();
   clearStoredSession();
+  state.refreshSeq += 1;
   state.authenticated = false;
   state.token = '';
   state.whoami = null;
+  state.overview = null;
+  state.jobs = [];
+  state.uploads = [];
+  state.storageStatus = null;
+  state.storageProfiles = [];
+  state.editingProfileId = null;
+  state.runtimePolicy = null;
+  state.authPolicy = null;
+  state.apiKeys = [];
+  state.workers = [];
+  state.tenantQuotas = [];
+  state.confirmCallback = null;
+  closeTimelineDrawer();
+  el('create-key-modal')?.classList.add('hidden');
+  el('reveal-key-modal')?.classList.add('hidden');
+  if (el('reveal-key-secret')) el('reveal-key-secret').textContent = '';
+  el('confirm-modal')?.classList.add('hidden');
+  el('sp-form-card')?.classList.add('hidden');
+  if (el('sp-access-key')) el('sp-access-key').value = '';
+  if (el('sp-secret-key')) el('sp-secret-key').value = '';
   const errBox = el('login-error');
   if (errBox) {
     errBox.textContent = '';

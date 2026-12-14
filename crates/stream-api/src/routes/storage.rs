@@ -23,7 +23,7 @@ use crate::state::{
 use crate::AppState;
 
 /// Request payload for testing or configuring Cloudflare R2 credentials at runtime.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct R2ConfigRequest {
     pub account_id: Option<String>,
     pub endpoint: Option<String>,
@@ -42,6 +42,25 @@ pub struct R2ConfigRequest {
     pub delete_raw_after_ready: bool,
     #[serde(default = "default_make_active")]
     pub make_active: bool,
+}
+
+impl std::fmt::Debug for R2ConfigRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2ConfigRequest")
+            .field("account_id", &self.account_id)
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &"[redacted]")
+            .field("secret_access_key", &"[redacted]")
+            .field("public_base_url", &self.public_base_url)
+            .field("upload_mode", &self.upload_mode)
+            .field("edge_delivery", &self.edge_delivery)
+            .field("signed_url_ttl_secs", &self.signed_url_ttl_secs)
+            .field("delete_raw_after_ready", &self.delete_raw_after_ready)
+            .field("make_active", &self.make_active)
+            .finish()
+    }
 }
 
 fn default_make_active() -> bool {
@@ -129,7 +148,7 @@ pub struct UpsertProfileQuery {
 }
 
 /// Payload accepted by `PUT /v1/storage/profiles/{id}` and `POST /v1/storage/profiles/test`.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct StorageProfileRequest {
     pub id: Option<String>,
     pub tenant_id: Option<String>,
@@ -155,6 +174,30 @@ pub struct StorageProfileRequest {
     #[serde(default = "default_make_active")]
     pub enabled: bool,
     pub expected_version: Option<i64>,
+}
+
+impl std::fmt::Debug for StorageProfileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageProfileRequest")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("provider", &self.provider)
+            .field("account_id", &self.account_id)
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &"[redacted]")
+            .field("secret_access_key", &"[redacted]")
+            .field("public_base_url", &self.public_base_url)
+            .field("upload_mode", &self.upload_mode)
+            .field("edge_delivery", &self.edge_delivery)
+            .field("signed_url_ttl_secs", &self.signed_url_ttl_secs)
+            .field("delete_raw_after_ready", &self.delete_raw_after_ready)
+            .field("is_default_upload", &self.is_default_upload)
+            .field("enabled", &self.enabled)
+            .field("expected_version", &self.expected_version)
+            .finish()
+    }
 }
 
 fn default_r2_provider() -> String {

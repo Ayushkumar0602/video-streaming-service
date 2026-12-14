@@ -2004,121 +2004,7 @@ impl MetadataStore for PostgresMetadataStore {
             ));
         }
 
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let row = sqlx::query(
-            "SELECT
-                j.id AS job_id,
-                j.video_id,
-                j.status,
-                j.claimed_by,
-                j.max_attempts,
-                j.job_kind,
-                j.parent_job_id,
-                j.chunk_index,
-                j.created_at,
-                v.status AS video_status
-             FROM jobs j
-             INNER JOIN videos v ON v.id = j.video_id
-             WHERE j.id = $1
-             FOR UPDATE OF j",
-        )
-        .bind(job_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
-
-        let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
-        let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
-        let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
-        let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
-        validate_admin_job_retry_preconditions(
-            job_id,
-            &job_status,
-            claimed_by.as_deref(),
-            &video_id,
-            &video_status,
-        )?;
-
-        let new_dispatch_gen: i32 = sqlx::query_scalar(
-            "UPDATE jobs
-             SET status = 'pending',
-                 attempts = 0,
-                 claimed_by = NULL,
-                 lease_expires_at = NULL,
-                 next_run_at = $1,
-                 last_error = NULL,
-                 dispatch_generation = dispatch_generation + 1,
-                 updated_at = $1
-             WHERE id = $2
-               AND (
-                   status IN ('dead', 'failed', 'cancelled')
-                   OR (status IN ('pending', 'queued') AND (claimed_by IS NULL OR BTRIM(claimed_by) = ''))
-               )
-             RETURNING dispatch_generation",
-        )
-        .bind(now)
-        .bind(job_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| {
-            CoreError::Conflict(format!(
-                "job '{job_id}' state changed concurrently during retry"
-            ))
-        })?;
-
-        sqlx::query(
-            "UPDATE videos
-             SET status = 'processing',
-                 stage_detail = 'queued_for_retry',
-                 progress_pct = 0,
-                 error_message = NULL,
-                 updated_at = $1
-             WHERE id = $2 AND status NOT IN ('deleted', 'deleting', 'ready')",
-        )
-        .bind(now)
-        .bind(&video_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        sqlx::query("SELECT pg_notify('job_enqueued', $1)")
-            .bind(job_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-
-        let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
-        let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
-        let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
-        let chunk_index_raw: Option<i32> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
-        let chunk_index = chunk_index_raw
-            .map(|v| i32_to_u32(v, "chunk_index"))
-            .transpose()?;
-        let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_sqlx_err)?;
-
-        Ok(AdminJobRecord {
-            job_id: job_id.to_string(),
-            video_id,
-            status: "queued".to_string(),
-            attempt: 0,
-            max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
-            claimed_by: None,
-            lease_expires_at: None,
-            last_error: None,
-            stage_detail: Some("queued_for_retry".to_string()),
-            progress_pct: 0,
-            created_at,
-            updated_at: now,
-            is_lease_expired: false,
-            job_kind,
-            parent_job_id,
-            chunk_index,
-            dispatch_generation: i32_to_u32(new_dispatch_gen, "dispatch_generation")?,
-        })
+        retry_pg_transient(|| self.retry_admin_job_once(job_id, now)).await
     }
 
     async fn cancel_admin_job(
@@ -2132,113 +2018,7 @@ impl MetadataStore for PostgresMetadataStore {
             ));
         }
 
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let row = sqlx::query(
-            "SELECT
-                j.id AS job_id,
-                j.video_id,
-                j.status,
-                j.attempts,
-                j.max_attempts,
-                j.claimed_by,
-                j.last_error,
-                j.job_kind,
-                j.parent_job_id,
-                j.chunk_index,
-                j.dispatch_generation,
-                j.created_at,
-                v.status AS video_status,
-                v.stage_detail,
-                COALESCE(v.progress_pct, 0) AS progress_pct
-             FROM jobs j
-             INNER JOIN videos v ON v.id = j.video_id
-             WHERE j.id = $1
-             FOR UPDATE OF j",
-        )
-        .bind(job_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
-
-        let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
-        let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
-        validate_admin_job_cancel_preconditions(job_id, &job_status)?;
-
-        let updated_job = sqlx::query(
-            "UPDATE jobs
-             SET status = 'cancelled',
-                 lease_expires_at = NULL,
-                 last_error = COALESCE(last_error, 'cancelled by admin'),
-                 updated_at = $1
-             WHERE id = $2 AND status IN ('pending', 'queued', 'leased', 'running')",
-        )
-        .bind(now)
-        .bind(job_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        if updated_job.rows_affected() != 1 {
-            return Err(CoreError::Conflict(format!(
-                "job '{job_id}' state changed concurrently during cancel"
-            )));
-        }
-
-        let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
-        let mut stage_detail: Option<String> = row.try_get("stage_detail").map_err(map_sqlx_err)?;
-        if matches!(video_status.as_str(), "queued" | "processing") {
-            sqlx::query(
-                "UPDATE videos
-                 SET status = 'failed',
-                     stage_detail = 'cancelled',
-                     error_message = 'job cancelled by admin',
-                     updated_at = $1
-                 WHERE id = $2 AND status IN ('queued', 'processing')",
-            )
-            .bind(now)
-            .bind(&video_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            stage_detail = Some("cancelled".to_string());
-        }
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-
-        let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
-        let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
-        let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
-        let progress_raw: i32 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
-        let existing_error: Option<String> = row.try_get("last_error").map_err(map_sqlx_err)?;
-        let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
-        let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
-        let chunk_index_raw: Option<i32> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
-        let chunk_index = chunk_index_raw
-            .map(|v| i32_to_u32(v, "chunk_index"))
-            .transpose()?;
-        let dispatch_gen_raw: i32 = row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
-        let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_sqlx_err)?;
-
-        Ok(AdminJobRecord {
-            job_id: job_id.to_string(),
-            video_id,
-            status: "cancelled".to_string(),
-            attempt: i32_to_u32(attempts_raw, "attempts")?,
-            max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
-            claimed_by,
-            lease_expires_at: None,
-            last_error: existing_error.or_else(|| Some("cancelled by admin".to_string())),
-            stage_detail,
-            progress_pct: i32_to_u8(progress_raw, "progress_pct")?,
-            created_at,
-            updated_at: now,
-            is_lease_expired: false,
-            job_kind,
-            parent_job_id,
-            chunk_index,
-            dispatch_generation: i32_to_u32(dispatch_gen_raw, "dispatch_generation")?,
-        })
+        retry_pg_transient(|| self.cancel_admin_job_once(job_id, now)).await
     }
 
     async fn list_api_keys(&self) -> CoreResult<Vec<ApiKeyRecord>> {
@@ -2576,13 +2356,13 @@ impl MetadataStore for PostgresMetadataStore {
         let mut tx = self.begin_tx().await?;
         let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
 
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE deletion_jobs
              SET status = 'completed',
                  reclaimed_bytes = $1,
                  last_error = NULL,
                  updated_at = $2
-             WHERE id = $3",
+             WHERE id = $3 AND status NOT IN ('completed', 'dead_letter')",
         )
         .bind(reclaimed_i64)
         .bind(finished_at)
@@ -2590,6 +2370,57 @@ impl MetadataStore for PostgresMetadataStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+
+        if res.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE videos
+                 SET status = 'deleted',
+                     updated_at = $1
+                 WHERE id = $2",
+            )
+            .bind(finished_at)
+            .bind(video_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn complete_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        video_id: &str,
+        reclaimed_bytes: u64,
+        expected_attempts: u32,
+        finished_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let mut tx = self.begin_tx().await?;
+        let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
+        let expected_i32 = u32_to_i32(expected_attempts, "expected_attempts")?;
+
+        let updated = sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'completed',
+                 reclaimed_bytes = $1,
+                 last_error = NULL,
+                 updated_at = $2
+             WHERE id = $3 AND status = 'processing' AND attempts = $4",
+        )
+        .bind(reclaimed_i64)
+        .bind(finished_at)
+        .bind(job_id)
+        .bind(expected_i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if updated.rows_affected() != 1 {
+            return Err(CoreError::Conflict(format!(
+                "deletion job '{job_id}' attempt {expected_attempts} lease expired or state changed"
+            )));
+        }
 
         sqlx::query(
             "UPDATE videos
@@ -2620,7 +2451,7 @@ impl MetadataStore for PostgresMetadataStore {
                  last_error = $1,
                  next_retry_at = $2,
                  updated_at = $3
-             WHERE id = $4",
+             WHERE id = $4 AND status NOT IN ('completed', 'dead_letter')",
         )
         .bind(error)
         .bind(next_retry_at)
@@ -2629,6 +2460,39 @@ impl MetadataStore for PostgresMetadataStore {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn fail_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        expected_attempts: u32,
+        error: &str,
+        next_retry_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let expected_i32 = u32_to_i32(expected_attempts, "expected_attempts")?;
+        let updated = sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'failed',
+                 last_error = $1,
+                 next_retry_at = $2,
+                 updated_at = $3
+             WHERE id = $4 AND status = 'processing' AND attempts = $5",
+        )
+        .bind(error)
+        .bind(next_retry_at)
+        .bind(updated_at)
+        .bind(job_id)
+        .bind(expected_i32)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if updated.rows_affected() != 1 {
+            return Err(CoreError::Conflict(format!(
+                "deletion job '{job_id}' attempt {expected_attempts} lease expired or state changed"
+            )));
+        }
         Ok(())
     }
 
@@ -2643,7 +2507,7 @@ impl MetadataStore for PostgresMetadataStore {
              SET status = 'dead_letter',
                  last_error = $1,
                  updated_at = $2
-             WHERE id = $3",
+             WHERE id = $3 AND status NOT IN ('completed', 'dead_letter')",
         )
         .bind(error)
         .bind(updated_at)
@@ -2651,6 +2515,36 @@ impl MetadataStore for PostgresMetadataStore {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn dead_letter_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        expected_attempts: u32,
+        error: &str,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let expected_i32 = u32_to_i32(expected_attempts, "expected_attempts")?;
+        let updated = sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'dead_letter',
+                 last_error = $1,
+                 updated_at = $2
+             WHERE id = $3 AND status = 'processing' AND attempts = $4",
+        )
+        .bind(error)
+        .bind(updated_at)
+        .bind(job_id)
+        .bind(expected_i32)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if updated.rows_affected() != 1 {
+            return Err(CoreError::Conflict(format!(
+                "deletion job '{job_id}' attempt {expected_attempts} lease expired or state changed"
+            )));
+        }
         Ok(())
     }
 
@@ -3625,13 +3519,280 @@ impl PostgresMetadataStore {
 }
 
 impl PostgresMetadataStore {
+    async fn retry_admin_job_once(
+        &self,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<AdminJobRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let _ = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM videos WHERE id = (SELECT video_id FROM jobs WHERE id = $1) FOR UPDATE",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let row = sqlx::query(
+            "SELECT
+                j.id AS job_id,
+                j.video_id,
+                j.status,
+                j.claimed_by,
+                j.max_attempts,
+                j.job_kind,
+                j.parent_job_id,
+                j.chunk_index,
+                j.created_at,
+                v.status AS video_status
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE j.id = $1
+             FOR UPDATE OF j",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
+
+        let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
+        let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+        let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
+        let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
+        validate_admin_job_retry_preconditions(
+            job_id,
+            &job_status,
+            claimed_by.as_deref(),
+            &video_id,
+            &video_status,
+        )?;
+
+        let new_dispatch_gen: i32 = sqlx::query_scalar(
+            "UPDATE jobs
+             SET status = 'pending',
+                 attempts = 0,
+                 claimed_by = NULL,
+                 lease_expires_at = NULL,
+                 next_run_at = $1,
+                 last_error = NULL,
+                 dispatch_generation = dispatch_generation + 1,
+                 updated_at = $1
+             WHERE id = $2
+               AND (
+                   status IN ('dead', 'failed', 'cancelled')
+                   OR (status IN ('pending', 'queued') AND (claimed_by IS NULL OR BTRIM(claimed_by) = ''))
+               )
+             RETURNING dispatch_generation",
+        )
+        .bind(now)
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| {
+            CoreError::Conflict(format!(
+                "job '{job_id}' state changed concurrently during retry"
+            ))
+        })?;
+
+        sqlx::query(
+            "UPDATE videos
+             SET status = 'processing',
+                 stage_detail = 'queued_for_retry',
+                 progress_pct = 0,
+                 error_message = NULL,
+                 updated_at = $1
+             WHERE id = $2 AND status NOT IN ('deleted', 'deleting', 'ready')",
+        )
+        .bind(now)
+        .bind(&video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("SELECT pg_notify('job_enqueued', $1)")
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+        let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
+        let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
+        let chunk_index_raw: Option<i32> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
+        let chunk_index = chunk_index_raw
+            .map(|v| i32_to_u32(v, "chunk_index"))
+            .transpose()?;
+        let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_sqlx_err)?;
+
+        Ok(AdminJobRecord {
+            job_id: job_id.to_string(),
+            video_id,
+            status: "queued".to_string(),
+            attempt: 0,
+            max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
+            claimed_by: None,
+            lease_expires_at: None,
+            last_error: None,
+            stage_detail: Some("queued_for_retry".to_string()),
+            progress_pct: 0,
+            created_at,
+            updated_at: now,
+            is_lease_expired: false,
+            job_kind,
+            parent_job_id,
+            chunk_index,
+            dispatch_generation: i32_to_u32(new_dispatch_gen, "dispatch_generation")?,
+        })
+    }
+
+    async fn cancel_admin_job_once(
+        &self,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<AdminJobRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let _ = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM videos WHERE id = (SELECT video_id FROM jobs WHERE id = $1) FOR UPDATE",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let row = sqlx::query(
+            "SELECT
+                j.id AS job_id,
+                j.video_id,
+                j.status,
+                j.attempts,
+                j.max_attempts,
+                j.claimed_by,
+                j.last_error,
+                j.job_kind,
+                j.parent_job_id,
+                j.chunk_index,
+                j.dispatch_generation,
+                j.created_at,
+                v.status AS video_status,
+                v.stage_detail,
+                COALESCE(v.progress_pct, 0) AS progress_pct
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE j.id = $1
+             FOR UPDATE OF j",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("job '{job_id}'")))?;
+
+        let video_id: String = row.try_get("video_id").map_err(map_sqlx_err)?;
+        let job_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+        validate_admin_job_cancel_preconditions(job_id, &job_status)?;
+
+        let updated_job = sqlx::query(
+            "UPDATE jobs
+             SET status = 'cancelled',
+                 lease_expires_at = NULL,
+                 last_error = COALESCE(last_error, 'cancelled by admin'),
+                 updated_at = $1
+             WHERE id = $2 AND status IN ('pending', 'queued', 'leased', 'running')",
+        )
+        .bind(now)
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if updated_job.rows_affected() != 1 {
+            return Err(CoreError::Conflict(format!(
+                "job '{job_id}' state changed concurrently during cancel"
+            )));
+        }
+
+        let video_status: String = row.try_get("video_status").map_err(map_sqlx_err)?;
+        let mut stage_detail: Option<String> = row.try_get("stage_detail").map_err(map_sqlx_err)?;
+        if matches!(video_status.as_str(), "queued" | "processing") {
+            sqlx::query(
+                "UPDATE videos
+                 SET status = 'failed',
+                     stage_detail = 'cancelled',
+                     error_message = 'job cancelled by admin',
+                     updated_at = $1
+                 WHERE id = $2 AND status IN ('queued', 'processing')",
+            )
+            .bind(now)
+            .bind(&video_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            stage_detail = Some("cancelled".to_string());
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
+        let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+        let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
+        let progress_raw: i32 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
+        let existing_error: Option<String> = row.try_get("last_error").map_err(map_sqlx_err)?;
+        let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
+        let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
+        let chunk_index_raw: Option<i32> = row.try_get("chunk_index").map_err(map_sqlx_err)?;
+        let chunk_index = chunk_index_raw
+            .map(|v| i32_to_u32(v, "chunk_index"))
+            .transpose()?;
+        let dispatch_gen_raw: i32 = row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
+        let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_sqlx_err)?;
+
+        Ok(AdminJobRecord {
+            job_id: job_id.to_string(),
+            video_id,
+            status: "cancelled".to_string(),
+            attempt: i32_to_u32(attempts_raw, "attempts")?,
+            max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
+            claimed_by,
+            lease_expires_at: None,
+            last_error: existing_error.or_else(|| Some("cancelled by admin".to_string())),
+            stage_detail,
+            progress_pct: i32_to_u8(progress_raw, "progress_pct")?,
+            created_at,
+            updated_at: now,
+            is_lease_expired: false,
+            job_kind,
+            parent_job_id,
+            chunk_index,
+            dispatch_generation: i32_to_u32(dispatch_gen_raw, "dispatch_generation")?,
+        })
+    }
+
     async fn save_renditions_once(
         &self,
         video_id: &str,
         renditions: &[Rendition],
     ) -> CoreResult<()> {
         let mut tx = self.begin_tx().await?;
-        let vrow = sqlx::query("SELECT tenant_id, status FROM videos WHERE id = $1")
+        let now = Utc::now();
+        let initial_tenant: Option<Option<String>> =
+            sqlx::query_scalar("SELECT tenant_id FROM videos WHERE id = $1")
+                .bind(video_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let Some(initial_tenant) = initial_tenant else {
+            return Err(CoreError::NotFound(format!("video '{video_id}'")));
+        };
+        let scoped_initial = initial_tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Lock tenant_usage_counters BEFORE videos FOR UPDATE to prevent AB-BA deadlocks.
+        adjust_tenant_storage_pg_tx(&mut tx, scoped_initial, 0, None, now).await?;
+
+        let vrow = sqlx::query("SELECT tenant_id, status FROM videos WHERE id = $1 FOR UPDATE")
             .bind(video_id)
             .fetch_optional(&mut *tx)
             .await
@@ -3640,6 +3801,11 @@ impl PostgresMetadataStore {
 
         let tenant_id: Option<String> = vrow.try_get("tenant_id").map_err(map_sqlx_err)?;
         let status: String = vrow.try_get("status").map_err(map_sqlx_err)?;
+        if matches!(status.as_str(), "deleting" | "deleted") {
+            return Err(CoreError::Conflict(format!(
+                "video '{video_id}' is '{status}'; cannot save renditions"
+            )));
+        }
         let old_rend_bytes: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0)::BIGINT FROM renditions WHERE video_id = $1",
         )
@@ -3652,23 +3818,14 @@ impl PostgresMetadataStore {
             .filter_map(|r| r.size_bytes)
             .filter_map(|b| i64::try_from(b).ok())
             .fold(0i64, i64::saturating_add);
-        if !matches!(status.as_str(), "deleting" | "deleted") {
-            let delta = new_rend_bytes.saturating_sub(old_rend_bytes);
-            if delta != 0 {
-                let scoped = tenant_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                adjust_tenant_storage_pg_tx(&mut tx, scoped, delta, None, Utc::now()).await?;
-            }
+        let delta = new_rend_bytes.saturating_sub(old_rend_bytes);
+        if delta != 0 {
+            let scoped = tenant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            adjust_tenant_storage_pg_tx(&mut tx, scoped, delta, None, now).await?;
         }
-
-        let _exists: Option<String> =
-            sqlx::query_scalar("SELECT id FROM videos WHERE id = $1 FOR UPDATE")
-                .bind(video_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
 
         sqlx::query("DELETE FROM renditions WHERE video_id = $1")
             .bind(video_id)
@@ -4208,7 +4365,7 @@ fn transient_retry_delay_ms(attempt: u32) -> u64 {
     base_ms.saturating_add(x % 25)
 }
 
-async fn retry_pg_transient<T, F, Fut>(mut op: F) -> CoreResult<T>
+pub async fn retry_pg_transient<T, F, Fut>(mut op: F) -> CoreResult<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = CoreResult<T>>,
@@ -4376,7 +4533,8 @@ async fn adjust_tenant_storage_pg_tx(
              SET used_storage_bytes = used_storage_bytes + $1,
                  updated_at = $2
              WHERE tenant_id = $3
-               AND ($4::BIGINT IS NULL OR used_storage_bytes + $1 <= $4)
+               AND used_storage_bytes::NUMERIC + $1::NUMERIC <= 9223372036854775807::NUMERIC
+               AND ($4::BIGINT IS NULL OR used_storage_bytes::NUMERIC + $1::NUMERIC <= $4::NUMERIC)
              RETURNING used_storage_bytes",
         )
         .bind(delta_bytes)

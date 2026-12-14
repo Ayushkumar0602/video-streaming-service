@@ -212,6 +212,16 @@ pub fn build_chunk_video_args_with_hw_options(
 /// paths relative to the concat list file's directory (for example `out_0000/video_720p.mp4`)
 /// or canonical absolute paths so relative `output_dir` values work portably.
 pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> {
+    build_concat_list_content_in_dir(None, chunk_files)
+}
+
+/// Validates relative chunk paths against `base_dir` (when supplied) so symlinks are detected
+/// relative to the concat list directory rather than process CWD, and emits `ffmpeg -f concat`
+/// input file content.
+pub fn build_concat_list_content_in_dir(
+    base_dir: Option<&Path>,
+    chunk_files: &[PathBuf],
+) -> CoreResult<String> {
     if chunk_files.is_empty() {
         return Err(CoreError::Validation(
             "concat chunk list must not be empty".to_string(),
@@ -256,11 +266,15 @@ pub fn build_concat_list_content(chunk_files: &[PathBuf]) -> CoreResult<String> 
                 path.display()
             )));
         }
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let check_path = match base_dir {
+            Some(dir) => dir.join(path),
+            None => path.to_path_buf(),
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&check_path) {
             if meta.file_type().is_symlink() {
                 return Err(CoreError::Validation(format!(
                     "concat chunk path must not be a symbolic link: '{}'",
-                    path.display()
+                    check_path.display()
                 )));
             }
         }

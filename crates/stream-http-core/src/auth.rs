@@ -230,10 +230,9 @@ impl AuthPolicy for JwtAuthPolicy {
         let header: JwtHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_| CoreError::Unauthorized("invalid JWT header JSON".to_string()))?;
         if header.alg != "HS256" {
-            return Err(CoreError::Unauthorized(format!(
-                "unsupported JWT algorithm '{}'",
-                header.alg
-            )));
+            return Err(CoreError::Unauthorized(
+                "unsupported JWT algorithm".to_string(),
+            ));
         }
 
         let sig_bytes = decode_b64_url(sig_b64)
@@ -525,27 +524,24 @@ impl OidcJwksAuthPolicy {
 
         let resp = match self.http.get(&self.jwks_uri).send().await {
             Ok(resp) => resp,
-            Err(err) => {
+            Err(_) => {
                 record_miss();
-                return Err(CoreError::Unauthorized(format!(
-                    "failed fetching JWKS: {err}"
-                )));
+                return Err(CoreError::Unauthorized("failed fetching JWKS".to_string()));
             }
         };
         if !resp.status().is_success() {
             record_miss();
-            return Err(CoreError::Unauthorized(format!(
-                "JWKS endpoint returned HTTP {}",
-                resp.status()
-            )));
+            return Err(CoreError::Unauthorized(
+                "JWKS endpoint returned error".to_string(),
+            ));
         }
         const MAX_JWKS_BODY_BYTES: usize = 262_144;
         if let Some(len) = resp.content_length() {
             if len > MAX_JWKS_BODY_BYTES as u64 {
                 record_miss();
-                return Err(CoreError::Unauthorized(format!(
-                    "JWKS document exceeds {MAX_JWKS_BODY_BYTES} bytes limit"
-                )));
+                return Err(CoreError::Unauthorized(
+                    "JWKS document exceeds maximum size".to_string(),
+                ));
             }
         }
         let mut resp = resp;
@@ -555,26 +551,26 @@ impl OidcJwksAuthPolicy {
                 Ok(Some(chunk)) => {
                     if raw_body.len().saturating_add(chunk.len()) > MAX_JWKS_BODY_BYTES {
                         record_miss();
-                        return Err(CoreError::Unauthorized(format!(
-                            "JWKS document exceeds {MAX_JWKS_BODY_BYTES} bytes limit"
-                        )));
+                        return Err(CoreError::Unauthorized(
+                            "JWKS document exceeds maximum size".to_string(),
+                        ));
                     }
                     raw_body.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
-                Err(err) => {
+                Err(_) => {
                     record_miss();
-                    return Err(CoreError::Unauthorized(format!(
-                        "failed reading JWKS body: {err}"
-                    )));
+                    return Err(CoreError::Unauthorized(
+                        "failed reading JWKS body".to_string(),
+                    ));
                 }
             }
         }
         let doc: JwkSetDoc = match serde_json::from_slice(&raw_body) {
             Ok(doc) => doc,
-            Err(err) => {
+            Err(_) => {
                 record_miss();
-                return Err(CoreError::Unauthorized(format!("invalid JWKS JSON: {err}")));
+                return Err(CoreError::Unauthorized("invalid JWKS JSON".to_string()));
             }
         };
 
@@ -666,10 +662,9 @@ impl AuthPolicy for OidcJwksAuthPolicy {
         let header: JwtHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_| CoreError::Unauthorized("invalid JWT header JSON".to_string()))?;
         if header.alg != "RS256" {
-            return Err(CoreError::Unauthorized(format!(
-                "unsupported OIDC JWT algorithm '{}' (expected RS256)",
-                header.alg
-            )));
+            return Err(CoreError::Unauthorized(
+                "unsupported OIDC JWT algorithm (expected RS256)".to_string(),
+            ));
         }
 
         let pub_key = self.resolve_public_key(header.kid.as_deref()).await?;

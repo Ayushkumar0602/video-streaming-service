@@ -1151,3 +1151,27 @@ async fn live_aes128_and_h264_profile_propagation_work_in_ffmpeg_and_auto_packag
         assert!(!v360_pl.contains("IV=0x0x"));
     }
 }
+
+#[test]
+fn h264_codec_tag_for_profile_and_level_honors_probed_level() {
+    assert_eq!(
+        stream_media::h264_codec_tag_for_profile_and_level(
+            1280,
+            720,
+            Some(30.0),
+            Some("Main"),
+            Some(40),
+        ),
+        "avc1.4d4028"
+    );
+    assert_eq!(
+        stream_media::h264_codec_tag_for_profile_and_level(
+            640,
+            360,
+            Some(30.0),
+            Some("High"),
+            Some(-99),
+        ),
+        "avc1.64001e"
+    );
+}

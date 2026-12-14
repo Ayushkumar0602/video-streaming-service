@@ -123,32 +123,74 @@ fn is_sensitive_field_name(name: &str) -> bool {
 }
 
 fn scrub_diagnostic_secrets(raw: &str) -> String {
-    let mut out = raw.to_string();
+    let mut out = redact_url_userinfo_in_text(raw);
     for marker in [
-        "Bearer ",
+        "authorization:",
         "bearer ",
+        "basic ",
+        "x-api-key:",
         "token=",
         "signature=",
-        "Signature=",
-        "X-Amz-Signature=",
         "x-amz-signature=",
-        "X-Amz-Security-Token=",
         "x-amz-security-token=",
         "password=",
         "secret=",
         "api_key=",
     ] {
-        out = redact_marker_values(&out, marker);
+        out = redact_marker_values_ci(&out, marker);
     }
     out
 }
 
-fn redact_marker_values(input: &str, marker: &str) -> String {
+fn redact_url_userinfo_in_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
-    while let Some(rel) = input[cursor..].find(marker) {
+    while let Some(rel) = input[cursor..].find("://") {
+        let sep_idx = cursor + rel;
+        let auth_start = sep_idx + 3;
+        let auth_end = input[auth_start..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ';')
+            })
+            .map(|i| auth_start + i)
+            .unwrap_or(input.len());
+        let authority = &input[auth_start..auth_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            out.push_str(&input[cursor..auth_start]);
+            out.push_str("[redacted]");
+            out.push_str(&authority[at_idx..]);
+            cursor = auth_end;
+        } else {
+            out.push_str(&input[cursor..auth_end]);
+            cursor = auth_end;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_marker_values_ci(input: &str, marker_lower: &str) -> String {
+    let bytes = input.as_bytes();
+    let marker_bytes = marker_lower.as_bytes();
+    if marker_bytes.is_empty() || bytes.len() < marker_bytes.len() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor + marker_bytes.len() <= bytes.len() {
+        let Some(rel) = bytes[cursor..]
+            .windows(marker_bytes.len())
+            .position(|w| w.eq_ignore_ascii_case(marker_bytes))
+        else {
+            break;
+        };
         let start = cursor + rel;
-        let val_start = start + marker.len();
+        let mut val_start = start + marker_bytes.len();
+        if marker_lower.ends_with(':') {
+            while val_start < bytes.len() && bytes[val_start] == b' ' {
+                val_start += 1;
+            }
+        }
         out.push_str(&input[cursor..val_start]);
         let rest = &input[val_start..];
         let val_end = rest
@@ -296,8 +338,10 @@ mod tests {
                 target: "stream_api::routes::auth",
                 token = "super-secret-jwt-token",
                 api_key = "sk-live-secret-123",
-                auth_header = "Bearer my-bearer-secret",
-                "rejected https://cdn.example.com/seg.m4s?token=signed-pb-secret&Signature=aws-sig-secret"
+                auth_header = "BEARER my-bearer-secret",
+                basic_header = "Basic dXNlcjpwYXNz",
+                api_hdr = "X-Api-Key: hdr-secret-999",
+                "rejected postgres://dbuser:pg-pass-secret@db.internal:5432/vss and https://cdn.example.com/seg.m4s?TOKEN=signed-pb-secret&Signature=aws-sig-secret"
             );
         });
 
@@ -307,6 +351,9 @@ mod tests {
         assert!(!msg.contains("super-secret-jwt-token"), "{msg}");
         assert!(!msg.contains("sk-live-secret-123"), "{msg}");
         assert!(!msg.contains("my-bearer-secret"), "{msg}");
+        assert!(!msg.contains("dXNlcjpwYXNz"), "{msg}");
+        assert!(!msg.contains("hdr-secret-999"), "{msg}");
+        assert!(!msg.contains("pg-pass-secret"), "{msg}");
         assert!(!msg.contains("signed-pb-secret"), "{msg}");
         assert!(!msg.contains("aws-sig-secret"), "{msg}");
         assert!(msg.contains("[redacted]"), "{msg}");

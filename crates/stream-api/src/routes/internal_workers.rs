@@ -23,13 +23,14 @@ use stream_core::{
     is_aes128_encryption_mode, mint_job_token_with_lease, new_id, resolve_aes128_derivation_secret,
     resolve_effective_packaging_layout, verify_job_token, AdminJobRecord, AdminWorkerRecord,
     AppConfig, BoxAsyncRead, ClusterEvent, ComputeDispatchRequest, CoreError, CoreResult,
-    DistributedChunkMeta, EncryptionKeyProvider, ExecutionLogEntry, HeartbeatOutcome, Rendition,
-    SignedExecutionEnvelope, SignedJobClaims, StaticAes128KeyProvider, StorageKeys, TranscodeJob,
-    VideoAsset, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
-    WorkerCallbackUrls, WorkerCapabilities, WorkerChunkCompleteRequest, WorkerChunkFanoutRequest,
-    WorkerEncryptionSpec, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
-    WorkerJobManifest, WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget,
-    WorkerTranscodeOptions, MIN_HMAC_SECRET_BYTES,
+    DistributedChunkMeta, EncryptionKeyProvider, ExecutionLogEntry, FinalizeVideoCompletion,
+    HeartbeatOutcome, Rendition, SignedExecutionEnvelope, SignedJobClaims, StaticAes128KeyProvider,
+    StorageKeys, TranscodeJob, VideoAsset, VideoStatus, WebhookEvent, WebhookOutboxEntry,
+    WebhookOutboxStatus, WorkerCallbackUrls, WorkerCapabilities, WorkerChunkCompleteRequest,
+    WorkerChunkFanoutRequest, WorkerEncryptionSpec, WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
+    WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
+    MIN_HMAC_SECRET_BYTES,
 };
 use stream_http_core::resolve_storage_with_sync;
 use subtle::ConstantTimeEq;
@@ -165,12 +166,20 @@ pub struct WorkerProgressPayload {
     pub stage_detail: Option<String>,
     #[serde(default)]
     pub stage_timing_ms: Option<u64>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct WorkerStageTimingPayload {
     pub stage: String,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,6 +243,7 @@ pub struct WorkerCleanupPayload {
     pub cancel: bool,
     pub reason: Option<String>,
     pub worker_id: Option<String>,
+    pub attempt: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -529,12 +539,15 @@ fn verify_active_lease_ownership_with_cancel(
                     "stale worker lease for '{job_id}': caller worker '{pw}' != active '{active_worker_id}'"
                 ))));
             }
-            if let Some(pa) = payload_attempt {
-                if pa != active_attempt {
-                    return Err(ApiError(CoreError::Conflict(format!(
-                        "stale job attempt for '{job_id}': caller attempt {pa} != active {active_attempt}"
-                    ))));
-                }
+            let pa = payload_attempt.ok_or_else(|| {
+                ApiError(CoreError::Conflict(format!(
+                    "attempt is required on ControlSecret lease callbacks for '{job_id}'"
+                )))
+            })?;
+            if pa != active_attempt {
+                return Err(ApiError(CoreError::Conflict(format!(
+                    "stale job attempt for '{job_id}': caller attempt {pa} != active {active_attempt}"
+                ))));
             }
             Ok(VerifiedLeaseOwner {
                 worker_id: active_worker_id.to_string(),
@@ -1400,7 +1413,7 @@ async fn heartbeat_worker_job(
         job_record.as_ref(),
         &auth,
         (!req.worker_id.trim().is_empty()).then_some(req.worker_id.trim()),
-        None,
+        req.attempt,
         false,
     ) {
         Ok(v) => v,
@@ -1991,7 +2004,14 @@ async fn report_worker_progress(
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
-    let _ = verify_active_lease_ownership(&job_id, job_record.as_ref(), &auth, None, None, false)?;
+    let _ = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        body.worker_id.as_deref(),
+        body.attempt,
+        false,
+    )?;
     let pct = body.progress_pct.min(100);
     state
         .metadata
@@ -2022,7 +2042,14 @@ async fn record_worker_stage_timing(
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
-    let _ = verify_active_lease_ownership(&job_id, job_record.as_ref(), &auth, None, None, false)?;
+    let _ = verify_active_lease_ownership(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        body.worker_id.as_deref(),
+        body.attempt,
+        false,
+    )?;
     let stage = body.stage.trim();
     if stage.is_empty() {
         return Err(ApiError(CoreError::Validation(
@@ -2507,76 +2534,41 @@ async fn report_worker_complete(
         }));
     }
 
-    // Fence lease ownership atomically in the job queue BEFORE saving renditions, marking
-    // the video Ready, or emitting the video.ready webhook outbox event.
-    let transitioned =
-        complete_job_if_leased(&state, &job_id, false, job_record.as_ref(), &verified).await?;
-
     let enc_mode = body
         .encryption_mode
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("none");
-
-    let commit_res: CoreResult<()> = async {
-        if !body.renditions.is_empty() {
-            state
-                .metadata
-                .save_renditions(&video_id, &body.renditions)
-                .await?;
-        }
-        state
-            .metadata
-            .set_video_metadata(
-                &video_id,
-                body.duration_secs.unwrap_or(0.0),
-                body.source_width.unwrap_or(0),
-                body.source_height.unwrap_or(0),
-                body.has_dash.unwrap_or(false),
-            )
-            .await?;
-        state
-            .metadata
-            .set_video_encryption_mode(&video_id, enc_mode)
-            .await?;
-        if body.storyboard_vtt_key.is_some() {
-            state
-                .metadata
-                .set_storyboard_key(&video_id, body.storyboard_vtt_key.as_deref())
-                .await?;
-        }
-        let now = Utc::now();
-        for (stage, elapsed_ms) in &body.stage_timings_ms {
-            let trimmed = stage.trim();
-            if !trimmed.is_empty() {
-                let _ = state
-                    .metadata
-                    .record_video_stage_timing(&video_id, trimmed, *elapsed_ms, now)
-                    .await;
-            }
-        }
-        let outbox_entry = build_webhook_outbox_entry(
-            &state.config,
-            WebhookEvent::ready(&video_id, video.webhook_url.clone()),
-        );
-        state
-            .metadata
-            .transition_video_status_with_outbox(
-                &video_id,
-                VideoStatus::Ready,
-                Some(100),
-                None,
-                outbox_entry.as_ref(),
-            )
-            .await?;
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = commit_res {
+    let outbox_entry = build_webhook_outbox_entry(
+        &state.config,
+        WebhookEvent::ready(&video_id, video.webhook_url.clone()),
+    );
+    let finalize_input = FinalizeVideoCompletion {
+        job_id: &job_id,
+        worker_id: &verified.worker_id,
+        attempt: verified.attempt,
+        video_id: &video_id,
+        duration_secs: body.duration_secs.unwrap_or(0.0),
+        source_width: body.source_width.unwrap_or(0),
+        source_height: body.source_height.unwrap_or(0),
+        has_dash: body.has_dash.unwrap_or(false),
+        encryption_mode: enc_mode,
+        storyboard_vtt_key: body.storyboard_vtt_key.as_deref(),
+        renditions: &body.renditions,
+        stage_timings_ms: &body.stage_timings_ms,
+        outbox_entry: outbox_entry.as_ref(),
+    };
+    if let Err(err) = state
+        .metadata
+        .finalize_leased_video_artifacts(&finalize_input)
+        .await
+    {
         if let Ok(latest) = state.metadata.get_video(&video_id).await {
             if latest.status == VideoStatus::Ready {
+                let transitioned =
+                    complete_job_if_leased(&state, &job_id, true, job_record.as_ref(), &verified)
+                        .await?;
                 if transitioned {
                     mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
                 }
@@ -2589,6 +2581,9 @@ async fn report_worker_complete(
         }
         return Err(ApiError(err));
     }
+
+    let transitioned =
+        complete_job_if_leased(&state, &job_id, true, job_record.as_ref(), &verified).await?;
 
     if transitioned {
         mark_worker_job_finished_heartbeat(&state, &verified.worker_id).await;
@@ -2933,7 +2928,7 @@ async fn cleanup_worker_job(
         job_record.as_ref(),
         &auth,
         body.worker_id.as_deref(),
-        None,
+        body.attempt,
         !body.cancel,
         body.cancel,
     )?;

@@ -249,6 +249,20 @@ pub fn validate_blueprint_storage_id(raw: &str) -> CliResult<String> {
     Ok(id.to_string())
 }
 
+fn validate_blueprint_image(label: &str, raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '#')
+    {
+        return Err(CliError::Validation(format!(
+            "invalid {label} container image reference"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn render_storage_profile_blueprint(
     params: &LocalBlueprintParams,
 ) -> CliResult<GeneratedBlueprintBundle> {
@@ -259,58 +273,72 @@ pub fn render_storage_profile_blueprint(
         params.storage_id.trim()
     };
     let id = validate_blueprint_storage_id(id_raw)?;
-    let (region_line, endpoint_line) = match provider.as_str() {
+    let (region, endpoint, normalized_provider) = match provider.as_str() {
+        "s3" => ("us-east-1", None, "s3"),
         "r2" => (
-            "  region: auto",
-            "  endpoint: \"https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com\"",
+            "auto",
+            Some("https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"),
+            "r2",
         ),
         "minio" => (
-            "  region: us-east-1",
-            "  endpoint: \"http://minio.storage.svc.cluster.local:9000\"",
+            "us-east-1",
+            Some("http://minio.storage.svc.cluster.local:9000"),
+            "s3",
         ),
-        "gcs" => (
-            "  region: us-central1",
-            "  endpoint: \"https://storage.googleapis.com\"",
-        ),
+        "gcs" => ("us-central1", Some("https://storage.googleapis.com"), "gcs"),
         "azblob" => (
-            "  region: eastus",
-            "  endpoint: \"https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net\"",
+            "eastus",
+            Some("https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net"),
+            "azblob",
         ),
-        "local" => ("  region: local", "  # endpoint omitted for local FS"),
-        _ => (
-            "  region: us-east-1",
-            "  # endpoint omitted for standard AWS S3",
-        ),
-    };
-    let normalized_provider = if provider == "minio" {
-        "s3"
-    } else {
-        provider.as_str()
+        "local" => ("local", None, "local"),
+        other => {
+            return Err(CliError::Validation(format!(
+                "unsupported storage_provider '{other}': expected one of s3, r2, minio, gcs, azblob, local"
+            )));
+        }
     };
 
-    let content = format!(
-        r#"api_version: streamstudio.io/v1alpha1
-kind: StorageProfile
-metadata:
-  name: {id}
-  environment: production
-spec:
-  id: {id}
-  provider: {normalized_provider} # s3 | r2 | gcs | azblob | local
-  bucket: "${{STREAM_STORAGE_BUCKET}}"
-{region_line}
-{endpoint_line}
-  public_base_url: "https://${{CDN_MEDIA_HOST}}"
-  upload_mode: direct_presigned # direct_presigned | proxy (falls back cleanly for local)
-  edge_delivery: presigned # presigned | public_url | proxy
-  delete_raw_after_ready: true
-  is_default_upload: true
-  enabled: true
-  access_key_id: "${{STORAGE_ACCESS_KEY_ID}}"
-  secret_access_key: "${{STORAGE_SECRET_ACCESS_KEY}}"
-  secret_ref: "secret://profile/{id}"
-"#
+    let mut spec = serde_json::Map::new();
+    spec.insert("id".to_string(), json!(id));
+    spec.insert("provider".to_string(), json!(normalized_provider));
+    spec.insert("bucket".to_string(), json!("${STREAM_STORAGE_BUCKET}"));
+    spec.insert("region".to_string(), json!(region));
+    if let Some(ep) = endpoint {
+        spec.insert("endpoint".to_string(), json!(ep));
+    }
+    spec.insert(
+        "public_base_url".to_string(),
+        json!("https://${CDN_MEDIA_HOST}"),
     );
+    spec.insert("upload_mode".to_string(), json!("direct_presigned"));
+    spec.insert("edge_delivery".to_string(), json!("presigned"));
+    spec.insert("delete_raw_after_ready".to_string(), json!(true));
+    spec.insert("is_default_upload".to_string(), json!(true));
+    spec.insert("enabled".to_string(), json!(true));
+    spec.insert(
+        "access_key_id".to_string(),
+        json!("${STORAGE_ACCESS_KEY_ID}"),
+    );
+    spec.insert(
+        "secret_access_key".to_string(),
+        json!("${STORAGE_SECRET_ACCESS_KEY}"),
+    );
+    spec.insert(
+        "secret_ref".to_string(),
+        json!(format!("secret://profile/{id}")),
+    );
+
+    let doc = json!({
+        "api_version": "streamstudio.io/v1alpha1",
+        "kind": "StorageProfile",
+        "metadata": {
+            "name": id,
+            "environment": "production"
+        },
+        "spec": Value::Object(spec)
+    });
+    let content = serde_yaml::to_string(&doc).map_err(|e| CliError::Validation(e.to_string()))?;
 
     let mut files = BTreeMap::new();
     files.insert(format!("{id}-storage-profile.yaml"), content.clone());
@@ -336,45 +364,49 @@ pub fn render_multi_infra_blueprint(
     let mut files = BTreeMap::new();
     let (filename, content, instructions) = match clean.as_str() {
         "ec2-ecs" => {
+            let api_image = validate_blueprint_image("api_image", &params.api_image)?;
+            let worker_image = validate_blueprint_image("worker_image", &params.worker_image)?;
+            let doc = json!({
+                "api_version": "streamstudio.io/v1alpha1",
+                "kind": "DispatchPolicy",
+                "metadata": {
+                    "name": "ec2-ecs-fargate",
+                    "environment": "production"
+                },
+                "spec": {
+                    "topology": "ecs",
+                    "worker_executor": "ecs_task",
+                    "accel": "cpu",
+                    "max_concurrent_jobs": 8,
+                    "ecs_cluster": "${ECS_CLUSTER_NAME}",
+                    "ecs_task_definition": "${ECS_WORKER_TASK_DEF}",
+                    "ecs_launch_type": "FARGATE",
+                    "ecs_subnets": ["${PRIVATE_SUBNET_A}", "${PRIVATE_SUBNET_B}"],
+                    "ecs_security_groups": ["${WORKER_SECURITY_GROUP}"],
+                    "ecs_assign_public_ip": false,
+                    "ecs_task_cpu": "2048",
+                    "ecs_task_memory": "4096",
+                    "worker_image": worker_image
+                }
+            });
+            let yaml =
+                serde_yaml::to_string(&doc).map_err(|e| CliError::Validation(e.to_string()))?;
+            let yaml_body = yaml.strip_prefix("---\n").unwrap_or(&yaml);
             let text = format!(
-                r#"# EC2 Control Plane + AWS ECS Fargate Ephemeral Workers
-# 1) Run stream-control-plane (or stream-server --mode api) on EC2:
-#    docker run -d --name stream-cp -p 8080:8080 -p 127.0.0.1:9090:9090 \
-#      -e STREAM_SERVER__MODE=api \
-#      -e STREAM_DATABASE__URL="${{STREAM_DATABASE_URL}}" \
-#      -e STREAM_MASTER_KEY="${{STREAM_MASTER_KEY}}" \
-#      -e STREAM_SECURITY__ADMIN_LISTEN_ADDR=0.0.0.0:9090 \
-#      -e STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN=false \
-#      -e STREAM_SECURITY__HARDENED=true \
-#      -e STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL=true \
-#      -e STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN="${{STREAM_ADMIN_BOOTSTRAP_TOKEN}}" \
-#      {api_image}
----
-api_version: streamstudio.io/v1alpha1
-kind: DispatchPolicy
-metadata:
-  name: ec2-ecs-fargate
-  environment: production
-spec:
-  topology: ecs
-  worker_executor: ecs_task
-  accel: cpu
-  max_concurrent_jobs: 8
-  ecs_cluster: "${{ECS_CLUSTER_NAME}}"
-  ecs_task_definition: "${{ECS_WORKER_TASK_DEF}}"
-  ecs_launch_type: FARGATE
-  ecs_subnets:
-    - "${{PRIVATE_SUBNET_A}}"
-    - "${{PRIVATE_SUBNET_B}}"
-  ecs_security_groups:
-    - "${{WORKER_SECURITY_GROUP}}"
-  ecs_assign_public_ip: false
-  ecs_task_cpu: "2048"
-  ecs_task_memory: "4096"
-  worker_image: "{worker_image}"
-"#,
-                api_image = params.api_image,
-                worker_image = params.worker_image,
+                "# EC2 Control Plane + AWS ECS Fargate Ephemeral Workers\n\
+                 # 1) Run stream-control-plane (or stream-server --mode api) on EC2:\n\
+                 #    docker run -d --name stream-cp -p 8080:8080 -p 127.0.0.1:9090:9090 \\\n\
+                 #      -e STREAM_SERVER__MODE=api \\\n\
+                 #      -e STREAM_DATABASE__URL=\"${{STREAM_DATABASE_URL}}\" \\\n\
+                 #      -e STREAM_MASTER_KEY=\"${{STREAM_MASTER_KEY}}\" \\\n\
+                 #      -e STREAM_SECURITY__ADMIN_LISTEN_ADDR=0.0.0.0:9090 \\\n\
+                 #      -e STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN=false \\\n\
+                 #      -e STREAM_SECURITY__HARDENED=true \\\n\
+                 #      -e STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL=true \\\n\
+                 #      -e STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN=\"${{STREAM_ADMIN_BOOTSTRAP_TOKEN}}\" \\\n\
+                 #      {api_image}\n\
+                 ---\n\
+                 {yaml_body}"
             );
             (
                 "ec2-ecs-dispatch.yaml".to_string(),
@@ -571,77 +603,76 @@ spec:
             )
         }
         "ec2-compose" => {
-            let text = format!(
-                r#"services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: stream
-      POSTGRES_PASSWORD: ${{STREAM_DB_PASSWORD}}
-      POSTGRES_DB: stream
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U stream -d stream"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    volumes:
-      - pg_data:/var/lib/postgresql/data
-    networks:
-      - stream-net
-
-  control-plane:
-    image: {api_image}
-    command: ["--config", "/etc/stream/stream.toml"]
-    ports:
-      - "8080:8080"
-      - "127.0.0.1:9090:9090"
-    environment:
-      STREAM_SERVER__MODE: api
-      STREAM_SERVER__PORT: "8080"
-      STREAM_DATABASE__URL: "${{STREAM_DATABASE_URL:-postgres://stream:${{STREAM_DB_PASSWORD}}@postgres:5432/stream?sslmode=require}}"
-      STREAM_MASTER_KEY: ${{STREAM_MASTER_KEY}}
-      STREAM_SECURITY__ADMIN_LISTEN_ADDR: 0.0.0.0:9090
-      STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN: "false"
-      STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN: ${{STREAM_ADMIN_BOOTSTRAP_TOKEN}}
-      STREAM_SECURITY__HARDENED: "true"
-      STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL: "true"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    networks:
-      - stream-net
-    restart: unless-stopped
-
-  worker:
-    image: {worker_image}
-    command: ["--config", "/etc/stream/stream.toml", "--mode", "worker"]
-    environment:
-      STREAM_SERVER__MODE: worker
-      STREAM_DATABASE__URL: postgres://stream:${{STREAM_DB_PASSWORD}}@postgres:5432/stream
-      STREAM_MASTER_KEY: ${{STREAM_MASTER_KEY}}
-      STREAM_TRANSCODER__ACCEL: cpu
-      STREAM_TRANSCODER__MAX_CONCURRENT_JOBS: "2"
-      STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR: 0.0.0.0:9091
-    volumes:
-      - worker_tmp:/data/tmp
-    depends_on:
-      postgres:
-        condition: service_healthy
-    networks:
-      - stream-net
-    restart: unless-stopped
-
-volumes:
-  pg_data: {{}}
-  worker_tmp: {{}}
-
-networks:
-  stream-net:
-    name: stream-net
-"#,
-                api_image = params.api_image,
-                worker_image = params.worker_image,
-            );
+            let api_image = validate_blueprint_image("api_image", &params.api_image)?;
+            let worker_image = validate_blueprint_image("worker_image", &params.worker_image)?;
+            let doc = json!({
+                "services": {
+                    "postgres": {
+                        "image": "postgres:16-alpine",
+                        "environment": {
+                            "POSTGRES_USER": "stream",
+                            "POSTGRES_PASSWORD": "${STREAM_DB_PASSWORD}",
+                            "POSTGRES_DB": "stream"
+                        },
+                        "healthcheck": {
+                            "test": ["CMD-SHELL", "pg_isready -U stream -d stream"],
+                            "interval": "5s",
+                            "timeout": "5s",
+                            "retries": 10
+                        },
+                        "volumes": ["pg_data:/var/lib/postgresql/data"],
+                        "networks": ["stream-net"]
+                    },
+                    "control-plane": {
+                        "image": api_image,
+                        "command": ["--config", "/etc/stream/stream.toml"],
+                        "ports": ["8080:8080", "127.0.0.1:9090:9090"],
+                        "environment": {
+                            "STREAM_SERVER__MODE": "api",
+                            "STREAM_SERVER__PORT": "8080",
+                            "STREAM_DATABASE__URL": "${STREAM_DATABASE_URL:-postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require}",
+                            "STREAM_MASTER_KEY": "${STREAM_MASTER_KEY}",
+                            "STREAM_SECURITY__ADMIN_LISTEN_ADDR": "0.0.0.0:9090",
+                            "STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN": "false",
+                            "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN": "${STREAM_ADMIN_BOOTSTRAP_TOKEN}",
+                            "STREAM_SECURITY__HARDENED": "true",
+                            "STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL": "true"
+                        },
+                        "depends_on": {
+                            "postgres": { "condition": "service_healthy" }
+                        },
+                        "networks": ["stream-net"],
+                        "restart": "unless-stopped"
+                    },
+                    "worker": {
+                        "image": worker_image,
+                        "command": ["--config", "/etc/stream/stream.toml", "--mode", "worker"],
+                        "environment": {
+                            "STREAM_SERVER__MODE": "worker",
+                            "STREAM_DATABASE__URL": "${STREAM_DATABASE_URL:-postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require}",
+                            "STREAM_MASTER_KEY": "${STREAM_MASTER_KEY}",
+                            "STREAM_TRANSCODER__ACCEL": "cpu",
+                            "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS": "2",
+                            "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR": "0.0.0.0:9091"
+                        },
+                        "volumes": ["worker_tmp:/data/tmp"],
+                        "depends_on": {
+                            "postgres": { "condition": "service_healthy" }
+                        },
+                        "networks": ["stream-net"],
+                        "restart": "unless-stopped"
+                    }
+                },
+                "volumes": {
+                    "pg_data": {},
+                    "worker_tmp": {}
+                },
+                "networks": {
+                    "stream-net": { "name": "stream-net" }
+                }
+            });
+            let text =
+                serde_yaml::to_string(&doc).map_err(|e| CliError::Validation(e.to_string()))?;
             (
                 "docker-compose.ec2.yml".to_string(),
                 text,

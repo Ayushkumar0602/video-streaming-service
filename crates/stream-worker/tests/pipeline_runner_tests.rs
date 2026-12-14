@@ -665,6 +665,7 @@ fn worker_dtos_redact_secrets_in_debug_and_support_forward_compat_serde() {
         total_staging_bytes: 200,
         lease_secs: 60,
         lease_token: Some("lease-secret-abc".into()),
+        attempt: None,
     };
     let hb_dbg = format!("{hb_req:?}");
     assert!(!hb_dbg.contains("lease-secret-abc"));

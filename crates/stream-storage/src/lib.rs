@@ -320,7 +320,13 @@ fn build_s3_multipart_from_config(cfg: &StorageConfig) -> Option<Arc<S3Multipart
             cfg.allow_private_endpoints,
         )
         .ok()
-        .map(|signer| Arc::new(signer.with_session_token(session_token)));
+        .map(|signer| {
+            Arc::new(
+                signer
+                    .with_session_token(session_token)
+                    .with_virtual_host_style(cfg.s3_virtual_host_style),
+            )
+        });
     }
     S3MultipartSigner::from_credential_chain(
         endpoint,
@@ -330,7 +336,7 @@ fn build_s3_multipart_from_config(cfg: &StorageConfig) -> Option<Arc<S3Multipart
         cfg.allow_private_endpoints,
     )
     .ok()
-    .map(Arc::new)
+    .map(|signer| Arc::new(signer.with_virtual_host_style(cfg.s3_virtual_host_style)))
 }
 
 /// RAII guard that aborts an uncommitted `put_stream` writer and deletes any partial object

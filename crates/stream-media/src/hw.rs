@@ -375,6 +375,34 @@ pub(crate) async fn probe_hw_scale_support_with_cancel(
     probe_hw_scale_init_with_cancel(enc, timeout, cancel).await
 }
 
+static ZSCALE_FILTER_SUPPORT_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) async fn probe_zscale_filter_support_with_cancel(
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<bool> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if let Some(&supported) = ZSCALE_FILTER_SUPPORT_CACHE.get() {
+        return Ok(supported);
+    }
+
+    let limits = SubprocessLimits::for_probe(timeout);
+    let mut filters_cmd = Command::new("ffmpeg");
+    filters_cmd.args(["-hide_banner", "-filters"]);
+    match run_sandboxed_command(filters_cmd, limits, cancel, None).await {
+        Ok(out) if out.status.success() => {
+            let filters_output = String::from_utf8_lossy(&out.stdout);
+            let supported = has_filter(&filters_output, "zscale");
+            let _ = ZSCALE_FILTER_SUPPORT_CACHE.set(supported);
+            Ok(supported)
+        }
+        Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+        _ => Ok(false),
+    }
+}
+
 /// Probes local binaries (`ffmpeg`, `ffprobe`, `packager`), selects the H.264 encoder,
 /// and checks hardware scale filter availability (`scale_cuda` / `scale_qsv` / `scale_vaapi`).
 pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> MediaCapabilities {

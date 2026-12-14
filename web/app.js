@@ -1265,9 +1265,9 @@
     const watchUrl = buildWatchUrl(video);
     try {
       await navigator.clipboard.writeText(watchUrl);
-      logEvent('ok', `Copied Watch Link: ${watchUrl}`, 'general');
+      logEvent('ok', `Copied Watch Link: ${redactTokenQuery(watchUrl)}`, 'general');
     } catch {
-      logEvent('info', `Watch Link: ${watchUrl}`, 'general');
+      logEvent('info', `Watch Link: ${redactTokenQuery(watchUrl)}`, 'general');
     }
   }
 
@@ -2854,12 +2854,12 @@
         state.upload.inFlight = false;
         if (xhr.status >= 200 && xhr.status < 300) {
           updateUploadProgress(file.size, file.size, 'Upload complete (queued)');
-          logEvent('ok', `PUT ${uploadUrl} -> ${xhr.status} OK`, 'network');
+          logEvent('ok', `PUT ${redactTokenQuery(uploadUrl)} -> ${xhr.status} OK`, 'network');
           updateUploadButtons();
           beginTranscodeTracking(videoId);
           resolve();
         } else {
-          reject(new Error(`PUT ${uploadUrl} -> ${xhr.status}: ${xhr.responseText}`));
+          reject(new Error(`PUT ${redactTokenQuery(uploadUrl)} -> ${xhr.status}: ${xhr.responseText}`));
         }
       };
 
@@ -3116,11 +3116,11 @@
       }
 
       const logLevel = res.ok || res.status === 206 ? 'ok' : res.status === 202 ? 'info' : 'warn';
-      logEvent(logLevel, `${label} -> HTTP ${res.status}${rangeHeader ? ` [${rangeHeader}]` : ''}`, 'network');
+      logEvent(logLevel, `${redactTokenQuery(label)} -> HTTP ${res.status}${rangeHeader ? ` [${rangeHeader}]` : ''}`, 'network');
     } catch (err) {
       dom.probeStatus.textContent = 'Network Error';
       dom.probePreview.textContent = err.message;
-      logEvent('err', `${label} failed: ${err.message}`, 'error');
+      logEvent('err', `${redactTokenQuery(label)} failed: ${err.message}`, 'error');
     }
   }
 

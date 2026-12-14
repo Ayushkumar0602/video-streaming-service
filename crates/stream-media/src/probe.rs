@@ -429,8 +429,7 @@ fn is_hdr_stream(stream: &FfprobeStream) -> bool {
         let low = s.trim().to_ascii_lowercase();
         low.starts_with("bt2020")
     });
-    let pix_10bit = crate::transcoder::is_10bit_or_hdr_pix_fmt(stream.pix_fmt.as_deref());
-    transfer_hdr || primaries_hdr || space_hdr || pix_10bit
+    transfer_hdr || primaries_hdr || space_hdr
 }
 
 fn parse_positive_bps(val: &Value) -> Option<u64> {

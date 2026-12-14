@@ -239,6 +239,7 @@ impl ZeroizingDekCache {
             .is_some_and(|entry| entry.inserted_at.elapsed() >= self.ttl);
         if expired {
             guard.entries.remove(&key);
+            guard.order.retain(|queued| queued != &key);
             return None;
         }
         guard
@@ -250,16 +251,25 @@ impl ZeroizingDekCache {
     pub(crate) fn insert(&self, context: &str, wrapped_dek: &[u8], dek: [u8; AES_256_KEY_LEN]) {
         let key = (context.to_string(), wrapped_dek.to_vec());
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.entries.contains_key(&key) {
-            while guard.entries.len() >= self.capacity {
-                let Some(oldest) = guard.order.pop_front() else {
-                    break;
-                };
-                guard.entries.remove(&oldest);
-            }
-            guard.order.push_back(key.clone());
+        let state = &mut *guard;
+        let ttl = self.ttl;
+        // Purge expired entries from both map and FIFO queue before capacity eviction.
+        state
+            .entries
+            .retain(|_, entry| entry.inserted_at.elapsed() < ttl);
+        let entries_ref = &state.entries;
+        state
+            .order
+            .retain(|queued| queued != &key && entries_ref.contains_key(queued));
+
+        while state.entries.len() >= self.capacity {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            state.entries.remove(&oldest);
         }
-        guard.entries.insert(
+        state.order.push_back(key.clone());
+        state.entries.insert(
             key,
             CachedDekEntry {
                 dek: Zeroizing::new(dek),
@@ -676,7 +686,7 @@ mod tests {
         );
         assert_eq!(wrapper.0.load(Ordering::SeqCst), 1);
 
-        // Verify bounded capacity eviction on ZeroizingDekCache.
+        // Verify bounded capacity eviction on ZeroizingDekCache and clean TTL re-insertion.
         let cache = ZeroizingDekCache::new(2, Duration::from_secs(60));
         cache.insert("c1", b"w1", [1u8; 32]);
         cache.insert("c2", b"w2", [2u8; 32]);
@@ -685,5 +695,22 @@ mod tests {
         assert!(cache.get("c1", b"w1").is_none());
         assert!(cache.get("c2", b"w2").is_some());
         assert!(cache.get("c3", b"w3").is_some());
+
+        let ttl_cache = ZeroizingDekCache::new(2, Duration::from_millis(1));
+        ttl_cache.insert("c1", b"w1", [1u8; 32]);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(ttl_cache.get("c1", b"w1").is_none());
+        ttl_cache.insert("c1", b"w1", [1u8; 32]);
+        ttl_cache.insert("c2", b"w2", [2u8; 32]);
+        assert_eq!(ttl_cache.len(), 2);
+        let fresh_cache = ZeroizingDekCache::new(2, Duration::from_secs(60));
+        fresh_cache.insert("c1", b"w1", [1u8; 32]);
+        fresh_cache.insert("c2", b"w2", [2u8; 32]);
+        // Re-inserting c1 must refresh order without duplicating deque entries.
+        fresh_cache.insert("c1", b"w1", [9u8; 32]);
+        fresh_cache.insert("c3", b"w3", [3u8; 32]);
+        assert_eq!(fresh_cache.len(), 2);
+        assert!(fresh_cache.get("c2", b"w2").is_none());
+        assert_eq!(&*fresh_cache.get("c1", b"w1").unwrap(), &[9u8; 32]);
     }
 }

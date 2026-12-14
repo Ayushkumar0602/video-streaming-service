@@ -890,7 +890,7 @@ impl StorageProfileRegistry for ClusterStorageResolver {
             self.sync_from_store().await?;
         }
         let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
-        let is_admin = !auth_enforced || scope.is_admin();
+        let is_admin = !auth_enforced || scope.is_global_admin();
         let caller_tid = scope.tenant_id.as_deref();
 
         Ok(guard
@@ -903,7 +903,7 @@ impl StorageProfileRegistry for ClusterStorageResolver {
             })
             .map(|loaded| {
                 let mut sum = loaded.summary.clone();
-                if auth_enforced && !scope.is_admin() && sum.tenant_id.is_none() {
+                if auth_enforced && !scope.is_global_admin() && sum.tenant_id.is_none() {
                     sum.bucket = None;
                     sum.endpoint = None;
                     sum.region = None;
@@ -952,7 +952,7 @@ impl StorageProfileRegistry for ClusterStorageResolver {
         let Some(existing) = self.metadata.get_storage_profile(&id_norm).await? else {
             return Err(CoreError::NotFound(format!("storage profile '{id_norm}'")));
         };
-        if auth_enforced && !scope.is_admin() {
+        if auth_enforced && !scope.is_global_admin() {
             match (existing.tenant_id.as_deref(), scope.tenant_id.as_deref()) {
                 (Some(owner), Some(caller)) if owner == caller => {}
                 _ => {

@@ -381,36 +381,72 @@ where
 
 const MAX_YAML_DEPTH: usize = 32;
 const MAX_YAML_NODES: usize = 100_000;
-const MAX_YAML_ALIASES: usize = 64;
-
 fn check_yaml_alias_bomb_budget(raw: &str) -> CliResult<()> {
-    let mut alias_count = 0usize;
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut prev_space_or_delim = true;
+
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' || c == '\r' {
+            in_comment = false;
+            prev_space_or_delim = true;
+            if in_double {
+                escaped = false;
+            }
             continue;
         }
-        let mut chars = trimmed.chars().peekable();
-        let mut prev_space_or_delim = true;
-        while let Some(c) = chars.next() {
-            if c == '#' && prev_space_or_delim {
-                break;
-            }
-            if prev_space_or_delim
-                && c == '*'
-                && chars
-                    .peek()
-                    .is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '-'))
-            {
-                alias_count += 1;
-                if alias_count > MAX_YAML_ALIASES {
-                    return Err(CliError::Validation(format!(
-                        "manifest YAML exceeds maximum alias reference limit ({MAX_YAML_ALIASES})"
-                    )));
+        if in_comment {
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                } else {
+                    in_single = false;
+                    prev_space_or_delim = false;
                 }
             }
-            prev_space_or_delim = c.is_ascii_whitespace() || matches!(c, '[' | '{' | ',' | ':');
+            continue;
         }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+                prev_space_or_delim = false;
+            }
+            continue;
+        }
+        if c == '#' && prev_space_or_delim {
+            in_comment = true;
+            continue;
+        }
+        if prev_space_or_delim && c == '\'' {
+            in_single = true;
+            continue;
+        }
+        if prev_space_or_delim && c == '"' {
+            in_double = true;
+            continue;
+        }
+        if prev_space_or_delim && (c == '&' || c == '*') {
+            let next_is_anchor_or_alias_char = chars
+                .peek()
+                .is_some_and(|n| !n.is_whitespace() && !matches!(n, '[' | ']' | '{' | '}' | ','));
+            if next_is_anchor_or_alias_char {
+                return Err(CliError::Validation(
+                    "manifest YAML anchors and aliases are not permitted in declarative manifests"
+                        .to_string(),
+                ));
+            }
+        }
+        prev_space_or_delim = c.is_whitespace() || matches!(c, '[' | '{' | ',' | ':' | '-');
     }
     Ok(())
 }
@@ -1674,15 +1710,24 @@ spec:
         );
         let _ = deep_yaml;
 
-        let mut bomb = String::from("a: &a [1, 2]\nb:\n");
-        for i in 0..70 {
-            bomb.push_str(&format!("  k{i}: *a\n"));
-        }
+        // Reject YAML anchors/aliases outright, including small exponential bombs (< 64 aliases)
+        // and non-alphanumeric YAML 1.2 alias names like `*+`.
+        let small_exp_bomb = "a: &+ [1, 2, 3, 4]\nb: [*+, *+, *+, *+]\nc:\n  k1: [*+, *+]\n";
         let bomb_file = dir.path().join("bomb.yaml");
-        write_file(&bomb_file, &bomb);
+        write_file(&bomb_file, small_exp_bomb);
         let bomb_err =
             load_manifest_inputs_with_env(&[bomb_file], false, None, false, env_lookup(&[]))
                 .unwrap_err();
         assert!(bomb_err.to_string().contains("alias"), "{bomb_err}");
+
+        let quoted_wildcards = dir.path().join("wildcard.yaml");
+        write_file(
+            &quoted_wildcards,
+            "api_version: streamstudio.io/v1alpha2\nkind: TenantQuota\nmetadata:\n  name: default\n  url: https://example.com/cb?a=1&b=2\nspec:\n  tenant_id: \"*\"\n  max_storage_bytes: 1024\n",
+        );
+        let ok_wild =
+            load_manifest_inputs_with_env(&[quoted_wildcards], false, None, false, env_lookup(&[]))
+                .unwrap();
+        assert_eq!(ok_wild.resources.len(), 1);
     }
 }

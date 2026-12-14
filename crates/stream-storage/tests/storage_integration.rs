@@ -1005,11 +1005,6 @@ async fn spawn_in_memory_object_server(kind: &'static str) -> String {
 
 #[tokio::test]
 async fn lsp_contract_suite_passes_across_local_s3_azblob_and_gcs_presigners() {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine as _;
-    use rsa::pkcs8::EncodePrivateKey;
-    use rsa::RsaPrivateKey;
-
     // 1. LocalFS
     let dir = tempfile::tempdir().unwrap();
     let local = local_store(dir.path()).await;
@@ -1036,122 +1031,134 @@ async fn lsp_contract_suite_passes_across_local_s3_azblob_and_gcs_presigners() {
     assert_eq!(s3_put.method, "PUT");
     assert!(s3_put.url.contains("X-Amz-Signature="));
 
-    // 3. Azure Blob Storage (`azblob` + SharedKey SAS presigner)
-    let az_ep = spawn_in_memory_object_server("azblob").await;
-    let az_key = B64.encode(b"0123456789abcdef0123456789abcdef");
-    let az = OpenDalStorage::from_azblob_credentials_with_options(
-        "media-container",
-        &az_ep,
-        "devstoreaccount1",
-        &az_key,
-        None,
-        true,
-    )
-    .unwrap();
-    // Single-shot put/stat/open_read/range/delete_prefix via Azure Blob OpenDAL backend
-    az.put_bytes(
-        "videos/az-1/init.mp4",
-        Bytes::from_static(b"0123456789abcdef"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(az.stat("videos/az-1/init.mp4").await.unwrap().size, 16);
-    let az_slice = collect_stream(
-        az.open_read("videos/az-1/init.mp4", Some(4..=9))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(&az_slice[..], b"456789");
-    let az_put = az
-        .presign_put("videos/az-1/direct.mp4", 300)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(az_put.method, "PUT");
-    assert!(az_put.url.contains("sv=2022-11-02") && az_put.url.contains("sig="));
-    assert_eq!(
-        az_put.headers,
-        vec![("x-ms-blob-type".to_string(), "BlockBlob".to_string())]
-    );
-    let az_get = az
-        .presign_get("videos/az-1/direct.mp4", 300)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(az_get.contains("sp=r") && az_get.contains("sig="));
-    // Verify Azure SAS presigned PUT/GET URLs roundtrip over HTTP against mock server
     let client = reqwest::Client::new();
-    let mut put_req = client
-        .put(&az_put.url)
-        .body(Bytes::from_static(b"az-sas-bytes"));
-    for (k, v) in &az_put.headers {
-        put_req = put_req.header(k, v);
-    }
-    assert!(put_req.send().await.unwrap().status().is_success());
-    let fetched = client
-        .get(&az_get)
-        .send()
-        .await
-        .unwrap()
-        .bytes()
+
+    // 3. Azure Blob Storage (`azblob` + SharedKey SAS presigner)
+    #[cfg(feature = "azblob")]
+    {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        let az_ep = spawn_in_memory_object_server("azblob").await;
+        let az_key = B64.encode(b"0123456789abcdef0123456789abcdef");
+        let az = OpenDalStorage::from_azblob_credentials_with_options(
+            "media-container",
+            &az_ep,
+            "devstoreaccount1",
+            &az_key,
+            None,
+            true,
+        )
+        .unwrap();
+        // Single-shot put/stat/open_read/range/delete_prefix via Azure Blob OpenDAL backend
+        az.put_bytes(
+            "videos/az-1/init.mp4",
+            Bytes::from_static(b"0123456789abcdef"),
+        )
         .await
         .unwrap();
-    assert_eq!(&fetched[..], b"az-sas-bytes");
-    az.delete_prefix("videos/az-1/").await.unwrap();
-    assert!(matches!(
-        az.stat("videos/az-1/init.mp4").await,
-        Err(CoreError::NotFound(_))
-    ));
+        assert_eq!(az.stat("videos/az-1/init.mp4").await.unwrap().size, 16);
+        let az_slice = collect_stream(
+            az.open_read("videos/az-1/init.mp4", Some(4..=9))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(&az_slice[..], b"456789");
+        let az_put = az
+            .presign_put("videos/az-1/direct.mp4", 300)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(az_put.method, "PUT");
+        assert!(az_put.url.contains("sv=2022-11-02") && az_put.url.contains("sig="));
+        assert_eq!(
+            az_put.headers,
+            vec![("x-ms-blob-type".to_string(), "BlockBlob".to_string())]
+        );
+        let az_get = az
+            .presign_get("videos/az-1/direct.mp4", 300)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(az_get.contains("sp=r") && az_get.contains("sig="));
+        // Verify Azure SAS presigned PUT/GET URLs roundtrip over HTTP against mock server
+        let mut put_req = client
+            .put(&az_put.url)
+            .body(Bytes::from_static(b"az-sas-bytes"));
+        for (k, v) in &az_put.headers {
+            put_req = put_req.header(k, v);
+        }
+        assert!(put_req.send().await.unwrap().status().is_success());
+        let fetched = client
+            .get(&az_get)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&fetched[..], b"az-sas-bytes");
+        az.delete_prefix("videos/az-1/").await.unwrap();
+        assert!(matches!(
+            az.stat("videos/az-1/init.mp4").await,
+            Err(CoreError::NotFound(_))
+        ));
+    }
 
     // 4. GCS V4 RSA-SHA256 presigner + OpenDalStorage construction + mock HTTP roundtrip
-    let mut rng = rand::thread_rng();
-    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-    let pem = priv_key
-        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-        .unwrap()
+    #[cfg(feature = "gcs")]
+    {
+        use rsa::pkcs8::EncodePrivateKey;
+        use rsa::RsaPrivateKey;
+        let mut rng = rand::thread_rng();
+        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let pem = priv_key
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let sa_json = serde_json::json!({
+            "client_email": "media-worker@test-proj.iam.gserviceaccount.com",
+            "private_key": pem,
+        })
         .to_string();
-    let sa_json = serde_json::json!({
-        "client_email": "media-worker@test-proj.iam.gserviceaccount.com",
-        "private_key": pem,
-    })
-    .to_string();
-    let gcs_ep = spawn_in_memory_object_server("s3").await;
-    let gcs = OpenDalStorage::from_gcs_credentials_with_options(
-        "gcs-media-bucket",
-        &gcs_ep,
-        &sa_json,
-        None,
-        true,
-    )
-    .unwrap();
-    let gcs_put = gcs
-        .presign_put("videos/gcs-1/source.mp4", 300)
-        .await
-        .unwrap()
+        let gcs_ep = spawn_in_memory_object_server("s3").await;
+        let gcs = OpenDalStorage::from_gcs_credentials_with_options(
+            "gcs-media-bucket",
+            &gcs_ep,
+            &sa_json,
+            None,
+            true,
+        )
         .unwrap();
-    let gcs_get = gcs
-        .presign_get("videos/gcs-1/source.mp4", 300)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(gcs_put.url.contains("X-Goog-Algorithm=GOOG4-RSA-SHA256"));
-    assert!(gcs_get.contains("X-Goog-Signature="));
-    assert!(client
-        .put(&gcs_put.url)
-        .body(Bytes::from_static(b"gcs-v4-bytes"))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
-    let gcs_fetched = client
-        .get(&gcs_get)
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    assert_eq!(&gcs_fetched[..], b"gcs-v4-bytes");
+        let gcs_put = gcs
+            .presign_put("videos/gcs-1/source.mp4", 300)
+            .await
+            .unwrap()
+            .unwrap();
+        let gcs_get = gcs
+            .presign_get("videos/gcs-1/source.mp4", 300)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(gcs_put.url.contains("X-Goog-Algorithm=GOOG4-RSA-SHA256"));
+        assert!(gcs_get.contains("X-Goog-Signature="));
+        assert!(client
+            .put(&gcs_put.url)
+            .body(Bytes::from_static(b"gcs-v4-bytes"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        let gcs_fetched = client
+            .get(&gcs_get)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&gcs_fetched[..], b"gcs-v4-bytes");
+    }
+    let _ = &client;
 }

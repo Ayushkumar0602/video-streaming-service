@@ -202,6 +202,8 @@ pub struct SplitChunksArtifacts {
     pub storyboard_vtt_path: Option<PathBuf>,
     pub planned_profiles: Vec<AbrProfile>,
     pub target_fps: u32,
+    #[serde(default)]
+    pub target_fps_rational: Option<(u32, u32)>,
     pub include_audio: bool,
 }
 
@@ -339,6 +341,11 @@ impl TenantScope {
         self.has_any_role(&["admin"])
     }
 
+    /// Returns `true` when the caller holds `"admin"` without being scoped to a single tenant.
+    pub fn is_global_admin(&self) -> bool {
+        self.is_admin() && self.tenant_id.is_none()
+    }
+
     /// Returns `true` when the caller holds `"admin"` or `"operator"`.
     pub fn is_operator(&self) -> bool {
         self.has_any_role(&["admin", "operator"])
@@ -358,7 +365,7 @@ pub fn authorize_tenant_access(
     resource_tenant: Option<&str>,
     resource_label: &str,
 ) -> CoreResult<()> {
-    if scope.is_admin() {
+    if scope.is_global_admin() {
         return Ok(());
     }
     if let Some(caller_tenant) = scope.tenant_id.as_deref() {
@@ -1286,6 +1293,34 @@ pub trait MetadataStore: Send + Sync {
     async fn reconcile_tenant_usage_counters(&self, _now: DateTime<Utc>) -> CoreResult<()> {
         Ok(())
     }
+
+    /// Atomically verifies the active worker lease and commits all video completion artifacts,
+    /// `VideoStatus::Ready`, and optional `WebhookOutboxEntry` in a single transaction.
+    async fn finalize_leased_video_artifacts(
+        &self,
+        _input: &FinalizeVideoCompletion<'_>,
+    ) -> CoreResult<()> {
+        Err(CoreError::Validation(
+            "finalize_leased_video_artifacts is not supported on this metadata store".into(),
+        ))
+    }
+}
+
+/// Input parameters for [`MetadataStore::finalize_leased_video_artifacts`].
+pub struct FinalizeVideoCompletion<'a> {
+    pub job_id: &'a str,
+    pub worker_id: &'a str,
+    pub attempt: i32,
+    pub video_id: &'a str,
+    pub duration_secs: f64,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub has_dash: bool,
+    pub encryption_mode: &'a str,
+    pub storyboard_vtt_key: Option<&'a str>,
+    pub renditions: &'a [Rendition],
+    pub stage_timings_ms: &'a std::collections::HashMap<String, u64>,
+    pub outbox_entry: Option<&'a WebhookOutboxEntry>,
 }
 
 /// Outcome returned by [`JobQueue::heartbeat_checked`] indicating whether a leased job should
@@ -2380,5 +2415,23 @@ mod tests {
         let cloned_scope = scope.clone();
         assert_eq!(scope, cloned_scope);
         assert!(!format!("{scope:?}").is_empty());
+
+        let tenant_admin = TenantScope {
+            tenant_id: Some("tenant-a".into()),
+            subject: Some("sub-1".into()),
+            roles: vec!["admin".into()],
+        };
+        assert!(!tenant_admin.is_global_admin());
+        assert!(authorize_tenant_access(&tenant_admin, Some("tenant-a"), "video").is_ok());
+        assert!(authorize_tenant_access(&tenant_admin, Some("tenant-b"), "video").is_err());
+        assert!(authorize_tenant_access(&tenant_admin, None, "video").is_err());
+
+        let global_admin = TenantScope {
+            tenant_id: None,
+            subject: Some("sub-root".into()),
+            roles: vec!["admin".into()],
+        };
+        assert!(global_admin.is_global_admin());
+        assert!(authorize_tenant_access(&global_admin, Some("tenant-b"), "video").is_ok());
     }
 }

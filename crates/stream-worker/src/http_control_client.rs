@@ -43,6 +43,10 @@ struct ClaimNextBody<'a> {
 #[derive(Debug, Serialize)]
 struct PresignUploadsBody<'a> {
     keys: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,12 +75,20 @@ struct ChunkCompleteResponse {
 struct ProgressBody<'a> {
     progress_pct: u8,
     stage_detail: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
 struct StageTimingBody<'a> {
     stage: &'a str,
     elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +96,8 @@ struct FailBody<'a> {
     error: &'a str,
     retryable: bool,
     worker_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_secs: Option<i64>,
 }
@@ -93,6 +107,8 @@ struct ReleaseBody<'a> {
     reason: &'a str,
     defer_after_secs: Option<u64>,
     worker_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,6 +117,18 @@ struct CleanupBody<'a> {
     cancel: bool,
     reason: Option<&'a str>,
     worker_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+struct CompleteBody<'a> {
+    #[serde(flatten)]
+    report: &'a WorkerCompletionReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +158,7 @@ pub struct HttpWorkerControlClient {
     retry_after_secs: Option<i64>,
     http: reqwest::Client,
     job_tokens: Arc<Mutex<HashMap<String, String>>>,
+    job_leases: Arc<Mutex<HashMap<String, (String, i32)>>>,
     cancelled_jobs: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -172,14 +201,15 @@ impl HttpWorkerControlClient {
             retry_after_secs: None,
             http,
             job_tokens: Arc::new(Mutex::new(HashMap::new())),
+            job_leases: Arc::new(Mutex::new(HashMap::new())),
             cancelled_jobs: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
     /// Resolves an [`HttpWorkerControlClient`] from `STREAM_CONTROL_PLANE_URL` if configured.
     ///
-    /// Resolves the worker control bearer token (>=32 bytes) from `STREAM_WORKER_CONTROL_TOKEN`,
-    /// `STREAM_DISPATCH_WEBHOOK_SECRET`, or `STREAM_MASTER_KEY`.
+    /// Resolves the worker control bearer token (>=32 bytes) from `STREAM_WORKER_CONTROL_TOKEN` or
+    /// `STREAM_DISPATCH_WEBHOOK_SECRET`.
     pub fn from_env(cfg: &AppConfig) -> CoreResult<Option<Self>> {
         let Some(raw_url) = std::env::var("STREAM_CONTROL_PLANE_URL")
             .ok()
@@ -249,8 +279,33 @@ impl HttpWorkerControlClient {
         }
     }
 
+    fn store_job_lease(&self, job_id: &str, worker_id: &str, attempt: u32) {
+        let attempt_i32 = i32::try_from(attempt).unwrap_or(1);
+        let wid = worker_id.trim();
+        let resolved_wid = if wid.is_empty() {
+            self.worker_id.clone()
+        } else {
+            wid.to_string()
+        };
+        if let Ok(mut guard) = self.job_leases.lock() {
+            guard.insert(job_id.to_string(), (resolved_wid, attempt_i32));
+        }
+    }
+
+    fn job_lease_identity(&self, job_id: &str) -> (Option<String>, Option<i32>) {
+        if let Ok(guard) = self.job_leases.lock() {
+            if let Some((wid, attempt)) = guard.get(job_id) {
+                return (Some(wid.clone()), Some(*attempt));
+            }
+        }
+        (Some(self.worker_id.clone()), None)
+    }
+
     fn forget_job(&self, job_id: &str) {
         if let Ok(mut guard) = self.job_tokens.lock() {
+            guard.remove(job_id);
+        }
+        if let Ok(mut guard) = self.job_leases.lock() {
             guard.remove(job_id);
         }
         if let Ok(mut guard) = self.cancelled_jobs.lock() {
@@ -334,6 +389,7 @@ impl HttpWorkerControlClient {
     async fn parse_claim_response(
         &self,
         resp: reqwest::Response,
+        claimed_worker_id: &str,
     ) -> CoreResult<Option<WorkerJobManifest>> {
         let status = resp.status();
         if status == StatusCode::NO_CONTENT {
@@ -356,6 +412,7 @@ impl HttpWorkerControlClient {
         })?;
         manifest.source_get_url = manifest.source_get_url.take().map(|u| self.resolve_url(&u));
         self.store_job_token(&manifest.job_id, &manifest.lease_token);
+        self.store_job_lease(&manifest.job_id, claimed_worker_id, manifest.attempt);
         Ok(Some(manifest))
     }
 }
@@ -506,7 +563,7 @@ impl WorkerControlClient for HttpWorkerControlClient {
                 req
             })
             .await?;
-        self.parse_claim_response(resp).await
+        self.parse_claim_response(resp, &cap.worker_id).await
     }
 
     async fn claim_by_id(
@@ -534,7 +591,8 @@ impl WorkerControlClient for HttpWorkerControlClient {
                 req
             })
             .await?;
-        self.parse_claim_response(resp).await
+        self.parse_claim_response(resp, &effective_cap.worker_id)
+            .await
     }
 
     async fn heartbeat(
@@ -579,7 +637,12 @@ impl WorkerControlClient for HttpWorkerControlClient {
             "/v1/internal/workers/jobs/{job_id}/presign-uploads"
         ));
         let bearer = self.bearer_for_job(job_id, None);
-        let body = PresignUploadsBody { keys };
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let body = PresignUploadsBody {
+            keys,
+            worker_id: lease_wid.as_deref(),
+            attempt: lease_attempt,
+        };
         let resp = self
             .send_with_retry("presign_uploads", || {
                 let mut r = self.http.post(&url).json(&body);
@@ -618,7 +681,12 @@ impl WorkerControlClient for HttpWorkerControlClient {
             "/v1/internal/workers/jobs/{job_id}/presign-downloads"
         ));
         let bearer = self.bearer_for_job(job_id, None);
-        let body = PresignUploadsBody { keys };
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let body = PresignUploadsBody {
+            keys,
+            worker_id: lease_wid.as_deref(),
+            attempt: lease_attempt,
+        };
         let resp = self
             .send_with_retry("presign_downloads", || {
                 let mut r = self.http.post(&url).json(&body);
@@ -710,9 +778,12 @@ impl WorkerControlClient for HttpWorkerControlClient {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/progress"));
         let bearer = self.bearer_for_job(job_id, None);
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
         let body = ProgressBody {
             progress_pct: pct.min(100),
             stage_detail: stage,
+            worker_id: lease_wid.as_deref(),
+            attempt: lease_attempt,
         };
         let resp = self
             .send_with_retry("progress", || {
@@ -735,9 +806,15 @@ impl WorkerControlClient for HttpWorkerControlClient {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/complete"));
         let bearer = self.bearer_for_job(job_id, None);
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let body = CompleteBody {
+            report,
+            worker_id: lease_wid.as_deref(),
+            attempt: lease_attempt,
+        };
         let resp = self
             .send_with_retry("complete", || {
-                let mut r = self.http.post(&url).json(report);
+                let mut r = self.http.post(&url).json(&body);
                 if let Some(ref tok) = bearer {
                     r = r.bearer_auth(tok);
                 }
@@ -757,10 +834,13 @@ impl WorkerControlClient for HttpWorkerControlClient {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/fail"));
         let bearer = self.bearer_for_job(job_id, None);
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let wid = lease_wid.as_deref().unwrap_or(self.worker_id.as_str());
         let body = FailBody {
             error: err,
             retryable,
-            worker_id: &self.worker_id,
+            worker_id: wid,
+            attempt: lease_attempt,
             retry_after_secs: self.retry_after_secs,
         };
         let resp = self
@@ -790,10 +870,13 @@ impl WorkerControlClient for HttpWorkerControlClient {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/release"));
         let bearer = self.bearer_for_job(job_id, None);
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let wid = lease_wid.as_deref().unwrap_or(self.worker_id.as_str());
         let body = ReleaseBody {
             reason,
             defer_after_secs: defer_after.map(|d| d.as_secs().max(1)),
-            worker_id: &self.worker_id,
+            worker_id: wid,
+            attempt: lease_attempt,
         };
         let resp = self
             .send_with_retry("release", || {
@@ -817,11 +900,14 @@ impl WorkerControlClient for HttpWorkerControlClient {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/cleanup"));
         let bearer = self.bearer_for_job(job_id, None);
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let wid = lease_wid.as_deref().unwrap_or(self.worker_id.as_str());
         let body = CleanupBody {
             cmaf_only: false,
             cancel: true,
             reason: Some(reason),
-            worker_id: &self.worker_id,
+            worker_id: wid,
+            attempt: lease_attempt,
         };
         let resp = self
             .send_with_retry("cancel_job", || {
@@ -850,11 +936,14 @@ impl WorkerControlClient for HttpWorkerControlClient {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/cleanup"));
         let bearer = self.bearer_for_job(job_id, None);
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let wid = lease_wid.as_deref().unwrap_or(self.worker_id.as_str());
         let body = CleanupBody {
             cmaf_only,
             cancel: false,
             reason: None,
-            worker_id: &self.worker_id,
+            worker_id: wid,
+            attempt: lease_attempt,
         };
         let resp = self
             .send_with_retry("cleanup_partial_uploads", || {
@@ -882,7 +971,13 @@ impl WorkerControlClient for HttpWorkerControlClient {
         validate_job_id(job_id)?;
         let url = self.endpoint(&format!("/v1/internal/workers/jobs/{job_id}/stage-timing"));
         let bearer = self.bearer_for_job(job_id, None);
-        let body = StageTimingBody { stage, elapsed_ms };
+        let (lease_wid, lease_attempt) = self.job_lease_identity(job_id);
+        let body = StageTimingBody {
+            stage,
+            elapsed_ms,
+            worker_id: lease_wid.as_deref(),
+            attempt: lease_attempt,
+        };
         let resp = self
             .send_with_retry("record_stage_timing", || {
                 let mut r = self.http.post(&url).json(&body);

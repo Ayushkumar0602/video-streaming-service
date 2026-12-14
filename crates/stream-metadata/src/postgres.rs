@@ -12,12 +12,12 @@ use stream_core::{
     new_id, validate_tenant_quota_id, AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord,
     AdminVideoRecord, AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState,
     Codec, CoreError, CoreResult, DatabaseConfig, DeletionJobRecord, DeletionJobStatus,
-    DeploymentManifestRecord, ExecutionLogEntry, ExecutionLogFilter, IdempotencyRecord,
-    JobQueueSummary, MaintenanceLockGuard, ManifestMode, MetadataStore, Rendition,
-    RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord, TenantQuotaPolicy,
-    TenantUsageSummary, UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta,
-    UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus, WebhookEvent,
-    WebhookOutboxEntry, WebhookOutboxStatus,
+    DeploymentManifestRecord, ExecutionLogEntry, ExecutionLogFilter, FinalizeVideoCompletion,
+    IdempotencyRecord, JobQueueSummary, MaintenanceLockGuard, ManifestMode, MetadataStore,
+    Rendition, RuntimePolicySnapshot, SourceType, StorageKeys, StorageProfileRecord,
+    TenantQuotaPolicy, TenantUsageSummary, UploadBacklogSummary, UploadPartRecord,
+    UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoLibrarySummary, VideoStatus,
+    WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
 };
 use tracing::{debug, info};
 
@@ -2140,6 +2140,7 @@ impl MetadataStore for PostgresMetadataStore {
                 j.status,
                 j.attempts,
                 j.max_attempts,
+                j.claimed_by,
                 j.last_error,
                 j.job_kind,
                 j.parent_job_id,
@@ -2167,7 +2168,6 @@ impl MetadataStore for PostgresMetadataStore {
         let updated_job = sqlx::query(
             "UPDATE jobs
              SET status = 'cancelled',
-                 claimed_by = NULL,
                  lease_expires_at = NULL,
                  last_error = COALESCE(last_error, 'cancelled by admin'),
                  updated_at = $1
@@ -2208,6 +2208,7 @@ impl MetadataStore for PostgresMetadataStore {
 
         let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
         let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+        let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
         let progress_raw: i32 = row.try_get("progress_pct").map_err(map_sqlx_err)?;
         let existing_error: Option<String> = row.try_get("last_error").map_err(map_sqlx_err)?;
         let job_kind: String = row.try_get("job_kind").map_err(map_sqlx_err)?;
@@ -2225,7 +2226,7 @@ impl MetadataStore for PostgresMetadataStore {
             status: "cancelled".to_string(),
             attempt: i32_to_u32(attempts_raw, "attempts")?,
             max_attempts: i32_to_u32(max_attempts_raw, "max_attempts")?,
-            claimed_by: None,
+            claimed_by,
             lease_expires_at: None,
             last_error: existing_error.or_else(|| Some("cancelled by admin".to_string())),
             stage_detail,
@@ -3349,7 +3350,46 @@ impl MetadataStore for PostgresMetadataStore {
     }
 
     async fn reconcile_tenant_usage_counters(&self, now: DateTime<Utc>) -> CoreResult<()> {
+        retry_pg_transient(|| self.reconcile_tenant_usage_counters_once(now)).await
+    }
+
+    async fn finalize_leased_video_artifacts(
+        &self,
+        input: &FinalizeVideoCompletion<'_>,
+    ) -> CoreResult<()> {
+        if !input.duration_secs.is_finite() || input.duration_secs < 0.0 {
+            return Err(CoreError::Validation(format!(
+                "invalid duration_secs '{}'",
+                input.duration_secs
+            )));
+        }
+        for rendition in input.renditions {
+            if rendition.video_id != input.video_id {
+                return Err(CoreError::Validation(format!(
+                    "rendition '{}' belongs to video '{}', expected '{}'",
+                    rendition.id, rendition.video_id, input.video_id
+                )));
+            }
+        }
+        for stage in input.stage_timings_ms.keys() {
+            let trimmed = stage.trim();
+            if !trimmed.is_empty() {
+                let _ = validate_stage_key(trimmed)?;
+            }
+        }
+        retry_pg_transient(|| self.finalize_leased_video_artifacts_once(input)).await
+    }
+}
+
+impl PostgresMetadataStore {
+    async fn reconcile_tenant_usage_counters_once(&self, now: DateTime<Utc>) -> CoreResult<()> {
         let mut tx = self.begin_tx().await?;
+        let _locked: Vec<String> = sqlx::query_scalar(
+            "SELECT tenant_id FROM tenant_usage_counters ORDER BY tenant_id FOR UPDATE",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 0, updated_at = $1")
             .bind(now)
             .execute(&mut *tx)
@@ -3392,6 +3432,193 @@ impl MetadataStore for PostgresMetadataStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn finalize_leased_video_artifacts_once(
+        &self,
+        input: &FinalizeVideoCompletion<'_>,
+    ) -> CoreResult<()> {
+        let hls_master_key = StorageKeys::cmaf_master_hls(input.video_id)?;
+        let dash_manifest_key = if input.has_dash {
+            Some(StorageKeys::cmaf_manifest_dash(input.video_id)?)
+        } else {
+            None
+        };
+        let poster_key = StorageKeys::poster_thumbnail(input.video_id)?;
+        let width_i32 = u32_to_i32(input.source_width, "source_width")?;
+        let height_i32 = u32_to_i32(input.source_height, "source_height")?;
+        let enc_trimmed = input.encryption_mode.trim().to_ascii_lowercase();
+        let mode_val = if enc_trimmed.is_empty() {
+            "none".to_string()
+        } else {
+            enc_trimmed
+        };
+        let now = Utc::now();
+
+        let mut tx = self.begin_tx().await?;
+        let v_meta = sqlx::query("SELECT tenant_id FROM videos WHERE id = $1")
+            .bind(input.video_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("video '{}'", input.video_id)))?;
+        let tenant_id_hint: Option<String> = v_meta.try_get("tenant_id").map_err(map_sqlx_err)?;
+        if !input.renditions.is_empty() {
+            let scoped = tenant_id_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            adjust_tenant_storage_pg_tx(&mut tx, scoped, 0, None, now).await?;
+        }
+
+        let vrow =
+            sqlx::query("SELECT status, stage_timings_json FROM videos WHERE id = $1 FOR UPDATE")
+                .bind(input.video_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| CoreError::NotFound(format!("video '{}'", input.video_id)))?;
+
+        let job_row =
+            sqlx::query("SELECT status, claimed_by, attempts FROM jobs WHERE id = $1 FOR UPDATE")
+                .bind(input.job_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| CoreError::NotFound(format!("job '{}'", input.job_id)))?;
+        let job_status: String = job_row.try_get("status").map_err(map_sqlx_err)?;
+        let claimed_by: Option<String> = job_row.try_get("claimed_by").map_err(map_sqlx_err)?;
+        let attempts: i32 = job_row.try_get("attempts").map_err(map_sqlx_err)?;
+        if !(job_status.eq_ignore_ascii_case("leased")
+            || job_status.eq_ignore_ascii_case("running"))
+            || claimed_by.as_deref().map(str::trim) != Some(input.worker_id)
+            || attempts != input.attempt
+        {
+            return Err(CoreError::Conflict(format!(
+                "stale job lease for '{}': status='{}', claimed_by={claimed_by:?}, attempt={attempts}",
+                input.job_id, job_status
+            )));
+        }
+
+        let vstatus_str: String = vrow.try_get("status").map_err(map_sqlx_err)?;
+        let current = VideoStatus::from_str(&vstatus_str)?;
+        current.transition_to(VideoStatus::Ready)?;
+        let mut merged_timings: String =
+            vrow.try_get("stage_timings_json").map_err(map_sqlx_err)?;
+        for (stage, elapsed_ms) in input.stage_timings_ms {
+            let trimmed = stage.trim();
+            if !trimmed.is_empty() {
+                let valid = validate_stage_key(trimmed)?;
+                merged_timings = merge_stage_timing_json(&merged_timings, valid, *elapsed_ms)?;
+            }
+        }
+
+        if !input.renditions.is_empty() {
+            let old_rend_bytes: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0)::BIGINT FROM renditions WHERE video_id = $1",
+            )
+            .bind(input.video_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            let new_rend_bytes: i64 = input
+                .renditions
+                .iter()
+                .filter_map(|r| r.size_bytes)
+                .filter_map(|b| i64::try_from(b).ok())
+                .fold(0i64, i64::saturating_add);
+            let delta = new_rend_bytes.saturating_sub(old_rend_bytes);
+            if delta != 0 {
+                let scoped = tenant_id_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                adjust_tenant_storage_pg_tx(&mut tx, scoped, delta, None, now).await?;
+            }
+
+            sqlx::query("DELETE FROM renditions WHERE video_id = $1")
+                .bind(input.video_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            for rendition in input.renditions {
+                let size_bytes = rendition
+                    .size_bytes
+                    .map(|bytes| u64_to_i64(bytes, "size_bytes"))
+                    .transpose()?;
+                let r_width = u32_to_i32(rendition.width, "width")?;
+                let r_height = u32_to_i32(rendition.height, "height")?;
+                let bitrate_kbps = u32_to_i32(rendition.bitrate_kbps, "bitrate_kbps")?;
+                let audio_kbps = rendition
+                    .audio_kbps
+                    .map(|v| u32_to_i32(v, "audio_kbps"))
+                    .transpose()?;
+                sqlx::query(
+                    "INSERT INTO renditions (
+                        id, video_id, profile_name, codec, audio_codec, width, height,
+                        bitrate_kbps, audio_kbps, playlist_key, size_bytes, created_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                )
+                .bind(&rendition.id)
+                .bind(&rendition.video_id)
+                .bind(&rendition.profile_name)
+                .bind(rendition.codec.as_str())
+                .bind(rendition.audio_codec.map(|c| c.as_str()))
+                .bind(r_width)
+                .bind(r_height)
+                .bind(bitrate_kbps)
+                .bind(audio_kbps)
+                .bind(&rendition.playlist_key)
+                .bind(size_bytes)
+                .bind(rendition.created_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+        }
+
+        sqlx::query(
+            "UPDATE videos
+             SET duration_secs = $1,
+                 source_width = $2,
+                 source_height = $3,
+                 has_dash = $4,
+                 hls_master_key = $5,
+                 dash_manifest_key = $6,
+                 poster_key = $7,
+                 encryption_mode = $8,
+                 storyboard_key = CASE WHEN $9 THEN $10 ELSE storyboard_key END,
+                 stage_timings_json = $11,
+                 status = 'ready',
+                 progress_pct = 100,
+                 stage_detail = 'ready',
+                 error_message = NULL,
+                 updated_at = $12
+             WHERE id = $13",
+        )
+        .bind(input.duration_secs)
+        .bind(width_i32)
+        .bind(height_i32)
+        .bind(input.has_dash)
+        .bind(&hls_master_key)
+        .bind(&dash_manifest_key)
+        .bind(&poster_key)
+        .bind(&mode_val)
+        .bind(input.storyboard_vtt_key.is_some())
+        .bind(input.storyboard_vtt_key)
+        .bind(&merged_timings)
+        .bind(now)
+        .bind(input.video_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if let Some(entry) = input.outbox_entry {
+            insert_webhook_outbox_tx(&mut tx, entry).await?;
+        }
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }

@@ -27,7 +27,7 @@ fn next_reconnect_backoff(attempt: u32) -> Duration {
     let base_ms = RECONNECT_BASE_MS
         .saturating_mul(1u64 << shift)
         .min(RECONNECT_MAX_MS);
-    let max_jitter = (base_ms / 2).max(1);
+    let half_ms = (base_ms / 2).max(1);
     let seq = BACKOFF_JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -37,8 +37,13 @@ fn next_reconnect_backoff(attempt: u32) -> Duration {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
-    let jitter_ms = x % max_jitter;
-    Duration::from_millis(base_ms.saturating_add(jitter_ms).min(RECONNECT_MAX_MS))
+    let jitter_ms = x % half_ms;
+    if base_ms >= RECONNECT_MAX_MS {
+        // Equal jitter [RECONNECT_MAX_MS / 2, RECONNECT_MAX_MS) prevents reconnect thundering herds at cap.
+        Duration::from_millis((RECONNECT_MAX_MS / 2).saturating_add(jitter_ms))
+    } else {
+        Duration::from_millis(base_ms.saturating_add(jitter_ms))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +110,7 @@ impl PostgresNotifyControlBus {
                         if let Err(err) = listener.listen(PG_CONTROL_CHANNEL).await {
                             warn!(error = %err, "failed to LISTEN on postgres control channel");
                         } else {
+                            reconnect_attempt = 0;
                             info!(
                                 channel = PG_CONTROL_CHANNEL,
                                 "postgres cluster control bus listener active"
@@ -250,8 +256,16 @@ mod tests {
         let d20 = next_reconnect_backoff(20);
         assert!(d0 >= Duration::from_millis(500) && d0 < Duration::from_millis(750));
         assert!(d3 >= Duration::from_millis(4000) && d3 < Duration::from_millis(6000));
-        assert!(d20 <= Duration::from_millis(RECONNECT_MAX_MS));
-        assert!(d20 >= Duration::from_millis(RECONNECT_MAX_MS));
+        assert!(d20 >= Duration::from_millis(RECONNECT_MAX_MS / 2));
+        assert!(d20 < Duration::from_millis(RECONNECT_MAX_MS));
+
+        let cap_samples: std::collections::HashSet<u128> = (0..16)
+            .map(|_| next_reconnect_backoff(20).as_millis())
+            .collect();
+        assert!(
+            cap_samples.len() > 1,
+            "expected equal jitter [15s, 30s) variation at cap: {cap_samples:?}"
+        );
 
         let samples: std::collections::HashSet<u128> = (0..16)
             .map(|_| next_reconnect_backoff(3).as_millis())

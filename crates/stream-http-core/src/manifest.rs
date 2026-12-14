@@ -201,23 +201,39 @@ pub fn rewrite_mpd_base_url(raw: &str, public_base_url: Option<&str>, video_id: 
     rewrite_mpd_base_url_exact(raw, &target_url).unwrap_or_else(|| raw.to_string())
 }
 
-/// Appends edge-signing prefix query parameters onto a DASH `<BaseURL>` rewritten via [`rewrite_mpd_base_url`].
+/// Rewrites MPD `<BaseURL>` to `{base}/videos/{video_id}/cmaf/` (kept query-free per RFC 3986
+/// Section 5.2.2) and appends optional edge-signing `prefix_query` parameters onto DASH
+/// `initialization`, `media`, `sourceURL`, and Representation-level `<BaseURL>` targets.
 pub fn rewrite_mpd_base_url_with_query(
     raw: &str,
     public_base_url: Option<&str>,
     video_id: &str,
     prefix_query: Option<&str>,
 ) -> String {
-    let Some(base) = normalize_base_url(public_base_url) else {
-        return raw.to_string();
+    let mpd = if public_base_url.is_some() {
+        rewrite_mpd_base_url(raw, public_base_url, video_id)
+    } else {
+        raw.to_string()
     };
-    let mut target_url = format!("{base}/videos/{video_id}/cmaf/");
-    if let Some(q) = prefix_query.map(str::trim).filter(|q| !q.is_empty()) {
-        let sep = if target_url.contains('?') { '&' } else { '?' };
-        target_url.push(sep);
-        target_url.push_str(q);
+    if let Some(q) = prefix_query
+        .map(str::trim)
+        .map(|s| s.trim_start_matches(['?', '&']))
+        .filter(|q| !q.is_empty())
+    {
+        return apply_query_params_to_mpd_segments(&mpd, q);
     }
-    rewrite_mpd_base_url_exact(raw, &target_url).unwrap_or_else(|| raw.to_string())
+    mpd
+}
+
+/// Appends raw pre-encoded CDN query parameters onto DASH `initialization`, `media`, `sourceURL`,
+/// and Representation/AdaptationSet-level `<BaseURL>` targets while keeping MPD-level directory
+/// `<BaseURL>` elements query-free per RFC 3986 relative resolution.
+pub fn apply_query_params_to_mpd_segments(raw: &str, raw_query: &str) -> String {
+    let q = raw_query.trim().trim_start_matches(['?', '&']);
+    if q.is_empty() {
+        return raw.to_string();
+    }
+    rewrite_mpd_query_elements(raw, q, true, false)
 }
 
 fn base_url_tag_name(mpd_prefix: Option<&str>) -> String {
@@ -425,26 +441,39 @@ pub fn propagate_playback_token_to_mpd(raw: &str, token: &str) -> String {
         return raw.to_string();
     }
     let encoded_token = encode_query_component(trimmed_token);
+    rewrite_mpd_query_elements(raw, &format!("token={encoded_token}"), false, true)
+}
+
+fn rewrite_mpd_query_elements(
+    raw: &str,
+    raw_query_pair: &str,
+    skip_root_dir_base_url: bool,
+    relative_only: bool,
+) -> String {
     let mut reader = Reader::from_str(raw);
     let mut writer = Writer::new(Vec::with_capacity(raw.len() + 128));
     let mut in_base_url = false;
     let mut base_url_buf = String::new();
+    let mut element_stack: Vec<String> = Vec::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                if e.local_name().as_ref() == "BaseURL" {
+                let local = e.local_name().as_ref().to_string();
+                if local == "BaseURL" {
                     in_base_url = true;
                     base_url_buf.clear();
+                    element_stack.push(local);
                     writer.write_event(Event::Start(e.into_owned())).ok();
                 } else {
-                    let rewritten = rewrite_mpd_tag_attrs(e, &encoded_token);
+                    element_stack.push(local);
+                    let rewritten = rewrite_mpd_tag_attrs(e, raw_query_pair, relative_only);
                     writer.write_event(Event::Start(rewritten)).ok();
                 }
             }
             Ok(Event::Empty(e)) => {
-                let rewritten = rewrite_mpd_tag_attrs(e, &encoded_token);
+                let rewritten = rewrite_mpd_tag_attrs(e, raw_query_pair, relative_only);
                 writer.write_event(Event::Empty(rewritten)).ok();
             }
             Ok(Event::Text(t)) if in_base_url => {
@@ -464,8 +493,15 @@ pub fn propagate_playback_token_to_mpd(raw: &str, token: &str) -> String {
             Ok(Event::End(e)) => {
                 if e.local_name().as_ref() == "BaseURL" && in_base_url {
                     let trimmed = base_url_buf.trim();
-                    let out_txt = if !trimmed.is_empty() && is_api_proxied_relative_uri(trimmed) {
-                        append_query_token(trimmed, &encoded_token)
+                    let under_rep = element_stack
+                        .iter()
+                        .any(|tag| tag == "Representation" || tag == "AdaptationSet");
+                    let is_dir_base = trimmed.ends_with('/') || !under_rep;
+                    let should_rewrite = !trimmed.is_empty()
+                        && (!relative_only || is_api_proxied_relative_uri(trimmed))
+                        && (!skip_root_dir_base_url || !is_dir_base);
+                    let out_txt = if should_rewrite {
+                        append_raw_query(trimmed, raw_query_pair)
                     } else {
                         base_url_buf.clone()
                     };
@@ -475,6 +511,7 @@ pub fn propagate_playback_token_to_mpd(raw: &str, token: &str) -> String {
                     in_base_url = false;
                     base_url_buf.clear();
                 }
+                element_stack.pop();
                 writer.write_event(Event::End(e.into_owned())).ok();
             }
             Ok(ev) => {
@@ -487,7 +524,11 @@ pub fn propagate_playback_token_to_mpd(raw: &str, token: &str) -> String {
     String::from_utf8(writer.into_inner()).unwrap_or_else(|_| raw.to_string())
 }
 
-fn rewrite_mpd_tag_attrs(e: BytesStart<'_>, encoded_token: &str) -> BytesStart<'static> {
+fn rewrite_mpd_tag_attrs(
+    e: BytesStart<'_>,
+    raw_query_pair: &str,
+    relative_only: bool,
+) -> BytesStart<'static> {
     let owned = e.into_owned();
     let tag_name = owned.name().as_ref().to_string();
     let mut out = BytesStart::new(tag_name);
@@ -501,12 +542,13 @@ fn rewrite_mpd_tag_attrs(e: BytesStart<'_>, encoded_token: &str) -> BytesStart<'
             out.push_attribute(attr);
             continue;
         };
-        if matches!(
+        let should_rewrite = matches!(
             attr.key.local_name().as_ref(),
             "media" | "initialization" | "sourceURL"
-        ) && is_api_proxied_relative_uri(unescaped.as_ref())
-        {
-            let updated = append_query_token(unescaped.as_ref(), encoded_token);
+        ) && (!relative_only
+            || is_api_proxied_relative_uri(unescaped.as_ref()));
+        if should_rewrite {
+            let updated = append_raw_query(unescaped.as_ref(), raw_query_pair);
             out.push_attribute((key_str, updated.as_str()));
         } else {
             out.push_attribute(attr);
@@ -631,23 +673,32 @@ fn encode_query_component(value: &str) -> String {
 }
 
 fn append_query_token(uri: &str, encoded_token: &str) -> String {
+    append_raw_query(uri, &format!("token={encoded_token}"))
+}
+
+fn append_raw_query(uri: &str, raw_query_pair: &str) -> String {
     let (base_and_query, frag) = match uri.split_once('#') {
         Some((head, f)) => (head, Some(f)),
         None => (uri, None),
     };
+    let clean_pair = raw_query_pair.trim().trim_start_matches(['?', '&']);
+    if clean_pair.is_empty() {
+        return uri.to_string();
+    }
     let updated = if let Some((_path, query)) = base_and_query.split_once('?') {
-        if query
-            .split('&')
-            .any(|pair| pair == "token" || pair.starts_with("token="))
+        if clean_pair.starts_with("token=")
+            && query
+                .split('&')
+                .any(|pair| pair == "token" || pair.starts_with("token="))
         {
             base_and_query.to_string()
         } else if query.is_empty() {
-            format!("{base_and_query}token={encoded_token}")
+            format!("{base_and_query}{clean_pair}")
         } else {
-            format!("{base_and_query}&token={encoded_token}")
+            format!("{base_and_query}&{clean_pair}")
         }
     } else {
-        format!("{base_and_query}?token={encoded_token}")
+        format!("{base_and_query}?{clean_pair}")
     };
     match frag {
         Some(f) => format!("{updated}#{f}"),

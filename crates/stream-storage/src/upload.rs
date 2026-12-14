@@ -551,7 +551,84 @@ async fn init_s3_upload(
     })
 }
 
-/// RAII guard that deletes an uncommitted staged S3 part object if the chunk task is dropped/cancelled.
+/// RAII guard that aborts an uncommitted OpenDAL writer (cancelling S3 multipart uploads) and
+/// deletes any partial/staged object if the upload/assemble task is dropped or cancelled.
+struct AbortOnDropWriter {
+    op: Operator,
+    target_key: String,
+    writer: Option<opendal::Writer>,
+}
+
+impl AbortOnDropWriter {
+    fn new(op: Operator, target_key: String, writer: opendal::Writer) -> Self {
+        Self {
+            op,
+            target_key,
+            writer: Some(writer),
+        }
+    }
+
+    async fn write(&mut self, bs: Bytes) -> CoreResult<()> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(CoreError::Storage(
+                "writer already closed or aborted".into(),
+            ));
+        };
+        if let Err(err) = writer.write(bs).await {
+            self.abort_and_delete().await;
+            return Err(map_opendal_err(err));
+        }
+        Ok(())
+    }
+
+    async fn copy_from(&mut self, from: &str, range: std::ops::Range<u64>) -> CoreResult<()> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(CoreError::Storage(
+                "writer already closed or aborted".into(),
+            ));
+        };
+        if let Err(err) = writer.copy_from(from, range).await {
+            self.abort_and_delete().await;
+            return Err(map_opendal_err(err));
+        }
+        Ok(())
+    }
+
+    async fn close(mut self) -> CoreResult<()> {
+        if let Some(mut writer) = self.writer.take() {
+            if let Err(err) = writer.close().await {
+                let _ = writer.abort().await;
+                let _ = self.op.delete(&self.target_key).await;
+                return Err(map_opendal_err(err));
+            }
+        }
+        Ok(())
+    }
+
+    async fn abort_and_delete(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.abort().await;
+            let _ = self.op.delete(&self.target_key).await;
+        }
+    }
+}
+
+impl Drop for AbortOnDropWriter {
+    fn drop(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let op = self.op.clone();
+                let target_key = self.target_key.clone();
+                handle.spawn(async move {
+                    let _ = writer.abort().await;
+                    let _ = op.delete(&target_key).await;
+                });
+            }
+        }
+    }
+}
+
+/// RAII guard that deletes an uncommitted staged S3 part object if the chunk task exits early.
 struct S3PartAbortGuard {
     op: Operator,
     part_key: String,
@@ -605,18 +682,17 @@ async fn append_s3_chunk(
         committed: false,
     };
 
-    let mut writer = op
+    let raw_writer = op
         .writer_with(&part_key)
         .chunk(OPENDAL_PART_CHUNK_SIZE)
         .concurrent(OPENDAL_PART_CONCURRENT)
         .await
         .map_err(map_opendal_err)?;
+    let mut writer = AbortOnDropWriter::new(op.clone(), part_key.clone(), raw_writer);
 
     if let Err(err) = writer.write(Bytes::copy_from_slice(&buf[..first_n])).await {
-        let _ = writer.abort().await;
-        let _ = op.delete(&part_key).await;
         abort_guard.committed = true;
-        return Err(map_opendal_err(err));
+        return Err(err);
     }
 
     let mut total_written: u64 = first_n as u64;
@@ -625,8 +701,7 @@ async fn append_s3_chunk(
         let n = match reader.read(&mut buf).await {
             Ok(n) => n,
             Err(err) => {
-                let _ = writer.abort().await;
-                let _ = op.delete(&part_key).await;
+                writer.abort_and_delete().await;
                 abort_guard.committed = true;
                 return Err(CoreError::Storage(format!(
                     "failed reading chunk for upload '{upload_id}': {err}"
@@ -639,20 +714,16 @@ async fn append_s3_chunk(
         }
 
         if let Err(err) = writer.write(Bytes::copy_from_slice(&buf[..n])).await {
-            let _ = writer.abort().await;
-            let _ = op.delete(&part_key).await;
             abort_guard.committed = true;
-            return Err(map_opendal_err(err));
+            return Err(err);
         }
 
         total_written += n as u64;
     }
 
     if let Err(err) = writer.close().await {
-        let _ = writer.abort().await;
-        let _ = op.delete(&part_key).await;
         abort_guard.committed = true;
-        return Err(map_opendal_err(err));
+        return Err(err);
     }
     abort_guard.committed = true;
 
@@ -760,51 +831,69 @@ async fn assemble_s3_parts(
     target_key: &str,
     parts: &[(String, u64)],
 ) -> CoreResult<()> {
+    const MAX_S3_SINGLE_COPY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+    const S3_MULTIPART_COPY_SLICE_BYTES: u64 = 1024 * 1024 * 1024;
+
     match parts {
         [] => {
             op.write(target_key, Bytes::new())
                 .await
                 .map_err(map_opendal_err)?;
         }
-        [(part_key, _)] => {
+        [(part_key, size_bytes)] if *size_bytes <= MAX_S3_SINGLE_COPY_BYTES => {
             op.copy(part_key, target_key)
                 .await
                 .map_err(map_opendal_err)?;
         }
+        [(part_key, size_bytes)] if op.info().capability().write_can_copy_from => {
+            let slice_size =
+                usize::try_from(S3_MULTIPART_COPY_SLICE_BYTES).unwrap_or(OPENDAL_PART_CHUNK_SIZE);
+            let raw_writer = op
+                .writer_with(target_key)
+                .chunk(slice_size)
+                .concurrent(OPENDAL_PART_CONCURRENT)
+                .await
+                .map_err(map_opendal_err)?;
+            let mut writer = AbortOnDropWriter::new(op.clone(), target_key.to_string(), raw_writer);
+            let mut offset = 0u64;
+            while offset < *size_bytes {
+                let end = offset
+                    .saturating_add(S3_MULTIPART_COPY_SLICE_BYTES)
+                    .min(*size_bytes);
+                writer.copy_from(part_key, offset..end).await?;
+                offset = end;
+            }
+            writer.close().await?;
+        }
         many => {
             if op.info().capability().write_can_copy_from {
                 if let Some(copy_chunk_size) = uniform_s3_copy_part_size(many) {
-                    let mut writer = op
+                    let raw_writer = op
                         .writer_with(target_key)
                         .chunk(copy_chunk_size)
                         .concurrent(OPENDAL_PART_CONCURRENT)
                         .await
                         .map_err(map_opendal_err)?;
+                    let mut writer =
+                        AbortOnDropWriter::new(op.clone(), target_key.to_string(), raw_writer);
                     for (part_key, size_bytes) in many {
                         if *size_bytes == 0 {
                             continue;
                         }
-                        if let Err(err) = writer.copy_from(part_key, 0..*size_bytes).await {
-                            let _ = writer.abort().await;
-                            let _ = op.delete(target_key).await;
-                            return Err(map_opendal_err(err));
-                        }
+                        writer.copy_from(part_key, 0..*size_bytes).await?;
                     }
-                    if let Err(err) = writer.close().await {
-                        let _ = writer.abort().await;
-                        let _ = op.delete(target_key).await;
-                        return Err(map_opendal_err(err));
-                    }
+                    writer.close().await?;
                     return finalize_cleanup_after_assemble(op, upload_id, target_key).await;
                 }
             }
 
-            let mut writer = op
+            let raw_writer = op
                 .writer_with(target_key)
                 .chunk(OPENDAL_PART_CHUNK_SIZE)
                 .concurrent(OPENDAL_PART_CONCURRENT)
                 .await
                 .map_err(map_opendal_err)?;
+            let mut writer = AbortOnDropWriter::new(op.clone(), target_key.to_string(), raw_writer);
 
             for (part_key, size_bytes) in many {
                 if *size_bytes == 0 {
@@ -813,8 +902,7 @@ async fn assemble_s3_parts(
                 let reader = match op.reader(part_key).await {
                     Ok(reader) => reader,
                     Err(err) => {
-                        let _ = writer.abort().await;
-                        let _ = op.delete(target_key).await;
+                        writer.abort_and_delete().await;
                         return Err(map_opendal_err(err));
                     }
                 };
@@ -822,8 +910,7 @@ async fn assemble_s3_parts(
                 let mut stream = match reader.into_bytes_stream(0..*size_bytes).await {
                     Ok(stream) => stream,
                     Err(err) => {
-                        let _ = writer.abort().await;
-                        let _ = op.delete(target_key).await;
+                        writer.abort_and_delete().await;
                         return Err(map_opendal_err(err));
                     }
                 };
@@ -832,26 +919,17 @@ async fn assemble_s3_parts(
                     let chunk = match chunk_res {
                         Ok(chunk) => chunk,
                         Err(err) => {
-                            let _ = writer.abort().await;
-                            let _ = op.delete(target_key).await;
+                            writer.abort_and_delete().await;
                             return Err(CoreError::Storage(format!(
                                 "failed reading staged part '{part_key}': {err}"
                             )));
                         }
                     };
-                    if let Err(err) = writer.write(chunk).await {
-                        let _ = writer.abort().await;
-                        let _ = op.delete(target_key).await;
-                        return Err(map_opendal_err(err));
-                    }
+                    writer.write(chunk).await?;
                 }
             }
 
-            if let Err(err) = writer.close().await {
-                let _ = writer.abort().await;
-                let _ = op.delete(target_key).await;
-                return Err(map_opendal_err(err));
-            }
+            writer.close().await?;
         }
     }
 

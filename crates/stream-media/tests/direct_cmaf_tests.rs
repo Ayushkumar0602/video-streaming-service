@@ -271,6 +271,7 @@ async fn concat_chunk_rungs_and_packagers_validate_inputs_before_spawning() {
                         bitrate_kbps: 800,
                         audio_kbps: None,
                         fps: Some(30),
+                        fps_rational: Some((30, 1)),
                         chunk_rel_paths: vec![PathBuf::from("out_0000/video_360p.mp4")],
                     },
                     ConcatRungSpec {
@@ -281,6 +282,7 @@ async fn concat_chunk_rungs_and_packagers_validate_inputs_before_spawning() {
                         bitrate_kbps: 2800,
                         audio_kbps: None,
                         fps: Some(30),
+                        fps_rational: Some((30, 1)),
                         chunk_rel_paths: vec![PathBuf::from("out_0000/video_720p.mp4")],
                     },
                 ],
@@ -351,6 +353,7 @@ async fn concat_chunk_rungs_and_packagers_validate_inputs_before_spawning() {
                         bitrate_kbps: 800,
                         audio_kbps: None,
                         fps: Some(30),
+                        fps_rational: Some((30, 1)),
                         chunk_rel_paths: vec![PathBuf::from("out_0000/video_360p.mp4")],
                     }],
                 },
@@ -496,6 +499,7 @@ async fn live_split_parallel_chunk_direct_concat_and_cmaf_packaging_verified_by_
             bitrate_kbps: profile.maxrate_kbps,
             audio_kbps: split.include_audio.then_some(profile.audio_kbps),
             fps: Some(split.target_fps),
+            fps_rational: split.target_fps_rational,
             chunk_rel_paths: chunk_rel_by_rung[r_idx].clone(),
         })
         .collect();
@@ -813,6 +817,7 @@ async fn live_shaka_packager_ingests_direct_cmaf_fmp4_outputs() {
                     bitrate_kbps: p0.maxrate_kbps,
                     audio_kbps: Some(p0.audio_kbps),
                     fps: Some(split.target_fps),
+                    fps_rational: split.target_fps_rational,
                     chunk_rel_paths: rel_paths,
                 }],
             },

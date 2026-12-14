@@ -277,7 +277,7 @@ pub fn render_storage_profile_blueprint(
         "s3" => ("us-east-1", None, "s3"),
         "r2" => (
             "auto",
-            Some("https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"),
+            Some("https://${STREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"),
             "r2",
         ),
         "minio" => (
@@ -288,7 +288,7 @@ pub fn render_storage_profile_blueprint(
         "gcs" => ("us-central1", Some("https://storage.googleapis.com"), "gcs"),
         "azblob" => (
             "eastus",
-            Some("https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net"),
+            Some("https://${STREAM_AZURE_STORAGE_ACCOUNT}.blob.core.windows.net"),
             "azblob",
         ),
         "local" => ("local", None, "local"),
@@ -309,7 +309,7 @@ pub fn render_storage_profile_blueprint(
     }
     spec.insert(
         "public_base_url".to_string(),
-        json!("https://${CDN_MEDIA_HOST}"),
+        json!("https://${STREAM_CDN_MEDIA_HOST}"),
     );
     spec.insert("upload_mode".to_string(), json!("direct_presigned"));
     spec.insert("edge_delivery".to_string(), json!("presigned"));
@@ -318,11 +318,11 @@ pub fn render_storage_profile_blueprint(
     spec.insert("enabled".to_string(), json!(true));
     spec.insert(
         "access_key_id".to_string(),
-        json!("${STORAGE_ACCESS_KEY_ID}"),
+        json!("${STREAM_STORAGE_ACCESS_KEY_ID}"),
     );
     spec.insert(
         "secret_access_key".to_string(),
-        json!("${STORAGE_SECRET_ACCESS_KEY}"),
+        json!("${STREAM_STORAGE_SECRET_ACCESS_KEY}"),
     );
     spec.insert(
         "secret_ref".to_string(),
@@ -349,7 +349,7 @@ pub fn render_storage_profile_blueprint(
         content,
         files,
         instructions: vec![
-            "Populate bucket and credential env vars, then run `streamctl apply -f <file>`."
+            "Populate bucket and `STREAM_*` credential env vars, then run `streamctl apply -f <file>`."
                 .to_string(),
             "Run `streamctl storage test <id>` and `streamctl storage verify-playback <id> --origin https://player.example.com` before going live.".to_string(),
         ],
@@ -378,11 +378,11 @@ pub fn render_multi_infra_blueprint(
                     "worker_executor": "ecs_task",
                     "accel": "cpu",
                     "max_concurrent_jobs": 8,
-                    "ecs_cluster": "${ECS_CLUSTER_NAME}",
-                    "ecs_task_definition": "${ECS_WORKER_TASK_DEF}",
+                    "ecs_cluster": "${STREAM_ECS_CLUSTER_NAME}",
+                    "ecs_task_definition": "${STREAM_ECS_WORKER_TASK_DEF}",
                     "ecs_launch_type": "FARGATE",
-                    "ecs_subnets": ["${PRIVATE_SUBNET_A}", "${PRIVATE_SUBNET_B}"],
-                    "ecs_security_groups": ["${WORKER_SECURITY_GROUP}"],
+                    "ecs_subnets": ["${STREAM_ECS_SUBNET_A}", "${STREAM_ECS_SUBNET_B}"],
+                    "ecs_security_groups": ["${STREAM_ECS_SECURITY_GROUP}"],
                     "ecs_assign_public_ip": false,
                     "ecs_task_cpu": "2048",
                     "ecs_task_memory": "4096",
@@ -412,8 +412,8 @@ pub fn render_multi_infra_blueprint(
                 "ec2-ecs-dispatch.yaml".to_string(),
                 text,
                 vec![
-                    "Start the control-plane on EC2, then apply DispatchPolicy via `streamctl apply -f ec2-ecs-dispatch.yaml`.".to_string(),
-                    "Ensure ECS task execution runs `--mode worker-once --claim-next` with matching STREAM_MASTER_KEY and STREAM_DATABASE__URL secrets.".to_string(),
+                    "Start the control-plane on EC2 with `STREAM_ECS_*` vars populated, then apply DispatchPolicy via `streamctl apply -f ec2-ecs-dispatch.yaml`.".to_string(),
+                    "Ensure the ECS worker container entrypoint (`worker` image or `stream-server`) accepts the per-job `containerOverrides` command `[\"--mode\", \"worker-once\", \"--job-id\", \"<job_id>\"]` plus `STREAM_VIDEO_ID` / `STREAM_STORAGE_LOCATION` injected by EcsTaskExecutor, and carries `STREAM_MASTER_KEY` + `STREAM_DATABASE__URL` (`?sslmode=require`) or `STREAM_CONTROL_PLANE_URL` + `STREAM_WORKER_CONTROL_TOKEN`.".to_string(),
                 ],
             )
         }
@@ -452,6 +452,55 @@ pub fn render_multi_infra_blueprint(
             let k8s_docs = vec![
                 json!({
                     "apiVersion": "v1",
+                    "kind": "ServiceAccount",
+                    "metadata": {
+                        "name": "stream-control-plane",
+                        "namespace": "stream",
+                        "labels": { "app.kubernetes.io/part-of": "stream-studio" }
+                    }
+                }),
+                json!({
+                    "apiVersion": "rbac.authorization.k8s.io/v1",
+                    "kind": "Role",
+                    "metadata": {
+                        "name": "stream-control-plane-job-dispatcher",
+                        "namespace": "stream",
+                        "labels": { "app.kubernetes.io/part-of": "stream-studio" }
+                    },
+                    "rules": [
+                        {
+                            "apiGroups": ["batch"],
+                            "resources": ["jobs"],
+                            "verbs": ["get", "list", "watch", "create", "delete"]
+                        },
+                        {
+                            "apiGroups": [""],
+                            "resources": ["pods"],
+                            "verbs": ["get", "list", "watch"]
+                        }
+                    ]
+                }),
+                json!({
+                    "apiVersion": "rbac.authorization.k8s.io/v1",
+                    "kind": "RoleBinding",
+                    "metadata": {
+                        "name": "stream-control-plane-job-dispatcher",
+                        "namespace": "stream",
+                        "labels": { "app.kubernetes.io/part-of": "stream-studio" }
+                    },
+                    "subjects": [{
+                        "kind": "ServiceAccount",
+                        "name": "stream-control-plane",
+                        "namespace": "stream"
+                    }],
+                    "roleRef": {
+                        "apiGroup": "rbac.authorization.k8s.io",
+                        "kind": "Role",
+                        "name": "stream-control-plane-job-dispatcher"
+                    }
+                }),
+                json!({
+                    "apiVersion": "v1",
                     "kind": "ConfigMap",
                     "metadata": {
                         "name": "stream-config",
@@ -484,6 +533,7 @@ pub fn render_multi_infra_blueprint(
                                 }
                             },
                             "spec": {
+                                "serviceAccountName": "stream-control-plane",
                                 "securityContext": pod_security,
                                 "containers": [{
                                     "name": "control-plane",
@@ -579,7 +629,7 @@ pub fn render_multi_infra_blueprint(
                     "worker_executor": "external_webhook",
                     "accel": "cpu",
                     "max_concurrent_jobs": 25,
-                    "webhook_url": "https://${WORKER_HTTP_HOST}/invoke",
+                    "webhook_url": "https://${STREAM_WORKER_HTTP_HOST}/invoke",
                     "webhook_envelope_mode": "signed_stateless",
                     "worker_image": params.worker_image.trim()
                 }
@@ -609,6 +659,12 @@ pub fn render_multi_infra_blueprint(
                 "services": {
                     "postgres": {
                         "image": "postgres:16-alpine",
+                        "command": [
+                            "postgres",
+                            "-c", "ssl=on",
+                            "-c", "ssl_cert_file=/etc/postgres-ssl/server.crt",
+                            "-c", "ssl_key_file=/etc/postgres-ssl/server.key"
+                        ],
                         "environment": {
                             "POSTGRES_USER": "stream",
                             "POSTGRES_PASSWORD": "${STREAM_DB_PASSWORD}",
@@ -620,7 +676,10 @@ pub fn render_multi_infra_blueprint(
                             "timeout": "5s",
                             "retries": 10
                         },
-                        "volumes": ["pg_data:/var/lib/postgresql/data"],
+                        "volumes": [
+                            "pg_data:/var/lib/postgresql/data",
+                            "./certs:/etc/postgres-ssl:ro"
+                        ],
                         "networks": ["stream-net"]
                     },
                     "control-plane": {
@@ -677,7 +736,9 @@ pub fn render_multi_infra_blueprint(
                 "docker-compose.ec2.yml".to_string(),
                 text,
                 vec![
-                    "Run `docker compose -f docker-compose.ec2.yml up -d` on EC2/VM hosts.".to_string(),
+                    "Provision TLS certs matching postgres TLS (`mkdir -p certs && openssl req -x509 -nodes -newkey rsa:2048 -keyout certs/server.key -out certs/server.crt -days 365 -subj '/CN=postgres' && chmod 600 certs/server.key && chown 70:70 certs/server.key`) before `docker compose -f docker-compose.ec2.yml up -d`.".to_string(),
+                    "Or point `STREAM_DATABASE_URL` at managed PostgreSQL/RDS with `?sslmode=require`."
+                        .to_string(),
                     "Add on-demand Prometheus & Grafana anytime via `streamctl blueprint observability --target compose --out-dir ./observability`.".to_string(),
                 ],
             )
@@ -963,6 +1024,21 @@ mod tests {
         assert!(bundle
             .content
             .contains("app.kubernetes.io/part-of: stream-studio"));
+        assert!(bundle.content.contains("kind: Role"));
+        assert!(bundle
+            .content
+            .contains("serviceAccountName: stream-control-plane"));
+
+        let ec2_compose =
+            render_multi_infra_blueprint("ec2-compose", &LocalBlueprintParams::default()).unwrap();
+        assert!(ec2_compose.content.contains("ssl=on"));
+        assert!(ec2_compose.content.contains("sslmode=require"));
+
+        let mut sp_params = LocalBlueprintParams::default();
+        sp_params.storage_provider = "r2".to_string();
+        let sp = render_storage_profile_blueprint(&sp_params).unwrap();
+        assert!(sp.content.contains("${STREAM_STORAGE_ACCESS_KEY_ID}"));
+        assert!(sp.content.contains("${STREAM_R2_ACCOUNT_ID}"));
 
         let crd_yaml = bundle.files.get("eks-multi-cluster-dispatch.yaml").unwrap();
         let crd_val: serde_yaml::Value = serde_yaml::from_str(crd_yaml).unwrap();

@@ -29,8 +29,9 @@ use crate::process::{
 };
 use crate::splitter::{
     build_audio_extract_args_with_start_offset, build_chunk_video_args_with_hw_options,
-    build_concat_list_content, build_direct_cmaf_concat_args, build_gop_split_args_with_reset,
-    parse_chunk_index, should_split_for_probed_gop, should_split_transcode,
+    build_concat_list_content_in_dir, build_direct_cmaf_concat_args,
+    build_gop_split_args_with_reset, parse_chunk_index, should_split_for_probed_gop,
+    should_split_transcode,
 };
 use crate::{
     can_remux_compatible_rung_with_constraints, select_encoder, AbrLadderPlanner, AbrPlan,
@@ -482,7 +483,8 @@ impl FfmpegTranscoder {
                 })
                 .collect();
 
-            let list_content = build_concat_list_content(&rung_chunks)?;
+            let list_content =
+                build_concat_list_content_in_dir(Some(chunks_work_dir), &rung_chunks)?;
             let list_file = chunks_work_dir.join(format!("concat_{}.txt", rung.profile.name));
             let out_mp4 = req
                 .output_dir
@@ -1367,7 +1369,10 @@ impl TranscodeEngine for FfmpegTranscoder {
         for rung in &req.rungs {
             let profile_name =
                 stream_core::StorageKeys::validate_profile_segment(&rung.profile_name)?;
-            let list_content = build_concat_list_content(&rung.chunk_rel_paths)?;
+            let list_content = build_concat_list_content_in_dir(
+                Some(&req.chunks_root_dir),
+                &rung.chunk_rel_paths,
+            )?;
             validate_concat_rel_paths_no_symlinks(&req.chunks_root_dir, &rung.chunk_rel_paths)?;
             let list_file = req
                 .chunks_root_dir
@@ -1415,7 +1420,11 @@ impl TranscodeEngine for FfmpegTranscoder {
                 audio_codec: req.include_audio.then_some(AudioCodec::Aac),
                 width: rung.width,
                 height: rung.height,
-                fps: rung.fps.map(f64::from),
+                fps: rung
+                    .fps_rational
+                    .filter(|&(n, d)| n > 0 && d > 0)
+                    .map(|(n, d)| f64::from(n) / f64::from(d))
+                    .or_else(|| rung.fps.map(f64::from)),
                 bitrate_kbps: rung.bitrate_kbps,
                 audio_kbps: req
                     .include_audio

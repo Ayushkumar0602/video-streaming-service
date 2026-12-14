@@ -102,6 +102,11 @@ impl Default for AwsCredentialChain {
 impl AwsCredentialChain {
     /// Creates an [`AwsCredentialChain`] configured with standard AWS metadata/STS endpoints.
     pub fn new() -> Self {
+        Self::try_new().expect("failed to initialize AwsCredentialChain HTTP clients")
+    }
+
+    /// Fallible constructor for [`AwsCredentialChain`] failing closed on HTTP client build errors.
+    pub fn try_new() -> CoreResult<Self> {
         let default_region = env_non_empty("AWS_REGION")
             .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string());
@@ -113,10 +118,11 @@ impl AwsCredentialChain {
             .no_proxy()
             .redirect(redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|err| {
+                CoreError::External(format!("failed building AWS HTTP client: {err}"))
+            })?;
 
-        let ssrf_http = build_ssrf_safe_http_client(Some(Duration::from_secs(10)), false)
-            .unwrap_or_else(|_| http.clone());
+        let ssrf_http = build_ssrf_safe_http_client(Some(Duration::from_secs(10)), false)?;
 
         let imds_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(1))
@@ -124,9 +130,11 @@ impl AwsCredentialChain {
             .no_proxy()
             .redirect(redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|err| {
+                CoreError::External(format!("failed building IMDS HTTP client: {err}"))
+            })?;
 
-        Self {
+        Ok(Self {
             default_region,
             ecs_metadata_base_url: DEFAULT_ECS_METADATA_BASE_URL.to_string(),
             sts_endpoint_override: None,
@@ -139,7 +147,7 @@ impl AwsCredentialChain {
             ssrf_http,
             imds_http,
             cache: Arc::new(RwLock::new(None)),
-        }
+        })
     }
 
     /// Creates a chain pinned to explicit static credentials.

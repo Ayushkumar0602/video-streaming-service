@@ -178,6 +178,8 @@ spec:
             - { name: STREAM_AUTH__OIDC_TENANT_CLAIM, value: "custom:tenant_id" }
             - { name: STREAM_AUTH__ALLOW_PUBLIC_STREAMS, value: "false" }
             - { name: STREAM_SECURITY__HARDENED, value: "true" }
+            - { name: STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN, value: "false" }
+            - { name: STREAM_SECURITY__ADMIN_LISTEN_ADDR, value: "0.0.0.0:9090" }
           readinessProbe:
             httpGet: { path: /healthz/ready, port: 8080 }
             initialDelaySeconds: 5
@@ -231,6 +233,7 @@ spec:
             - { name: STREAM_AUTH__OIDC_TENANT_CLAIM, value: "custom:tenant_id" }
             - { name: STREAM_AUTH__ALLOW_PUBLIC_STREAMS, value: "false" }
             - { name: STREAM_SECURITY__HARDENED, value: "true" }
+            - { name: STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN, value: "false" }
           readinessProbe:
             httpGet: { path: /healthz/ready, port: 8080 }
             initialDelaySeconds: 5
@@ -295,17 +298,23 @@ kind: Ingress
 metadata:
   name: vss-ingress
   namespace: video-streaming
+  annotations:
+    nginx.ingress.kubernetes.io/use-regex: "true"
 spec:
   rules:
     - host: video.example.com
       http:
         paths:
-          # Route all `/streams/*` (including `/streams/*/encryption.key`) to `stream-playback`
+          # Route all `/streams/*` (including `/streams/*/encryption.key`), `/watch/*`,
+          # and `/v1/videos/*/abr-config` to `stream-playback`
           - path: /streams
             pathType: Prefix
             backend: { service: { name: stream-playback, port: { number: 8080 } } }
           - path: /watch
             pathType: Prefix
+            backend: { service: { name: stream-playback, port: { number: 8080 } } }
+          - path: /v1/videos/[^/]+/abr-config
+            pathType: ImplementationSpecific
             backend: { service: { name: stream-playback, port: { number: 8080 } } }
           - path: /
             pathType: Prefix
@@ -359,4 +368,20 @@ Apply on your S3 bucket (`aws s3api put-bucket-cors --bucket <BUCKET> --cors-con
 
 ## 4. Production Docker Compose 3-Plane + Redis + MinIO + Nginx Example
 
-See [`docker-compose.production.yml`](../docker-compose.production.yml) in the repository root for the ready-to-run hardened 3-plane Compose template (`read_only: true`, `cap_drop: [ALL]`, non-root `10001:10001`, shared Secrets forwarded identically to both `control-plane` and `playback`), enforce TLS Postgres (`?sslmode=require` on `STREAM_DATABASE__URL`) when connecting to external/managed PostgreSQL, and pair with a reverse proxy routing `/streams/` (including `/streams/*/encryption.key`) + `/watch/` -> `playback:8080`, and `/` -> `control-plane:8080`.
+See [`docker-compose.production.yml`](../docker-compose.production.yml) in the repository root for the ready-to-run hardened 3-plane Compose template (`read_only: true`, `cap_drop: [ALL]`, non-root `10001:10001`, PostgreSQL TLS `ssl=on`, `STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN: "false"`, shared Secrets forwarded identically to both `control-plane` and `playback`), enforce TLS Postgres (`?sslmode=require` on `STREAM_DATABASE__URL`), and pair with Nginx routing `/streams/` (including `/streams/*/encryption.key`), `/watch/`, and `/v1/videos/*/abr-config` (`~ ^/(streams/|watch/|v1/videos/[^/]+/abr-config$)`) -> `playback:8080`, and `/` -> `control-plane:8080`:
+
+```nginx
+server {
+  listen 443 ssl http2;
+  server_name video.example.com;
+
+  location ~ ^/(streams/|watch/|v1/videos/[^/]+/abr-config$) {
+    proxy_pass http://playback:8080;
+    proxy_set_header X-Forwarded-Proto https;
+  }
+  location / {
+    proxy_pass http://control-plane:8080;
+    proxy_set_header X-Forwarded-Proto https;
+  }
+}
+```

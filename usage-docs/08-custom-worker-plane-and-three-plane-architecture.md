@@ -64,11 +64,11 @@ stream-worker --mode worker-http
 | `/v1/internal/workers/jobs/{job_id}/presign-uploads` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Signs `PUT` URLs (`1..=5000` keys) strictly under `videos/{video_id}/`. |
 | `/v1/internal/workers/jobs/{job_id}/presign-downloads` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Signs `GET` URLs (`1..=5000` keys) strictly under `videos/{video_id}/tmp_chunks/`. |
 | `/v1/internal/workers/jobs/{job_id}/source` | `GET` | Scoped `lease_token` only | Fallback streaming source download when storage has no `presign_get`. |
-| `/v1/internal/workers/jobs/{job_id}/object/{*key}` | `GET` / `PUT` | Scoped `lease_token` only | Fallback streaming artifact transfer under `videos/{video_id}/`. |
+| `/v1/internal/workers/jobs/{job_id}/object/{*key}` | `GET` / `PUT` | Scoped `lease_token` only | Fallback streaming artifact transfer under `videos/{video_id}/` (`PUT` enforces `[server].max_upload_bytes` -> `413 Payload Too Large`). |
 | `/v1/internal/workers/jobs/{job_id}/fanout` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Atomically persists `parent_meta` and enqueues `chunk` child jobs (`split` job only). |
 | `/v1/internal/workers/jobs/{job_id}/chunk-complete` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Marks one `chunk` job done and enqueues `stitch` when all chunks finish. |
-| `/v1/internal/workers/jobs/{job_id}/progress` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Updates `{ progress_pct, stage_detail, stage_timing_ms }`. |
-| `/v1/internal/workers/jobs/{job_id}/stage-timing` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Records `{ stage, elapsed_ms }` telemetry. |
+| `/v1/internal/workers/jobs/{job_id}/progress` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Updates `{ worker_id, attempt, progress_pct, stage_detail, stage_timing_ms }` (`attempt` required on `ControlSecret`). |
+| `/v1/internal/workers/jobs/{job_id}/stage-timing` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Records `{ worker_id, attempt, stage, elapsed_ms }` telemetry. |
 | `/v1/internal/workers/jobs/{job_id}/status` | `GET` | `Bearer <lease_token>` or `ControlSecret` | Returns `{ "state": "active" | "cancelled" | "already_ready" }`. |
 | `/v1/internal/workers/jobs/{job_id}/complete` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Finalizes `ready` state, persists `renditions`, invalidates caches, deletes raw source if `delete_raw_after_ready`. |
 | `/v1/internal/workers/jobs/{job_id}/fail` | `POST` | `Bearer <lease_token>` or `ControlSecret` | Records failure (retried up to `max_attempts`, then `dead` + `video.failed` webhook). |
@@ -354,6 +354,8 @@ GET /v1/internal/workers/jobs/{job_id}/status
 -> 200 OK { "state": "active" }
 ```
 
+> **Production Reference Implementation:** See [`examples/custom-python-worker/worker.py`](../examples/custom-python-worker/worker.py) for a complete stdlib-only reference worker that disables 3xx HTTP redirects (`_NoRedirectHandler`), prevents FFmpeg pipe deadlocks, handles `SIGTERM` + heartbeat cancellation cleanly (calling `/cleanup` rather than `/fail` on cancel), and backs off exponentially on transient control-plane errors. Built-in `stream-worker` also enforces `.redirect(Policy::none())` + bounded downloads (`STREAM_WORKER__MAX_DOWNLOAD_BYTES`, default `64 GiB`).
+
 ### Reference Python Custom Worker Loop Skeleton
 ```python
 import time, uuid, requests
@@ -421,6 +423,6 @@ while True:
 
 ## 5. Cloud-Native Dispatch & Queue Adapters
 
-- **AWS ECS (`ecs_task`):** Resolves SigV4 credentials through the native chain (`static env` → `ECS Task Role AWS_CONTAINER_CREDENTIALS_*` → `EKS IRSA AWS_WEB_IDENTITY_TOKEN_FILE` → `EC2 IMDSv2`) with `X-Amz-Security-Token` pre-expiry refresh and **fails closed** before sending any unsigned `RunTask` HTTP request.
-- **Kubernetes (`kubernetes_job` / `eks`):** Uses `STREAM_K8S_BEARER_TOKEN` or dynamically watches `/var/run/secrets/kubernetes.io/serviceaccount/token` + `ca.crt` so rotated projected ServiceAccount tokens stay valid automatically.
-- **Queue Wakeups (`[queue]`):** Defaults to durable PostgreSQL/SQLite polling + `LISTEN job_enqueued`, with optional `redis_streams` (TLS `rediss://`, `AUTH`, `XGROUP`/`XREADGROUP`/`XACK`) and `http_bridge` (`publish`/`receive`/`ack` webhooks) wakeups fenced by SQL CAS leases.
+- **AWS ECS (`ecs_task`):** Resolves SigV4 credentials through the native chain (`static env` → `ECS Task Role AWS_CONTAINER_CREDENTIALS_*` → `EKS IRSA AWS_WEB_IDENTITY_TOKEN_FILE` → `EC2 IMDSv2`) with `X-Amz-Security-Token` pre-expiry refresh, signs using the endpoint URL's canonical URI path (supporting custom path-prefixed endpoints), and **fails closed** before sending any unsigned `RunTask` HTTP request.
+- **Kubernetes (`kubernetes_job` / `eks`):** Uses `STREAM_K8S_BEARER_TOKEN` or dynamically watches `/var/run/secrets/kubernetes.io/serviceaccount/token` + `ca.crt`, mounts `k8s_scratch_dir_env` directly into the Job `emptyDir` scratch volume, runs worker containers with `readOnlyRootFilesystem: true`, and sanitizes `metadata.labels` to RFC 1123 limits.
+- **Queue Wakeups (`[queue]`):** Defaults to durable PostgreSQL/SQLite polling + `LISTEN job_enqueued`, with optional `redis_streams` (TLS `rediss://`, `AUTH`, `XGROUP`/`XREADGROUP`/`XACK`; under `security.hardened = true`, requires TLS and forbids `queue.allow_private_endpoints`) and `http_bridge` (`publish`/`receive`/`ack` webhooks, `2 MiB` bounded receive body) wakeups fenced by SQL CAS leases.

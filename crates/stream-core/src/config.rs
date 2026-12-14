@@ -1960,6 +1960,25 @@ impl AppConfig {
                         .to_string(),
                 ));
             }
+            if self.queue.allow_private_endpoints {
+                return Err(CoreError::Validation(
+                    "queue.allow_private_endpoints cannot be enabled when security.hardened = true"
+                        .to_string(),
+                ));
+            }
+            if self.queue.backend == QueueBackendKind::RedisStreams {
+                let uses_rediss = self
+                    .queue
+                    .redis_url
+                    .as_deref()
+                    .is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("rediss://"));
+                if !self.queue.redis_tls && !uses_rediss {
+                    return Err(CoreError::Validation(
+                        "queue.backend = 'redis_streams' requires rediss:// or queue.redis_tls = true when security.hardened = true"
+                            .to_string(),
+                    ));
+                }
+            }
             validate_hardened_postgres_tls(&self.database.url)?;
             if self.security.allow_plaintext_dev_secrets {
                 return Err(CoreError::Validation(
@@ -4028,6 +4047,28 @@ audio_kbps = 128
         let mut bad_s3 = base.clone();
         bad_s3.storage.s3_endpoint = Some("http://127.0.0.1:9000".into());
         assert!(bad_s3.validate().is_err());
+
+        let mut bad_q_priv = base.clone();
+        bad_q_priv.queue.allow_private_endpoints = true;
+        assert!(bad_q_priv.validate().is_err());
+
+        let mut bad_redis_plain = base.clone();
+        bad_redis_plain.queue.backend = QueueBackendKind::RedisStreams;
+        bad_redis_plain.queue.redis_url = Some("redis://redis.example.com:6379/0".into());
+        bad_redis_plain.queue.redis_tls = false;
+        assert!(bad_redis_plain.validate().is_err());
+
+        let mut ok_rediss = bad_redis_plain.clone();
+        ok_rediss.queue.redis_url = Some("rediss://redis.example.com:6379/0".into());
+        ok_rediss
+            .validate()
+            .expect("rediss:// passes hardened validation");
+
+        let mut ok_redis_tls = bad_redis_plain;
+        ok_redis_tls.queue.redis_tls = true;
+        ok_redis_tls
+            .validate()
+            .expect("redis_tls=true passes hardened validation");
 
         let mut bad_csp = base;
         bad_csp.security.csp_extra_media_origins =

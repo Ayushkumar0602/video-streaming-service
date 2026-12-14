@@ -180,13 +180,14 @@ impl Packager for FfmpegHlsFallbackPackager {
         let timeout = self.timeout;
 
         for track in &req.tracks {
-            let args = build_ffmpeg_packager_args_with_encryption(
+            let args = build_ffmpeg_packager_args_for_manifest_mode(
                 track,
                 audio_path.as_deref(),
                 &req.output_dir,
                 req.segment_duration_secs,
                 layout,
                 key_info_path.as_deref(),
+                req.manifest_mode,
             );
             let task_sem = Arc::clone(&semaphore);
             let task_cancel = child_cancel.clone();
@@ -604,6 +605,28 @@ pub fn build_ffmpeg_packager_args_with_encryption(
     layout: PackagingLayout,
     key_info_path: Option<&Path>,
 ) -> Vec<String> {
+    build_ffmpeg_packager_args_for_manifest_mode(
+        track,
+        audio_path,
+        out_dir,
+        segment_duration_secs,
+        layout,
+        key_info_path,
+        ManifestMode::Vod,
+    )
+}
+
+/// Builds the `ffmpeg` CLI argument list for packaging a single ABR track into fMP4 HLS
+/// honoring [`ManifestMode`] (`Vod` -> `vod`, `Live` -> `event`).
+pub fn build_ffmpeg_packager_args_for_manifest_mode(
+    track: &EncodedTrack,
+    audio_path: Option<&Path>,
+    out_dir: &Path,
+    segment_duration_secs: u32,
+    layout: PackagingLayout,
+    key_info_path: Option<&Path>,
+    manifest_mode: ManifestMode,
+) -> Vec<String> {
     let track_dir = out_dir.join(format!("v_{}", track.profile_name));
     let playlist_path = track_dir.join("playlist.m3u8");
 
@@ -637,6 +660,10 @@ pub fn build_ffmpeg_packager_args_with_encryption(
     // FFmpeg's HLS muxer does not support encrypted fMP4 (`Encrypted fmp4 not yet supported`),
     // so AES-128 HLS output uses MPEG-TS segments while unencrypted output stays CMAF fMP4.
     let encrypted_hls = key_info_path.is_some();
+    let playlist_type = match manifest_mode {
+        ManifestMode::Vod => "vod",
+        ManifestMode::LiveSlidingWindow => "event",
+    };
     args.extend([
         "-f".to_string(),
         "hls".to_string(),
@@ -645,7 +672,7 @@ pub fn build_ffmpeg_packager_args_with_encryption(
         "-hls_segment_type".to_string(),
         if encrypted_hls { "mpegts" } else { "fmp4" }.to_string(),
         "-hls_playlist_type".to_string(),
-        "vod".to_string(),
+        playlist_type.to_string(),
     ]);
 
     match layout {

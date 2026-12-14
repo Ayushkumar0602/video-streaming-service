@@ -193,8 +193,8 @@ spec:
 | `streamctl login` | `--token-stdin`, `--tls-insecure`, `--auth-header auto\|bearer\|x-admin-token` | Verifies token via `/v1/admin/overview` and saves named context. |
 | `streamctl context <action>` | `list`, `use <name>`, `current`, `delete <name>` | Manages saved server contexts. |
 | `streamctl get <resource>` | `overview`, `manifest`, `revisions`, `storage`, `runtime-policy`, `jobs [--status S --limit N]` | Reads live control-plane resources. |
-| `streamctl diff` | `-f <path\|dir\|->` (repeatable), `-R/--recursive`, `--exit-code` (`2` on drift), `--prune`, `--allow-private-urls` | Dry-runs multi-resource manifests cleanly in CI. |
-| `streamctl apply` | `-f <path\|dir\|->` (repeatable), `-R/--recursive`, `--prune`, `--force-prune`, `-y/--yes` (required with `--prune`), `--allow-private-urls` | Applies manifests declaratively with rollback safety. |
+| `streamctl diff` | `-f <path\|dir\|->` (repeatable), `-R/--recursive`, `--exit-code` (`2` on drift), `--prune`, `--allow-private-urls`, `--allow-env <VAR>` | Dry-runs multi-resource manifests cleanly in CI. |
+| `streamctl apply` | `-f <path\|dir\|->` (repeatable), `-R/--recursive`, `--prune`, `--force-prune`, `-y/--yes` (required with `--prune`), `--allow-private-urls`, `--allow-env <VAR>` | Applies manifests declaratively with rollback safety. |
 | `streamctl rollback <ver>` | `-y/--yes` | Rolls back active deployment manifest to version `<ver>`. |
 | `streamctl storage <action>` | `list`, `status`, `test [id] [-f file.yaml] [--allow-private-urls]`, `verify-playback <id> [--origin URL]`, `set-default <id>` | Probes and configures storage profiles. |
 | `streamctl jobs <action>` | `list [--status S --limit N]`, `watch [job_id] [--interval-ms 1500 --status S --limit N]`, `retry <job_id>`, `cancel <job_id>` | Monitors, retries, or cancels transcode jobs. |
@@ -222,3 +222,9 @@ streamctl blueprint three-plane-ecs \
   --worker-image ghcr.io/ayushkumar0602/video-streaming-service-worker:main \
   -o ./ecs-3plane-blueprint.yaml
 ```
+
+### Env Interpolation & Local Blueprint Notes (User Checklist)
+- **`STREAM_*` Allowlist by Default:** `streamctl apply` and `streamctl diff` only interpolate `${STREAM_*}` environment variables by default (rejecting unallowlisted host env vars to prevent secret exfiltration). Generated local blueprints (`storage-profile`, `ec2-ecs`, `eks-multi-cluster`, `ec2-lambda-http`, `ec2-compose`) emit `STREAM_*`-prefixed placeholders (`STREAM_R2_ACCOUNT_ID`, `STREAM_STORAGE_ACCESS_KEY_ID`, `STREAM_ECS_CLUSTER_NAME`, etc.). Pass `--allow-env VAR_NAME` if your custom manifests reference non-`STREAM_*` variables.
+- **`eks-multi-cluster` RBAC & Hardening:** Emits a namespaced `ServiceAccount`, `Role` (`batch/v1` `jobs` + `pods`), and `RoleBinding` alongside the Control Plane deployment, mounts `k8s_scratch_dir_env` into the worker `emptyDir` volume, and runs dispatched Jobs with `readOnlyRootFilesystem: true` and RFC 1123-sanitized labels.
+- **`ec2-ecs` Container Override Contract:** `EcsTaskExecutor` overrides task commands with `["--mode", "worker-once", "--job-id", "<job_id>"]` and injects `STREAM_VIDEO_ID` / `STREAM_STORAGE_LOCATION` cleanly.
+- **`ec2-compose` TLS Parity:** Generated Compose stacks configure PostgreSQL with `ssl=on` + `./certs:/etc/postgres-ssl:ro` matching `?sslmode=require` under hardened mode (or set `STREAM_DATABASE_URL` to your managed RDS Postgres DSN).

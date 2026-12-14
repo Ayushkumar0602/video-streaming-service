@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use stream_metadata::postgres::check_tenant_active_jobs_quota_pg_tx;
+use stream_metadata::postgres::{check_tenant_active_jobs_quota_pg_tx, retry_pg_transient};
 
 use crate::{compute_future_ts, map_sqlx_err, validate_non_empty};
 
@@ -705,7 +705,197 @@ impl JobQueue for PostgresJobQueue {
         now: DateTime<Utc>,
         retry_after_secs: i64,
     ) -> CoreResult<ExpiredLeaseSweepReport> {
+        retry_pg_transient(|| self.reclaim_or_deadletter_expired_leases_once(now, retry_after_secs))
+            .await
+    }
+
+    async fn enqueue_chunk_fanout(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
+        validate_non_empty(parent_job_id, "parent_job_id")?;
+        validate_non_empty(worker_id, "worker_id")?;
+        if expected_attempt == 0 {
+            return Err(CoreError::Validation(
+                "expected_attempt must be at least 1".to_string(),
+            ));
+        }
+        stream_core::validate_unique_chunk_fanout_indices(chunks)?;
+        let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
+
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let parent_row = sqlx::query(
+            "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts, j.job_kind, v.status AS video_status
+             FROM jobs j
+             INNER JOIN videos v ON v.id = j.video_id
+             WHERE j.id = $1
+             FOR UPDATE OF j",
+        )
+        .bind(parent_job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("job '{parent_job_id}'")))?;
+
+        let status: String = parent_row.try_get("status").map_err(map_sqlx_err)?;
+        let claimed_by: Option<String> = parent_row.try_get("claimed_by").map_err(map_sqlx_err)?;
+        let attempts_raw: i32 = parent_row.try_get("attempts").map_err(map_sqlx_err)?;
+        let max_attempts_raw: i32 = parent_row.try_get("max_attempts").map_err(map_sqlx_err)?;
+        let job_kind: String = parent_row.try_get("job_kind").map_err(map_sqlx_err)?;
+        let video_id: String = parent_row.try_get("video_id").map_err(map_sqlx_err)?;
+        let video_status: String = parent_row.try_get("video_status").map_err(map_sqlx_err)?;
+
+        if status != "leased"
+            || claimed_by.as_deref() != Some(worker_id)
+            || attempts_raw != expected_attempt_i32
+        {
+            return Err(CoreError::Conflict(format!(
+                "parent job '{parent_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt}"
+            )));
+        }
+        if !matches!(job_kind.as_str(), "full" | "split") {
+            return Err(CoreError::Conflict(format!(
+                "job '{parent_job_id}' with kind '{job_kind}' cannot fan out chunks"
+            )));
+        }
+        if matches!(
+            video_status.as_str(),
+            "deleted" | "deleting" | "ready" | "failed"
+        ) {
+            return Err(CoreError::Conflict(format!(
+                "video '{video_id}' is in terminal status '{video_status}'"
+            )));
+        }
+
+        let now = Utc::now();
+        let updated = sqlx::query(
+            "UPDATE jobs
+             SET status = 'completed',
+                 job_kind = 'split',
+                 lease_expires_at = NULL,
+                 chunk_meta_json = COALESCE($1, chunk_meta_json),
+                 updated_at = $2
+             WHERE id = $3 AND status = 'leased' AND claimed_by = $4 AND attempts = $5",
+        )
+        .bind(parent_meta_json)
+        .bind(now)
+        .bind(parent_job_id)
+        .bind(worker_id)
+        .bind(expected_attempt_i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if updated.rows_affected() != 1 {
+            return Err(CoreError::Conflict(format!(
+                "parent job '{parent_job_id}' changed concurrently during fan-out"
+            )));
+        }
+
+        let mut created = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let child_id = stream_core::new_id();
+            let chunk_index_i32 = u32_to_i32(chunk.chunk_index, "chunk_index")?;
+            let row = sqlx::query(
+                "INSERT INTO jobs (
+                    id, video_id, source_key, status, attempts, max_attempts,
+                    claimed_by, lease_expires_at, next_run_at, last_error,
+                    parent_job_id, job_kind, chunk_index, chunk_meta_json,
+                    created_at, updated_at
+                ) VALUES (
+                    $1, $2, $3, 'pending', 0, $4,
+                    NULL, NULL, $5, NULL,
+                    $6, 'chunk', $7, $8,
+                    $5, $5
+                )
+                RETURNING id, video_id, source_key, attempts, max_attempts,
+                          claimed_by, lease_expires_at, next_run_at, last_error,
+                          parent_job_id, job_kind, chunk_index, chunk_meta_json,
+                          created_at, updated_at",
+            )
+            .bind(&child_id)
+            .bind(&video_id)
+            .bind(&chunk.chunk_source_key)
+            .bind(max_attempts_raw)
+            .bind(now)
+            .bind(parent_job_id)
+            .bind(chunk_index_i32)
+            .bind(&chunk.chunk_meta_json)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(JOB_ENQUEUED_CHANNEL)
+                .bind(&child_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            created.push(row_to_transcode_job(&row)?);
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(created)
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        validate_non_empty(chunk_job_id, "chunk_job_id")?;
+        validate_non_empty(worker_id, "worker_id")?;
+        if expected_attempt == 0 {
+            return Err(CoreError::Validation(
+                "expected_attempt must be at least 1".to_string(),
+            ));
+        }
+        let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
+        retry_pg_transient(|| {
+            self.try_complete_chunk_and_enqueue_stitch_once(
+                chunk_job_id,
+                worker_id,
+                expected_attempt,
+                expected_attempt_i32,
+                chunk_meta_json,
+            )
+        })
+        .await
+    }
+}
+
+impl PostgresJobQueue {
+    async fn reclaim_or_deadletter_expired_leases_once(
+        &self,
+        now: DateTime<Utc>,
+        retry_after_secs: i64,
+    ) -> CoreResult<ExpiredLeaseSweepReport> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Acquire videos row locks in canonical ID order BEFORE locking jobs to prevent AB-BA deadlocks.
+        let _locked_videos: Vec<String> = sqlx::query_scalar(
+            "SELECT v.id
+             FROM videos v
+             WHERE EXISTS (
+                 SELECT 1 FROM jobs j
+                 WHERE j.video_id = v.id
+                   AND j.status = 'leased'
+                   AND j.lease_expires_at IS NOT NULL
+                   AND j.lease_expires_at <= $1
+             )
+             ORDER BY v.id ASC
+             FOR UPDATE OF v",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
         let expired_rows = sqlx::query(
             "SELECT j.id, j.video_id, j.attempts, j.max_attempts, j.claimed_by,
                     j.job_kind, j.parent_job_id, v.status AS video_status
@@ -897,156 +1087,23 @@ impl JobQueue for PostgresJobQueue {
         Ok(report)
     }
 
-    async fn enqueue_chunk_fanout(
-        &self,
-        parent_job_id: &str,
-        worker_id: &str,
-        expected_attempt: u32,
-        parent_meta_json: Option<&str>,
-        chunks: &[ChunkFanoutItem],
-    ) -> CoreResult<Vec<TranscodeJob>> {
-        validate_non_empty(parent_job_id, "parent_job_id")?;
-        validate_non_empty(worker_id, "worker_id")?;
-        if expected_attempt == 0 {
-            return Err(CoreError::Validation(
-                "expected_attempt must be at least 1".to_string(),
-            ));
-        }
-        stream_core::validate_unique_chunk_fanout_indices(chunks)?;
-        let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
-
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let parent_row = sqlx::query(
-            "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts, j.job_kind, v.status AS video_status
-             FROM jobs j
-             INNER JOIN videos v ON v.id = j.video_id
-             WHERE j.id = $1
-             FOR UPDATE OF j",
-        )
-        .bind(parent_job_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| CoreError::NotFound(format!("job '{parent_job_id}'")))?;
-
-        let status: String = parent_row.try_get("status").map_err(map_sqlx_err)?;
-        let claimed_by: Option<String> = parent_row.try_get("claimed_by").map_err(map_sqlx_err)?;
-        let attempts_raw: i32 = parent_row.try_get("attempts").map_err(map_sqlx_err)?;
-        let max_attempts_raw: i32 = parent_row.try_get("max_attempts").map_err(map_sqlx_err)?;
-        let job_kind: String = parent_row.try_get("job_kind").map_err(map_sqlx_err)?;
-        let video_id: String = parent_row.try_get("video_id").map_err(map_sqlx_err)?;
-        let video_status: String = parent_row.try_get("video_status").map_err(map_sqlx_err)?;
-
-        if status != "leased"
-            || claimed_by.as_deref() != Some(worker_id)
-            || attempts_raw != expected_attempt_i32
-        {
-            return Err(CoreError::Conflict(format!(
-                "parent job '{parent_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt}"
-            )));
-        }
-        if !matches!(job_kind.as_str(), "full" | "split") {
-            return Err(CoreError::Conflict(format!(
-                "job '{parent_job_id}' with kind '{job_kind}' cannot fan out chunks"
-            )));
-        }
-        if matches!(
-            video_status.as_str(),
-            "deleted" | "deleting" | "ready" | "failed"
-        ) {
-            return Err(CoreError::Conflict(format!(
-                "video '{video_id}' is in terminal status '{video_status}'"
-            )));
-        }
-
-        let now = Utc::now();
-        let updated = sqlx::query(
-            "UPDATE jobs
-             SET status = 'completed',
-                 job_kind = 'split',
-                 lease_expires_at = NULL,
-                 chunk_meta_json = COALESCE($1, chunk_meta_json),
-                 updated_at = $2
-             WHERE id = $3 AND status = 'leased' AND claimed_by = $4 AND attempts = $5",
-        )
-        .bind(parent_meta_json)
-        .bind(now)
-        .bind(parent_job_id)
-        .bind(worker_id)
-        .bind(expected_attempt_i32)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        if updated.rows_affected() != 1 {
-            return Err(CoreError::Conflict(format!(
-                "parent job '{parent_job_id}' changed concurrently during fan-out"
-            )));
-        }
-
-        let mut created = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let child_id = stream_core::new_id();
-            let chunk_index_i32 = u32_to_i32(chunk.chunk_index, "chunk_index")?;
-            let row = sqlx::query(
-                "INSERT INTO jobs (
-                    id, video_id, source_key, status, attempts, max_attempts,
-                    claimed_by, lease_expires_at, next_run_at, last_error,
-                    parent_job_id, job_kind, chunk_index, chunk_meta_json,
-                    created_at, updated_at
-                ) VALUES (
-                    $1, $2, $3, 'pending', 0, $4,
-                    NULL, NULL, $5, NULL,
-                    $6, 'chunk', $7, $8,
-                    $5, $5
-                )
-                RETURNING id, video_id, source_key, attempts, max_attempts,
-                          claimed_by, lease_expires_at, next_run_at, last_error,
-                          parent_job_id, job_kind, chunk_index, chunk_meta_json,
-                          created_at, updated_at",
-            )
-            .bind(&child_id)
-            .bind(&video_id)
-            .bind(&chunk.chunk_source_key)
-            .bind(max_attempts_raw)
-            .bind(now)
-            .bind(parent_job_id)
-            .bind(chunk_index_i32)
-            .bind(&chunk.chunk_meta_json)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-
-            sqlx::query("SELECT pg_notify($1, $2)")
-                .bind(JOB_ENQUEUED_CHANNEL)
-                .bind(&child_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
-
-            created.push(row_to_transcode_job(&row)?);
-        }
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(created)
-    }
-
-    async fn try_complete_chunk_and_enqueue_stitch(
+    async fn try_complete_chunk_and_enqueue_stitch_once(
         &self,
         chunk_job_id: &str,
         worker_id: &str,
         expected_attempt: u32,
+        expected_attempt_i32: i32,
         chunk_meta_json: &str,
     ) -> CoreResult<Option<TranscodeJob>> {
-        validate_non_empty(chunk_job_id, "chunk_job_id")?;
-        validate_non_empty(worker_id, "worker_id")?;
-        if expected_attempt == 0 {
-            return Err(CoreError::Validation(
-                "expected_attempt must be at least 1".to_string(),
-            ));
-        }
-        let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
-
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Acquire videos row lock BEFORE locking jobs to enforce canonical lock order.
+        let _ = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM videos WHERE id = (SELECT video_id FROM jobs WHERE id = $1) FOR UPDATE",
+        )
+        .bind(chunk_job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         let chunk_row = sqlx::query(
             "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts,
                     j.parent_job_id, j.job_kind, v.status AS video_status

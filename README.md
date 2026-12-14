@@ -227,13 +227,20 @@ Nested TOML sections use `__` in environment variable names:
 
 ```bash
 export STREAM_SERVER__PORT=8080
+export STREAM_SERVER__RATE_LIMIT_RPS=60
 export STREAM_DATABASE__URL='postgres://stream_app:password@pg.example.com:5432/video_streaming?sslmode=require'
 export STREAM_STORAGE__BACKEND=s3
 export STREAM_STORAGE__S3_BUCKET=prod-media
 export STREAM_STORAGE__S3_REGION=us-east-1
 export STREAM_AUTH__MODE=oidc
 export STREAM_SECURITY__HARDENED=true
+export STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN=false
+export STREAM_SECURITY__ADMIN_LISTEN_ADDR=127.0.0.1:9090
+export STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
+export STREAM_MASTER_KEY="$(openssl rand -hex 32)"
 ```
+
+> Under `STREAM_SECURITY__HARDENED=true`, startup fails closed unless admin routes are removed from the public port (`STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN=false` with `STREAM_SECURITY__ADMIN_LISTEN_ADDR`), PostgreSQL uses `?sslmode=require|verify-ca|verify-full`, rate limiting is non-zero (`STREAM_SERVER__RATE_LIMIT_RPS > 0`), and `STREAM_MASTER_KEY` or `[kms]` is configured.
 
 See [Configuration and Deployment](usage-docs/01-configuration-and-deployment.md) for the complete option matrix.
 

@@ -374,7 +374,7 @@ function populateQuotaForm(policy = {}) {
 async function refreshQuotasOnly(ctx) {
   const tbody = el('acl-quotas-tbody');
   if (!tbody) return;
-  const canManage = ctx.state.whoami?.permissions?.manage_security !== false;
+  const canManage = ctx.state.whoami?.permissions?.manage_security === true;
   try {
     const quotas = await ctx.api.listQuotas();
     ctx.state.tenantQuotas = Array.isArray(quotas) ? quotas : [];
@@ -385,7 +385,7 @@ async function refreshQuotasOnly(ctx) {
 }
 
 export async function refreshAccessData(ctx) {
-  const canManage = ctx.state.whoami?.permissions?.manage_security !== false;
+  const canManage = ctx.state.whoami?.permissions?.manage_security === true;
   const sessionBox = el('acl-session-auth-status');
 
   const tasks = [
@@ -432,7 +432,7 @@ export async function refreshAccessData(ctx) {
 }
 
 export function renderAuthPolicy(policy, whoami) {
-  const canManage = whoami?.permissions?.manage_security !== false;
+  const canManage = whoami?.permissions?.manage_security === true;
   el('acl-readonly-notice')?.classList.toggle('hidden', canManage);
 
   if (whoami) {
@@ -477,7 +477,7 @@ export function renderAuthPolicy(policy, whoami) {
 }
 
 export function renderApiKeys(keys, whoami) {
-  const canManage = whoami?.permissions?.manage_security !== false;
+  const canManage = whoami?.permissions?.manage_security === true;
   const tbody = el('acl-keys-tbody');
   if (!tbody) return;
   if (!canManage) {

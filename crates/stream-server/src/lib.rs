@@ -255,16 +255,16 @@ fn has_admin_listener(cfg: &AppConfig) -> bool {
 fn build_dispatch_bridge(
     cfg: &AppConfig,
     metrics: Arc<dyn MetricsRecorder>,
-) -> Arc<dyn JobDispatcherPort> {
+) -> CoreResult<Arc<dyn JobDispatcherPort>> {
     let dispatch_webhook_secret = std::env::var("STREAM_DISPATCH_WEBHOOK_SECRET")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    Arc::new(
-        ComputeDispatchBridge::new(cfg.webhooks.allow_private_urls)
+    Ok(Arc::new(
+        ComputeDispatchBridge::try_new(cfg.webhooks.allow_private_urls)?
             .with_webhook_secret(dispatch_webhook_secret)
             .with_metrics(metrics),
-    )
+    ))
 }
 
 fn build_maintenance_coordinator(
@@ -276,9 +276,11 @@ fn build_maintenance_coordinator(
         CoreError::External("job queue missing for maintenance coordinator".into())
     })?;
     let webhook: Arc<dyn WebhookNotifier> =
-        Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
-    let bridge =
-        dispatch_bridge.unwrap_or_else(|| build_dispatch_bridge(cfg, Arc::clone(&core.metrics)));
+        Arc::new(HttpWebhookNotifier::try_new(cfg.webhooks.clone())?);
+    let bridge = match dispatch_bridge {
+        Some(b) => b,
+        None => build_dispatch_bridge(cfg, Arc::clone(&core.metrics))?,
+    };
     let m = MaintenanceCoordinator::new(
         cfg.clone(),
         Arc::clone(&core.metadata),
@@ -883,7 +885,7 @@ fn build_worker_orchestrator(
             .with_timeout(transcode_timeout),
     );
     let webhook: Arc<dyn WebhookNotifier> =
-        Arc::new(HttpWebhookNotifier::new(cfg.webhooks.clone()));
+        Arc::new(HttpWebhookNotifier::try_new(cfg.webhooks.clone())?);
 
     let mut orchestrator = PipelineOrchestrator::new(
         OrchestratorDeps {
@@ -937,7 +939,7 @@ async fn build_api_state(
     let initial_policy =
         persisted_policy.unwrap_or_else(|| RuntimePolicySnapshot::from_config(cfg));
     let runtime_policy = RuntimePolicyCache::new(initial_policy);
-    let dispatch_bridge = build_dispatch_bridge(cfg, Arc::clone(&core.metrics));
+    let dispatch_bridge = build_dispatch_bridge(cfg, Arc::clone(&core.metrics))?;
 
     Ok(AppState {
         config: cfg.clone(),

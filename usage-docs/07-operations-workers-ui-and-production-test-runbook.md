@@ -78,7 +78,9 @@ Navigate to `http://<admin-host>/admin/` (dedicated `admin_listen_addr` recommen
 6. **Manifests, Diagnostics & Audit:** Edit full redacted YAML manifest with live dry-run diff, roll back immutable revisions, export zero-secret deployment blueprints (`env`, `docker-compose`, `k8s-scaledjob`, `ecs-fargate`, `systemd`, `three-plane-ecs`, `three-plane-eks`, `three-plane-compose`, `external-custom-worker`), manage deletions/webhook outbox replays, and view the **Cluster DB `execution_logs` vs. Single-Pod ALB HTTP Ring-Buffer Scope Banner** in Diagnostics.
 
 ### Studio UI (`/`) JWT Expiry Countdown Banner
-When callers authenticate to the Studio UI (`/`) with a Bearer **JWT** carrying an `exp` claim, the header displays a live `JWT: MM:SS` countdown pill and raises a dismissible warning banner when nearing expiry (turning into a non-dismissible `Re-authenticate` expired banner once `exp` passes) so operators do not start long uploads with an expiring token.
+When callers authenticate to the Studio UI (`/`) with a Bearer **JWT** carrying an `exp` claim, the header displays a live `JWT: MM:SS` countdown pill and raises a dismissible warning banner when nearing expiry (turning into a non-dismissible `Re-authenticate` expired banner once `exp` passes) so operators do not start long uploads with an expiring token. Query playback tokens are redacted before URL rendering/diagnostics export, and rapid video switching cancels stale manifest/HLS/DASH attachments.
+
+> **Admin UI Sign-Out & Fail-Closed RBAC:** Admin UI (`/admin/`) gates controls strictly on `whoami.permissions.* === true`, discards out-of-order background polling/drawer responses, and clears cached state + closes open modals (`reveal-key-modal`, timeline drawer, confirm dialogs) immediately upon sign-out or `401 Unauthorized`.
 
 ---
 

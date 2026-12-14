@@ -1175,3 +1175,20 @@ fn h264_codec_tag_for_profile_and_level_honors_probed_level() {
         "avc1.64001e"
     );
 }
+
+#[test]
+fn ffmpeg_packager_args_honor_manifest_mode() {
+    let req = test_package_request(false);
+    let live_args = stream_media::build_ffmpeg_packager_args_for_manifest_mode(
+        &req.tracks[0],
+        None,
+        Path::new("/tmp/out"),
+        6,
+        PackagingLayout::MultiSegment,
+        None,
+        ManifestMode::LiveSlidingWindow,
+    )
+    .join(" ");
+    assert!(live_args.contains("-hls_playlist_type event"));
+    assert!(!live_args.contains("-hls_playlist_type vod"));
+}

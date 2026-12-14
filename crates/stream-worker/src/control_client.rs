@@ -184,32 +184,149 @@ pub trait WorkerTransferAdapter: Send + Sync {
     }
 }
 
+/// Default maximum HTTP object download size (`64 GiB`) enforced by [`HttpObjectTransfer`].
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+fn configured_max_download_bytes() -> u64 {
+    std::env::var("STREAM_WORKER__MAX_DOWNLOAD_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_DOWNLOAD_BYTES)
+}
+
 /// Pure HTTP object transfer adapter using presigned `GET source_get_url` and `PUT put_url`.
 ///
 /// Requires zero storage credentials, zero `StorageBackend`, and zero database connections.
 #[derive(Clone)]
 pub struct HttpObjectTransfer {
     http: reqwest::Client,
+    max_download_bytes: u64,
 }
 
 impl Default for HttpObjectTransfer {
     fn default() -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
-            .build()
-            .unwrap_or_else(|err| {
-                warn!(error = %err, "failed to build HttpObjectTransfer reqwest client; using default");
-                reqwest::Client::new()
-            });
-        Self::new(client)
+        Self::try_default().expect("failed to build HttpObjectTransfer HTTP client")
     }
 }
 
 impl HttpObjectTransfer {
+    /// Fallible constructor building an HTTP transfer client with redirects disabled.
+    pub fn try_default() -> CoreResult<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| {
+                CoreError::External(format!("failed building HttpObjectTransfer client: {err}"))
+            })?;
+        Ok(Self::new(client))
+    }
+
     /// Creates an [`HttpObjectTransfer`] backed by `http`.
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            max_download_bytes: configured_max_download_bytes(),
+        }
+    }
+
+    /// Overrides the maximum allowed downloaded object size in bytes.
+    pub fn with_max_download_bytes(mut self, max_download_bytes: u64) -> Self {
+        self.max_download_bytes = max_download_bytes.max(1);
+        self
+    }
+
+    async fn stream_response_to_file<F>(
+        &self,
+        mut resp: reqwest::Response,
+        dest_path: &Path,
+        label: &str,
+        cancel: &CancellationToken,
+        mut on_progress: F,
+    ) -> CoreResult<u64>
+    where
+        F: FnMut(u64),
+    {
+        if let Some(content_len) = resp.content_length() {
+            if content_len > self.max_download_bytes {
+                return Err(CoreError::PayloadTooLarge(format!(
+                    "{label} Content-Length {content_len} exceeds max_download_bytes ({})",
+                    self.max_download_bytes
+                )));
+            }
+        }
+
+        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
+            CoreError::Storage(format!(
+                "failed creating file '{}' for {label}: {err}",
+                dest_path.display()
+            ))
+        })?;
+
+        let mut copied: u64 = 0;
+        loop {
+            let chunk_opt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(CoreError::Cancelled);
+                }
+                res = resp.chunk() => match res {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(dest_path).await;
+                        return Err(CoreError::Storage(format!(
+                            "failed streaming {label}: {err}"
+                        )));
+                    }
+                },
+            };
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+            let next_copied = copied.saturating_add(chunk.len() as u64);
+            if next_copied > self.max_download_bytes {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(CoreError::PayloadTooLarge(format!(
+                    "{label} streamed size {next_copied} exceeds max_download_bytes ({})",
+                    self.max_download_bytes
+                )));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(CoreError::Cancelled);
+                }
+                res = file.write_all(&chunk) => if let Err(err) = res {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(CoreError::Storage(format!(
+                        "failed writing file '{}' for {label}: {err}",
+                        dest_path.display()
+                    )));
+                },
+            }
+            copied = next_copied;
+            on_progress(copied);
+        }
+
+        if let Err(err) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(CoreError::Storage(format!(
+                "failed flushing file '{}' for {label}: {err}",
+                dest_path.display()
+            )));
+        }
+
+        Ok(copied)
     }
 }
 
@@ -238,7 +355,7 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
             })?;
 
         progress(1);
-        let mut resp = tokio::select! {
+        let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = self.http.get(url).send() => res.map_err(|err| {
@@ -264,48 +381,19 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
             )));
         }
 
-        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
-            CoreError::Storage(format!(
-                "failed creating staged source '{}': {err}",
-                dest_path.display()
-            ))
-        })?;
-
-        let mut copied: u64 = 0;
         let mut last_reported_pct: u8 = 1;
-        loop {
-            let chunk_opt = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-                res = resp.chunk() => res.map_err(|err| {
-                    CoreError::Storage(format!(
-                        "failed streaming HTTP source '{}': {err}",
-                        manifest.source_key
-                    ))
-                })?,
-            };
-            let Some(chunk) = chunk_opt else {
-                break;
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-                res = file.write_all(&chunk) => res.map_err(|err| {
-                    CoreError::Storage(format!(
-                        "failed writing staged source '{}': {err}",
-                        dest_path.display()
-                    ))
-                })?,
-            }
-            copied += chunk.len() as u64;
-            if let Some(total) = expected_size.filter(|&s| s > 0) {
-                let pct = (1 + ((copied.min(total) * 9) / total)).min(10) as u8;
-                if pct >= last_reported_pct.saturating_add(2) || copied >= total {
-                    last_reported_pct = pct;
-                    progress(pct);
+        let label = format!("source '{}'", manifest.source_key);
+        let copied = self
+            .stream_response_to_file(resp, dest_path, &label, cancel, |copied| {
+                if let Some(total) = expected_size.filter(|&s| s > 0) {
+                    let pct = (1 + ((copied.min(total) * 9) / total)).min(10) as u8;
+                    if pct >= last_reported_pct.saturating_add(2) || copied >= total {
+                        last_reported_pct = pct;
+                        progress(pct);
+                    }
                 }
-            }
-        }
+            })
+            .await?;
 
         if copied == 0 {
             let _ = tokio::fs::remove_file(dest_path).await;
@@ -314,13 +402,6 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
                 manifest.source_key
             )));
         }
-
-        file.flush().await.map_err(|err| {
-            CoreError::Storage(format!(
-                "failed flushing staged source '{}': {err}",
-                dest_path.display()
-            ))
-        })?;
         Ok(())
     }
 
@@ -416,7 +497,7 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
         for (name, value) in &target.headers {
             req = req.header(name, value);
         }
-        let mut resp = tokio::select! {
+        let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = req.send() => res.map_err(|err| {
@@ -434,43 +515,10 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
             )));
         }
 
-        let mut file = tokio::fs::File::create(dest_path).await.map_err(|err| {
-            CoreError::Storage(format!(
-                "failed creating intermediate destination '{}': {err}",
-                dest_path.display()
-            ))
-        })?;
-        loop {
-            let chunk_opt = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-                res = resp.chunk() => res.map_err(|err| {
-                    CoreError::Storage(format!(
-                        "failed streaming intermediate '{}': {err}",
-                        target.key
-                    ))
-                })?,
-            };
-            let Some(chunk) = chunk_opt else {
-                break;
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-                res = file.write_all(&chunk) => res.map_err(|err| {
-                    CoreError::Storage(format!(
-                        "failed writing intermediate '{}': {err}",
-                        dest_path.display()
-                    ))
-                })?,
-            }
-        }
-        file.flush().await.map_err(|err| {
-            CoreError::Storage(format!(
-                "failed flushing intermediate '{}': {err}",
-                dest_path.display()
-            ))
-        })?;
+        let label = format!("intermediate '{}'", target.key);
+        let _ = self
+            .stream_response_to_file(resp, dest_path, &label, cancel, |_| {})
+            .await?;
         Ok(())
     }
 }

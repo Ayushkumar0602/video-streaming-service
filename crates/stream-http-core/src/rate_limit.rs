@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::Request;
+use axum::http::{HeaderMap, Request};
 use stream_core::{normalize_ip, IpCidr, ServerConfig};
 
 const DEFAULT_MAX_BUCKETS: usize = 10_000;
@@ -212,23 +212,29 @@ fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpCidr]) -> bool {
     trusted_proxies.iter().any(|cidr| cidr.contains(ip))
 }
 
-/// Extracts the effective client IP from `ConnectInfo` and trusted proxy forwarding headers.
-pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[IpCidr]) -> String {
-    let peer_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| normalize_ip(addr.ip()));
+/// Extracts the effective client IP from headers and optional `ConnectInfo` peer socket address.
+pub fn extract_client_ip_from_parts(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    trusted_proxies: &[IpCidr],
+) -> Option<String> {
+    let trusted_peer = peer_addr
+        .map(|addr| normalize_ip(addr.ip()))
+        .filter(|peer| is_trusted_proxy(*peer, trusted_proxies));
 
-    let Some(peer) = peer_ip else {
-        return "unknown".to_string();
-    };
-
-    if !is_trusted_proxy(peer, trusted_proxies) {
-        return peer.to_string();
+    if let Some(peer) = peer_addr.map(|addr| normalize_ip(addr.ip())) {
+        if trusted_peer.is_none() {
+            return Some(peer.to_string());
+        }
+    } else if trusted_proxies.is_empty() {
+        return None;
     }
 
-    let xff_entries: Vec<&str> = req
-        .headers()
+    // Without ConnectInfo peer metadata in non-ConnectInfo test routers, only trust XFF when
+    // trusted_proxies is configured? No — without peer ConnectInfo we must NOT trust XFF blindly!
+    let peer = trusted_peer?;
+
+    let xff_entries: Vec<&str> = headers
         .get_all("x-forwarded-for")
         .iter()
         .filter_map(|v| v.to_str().ok())
@@ -241,13 +247,12 @@ pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[IpCidr]) -> Str
         if let Ok(parsed) = raw_ip.parse::<IpAddr>() {
             let normalized = normalize_ip(parsed);
             if !is_trusted_proxy(normalized, trusted_proxies) {
-                return normalized.to_string();
+                return Some(normalized.to_string());
             }
         }
     }
 
-    if let Some(real_ip) = req
-        .headers()
+    if let Some(real_ip) = headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -256,11 +261,21 @@ pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[IpCidr]) -> Str
     {
         let normalized = normalize_ip(real_ip);
         if !is_trusted_proxy(normalized, trusted_proxies) {
-            return normalized.to_string();
+            return Some(normalized.to_string());
         }
     }
 
-    peer.to_string()
+    Some(peer.to_string())
+}
+
+/// Extracts the effective client IP from `ConnectInfo` and trusted proxy forwarding headers.
+pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[IpCidr]) -> String {
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    extract_client_ip_from_parts(req.headers(), peer_addr, trusted_proxies)
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 #[cfg(test)]
@@ -393,5 +408,27 @@ mod tests {
             .insert("x-real-ip", HeaderValue::from_static("also-garbage"));
         req_all_bad.extensions_mut().insert(ConnectInfo(proxy_peer));
         assert_eq!(extract_client_ip(&req_all_bad, &trusted), "10.0.0.5");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert_eq!(
+            crate::common::extract_forwarded_proto(&hdrs, true),
+            Some("http")
+        );
+
+        let mut fwd_spoof = HeaderMap::new();
+        fwd_spoof.insert(
+            "forwarded",
+            HeaderValue::from_static("by=\"xproto=https\";for=198.51.100.1;proto=http"),
+        );
+        assert_eq!(
+            crate::common::extract_forwarded_proto(&fwd_spoof, true),
+            Some("http")
+        );
+        assert!(!crate::common::is_https_request(
+            &fwd_spoof,
+            &"http://example.com".parse().unwrap(),
+            true
+        ));
     }
 }

@@ -657,6 +657,8 @@ pub struct ChunkOutputTrack {
     pub bitrate_kbps: u32,
     #[serde(default)]
     pub fps: Option<u32>,
+    #[serde(default)]
+    pub fps_rational: Option<(u32, u32)>,
 }
 
 /// Ordered output summary for one completed chunk carried into the `'stitch'` job manifest.

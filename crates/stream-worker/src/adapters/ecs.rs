@@ -102,7 +102,7 @@ impl EcsTaskExecutor {
             region,
             runtime: EcsTaskRuntimeConfig::default(),
             sigv4: None,
-            credential_chain: Arc::new(AwsCredentialChain::new()),
+            credential_chain: Arc::new(AwsCredentialChain::try_new()?),
             http: build_compute_http_client(allow_private_endpoints, None)?,
         })
     }
@@ -302,6 +302,18 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+fn extract_canonical_uri_from_url(endpoint_url: &str) -> CoreResult<String> {
+    let parsed = reqwest::Url::parse(endpoint_url.trim()).map_err(|err| {
+        CoreError::Validation(format!("invalid HTTP URL '{endpoint_url}': {err}"))
+    })?;
+    let path = parsed.path();
+    if path.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(path.to_string())
+    }
+}
+
 fn build_ecs_sigv4_headers(
     sigv4: &AwsSigV4Config,
     endpoint_url: &str,
@@ -309,6 +321,7 @@ fn build_ecs_sigv4_headers(
     payload: &[u8],
 ) -> CoreResult<(String, String, String)> {
     let host = extract_host_from_url(endpoint_url)?;
+    let canonical_uri = extract_canonical_uri_from_url(endpoint_url)?;
     let now = Utc::now();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now.format("%Y%m%d").to_string();
@@ -337,7 +350,7 @@ fn build_ecs_sigv4_headers(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request =
-        format!("POST\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        format!("POST\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
     let scope = format!("{date_stamp}/{}/ecs/aws4_request", sigv4.region.trim());
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
@@ -679,5 +692,14 @@ mod tests {
             .await
             .expect_err("FARGATE without subnets must fail validation");
         assert!(matches!(err, CoreError::Validation(_)));
+
+        assert_eq!(
+            extract_canonical_uri_from_url("https://ecs.us-east-1.amazonaws.com").unwrap(),
+            "/"
+        );
+        assert_eq!(
+            extract_canonical_uri_from_url("https://proxy.internal/ecs-api/v1").unwrap(),
+            "/ecs-api/v1"
+        );
     }
 }

@@ -1,6 +1,8 @@
 import { el, escapeHtml, fmtDate } from '../api.js';
 import { fmtDurationMs, renderStageTimingBarSvg } from './charts.mjs';
 
+let activeDrawerReqId = 0;
+
 export function bindTimelineDrawer() {
   el('drawer-close-btn')?.addEventListener('click', closeTimelineDrawer);
   el('timeline-drawer-backdrop')?.addEventListener('click', (ev) => {
@@ -9,10 +11,12 @@ export function bindTimelineDrawer() {
 }
 
 export function closeTimelineDrawer() {
+  activeDrawerReqId += 1;
   el('timeline-drawer-backdrop')?.classList.add('hidden');
 }
 
 export async function openVideoTimelineDrawer(ctx, videoId) {
+  const reqId = ++activeDrawerReqId;
   const backdrop = el('timeline-drawer-backdrop');
   const body = el('timeline-drawer-body');
   const titleEl = el('drawer-video-title');
@@ -26,6 +30,7 @@ export async function openVideoTimelineDrawer(ctx, videoId) {
 
   try {
     const data = await ctx.api.getVideoTimeline(videoId);
+    if (reqId !== activeDrawerReqId || backdrop.classList.contains('hidden')) return;
     const v = data.video || {};
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
     const logs = Array.isArray(data.logs) ? data.logs : [];

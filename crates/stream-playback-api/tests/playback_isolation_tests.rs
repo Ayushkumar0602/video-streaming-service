@@ -452,6 +452,10 @@ impl EdgeUrlSigner for RolloverPrefixSigner {
     fn is_per_request_signed(&self) -> bool {
         true
     }
+
+    fn supports_prefix_signing(&self) -> bool {
+        true
+    }
 }
 
 #[tokio::test]
@@ -615,7 +619,7 @@ async fn warm_manifest_cache_updates_dash_mpd_prefix_signatures_after_rollover()
     state.metadata.create_video(&video, &upload).await.unwrap();
 
     let mpd_key = StorageKeys::cmaf_manifest_dash(video_id).unwrap();
-    let mpd_raw = r#"<?xml version="1.0" encoding="utf-8"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v_720p"/></AdaptationSet></Period></MPD>"#;
+    let mpd_raw = r#"<?xml version="1.0" encoding="utf-8"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v_720p"><SegmentTemplate initialization="v_720p/init.mp4" media="v_720p/seg_$Number%05d$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
     storage
         .put_bytes(&mpd_key, bytes::Bytes::from_static(mpd_raw.as_bytes()))
         .await
@@ -661,12 +665,19 @@ async fn warm_manifest_cache_updates_dash_mpd_prefix_signatures_after_rollover()
     )
     .unwrap();
     assert!(
-        mpd1_text.contains(
-            "<BaseURL>https://cdn.example.com/videos/vid_mpd_rollover/cmaf/?Policy=p1&amp;Signature=sig1"
-        ) || mpd1_text.contains(
-            "<BaseURL>https://cdn.example.com/videos/vid_mpd_rollover/cmaf/?Policy=p1&Signature=sig1"
-        ),
-        "expected signed BaseURL in mpd1: {mpd1_text}"
+        mpd1_text
+            .contains("<BaseURL>https://cdn.example.com/videos/vid_mpd_rollover/cmaf/</BaseURL>"),
+        "expected query-free BaseURL in mpd1: {mpd1_text}"
+    );
+    assert!(
+        mpd1_text.contains("v_720p/init.mp4?Policy=p1&amp;Signature=sig1")
+            || mpd1_text.contains("v_720p/init.mp4?Policy=p1&Signature=sig1"),
+        "expected signed initialization in mpd1: {mpd1_text}"
+    );
+    assert!(
+        mpd1_text.contains("v_720p/seg_$Number%05d$.m4s?Policy=p1&amp;Signature=sig1")
+            || mpd1_text.contains("v_720p/seg_$Number%05d$.m4s?Policy=p1&Signature=sig1"),
+        "expected signed media template in mpd1: {mpd1_text}"
     );
 
     let cached_mpd = manifest_cache

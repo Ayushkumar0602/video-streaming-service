@@ -844,6 +844,11 @@ impl MetadataStore for SqliteMetadataStore {
 
             let tenant_id: Option<String> = vrow.try_get("tenant_id").map_err(map_sqlx_err)?;
             let status: String = vrow.try_get("status").map_err(map_sqlx_err)?;
+            if matches!(status.as_str(), "deleting" | "deleted") {
+                return Err(CoreError::Conflict(format!(
+                    "video '{video_id}' is '{status}'; cannot save renditions"
+                )));
+            }
             let old_rend_bytes: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0) FROM renditions WHERE video_id = ?1",
             )
@@ -856,22 +861,20 @@ impl MetadataStore for SqliteMetadataStore {
                 .filter_map(|r| r.size_bytes)
                 .filter_map(|b| i64::try_from(b).ok())
                 .fold(0i64, i64::saturating_add);
-            if !matches!(status.as_str(), "deleting" | "deleted") {
-                let delta = new_rend_bytes.saturating_sub(old_rend_bytes);
-                if delta != 0 {
-                    let scoped = tenant_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    adjust_tenant_storage_sqlite_tx(
-                        tx.conn(),
-                        scoped,
-                        delta,
-                        None,
-                        &to_sqlite_ts(Utc::now()),
-                    )
-                    .await?;
-                }
+            let delta = new_rend_bytes.saturating_sub(old_rend_bytes);
+            if delta != 0 {
+                let scoped = tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                adjust_tenant_storage_sqlite_tx(
+                    tx.conn(),
+                    scoped,
+                    delta,
+                    None,
+                    &to_sqlite_ts(Utc::now()),
+                )
+                .await?;
             }
 
             sqlx::query("DELETE FROM renditions WHERE video_id = ?1")
@@ -3347,13 +3350,13 @@ impl MetadataStore for SqliteMetadataStore {
             let ts = to_sqlite_ts(finished_at);
             let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
 
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE deletion_jobs
                  SET status = 'completed',
                      reclaimed_bytes = ?1,
                      last_error = NULL,
                      updated_at = ?2
-                 WHERE id = ?3",
+                 WHERE id = ?3 AND status NOT IN ('completed', 'dead_letter')",
             )
             .bind(reclaimed_i64)
             .bind(&ts)
@@ -3361,6 +3364,68 @@ impl MetadataStore for SqliteMetadataStore {
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
+
+            if res.rows_affected() == 1 {
+                sqlx::query(
+                    "UPDATE videos
+                     SET status = 'deleted',
+                         updated_at = ?1
+                     WHERE id = ?2",
+                )
+                .bind(&ts)
+                .bind(video_id)
+                .execute(tx.conn())
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => tx.commit().await,
+            Err(err) => {
+                tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn complete_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        video_id: &str,
+        reclaimed_bytes: u64,
+        expected_attempts: u32,
+        finished_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = async {
+            let ts = to_sqlite_ts(finished_at);
+            let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
+            let expected_i64 = i64::from(expected_attempts);
+
+            let updated = sqlx::query(
+                "UPDATE deletion_jobs
+                 SET status = 'completed',
+                     reclaimed_bytes = ?1,
+                     last_error = NULL,
+                     updated_at = ?2
+                 WHERE id = ?3 AND status = 'processing' AND attempts = ?4",
+            )
+            .bind(reclaimed_i64)
+            .bind(&ts)
+            .bind(job_id)
+            .bind(expected_i64)
+            .execute(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?;
+            if updated.rows_affected() != 1 {
+                return Err(CoreError::Conflict(format!(
+                    "deletion job '{job_id}' attempt {expected_attempts} lease expired or state changed"
+                )));
+            }
 
             sqlx::query(
                 "UPDATE videos
@@ -3402,7 +3467,7 @@ impl MetadataStore for SqliteMetadataStore {
                  last_error = ?1,
                  next_retry_at = ?2,
                  updated_at = ?3
-             WHERE id = ?4",
+             WHERE id = ?4 AND status NOT IN ('completed', 'dead_letter')",
         )
         .bind(error)
         .bind(&next_retry_ts)
@@ -3411,6 +3476,41 @@ impl MetadataStore for SqliteMetadataStore {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn fail_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        expected_attempts: u32,
+        error: &str,
+        next_retry_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let next_retry_ts = to_sqlite_ts(next_retry_at);
+        let updated_ts = to_sqlite_ts(updated_at);
+        let expected_i64 = i64::from(expected_attempts);
+        let updated = sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'failed',
+                 last_error = ?1,
+                 next_retry_at = ?2,
+                 updated_at = ?3
+             WHERE id = ?4 AND status = 'processing' AND attempts = ?5",
+        )
+        .bind(error)
+        .bind(&next_retry_ts)
+        .bind(&updated_ts)
+        .bind(job_id)
+        .bind(expected_i64)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if updated.rows_affected() != 1 {
+            return Err(CoreError::Conflict(format!(
+                "deletion job '{job_id}' attempt {expected_attempts} lease expired or state changed"
+            )));
+        }
         Ok(())
     }
 
@@ -3426,7 +3526,7 @@ impl MetadataStore for SqliteMetadataStore {
              SET status = 'dead_letter',
                  last_error = ?1,
                  updated_at = ?2
-             WHERE id = ?3",
+             WHERE id = ?3 AND status NOT IN ('completed', 'dead_letter')",
         )
         .bind(error)
         .bind(&updated_ts)
@@ -3434,6 +3534,37 @@ impl MetadataStore for SqliteMetadataStore {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn dead_letter_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        expected_attempts: u32,
+        error: &str,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let updated_ts = to_sqlite_ts(updated_at);
+        let expected_i64 = i64::from(expected_attempts);
+        let updated = sqlx::query(
+            "UPDATE deletion_jobs
+             SET status = 'dead_letter',
+                 last_error = ?1,
+                 updated_at = ?2
+             WHERE id = ?3 AND status = 'processing' AND attempts = ?4",
+        )
+        .bind(error)
+        .bind(&updated_ts)
+        .bind(job_id)
+        .bind(expected_i64)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if updated.rows_affected() != 1 {
+            return Err(CoreError::Conflict(format!(
+                "deletion job '{job_id}' attempt {expected_attempts} lease expired or state changed"
+            )));
+        }
         Ok(())
     }
 

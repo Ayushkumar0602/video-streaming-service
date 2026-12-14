@@ -217,6 +217,9 @@ pub struct ConcatRungSpec {
     pub bitrate_kbps: u32,
     pub audio_kbps: Option<u32>,
     pub fps: Option<u32>,
+    /// Increments completed progress? No — rational fractional FPS (`(num, den)`) if known.
+    #[serde(default)]
+    pub fps_rational: Option<(u32, u32)>,
     /// Chunk file paths relative to `ConcatChunksRequest::chunks_root_dir`, ordered by `chunk_index`.
     pub chunk_rel_paths: Vec<PathBuf>,
 }
@@ -1044,6 +1047,19 @@ pub trait MetadataStore: Send + Sync {
         Ok(())
     }
 
+    /// Fenced deletion completion verifying `status = 'processing'` and `attempts = expected_attempts`.
+    async fn complete_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        video_id: &str,
+        reclaimed_bytes: u64,
+        _expected_attempts: u32,
+        finished_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        self.complete_deletion_job(job_id, video_id, reclaimed_bytes, finished_at)
+            .await
+    }
+
     /// Schedules an asynchronous deletion job retry with backoff after a transient storage failure.
     async fn fail_deletion_job(
         &self,
@@ -1053,6 +1069,19 @@ pub trait MetadataStore: Send + Sync {
         _updated_at: DateTime<Utc>,
     ) -> CoreResult<()> {
         Ok(())
+    }
+
+    /// Fenced deletion retry scheduling verifying `status = 'processing'` and `attempts = expected_attempts`.
+    async fn fail_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        _expected_attempts: u32,
+        error: &str,
+        next_retry_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        self.fail_deletion_job(job_id, error, next_retry_at, updated_at)
+            .await
     }
 
     /// Moves a deletion job into permanent `dead_letter` state after exhausting max retries.
@@ -1069,6 +1098,18 @@ pub trait MetadataStore: Send + Sync {
             updated_at,
         )
         .await
+    }
+
+    /// Fenced deletion dead-letter transition verifying `status = 'processing'` and `attempts = expected_attempts`.
+    async fn dead_letter_deletion_job_fenced(
+        &self,
+        job_id: &str,
+        _expected_attempts: u32,
+        error: &str,
+        updated_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        self.dead_letter_deletion_job(job_id, error, updated_at)
+            .await
     }
 
     /// Returns active incomplete upload session IDs whose sessions have not expired yet.
@@ -1748,6 +1789,10 @@ pub trait EdgeUrlSigner: Send + Sync {
     /// Returns `true` when this signer actively signs URLs (returns `false` for [`NoopEdgeUrlSigner`]).
     fn is_active(&self) -> bool {
         true
+    }
+    /// Returns `true` when this signer supports wildcard prefix signing via [`Self::sign_prefix_query`].
+    fn supports_prefix_signing(&self) -> bool {
+        false
     }
 }
 

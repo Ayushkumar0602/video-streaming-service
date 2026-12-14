@@ -31,7 +31,8 @@ use stream_http_core::{
     propagate_playback_token_to_vtt, public_metrics_exposed, render_prometheus_response,
     resolve_storage_with_sync, rewrite_media_playlist_m3u8, rewrite_media_playlist_m3u8_with_map,
     rewrite_mpd_base_url_with_query, rewrite_storyboard_vtt, rewrite_storyboard_vtt_with_map,
-    ApiError, BoundedManifestCache, ManifestInflightSlot, RangeError, ReadinessResponse,
+    ApiError, BoundedManifestCache, ManifestInflightSlot, ManifestSingleflightError, RangeError,
+    ReadinessResponse,
 };
 
 use crate::PlaybackState;
@@ -192,11 +193,10 @@ pub async fn get_manifest_mpd(
     let base_policy = manifest_cache_policy(&state, video.manifest_mode, &stream_auth);
     let prefix_base = (delivery.requires_dynamic_segment_signing(&state)
         && !delivery.is_presigned_forced()
+        && state.url_signer.supports_prefix_signing()
         && matches!(
             delivery.edge_signing_mode,
-            EdgeSigningMode::CloudFrontPrefix
-                | EdgeSigningMode::CloudflareHmac
-                | EdgeSigningMode::Auto
+            EdgeSigningMode::CloudFrontPrefix | EdgeSigningMode::Auto
         ))
     .then(|| delivery.public_base_url.as_deref())
     .flatten()
@@ -308,6 +308,10 @@ pub async fn get_encryption_key(
             (header::CONTENT_TYPE, "application/octet-stream"),
             (header::CACHE_CONTROL, "private, no-store, max-age=0"),
             (header::PRAGMA, "no-cache"),
+            (
+                header::VARY,
+                "Origin, Authorization, Cookie, X-API-Key, X-Playback-Token",
+            ),
         ],
         Bytes::copy_from_slice(&raw_key),
     )
@@ -503,7 +507,11 @@ pub async fn get_stream_artifact(
             let allow_public = state.effective_allow_public_streams();
             let clean_base = base.trim_end_matches('/');
             let raw_url = format!("{clean_base}/{storage_key}");
-            let candidate = if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix {
+            let candidate = if matches!(
+                delivery.edge_signing_mode,
+                EdgeSigningMode::CloudFrontPrefix | EdgeSigningMode::Auto
+            ) && state.url_signer.supports_prefix_signing()
+            {
                 let wildcard = format!("{clean_base}/videos/{id}/{scope_prefix}/*");
                 match state
                     .url_signer
@@ -1152,7 +1160,7 @@ impl EffectiveDeliveryConfig {
         }
         let signing_configured = self.edge_signing_mode != EdgeSigningMode::Auto
             || self.redirect_segments_to_public_url
-            || state.url_signer.is_per_request_signed();
+            || state.url_signer.is_active();
         let signer_allowed = if state.effective_allow_public_streams() {
             signing_configured
         } else {
@@ -1424,7 +1432,11 @@ async fn sign_unique_delivery_urls(
         })
         .collect();
 
-    if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix {
+    if matches!(
+        delivery.edge_signing_mode,
+        EdgeSigningMode::CloudFrontPrefix | EdgeSigningMode::Auto
+    ) && state.url_signer.supports_prefix_signing()
+    {
         let wildcard = format!("{clean_base}/videos/{video_id}/{scope_prefix}/*");
         if let Some(prefix_q) = state
             .url_signer
@@ -1724,7 +1736,7 @@ where
                                 state.metrics.record_manifest_singleflight_coalesced();
                                 return Ok((cached, true));
                             }
-                            Err(msg) => return Err(ApiError(CoreError::Storage(msg))),
+                            Err(sf_err) => return Err(ApiError(sf_err.into_core_error())),
                         }
                     }
                     if rx.changed().await.is_err() {
@@ -1750,7 +1762,7 @@ where
         Ok(raw) => raw,
         Err(err) => {
             if let Some(guard) = inflight_leader {
-                guard.finish(Err(err.0.to_string()));
+                guard.finish(Err(ManifestSingleflightError::from_core_error(&err.0)));
             }
             return Err(err);
         }
@@ -1759,7 +1771,7 @@ where
         Ok(body) => body,
         Err(err) => {
             if let Some(guard) = inflight_leader {
-                guard.finish(Err(err.0.to_string()));
+                guard.finish(Err(ManifestSingleflightError::from_core_error(&err.0)));
             }
             return Err(err);
         }
@@ -2204,16 +2216,30 @@ mod tests {
             Some("Policy=b2&Signature=sig2&Key-Pair-Id=KP1"),
         );
 
-        assert!(bucket1.body.contains(
-            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b1&amp;Signature=sig1&amp;Key-Pair-Id=KP1"
-        ) || bucket1.body.contains(
-            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b1&Signature=sig1&Key-Pair-Id=KP1"
-        ));
-        assert!(bucket2.body.contains(
-            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b2&amp;Signature=sig2&amp;Key-Pair-Id=KP1"
-        ) || bucket2.body.contains(
-            "https://cdn.example.com/videos/vid_mpd_bucket/cmaf/?Policy=b2&Signature=sig2&Key-Pair-Id=KP1"
-        ));
+        assert!(bucket1
+            .body
+            .contains("<BaseURL>https://cdn.example.com/videos/vid_mpd_bucket/cmaf/</BaseURL>"));
+        assert!(
+            bucket1.body.contains(
+                "media=\"seg_$Number$.m4s?Policy=b1&amp;Signature=sig1&amp;Key-Pair-Id=KP1\""
+            ) || bucket1
+                .body
+                .contains("media=\"seg_$Number$.m4s?Policy=b1&Signature=sig1&Key-Pair-Id=KP1\""),
+            "expected signed segment template in bucket1: {}",
+            bucket1.body
+        );
+        assert!(bucket2
+            .body
+            .contains("<BaseURL>https://cdn.example.com/videos/vid_mpd_bucket/cmaf/</BaseURL>"));
+        assert!(
+            bucket2.body.contains(
+                "media=\"seg_$Number$.m4s?Policy=b2&amp;Signature=sig2&amp;Key-Pair-Id=KP1\""
+            ) || bucket2
+                .body
+                .contains("media=\"seg_$Number$.m4s?Policy=b2&Signature=sig2&Key-Pair-Id=KP1\""),
+            "expected signed segment template in bucket2: {}",
+            bucket2.body
+        );
         assert!(!bucket2.body.contains("sig1"));
         assert_ne!(bucket1.etag, bucket2.etag);
     }

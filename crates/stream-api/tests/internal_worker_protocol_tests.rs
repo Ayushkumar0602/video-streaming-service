@@ -2597,6 +2597,7 @@ async fn distributed_chunk_http_worker_dag_e2e_with_dispatch_bridge_and_security
                 height: 720,
                 bitrate_kbps: 2800,
                 fps: Some(30),
+                fps_rational: None,
             }],
             stage_timings_ms: HashMap::new(),
             worker_id: Some("sec-probe-worker".into()),
@@ -2845,6 +2846,7 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
                             height: 720,
                             bitrate_kbps: 2800,
                             fps: Some(30),
+                            fps_rational: None,
                         }],
                         ..Default::default()
                     })
@@ -2998,6 +3000,7 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
                             height: 720,
                             bitrate_kbps: 2800,
                             fps: Some(30),
+                            fps_rational: None,
                         }],
                         ..Default::default()
                     })
@@ -3064,6 +3067,7 @@ async fn distributed_chunk_http_validation_guards_and_runtime_policy_disable_tog
                             height: 720,
                             bitrate_kbps: 2800,
                             fps: Some(30),
+                            fps_rational: None,
                         }],
                         ..Default::default()
                     })

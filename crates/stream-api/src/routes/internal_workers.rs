@@ -22,19 +22,17 @@ type HmacSha256 = Hmac<Sha256>;
 use stream_core::{
     is_aes128_encryption_mode, mint_job_token_with_lease, new_id, resolve_aes128_derivation_secret,
     resolve_effective_packaging_layout, verify_job_token, AdminJobRecord, AdminWorkerRecord,
-    AppConfig, BoxAsyncRead, ClusterEvent, ComputeDispatchRequest, CoreError, CoreResult,
-    DistributedChunkMeta, EncryptionKeyProvider, ExecutionLogEntry, FinalizeVideoCompletion,
-    HeartbeatOutcome, Rendition, SignedExecutionEnvelope, SignedJobClaims, StaticAes128KeyProvider,
-    StorageKeys, TranscodeJob, VideoAsset, VideoStatus, WebhookEvent, WebhookOutboxEntry,
-    WebhookOutboxStatus, WorkerCallbackUrls, WorkerCapabilities, WorkerChunkCompleteRequest,
-    WorkerChunkFanoutRequest, WorkerEncryptionSpec, WorkerHeartbeatRequest,
-    WorkerHeartbeatResponse, WorkerHeartbeatStatus, WorkerJobManifest,
-    WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget, WorkerTranscodeOptions,
-    MIN_HMAC_SECRET_BYTES,
+    AppConfig, ClusterEvent, ComputeDispatchRequest, CoreError, CoreResult, DistributedChunkMeta,
+    EncryptionKeyProvider, ExecutionLogEntry, FinalizeVideoCompletion, HeartbeatOutcome, Rendition,
+    SignedExecutionEnvelope, SignedJobClaims, StaticAes128KeyProvider, StorageKeys, TranscodeJob,
+    VideoAsset, VideoStatus, WebhookEvent, WebhookOutboxEntry, WebhookOutboxStatus,
+    WorkerCallbackUrls, WorkerCapabilities, WorkerChunkCompleteRequest, WorkerChunkFanoutRequest,
+    WorkerEncryptionSpec, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerHeartbeatStatus,
+    WorkerJobManifest, WorkerPresignedDownloadTarget, WorkerPresignedUploadTarget,
+    WorkerTranscodeOptions, MIN_HMAC_SECRET_BYTES,
 };
 use stream_http_core::resolve_storage_with_sync;
 use subtle::ConstantTimeEq;
-use tokio_util::io::StreamReader;
 use tracing::warn;
 
 use crate::error::ApiError;
@@ -705,21 +703,11 @@ async fn resolve_control_plane_base_url(
     } else {
         None
     } {
-        let forwarded_proto = if trust_proxy {
-            headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(str::trim)
-                .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
-                .map(|s| s.to_ascii_lowercase())
-        } else {
-            None
-        };
+        let forwarded_proto = stream_http_core::extract_forwarded_proto(headers, trust_proxy);
         let scheme = match uri.scheme_str() {
-            Some("https") => "https".to_string(),
-            Some("http") => "http".to_string(),
-            _ => forwarded_proto.unwrap_or_else(|| "http".to_string()),
+            Some("https") => "https",
+            Some("http") => "http",
+            _ => forwarded_proto.unwrap_or("http"),
         };
         return format!("{scheme}://{host}");
     }
@@ -1983,11 +1971,31 @@ async fn upload_worker_object(
     )
     .await?;
 
-    let reader: BoxAsyncRead =
-        Box::new(StreamReader::new(body.into_data_stream().map(|res| {
-            res.map_err(|err| std::io::Error::other(err.to_string()))
-        })));
-    let written = storage.put_stream(&full_key, reader).await?;
+    let max_bytes = state.config.server.max_upload_bytes;
+    if let Some(content_len) =
+        super::uploads::parse_optional_u64_header(&headers, header::CONTENT_LENGTH.as_str())?
+    {
+        if content_len > max_bytes {
+            return Err(ApiError(CoreError::PayloadTooLarge(format!(
+                "Content-Length {content_len} exceeds max_upload_bytes {max_bytes}"
+            ))));
+        }
+    }
+
+    let idle_secs = state.config.server.chunk_idle_timeout_secs.max(1);
+    let idle_timeout = std::time::Duration::from_secs(idle_secs);
+    let max_duration = std::time::Duration::from_secs(idle_secs.saturating_mul(60).max(3600));
+    let (reader, exceeded, timed_out) =
+        super::uploads::bounded_body_reader(body, max_bytes, idle_timeout, max_duration);
+    let written = storage.put_stream(&full_key, reader).await.map_err(|err| {
+        ApiError(super::uploads::map_stream_read_err(
+            err,
+            &exceeded,
+            &timed_out,
+            format!("worker object body exceeds max_upload_bytes ({max_bytes})"),
+            format!("worker object upload timed out after {idle_secs}s of inactivity"),
+        ))
+    })?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "key": full_key,
@@ -3238,14 +3246,17 @@ async fn handle_worker_invoke(
                 "execution_ref": execution_ref,
             })),
         ),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "ok": false,
-                "job_id": job_id,
-                "error": err.to_string(),
-            })),
-        ),
+        Err(err) => {
+            tracing::error!(error = %err, job_id = %job_id, "worker-http invoke failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "job_id": job_id,
+                    "error": "internal worker execution error",
+                })),
+            )
+        }
     }
 }
 

@@ -655,7 +655,7 @@
       exported_at: new Date().toISOString(),
       api_base: state.apiBase,
       video_id: state.selectedVideo?.id || null,
-      custom_stream_url: state.customStreamUrl || null,
+      custom_stream_url: state.customStreamUrl ? redactTokenQuery(state.customStreamUrl) : null,
       protocol: state.protocol,
       abr_bandwidth_bps: getInitialBandwidthBps(),
       connection_hint: getConnectionHint(),
@@ -1306,15 +1306,21 @@
     }
   }
 
+  let activeSelectionSeq = 0;
+  let activeAttachSeq = 0;
+
   async function selectVideo(videoId, { updateHistory = true } = {}) {
+    const selSeq = ++activeSelectionSeq;
     try {
       const res = await apiFetch(`/v1/videos/${encodeURIComponent(videoId)}`);
+      if (selSeq !== activeSelectionSeq) return;
       if (!res.ok) {
         const msg = await safeReadErrorMessage(res);
         logEvent('err', `GET /v1/videos/${videoId} -> ${res.status}: ${msg}`, 'error');
         return;
       }
       const video = await res.json();
+      if (selSeq !== activeSelectionSeq) return;
       state.selectedVideo = video;
       state.customStreamUrl = '';
       if (updateHistory && window.history && typeof window.history.replaceState === 'function') {
@@ -1839,6 +1845,7 @@
 
     state.selectedVideo = null;
     state.customStreamUrl = resolvedUrl;
+    const customSeq = ++activeSelectionSeq;
     if (window.history && typeof window.history.replaceState === 'function' && window.location.search) {
       window.history.replaceState(null, '', window.location.pathname);
     }
@@ -1849,7 +1856,7 @@
     if (dom.activeVideoTitle) {
       dom.activeVideoTitle.textContent = 'Custom Stream';
     }
-    dom.activeVideoSummary.textContent = resolvedUrl;
+    dom.activeVideoSummary.textContent = redactTokenQuery(resolvedUrl);
     dom.protoHlsBtn.disabled = false;
     dom.protoDashBtn.disabled = false;
     dom.protoHlsBtn.classList.toggle('active', state.protocol === 'hls');
@@ -1866,6 +1873,7 @@
     dom.telRenditions.textContent = '—';
 
     await destroyPlayers();
+    if (customSeq !== activeSelectionSeq) return;
     clearStoryboard();
     switchTab('watch');
     logEvent('info', `Loading custom ${state.protocol.toUpperCase()} stream: ${redactTokenQuery(resolvedUrl)}`, 'network');
@@ -1892,6 +1900,7 @@
   }
 
   async function attachHls(streamUrl) {
+    const attachSeq = ++activeAttachSeq;
     if (dom.profilesFeedback) {
       dom.profilesFeedback.textContent = '';
     }
@@ -1899,8 +1908,10 @@
     if (isApiOriginUrl(streamUrl)) {
       try {
         const probeRes = await fetch(streamUrl, { headers: authHeaders() });
+        if (attachSeq !== activeAttachSeq) return;
         if (!probeRes.ok) {
           const msg = await safeReadErrorMessage(probeRes);
+          if (attachSeq !== activeAttachSeq) return;
           if (dom.profilesFeedback) {
             dom.profilesFeedback.textContent = `HTTP ${probeRes.status}: ${msg}`;
           }
@@ -1908,6 +1919,7 @@
           return;
         }
       } catch (err) {
+        if (attachSeq !== activeAttachSeq) return;
         if (dom.profilesFeedback) {
           dom.profilesFeedback.textContent = `Fetch error: ${err.message}`;
         }
@@ -1937,13 +1949,16 @@
             { signal: ctrl.signal }
           );
           clearTimeout(timer);
+          if (attachSeq !== activeAttachSeq) return;
           if (abrRes && abrRes.ok) {
             abrPolicy = await abrRes.json();
+            if (attachSeq !== activeAttachSeq) return;
           }
         } catch {
           // Non-fatal: proceed immediately with local default ABR policy.
         }
       }
+      if (attachSeq !== activeAttachSeq) return;
       const engineCfg =
         window.StreamAbrEngine && typeof window.StreamAbrEngine.createAbrHlsConfig === 'function'
           ? window.StreamAbrEngine.createAbrHlsConfig(
@@ -2169,6 +2184,7 @@
   }
 
   async function attachShakaDash(mpdUrl) {
+    const attachSeq = ++activeAttachSeq;
     if (!window.shaka || !window.shaka.Player) {
       dom.telEngine.textContent = 'Shaka missing';
       logEvent('err', 'shaka-player script is not loaded.', 'error');
@@ -2186,6 +2202,10 @@
     const initialBandwidthBps = getInitialBandwidthBps();
     const player = new window.shaka.Player();
     await player.attach(dom.videoPlayer);
+    if (attachSeq !== activeAttachSeq) {
+      await player.destroy().catch(() => {});
+      return;
+    }
     player.configure({
       streaming: {
         bufferingGoal: 18,
@@ -2262,6 +2282,7 @@
 
     try {
       await player.load(mpdUrl);
+      if (attachSeq !== activeAttachSeq) return;
       const tracks = player.getVariantTracks();
       populateShakaQualitySelector(tracks);
       const active = tracks.find((t) => t.active);

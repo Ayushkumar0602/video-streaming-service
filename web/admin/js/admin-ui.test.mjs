@@ -229,3 +229,22 @@ test('AdminApiClient invokes onUnauthorized hook on HTTP 401 and main.js wires i
   assert.ok(mainSrc.includes('onUnauthorized:'), 'main.js must wire onUnauthorized on AdminApiClient');
   assert.ok(mainSrc.includes('handleSessionUnauthorized('), 'main.js onUnauthorized must invoke handleSessionUnauthorized -> signOut');
 });
+
+test('P2-19/P2-20/P2-21/P2-22 fail-closed permissions, redaction, async race guards, and signOut cleanup hold', () => {
+  const storageJs = fs.readFileSync(new URL('./views/storage.js', import.meta.url), 'utf8');
+  const accessJs = fs.readFileSync(new URL('./views/access.js', import.meta.url), 'utf8');
+  const manifestsJs = fs.readFileSync(new URL('./views/manifests.js', import.meta.url), 'utf8');
+  assert.ok(storageJs.includes('manage_storage === true') && !storageJs.includes('manage_storage !== false'));
+  assert.ok(accessJs.includes('manage_security === true') && !accessJs.includes('manage_security !== false'));
+  assert.ok(manifestsJs.includes('manage_manifests === true') && !manifestsJs.includes('manage_manifests !== false'));
+
+  const drawerJs = fs.readFileSync(new URL('./components/drawer.js', import.meta.url), 'utf8');
+  const mainJs = fs.readFileSync(new URL('./main.js', import.meta.url), 'utf8');
+  const appJs = fs.readFileSync(new URL('../../app.js', import.meta.url), 'utf8');
+  assert.ok(drawerJs.includes('activeDrawerReqId'), 'drawer must guard async timeline fetches');
+  assert.ok(mainJs.includes('state.refreshSeq'), 'main.js polling must guard out-of-order responses');
+  assert.ok(appJs.includes('activeSelectionSeq') && appJs.includes('activeAttachSeq'), 'Studio must guard video switching/player attachment races');
+  assert.ok(appJs.includes('redactTokenQuery(state.customStreamUrl)'));
+  assert.ok(appJs.includes('redactTokenQuery(resolvedUrl)'));
+  assert.ok(mainJs.includes('closeTimelineDrawer()') && mainJs.includes("el('reveal-key-modal')?.classList.add('hidden')"));
+});

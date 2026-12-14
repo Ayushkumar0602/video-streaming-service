@@ -21,7 +21,7 @@ All credentials are **tested live** (Put/Get/Delete round-trip probe) and **AEAD
 
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `id` | `String` (path / body) | **Required** | Path param | `[a-z0-9-_]+` (1–64 chars). `"local"` is reserved for server primary local FS. |
+| `id` | `String` (path / body) | **Required** | Path param | `[a-z0-9-_]+` (1–64 chars). Built-in backend IDs `"local"`, `"s3"`, `"azblob"`, `"gcs"`, and `"memory"` are globally reserved; `"r2"` is reserved against tenant-scoped profiles (only global legacy `"r2"` migration is allowed). |
 | `tenant_id` | `Option<String>` | Optional | `None` (global) | Sets tenant BYOS owner. Non-admins are restricted to their own `tenant_id`. |
 | `provider` | `String` | Optional | `"r2"` | `"r2"`, `"s3"`, `"gcs"`, or `"azblob"`. |
 | `account_id` | `Option<String>` | Conditional | `None` | Cloudflare R2 account ID (required for `r2` if `endpoint` is omitted). |

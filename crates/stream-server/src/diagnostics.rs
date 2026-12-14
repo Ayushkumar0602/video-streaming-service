@@ -125,10 +125,13 @@ fn is_sensitive_field_name(name: &str) -> bool {
 fn scrub_diagnostic_secrets(raw: &str) -> String {
     let mut out = redact_url_userinfo_in_text(raw);
     for marker in [
-        "authorization:",
+        "set-cookie:",
+        "cookie:",
         "bearer ",
         "basic ",
+        "authorization:",
         "x-api-key:",
+        "stream_pb=",
         "token=",
         "signature=",
         "x-amz-signature=",
@@ -193,9 +196,14 @@ fn redact_marker_values_ci(input: &str, marker_lower: &str) -> String {
         }
         out.push_str(&input[cursor..val_start]);
         let rest = &input[val_start..];
+        let full_header_value = matches!(marker_lower, "cookie:" | "set-cookie:");
         let val_end = rest
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
+                if full_header_value {
+                    matches!(c, '\r' | '\n' | '"')
+                } else {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
+                }
             })
             .unwrap_or(rest.len());
         out.push_str("[redacted]");
@@ -338,8 +346,10 @@ mod tests {
                 target: "stream_api::routes::auth",
                 token = "super-secret-jwt-token",
                 api_key = "sk-live-secret-123",
-                auth_header = "BEARER my-bearer-secret",
-                basic_header = "Basic dXNlcjpwYXNz",
+                auth_header = "Authorization: BEARER my-bearer-secret",
+                basic_header = "Authorization: Basic dXNlcjpwYXNz",
+                cookie_header = "Cookie: session=abc; stream_pb=cookie-secret-val",
+                set_cookie_header = "Set-Cookie: stream_pb=set-cookie-secret; HttpOnly",
                 api_hdr = "X-Api-Key: hdr-secret-999",
                 "rejected postgres://dbuser:pg-pass-secret@db.internal:5432/vss and https://cdn.example.com/seg.m4s?TOKEN=signed-pb-secret&Signature=aws-sig-secret"
             );
@@ -352,6 +362,8 @@ mod tests {
         assert!(!msg.contains("sk-live-secret-123"), "{msg}");
         assert!(!msg.contains("my-bearer-secret"), "{msg}");
         assert!(!msg.contains("dXNlcjpwYXNz"), "{msg}");
+        assert!(!msg.contains("cookie-secret-val"), "{msg}");
+        assert!(!msg.contains("set-cookie-secret"), "{msg}");
         assert!(!msg.contains("hdr-secret-999"), "{msg}");
         assert!(!msg.contains("pg-pass-secret"), "{msg}");
         assert!(!msg.contains("signed-pb-secret"), "{msg}");

@@ -2846,3 +2846,85 @@ async fn job_dispatch_generation_increments_on_retry_and_update_upload_offset_up
     let after = store.get_admin_job("job_dg_1").await.unwrap().unwrap();
     assert_eq!(after.dispatch_generation, 2);
 }
+
+#[tokio::test]
+async fn deletion_fencing_rejects_stale_attempt_and_save_renditions_rejects_deleting_video() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let mut video = VideoAsset::new_vod("vid_del_fence", None, Some("s.mp4".into()), None);
+    video.tenant_id = Some("tenant-f".into());
+    video.status = VideoStatus::Ready;
+    let upload = UploadSession {
+        id: "upl_del_fence".into(),
+        video_id: "vid_del_fence".into(),
+        target_key: "videos/vid_del_fence/raw/source.mp4".into(),
+        storage_upload_id: None,
+        total_bytes: 100,
+        received_bytes: 100,
+        completed: true,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_video(&video, &upload).await.unwrap();
+
+    let del = stream_core::DeletionJobRecord {
+        id: "del_fence_1".into(),
+        video_id: "vid_del_fence".into(),
+        tenant_id: Some("tenant-f".into()),
+        storage_location: "local".into(),
+        upload_id: Some("upl_del_fence".into()),
+        multipart_upload_id: None,
+        status: stream_core::DeletionJobStatus::Pending,
+        attempts: 0,
+        next_retry_at: now,
+        last_error: None,
+        reclaimed_bytes: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.enqueue_video_deletion(&del).await.unwrap();
+
+    // save_renditions must refuse deleting videos instead of writing orphan rows
+    let err = store
+        .save_renditions(
+            "vid_del_fence",
+            &[Rendition {
+                id: "r1".into(),
+                video_id: "vid_del_fence".into(),
+                profile_name: "720p".into(),
+                codec: Codec::H264,
+                audio_codec: Some(AudioCodec::Aac),
+                width: 1280,
+                height: 720,
+                bitrate_kbps: 2800,
+                audio_kbps: Some(128),
+                playlist_key: "videos/vid_del_fence/cmaf/v_720p/prog.m3u8".into(),
+                size_bytes: Some(500),
+                created_at: now,
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)), "got {err:?}");
+
+    // Fenced complete rejects wrong attempt and accepts claimed attempt 1, then blocks late fail
+    let claimed = store.claim_next_deletion_job(now).await.unwrap().unwrap();
+    assert_eq!(claimed.attempts, 1);
+    let stale_err = store
+        .complete_deletion_job_fenced(&claimed.id, &claimed.video_id, 100, 99, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_err, CoreError::Conflict(_)));
+
+    store
+        .complete_deletion_job_fenced(&claimed.id, &claimed.video_id, 100, 1, now)
+        .await
+        .unwrap();
+    let late_fail = store
+        .fail_deletion_job_fenced(&claimed.id, 1, "late error", now, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(late_fail, CoreError::Conflict(_)));
+}

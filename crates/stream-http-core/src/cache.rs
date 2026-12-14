@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use stream_core::{
-    CachedManifest, ManifestCache, ManifestCacheKey, ReadyStatusCache, ReadyVideoSummary,
+    CachedManifest, CoreError, ManifestCache, ManifestCacheKey, ReadyStatusCache, ReadyVideoSummary,
 };
 
 /// Default maximum number of manifest entries retained by [`BoundedManifestCache`].
@@ -163,7 +163,51 @@ struct CacheInner {
     total_bytes: usize,
 }
 
-type SingleflightResult = Result<CachedManifest, String>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleflightErrorKind {
+    Validation,
+    NotFound,
+    Unauthorized,
+    Forbidden,
+    Conflict,
+    Storage,
+    External,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestSingleflightError {
+    pub kind: SingleflightErrorKind,
+    pub message: String,
+}
+
+impl ManifestSingleflightError {
+    pub fn from_core_error(err: &CoreError) -> Self {
+        let (kind, message) = match err {
+            CoreError::Validation(msg) => (SingleflightErrorKind::Validation, msg.clone()),
+            CoreError::NotFound(msg) => (SingleflightErrorKind::NotFound, msg.clone()),
+            CoreError::Unauthorized(msg) => (SingleflightErrorKind::Unauthorized, msg.clone()),
+            CoreError::Forbidden(msg) => (SingleflightErrorKind::Forbidden, msg.clone()),
+            CoreError::Conflict(msg) => (SingleflightErrorKind::Conflict, msg.clone()),
+            CoreError::Storage(msg) => (SingleflightErrorKind::Storage, msg.clone()),
+            other => (SingleflightErrorKind::External, other.to_string()),
+        };
+        Self { kind, message }
+    }
+
+    pub fn into_core_error(self) -> CoreError {
+        match self.kind {
+            SingleflightErrorKind::Validation => CoreError::Validation(self.message),
+            SingleflightErrorKind::NotFound => CoreError::NotFound(self.message),
+            SingleflightErrorKind::Unauthorized => CoreError::Unauthorized(self.message),
+            SingleflightErrorKind::Forbidden => CoreError::Forbidden(self.message),
+            SingleflightErrorKind::Conflict => CoreError::Conflict(self.message),
+            SingleflightErrorKind::Storage => CoreError::Storage(self.message),
+            SingleflightErrorKind::External => CoreError::External(self.message),
+        }
+    }
+}
+
+type SingleflightResult = Result<CachedManifest, ManifestSingleflightError>;
 type SingleflightMap =
     HashMap<ManifestCacheKey, tokio::sync::watch::Sender<Option<SingleflightResult>>>;
 
@@ -193,7 +237,10 @@ impl ManifestInflightGuard {
 impl Drop for ManifestInflightGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Some(Err("manifest leader aborted".to_string())));
+            let _ = tx.send(Some(Err(ManifestSingleflightError {
+                kind: SingleflightErrorKind::External,
+                message: "manifest leader aborted".to_string(),
+            })));
         }
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&self.key);

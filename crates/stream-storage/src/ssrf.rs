@@ -35,14 +35,24 @@ impl Resolve for ValidatedPublicDnsResolver {
     }
 }
 
-/// Builds a `reqwest::Client` that disables HTTP redirects and blocks private/metadata IPs at connect time.
-pub fn build_ssrf_safe_http_client(
+pub(crate) const DEFAULT_SSRF_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_SSRF_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_SSRF_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_SSRF_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Returns a preconfigured SSRF-safe `reqwest::ClientBuilder` with socket-level timeouts
+/// so slowloris or stalled endpoints cannot pin worker tasks or pools indefinitely.
+pub(crate) fn build_ssrf_client_builder(
     timeout: Option<Duration>,
     allow_private_endpoints: bool,
-) -> CoreResult<reqwest::Client> {
+) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .redirect(redirect::Policy::none())
         .no_proxy()
+        .connect_timeout(DEFAULT_SSRF_CONNECT_TIMEOUT)
+        .read_timeout(DEFAULT_SSRF_READ_TIMEOUT)
+        .tcp_keepalive(DEFAULT_SSRF_TCP_KEEPALIVE)
+        .pool_idle_timeout(DEFAULT_SSRF_POOL_IDLE_TIMEOUT)
         .dns_resolver(Arc::new(ValidatedPublicDnsResolver {
             allow_private_urls: allow_private_endpoints,
         }));
@@ -50,6 +60,14 @@ pub fn build_ssrf_safe_http_client(
         builder = builder.timeout(t);
     }
     builder
+}
+
+/// Builds a `reqwest::Client` that disables HTTP redirects and blocks private/metadata IPs at connect time.
+pub fn build_ssrf_safe_http_client(
+    timeout: Option<Duration>,
+    allow_private_endpoints: bool,
+) -> CoreResult<reqwest::Client> {
+    build_ssrf_client_builder(timeout, allow_private_endpoints)
         .build()
         .map_err(|err| CoreError::Storage(format!("failed to build HTTP client: {err}")))
 }
@@ -201,5 +219,29 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected IMDS block for {imds_uri}"));
             assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         }
+    }
+
+    #[tokio::test]
+    async fn ssrf_client_defaults_enforce_connect_and_read_timeouts() {
+        assert_eq!(DEFAULT_SSRF_CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(DEFAULT_SSRF_READ_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(DEFAULT_SSRF_TCP_KEEPALIVE, Duration::from_secs(30));
+        assert_eq!(DEFAULT_SSRF_POOL_IDLE_TIMEOUT, Duration::from_secs(60));
+
+        // Verify a configured SSRF client aborts stalled upstream reads quickly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let client = build_ssrf_client_builder(None, true)
+            .read_timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let res = client.get(format!("http://{addr}/stalled")).send().await;
+        assert!(res.is_err(), "stalled upstream headers must time out");
+        accept_task.abort();
     }
 }

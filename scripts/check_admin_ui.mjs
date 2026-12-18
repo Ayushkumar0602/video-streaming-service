@@ -158,12 +158,18 @@ test('AdminApiClient supports quota CRUD routes, payloads, and graceful HTTP err
       );
     }
 
-    // sessionStorage-only persistence round-trip
+    // sessionStorage-only non-secret apiBase persistence round-trip (tokens never persisted)
     saveStoredSession(true, 'http://127.0.0.1:9090', 'secret-tab-token');
     assert.deepEqual(loadStoredSession(), {
       apiBase: 'http://127.0.0.1:9090',
-      token: 'secret-tab-token',
+      token: '',
     });
+    const rawStored = globalThis.sessionStorage.getItem('stream_admin_console_session_v2');
+    assert.ok(typeof rawStored === 'string' && !rawStored.includes('secret-tab-token'));
+    await assert.rejects(
+      () => new AdminApiClient(() => ({ apiBase: 'https://evil.example.com', token: 'secret' })).getQuota('*'),
+      /Untrusted cross-origin API Base URL/
+    );
     clearStoredSession();
     assert.equal(loadStoredSession(), null);
 

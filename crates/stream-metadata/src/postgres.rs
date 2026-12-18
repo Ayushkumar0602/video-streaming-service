@@ -64,10 +64,21 @@ impl PostgresMetadataStore {
             .min_connections(1)
             .max_connections(cfg.max_connections.max(1))
             .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
+            .idle_timeout(Some(Duration::from_secs(300)))
+            .max_lifetime(Some(Duration::from_secs(1800)))
+            .test_before_acquire(true)
             .after_connect(move |conn, _meta| {
                 Box::pin(async move {
-                    let sql = format!("SET statement_timeout = {statement_timeout_ms}");
-                    sqlx::query(&sql).execute(conn).await.map(|_| ())
+                    sqlx::query(&format!("SET statement_timeout = {statement_timeout_ms}"))
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("SET lock_timeout = 5000")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("SET idle_in_transaction_session_timeout = 30000")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
                 })
             })
             .connect(cfg.url.trim())
@@ -1001,11 +1012,18 @@ impl MetadataStore for PostgresMetadataStore {
               AND v.status = 'uploading'
               AND (
                   (u.expires_at IS NOT NULL AND u.expires_at <= $2)
-                  OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) < $1)
+                  OR (
+                      u.expires_at IS NULL
+                      AND (
+                          (u.last_activity_at IS NOT NULL AND u.last_activity_at < $1)
+                          OR (u.last_activity_at IS NULL AND u.updated_at < $1)
+                      )
+                  )
               )
               AND (u.in_flight_token IS NULL OR u.in_flight_expires_at <= $2)
-            ORDER BY COALESCE(u.expires_at, u.last_activity_at, u.updated_at) ASC, u.id ASC
-            LIMIT $3",
+            ORDER BY u.expires_at ASC NULLS LAST, u.updated_at ASC, u.id ASC
+            LIMIT $3
+            FOR UPDATE OF u SKIP LOCKED",
         )
         .bind(older_than)
         .bind(now)
@@ -1089,6 +1107,7 @@ impl MetadataStore for PostgresMetadataStore {
                 FROM idempotency_keys
                 WHERE expires_at <= $1
                 LIMIT $2
+                FOR UPDATE SKIP LOCKED
             )",
         )
         .bind(now)
@@ -2658,12 +2677,31 @@ impl MetadataStore for PostgresMetadataStore {
     }
 
     async fn prune_execution_logs(&self, cutoff: DateTime<Utc>) -> CoreResult<u64> {
-        let res = sqlx::query("DELETE FROM execution_logs WHERE occurred_at < $1")
+        let mut total_deleted = 0u64;
+        loop {
+            let res = sqlx::query(
+                "WITH doomed AS (
+                    SELECT id
+                    FROM execution_logs
+                    WHERE occurred_at < $1
+                    LIMIT 5000
+                    FOR UPDATE SKIP LOCKED
+                 )
+                 DELETE FROM execution_logs e
+                 USING doomed
+                 WHERE e.id = doomed.id",
+            )
             .bind(cutoff)
             .execute(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected())
+            let affected = res.rows_affected();
+            total_deleted = total_deleted.saturating_add(affected);
+            if affected < 5000 {
+                break;
+            }
+        }
+        Ok(total_deleted)
     }
 
     async fn record_video_stage_timing(
@@ -2766,45 +2804,73 @@ impl MetadataStore for PostgresMetadataStore {
         let expiry_cutoff = upload_expiry_cutoff(now);
 
         let rows = sqlx::query(
-            "SELECT
-                u.id AS upload_id,
-                u.video_id,
-                v.title,
-                v.original_filename,
-                COALESCE(u.tenant_id, v.tenant_id) AS tenant_id,
-                v.storage_location,
-                COALESCE(u.upload_strategy, 'direct_chunked') AS upload_strategy,
-                u.multipart_upload_id,
-                u.received_bytes,
-                u.total_bytes,
-                (SELECT COUNT(*) FROM upload_parts p WHERE p.upload_id = u.id) AS parts_completed,
-                u.completed,
-                COALESCE(v.progress_pct, 0) AS progress_pct,
-                u.last_activity_at,
-                u.expires_at,
-                u.created_at,
-                u.updated_at
-             FROM upload_sessions u
-             INNER JOIN videos v ON v.id = u.video_id
-             WHERE v.status != 'deleted'
-               AND (
-                    $1::text IS NULL
-                 OR ($1 = 'completed' AND u.completed = TRUE)
-                 OR ($1 = 'expired' AND u.completed = FALSE AND (
-                      (u.expires_at IS NOT NULL AND u.expires_at <= $3)
-                      OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
-                    ))
-                 OR ($1 = 'stalled' AND u.completed = FALSE AND NOT (
-                      (u.expires_at IS NOT NULL AND u.expires_at <= $3)
-                      OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
-                    ) AND COALESCE(u.last_activity_at, u.updated_at) <= $4)
-                 OR ($1 = 'active' AND u.completed = FALSE AND NOT (
-                      (u.expires_at IS NOT NULL AND u.expires_at <= $3)
-                      OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
-                    ) AND COALESCE(u.last_activity_at, u.updated_at) > $4)
-               )
-             ORDER BY u.updated_at DESC, u.id DESC
-             LIMIT $2",
+            "WITH page AS (
+                SELECT
+                    u.id AS upload_id,
+                    u.video_id,
+                    v.title,
+                    v.original_filename,
+                    COALESCE(u.tenant_id, v.tenant_id) AS tenant_id,
+                    v.storage_location,
+                    COALESCE(u.upload_strategy, 'direct_chunked') AS upload_strategy,
+                    u.multipart_upload_id,
+                    u.received_bytes,
+                    u.total_bytes,
+                    u.completed,
+                    COALESCE(v.progress_pct, 0) AS progress_pct,
+                    u.last_activity_at,
+                    u.expires_at,
+                    u.created_at,
+                    u.updated_at
+                FROM upload_sessions u
+                INNER JOIN videos v ON v.id = u.video_id
+                WHERE v.status != 'deleted'
+                  AND (
+                       $1::text IS NULL
+                    OR ($1 = 'completed' AND u.completed = TRUE)
+                    OR ($1 = 'expired' AND u.completed = FALSE AND (
+                         (u.expires_at IS NOT NULL AND u.expires_at <= $3)
+                         OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
+                       ))
+                    OR ($1 = 'stalled' AND u.completed = FALSE AND NOT (
+                         (u.expires_at IS NOT NULL AND u.expires_at <= $3)
+                         OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
+                       ) AND COALESCE(u.last_activity_at, u.updated_at) <= $4)
+                    OR ($1 = 'active' AND u.completed = FALSE AND NOT (
+                         (u.expires_at IS NOT NULL AND u.expires_at <= $3)
+                         OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) <= $5)
+                       ) AND COALESCE(u.last_activity_at, u.updated_at) > $4)
+                  )
+                ORDER BY u.updated_at DESC, u.id DESC
+                LIMIT $2
+             ),
+             part_counts AS (
+                SELECT p.upload_id, COUNT(*)::BIGINT AS parts_completed
+                FROM upload_parts p
+                WHERE p.upload_id IN (SELECT upload_id FROM page)
+                GROUP BY p.upload_id
+             )
+             SELECT
+                page.upload_id,
+                page.video_id,
+                page.title,
+                page.original_filename,
+                page.tenant_id,
+                page.storage_location,
+                page.upload_strategy,
+                page.multipart_upload_id,
+                page.received_bytes,
+                page.total_bytes,
+                COALESCE(pc.parts_completed, 0)::BIGINT AS parts_completed,
+                page.completed,
+                page.progress_pct,
+                page.last_activity_at,
+                page.expires_at,
+                page.created_at,
+                page.updated_at
+             FROM page
+             LEFT JOIN part_counts pc ON pc.upload_id = page.upload_id
+             ORDER BY page.updated_at DESC, page.upload_id DESC",
         )
         .bind(filter)
         .bind(clamped_limit)
@@ -3185,7 +3251,27 @@ impl MetadataStore for PostgresMetadataStore {
     }
 
     async fn reconcile_tenant_usage_counters(&self, now: DateTime<Utc>) -> CoreResult<()> {
-        retry_pg_transient(|| self.reconcile_tenant_usage_counters_once(now)).await
+        let mut tenants: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT tid FROM (
+                SELECT tenant_id AS tid FROM tenant_usage_counters
+                UNION
+                SELECT COALESCE(NULLIF(BTRIM(tenant_id), ''), '*') AS tid
+                FROM videos
+                WHERE status NOT IN ('deleting', 'deleted')
+             ) sub
+             ORDER BY tid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if !tenants.iter().any(|t| t == "*") {
+            tenants.insert(0, "*".to_string());
+        }
+
+        for batch in tenants.chunks(25) {
+            retry_pg_transient(|| self.reconcile_tenant_usage_batch_once(batch, now)).await?;
+        }
+        Ok(())
     }
 
     async fn finalize_leased_video_artifacts(
@@ -3217,52 +3303,93 @@ impl MetadataStore for PostgresMetadataStore {
 }
 
 impl PostgresMetadataStore {
-    async fn reconcile_tenant_usage_counters_once(&self, now: DateTime<Utc>) -> CoreResult<()> {
+    async fn reconcile_tenant_usage_batch_once(
+        &self,
+        tenants: &[String],
+        now: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        if tenants.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.begin_tx().await?;
-        let _locked: Vec<String> = sqlx::query_scalar(
-            "SELECT tenant_id FROM tenant_usage_counters ORDER BY tenant_id FOR UPDATE",
+        sqlx::query(
+            "INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+             SELECT tid, 0, $2
+             FROM UNNEST($1::text[]) AS tid
+             ON CONFLICT (tenant_id) DO NOTHING",
         )
+        .bind(tenants)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let _locked: Vec<String> = sqlx::query_scalar(
+            "SELECT tenant_id
+             FROM tenant_usage_counters
+             WHERE tenant_id = ANY($1)
+             ORDER BY tenant_id
+             FOR UPDATE",
+        )
+        .bind(tenants)
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 0, updated_at = $1")
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+
         sqlx::query(
-            "INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
-             SELECT
-                scoped_tenant,
-                COALESCE(SUM(video_bytes), 0)::BIGINT,
-                $1
-             FROM (
+            "WITH batch_tenants AS (
+                SELECT UNNEST($1::text[]) AS tenant_id
+             ),
+             target_videos AS (
                 SELECT
-                    COALESCE(NULLIF(BTRIM(v.tenant_id), ''), '*') AS scoped_tenant,
-                    (
-                        COALESCE(
-                            (SELECT GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))
-                             FROM upload_sessions u
-                             WHERE u.video_id = v.id
-                             ORDER BY u.created_at DESC
-                             LIMIT 1),
-                            0
-                        )
-                        + COALESCE(
-                            (SELECT SUM(COALESCE(r.size_bytes, 0))
-                             FROM renditions r
-                             WHERE r.video_id = v.id),
-                            0
-                        )
-                    ) AS video_bytes
+                    v.id,
+                    CASE
+                        WHEN v.tenant_id IS NULL OR BTRIM(v.tenant_id) = '' THEN '*'
+                        ELSE v.tenant_id
+                    END AS scoped_tenant
                 FROM videos v
                 WHERE v.status NOT IN ('deleting', 'deleted')
-             ) sub
-             GROUP BY scoped_tenant
-             ON CONFLICT (tenant_id) DO UPDATE SET
-                used_storage_bytes = EXCLUDED.used_storage_bytes,
-                updated_at = EXCLUDED.updated_at",
+                  AND (
+                      ('*' = ANY($1) AND (v.tenant_id IS NULL OR BTRIM(v.tenant_id) = ''))
+                      OR v.tenant_id = ANY($1)
+                  )
+             ),
+             latest_uploads AS (
+                SELECT DISTINCT ON (u.video_id)
+                    tv.scoped_tenant,
+                    GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))::BIGINT AS upload_bytes
+                FROM upload_sessions u
+                INNER JOIN target_videos tv ON tv.id = u.video_id
+                ORDER BY u.video_id, u.created_at DESC
+             ),
+             rendition_totals AS (
+                SELECT
+                    tv.scoped_tenant,
+                    SUM(COALESCE(r.size_bytes, 0))::BIGINT AS rendition_bytes
+                FROM renditions r
+                INNER JOIN target_videos tv ON tv.id = r.video_id
+                GROUP BY tv.scoped_tenant
+             ),
+             upload_by_tenant AS (
+                SELECT scoped_tenant, COALESCE(SUM(upload_bytes), 0)::BIGINT AS total_bytes
+                FROM latest_uploads
+                GROUP BY scoped_tenant
+             ),
+             reconciled AS (
+                SELECT
+                    bt.tenant_id,
+                    (COALESCE(ut.total_bytes, 0) + COALESCE(rt.rendition_bytes, 0))::BIGINT AS used_bytes
+                FROM batch_tenants bt
+                LEFT JOIN upload_by_tenant ut ON ut.scoped_tenant = bt.tenant_id
+                LEFT JOIN rendition_totals rt ON rt.scoped_tenant = bt.tenant_id
+             )
+             UPDATE tenant_usage_counters c
+             SET used_storage_bytes = rec.used_bytes,
+                 updated_at = $2
+             FROM reconciled rec
+             WHERE c.tenant_id = rec.tenant_id",
         )
+        .bind(tenants)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -4405,16 +4532,7 @@ where
 }
 
 fn is_pg_transient_core_err(err: &CoreError) -> bool {
-    match err {
-        CoreError::Database(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            lower.contains("deadlock detected")
-                || lower.contains("40p01")
-                || lower.contains("40001")
-                || lower.contains("could not serialize access")
-        }
-        _ => false,
-    }
+    err.is_transient_db_error()
 }
 
 async fn count_active_jobs_pg_tx(conn: &mut PgConnection, scoped: Option<&str>) -> CoreResult<u32> {
@@ -4495,29 +4613,44 @@ async fn ensure_tenant_counter_pg_tx(
         .filter(|s| !s.is_empty() && *s != "*")
         .unwrap_or("*")
         .to_string();
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM tenant_usage_counters WHERE tenant_id = $1 LIMIT 1",
+    )
+    .bind(&label)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    if exists.is_some() {
+        return Ok(label);
+    }
+
     sqlx::query(
-        "INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+        "WITH target_videos AS (
+            SELECT id
+            FROM videos v
+            WHERE (($1 = '*' AND (v.tenant_id IS NULL OR BTRIM(v.tenant_id) = '')) OR v.tenant_id = $1)
+              AND v.status NOT IN ('deleting', 'deleted')
+         ),
+         latest_uploads AS (
+            SELECT DISTINCT ON (u.video_id)
+                u.video_id,
+                GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))::BIGINT AS upload_bytes
+            FROM upload_sessions u
+            INNER JOIN target_videos tv ON tv.id = u.video_id
+            ORDER BY u.video_id, u.created_at DESC
+         ),
+         rendition_totals AS (
+            SELECT r.video_id, SUM(COALESCE(r.size_bytes, 0))::BIGINT AS rendition_bytes
+            FROM renditions r
+            INNER JOIN target_videos tv ON tv.id = r.video_id
+            GROUP BY r.video_id
+         )
+         INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
          SELECT
             $1,
-            COALESCE(SUM(
-                COALESCE(
-                    (SELECT GREATEST(COALESCE(u.total_bytes, 0), COALESCE(u.received_bytes, 0))
-                     FROM upload_sessions u
-                     WHERE u.video_id = v.id
-                     ORDER BY u.created_at DESC
-                     LIMIT 1),
-                    0
-                ) + COALESCE(
-                    (SELECT SUM(COALESCE(r.size_bytes, 0))
-                     FROM renditions r
-                     WHERE r.video_id = v.id),
-                    0
-                )
-            ), 0)::BIGINT,
+            (COALESCE((SELECT SUM(upload_bytes) FROM latest_uploads), 0)
+             + COALESCE((SELECT SUM(rendition_bytes) FROM rendition_totals), 0))::BIGINT,
             $2
-         FROM videos v
-         WHERE COALESCE(NULLIF(BTRIM(v.tenant_id), ''), '*') = $1
-           AND v.status NOT IN ('deleting', 'deleted')
          ON CONFLICT (tenant_id) DO NOTHING",
     )
     .bind(&label)

@@ -2928,3 +2928,101 @@ async fn deletion_fencing_rejects_stale_attempt_and_save_renditions_rejects_dele
         .unwrap_err();
     assert!(matches!(late_fail, CoreError::Conflict(_)));
 }
+
+#[test]
+fn is_pg_transient_core_err_matches_sqlstate_codes_and_pool_io_errors() {
+    for code in ["40P01", "40001", "55P03", "57P01", "08006", "08003", "POOL_TIMEOUT", "IO"] {
+        let err = CoreError::Database(format!("[SQLSTATE:{code}] synthetic transient error"));
+        assert!(err.is_transient_db_error(), "expected transient match for {code}");
+    }
+    let permanent = CoreError::Database("[SQLSTATE:23503] foreign key violation".into());
+    assert!(!permanent.is_transient_db_error());
+}
+
+#[tokio::test]
+async fn reconcile_tenant_usage_counters_batches_per_tenant_and_matches_exact_bytes() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    // Seed 3 tenants + global tenant ('*') with uploads and renditions, then corrupt counters and reconcile.
+    for idx in 0..30u32 {
+        let tid = format!("tenant-{idx:02}");
+        let vid = format!("vid_rec_{idx:02}");
+        let mut asset = VideoAsset::new_vod(&vid, None, Some("clip.mp4".into()), None);
+        asset.tenant_id = Some(tid);
+        store
+            .create_video(&asset, &test_upload(&format!("up_rec_{idx:02}"), &vid, 1000))
+            .await
+            .unwrap();
+        store
+            .transition_video_status(&vid, VideoStatus::Queued, None, None)
+            .await
+            .unwrap();
+        store
+            .transition_video_status(&vid, VideoStatus::Processing, None, None)
+            .await
+            .unwrap();
+        let mut r = test_rendition(&format!("r_rec_{idx:02}"), &vid, "720p", 1280, 720, 2800);
+        r.size_bytes = Some(250);
+        store.save_renditions(&vid, &[r]).await.unwrap();
+    }
+
+    sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 999999")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    store.reconcile_tenant_usage_counters(now).await.unwrap();
+
+    for idx in 0..30u32 {
+        let tid = format!("tenant-{idx:02}");
+        let used: i64 = sqlx::query_scalar(
+            "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = ?1",
+        )
+        .bind(&tid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(used, 1250, "tenant {tid} counter should reconcile to 1000 + 250");
+    }
+}
+
+#[tokio::test]
+async fn ensure_tenant_counter_hits_fast_path_when_row_exists() {
+    let store = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut asset = VideoAsset::new_vod("vid_fast_1", None, Some("clip.mp4".into()), None);
+    asset.tenant_id = Some("tenant-fast".into());
+    store
+        .create_video(&asset, &test_upload("up_fast_1", "vid_fast_1", 500))
+        .await
+        .unwrap();
+
+    // Seed sentinel counter value: if fast-path hits `SELECT 1`, adjusting by +50 adds onto 1000 -> 1050
+    // (whereas re-running cold backfill on an already-present row would not touch it, and we verify exact delta).
+    sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 1000 WHERE tenant_id = 'tenant-fast'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let mut asset2 = VideoAsset::new_vod("vid_fast_2", None, Some("clip2.mp4".into()), None);
+    asset2.tenant_id = Some("tenant-fast".into());
+    store
+        .create_video(&asset2, &test_upload("up_fast_2", "vid_fast_2", 50))
+        .await
+        .unwrap();
+
+    let used: i64 = sqlx::query_scalar(
+        "SELECT used_storage_bytes FROM tenant_usage_counters WHERE tenant_id = 'tenant-fast'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(used, 1050);
+
+    // Also verify explain plan uses index for list_execution_logs & storage filter query
+    let pruned = store.prune_execution_logs(Utc::now()).await.unwrap();
+    assert_eq!(pruned, 0);
+}

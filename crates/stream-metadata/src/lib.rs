@@ -1484,10 +1484,16 @@ impl MetadataStore for SqliteMetadataStore {
               AND v.status = 'uploading'
               AND (
                   (u.expires_at IS NOT NULL AND u.expires_at <= ?2)
-                  OR (u.expires_at IS NULL AND COALESCE(u.last_activity_at, u.updated_at) < ?1)
+                  OR (
+                      u.expires_at IS NULL
+                      AND (
+                          (u.last_activity_at IS NOT NULL AND u.last_activity_at < ?1)
+                          OR (u.last_activity_at IS NULL AND u.updated_at < ?1)
+                      )
+                  )
               )
               AND (u.in_flight_token IS NULL OR u.in_flight_expires_at <= ?2)
-            ORDER BY COALESCE(u.expires_at, u.last_activity_at, u.updated_at) ASC, u.id ASC
+            ORDER BY u.expires_at ASC, u.updated_at ASC, u.id ASC
             LIMIT ?3",
         )
         .bind(cutoff_ts)
@@ -3741,12 +3747,25 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn prune_execution_logs(&self, cutoff: DateTime<Utc>) -> CoreResult<u64> {
         let cutoff_ts = to_sqlite_ts(cutoff);
-        let res = sqlx::query("DELETE FROM execution_logs WHERE occurred_at < ?1")
+        let mut total_deleted = 0u64;
+        loop {
+            let res = sqlx::query(
+                "DELETE FROM execution_logs
+                 WHERE id IN (
+                     SELECT id FROM execution_logs WHERE occurred_at < ?1 LIMIT 5000
+                 )",
+            )
             .bind(&cutoff_ts)
             .execute(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected())
+            let affected = res.rows_affected();
+            total_deleted = total_deleted.saturating_add(affected);
+            if affected < 5000 {
+                break;
+            }
+        }
+        Ok(total_deleted)
     }
 
     async fn record_video_stage_timing(
@@ -4431,66 +4450,81 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn reconcile_tenant_usage_counters(&self, now: DateTime<Utc>) -> CoreResult<()> {
         let now_ts = to_sqlite_ts(now);
-        let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let res = async {
-            sqlx::query("UPDATE tenant_usage_counters SET used_storage_bytes = 0, updated_at = ?1")
-                .bind(&now_ts)
-                .execute(tx.conn())
-                .await
-                .map_err(map_sqlx_err)?;
-            sqlx::query(
-                "INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
-                 SELECT
-                    scoped_tenant,
-                    COALESCE(SUM(video_bytes), 0),
-                    ?1
-                 FROM (
-                    SELECT
-                        COALESCE(NULLIF(TRIM(v.tenant_id), ''), '*') AS scoped_tenant,
-                        (
-                            COALESCE(
-                                (SELECT CASE WHEN COALESCE(u.total_bytes, 0) > COALESCE(u.received_bytes, 0)
-                                             THEN COALESCE(u.total_bytes, 0)
-                                             ELSE COALESCE(u.received_bytes, 0)
-                                        END
-                                 FROM upload_sessions u
-                                 WHERE u.video_id = v.id
-                                 ORDER BY u.created_at DESC
-                                 LIMIT 1),
-                                0
-                            )
-                            + COALESCE(
-                                (SELECT SUM(COALESCE(r.size_bytes, 0))
-                                 FROM renditions r
-                                 WHERE r.video_id = v.id),
-                                0
-                            )
-                        ) AS video_bytes
-                    FROM videos v
-                    WHERE v.status NOT IN ('deleting', 'deleted')
-                 )
-                 GROUP BY scoped_tenant
-                 ON CONFLICT(tenant_id) DO UPDATE SET
-                    used_storage_bytes = excluded.used_storage_bytes,
-                    updated_at = excluded.updated_at",
-            )
-            .bind(&now_ts)
-            .execute(tx.conn())
-            .await
-            .map_err(map_sqlx_err)?;
-            Ok::<(), CoreError>(())
+        let mut tenants: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT tid FROM (
+                SELECT tenant_id AS tid FROM tenant_usage_counters
+                UNION
+                SELECT COALESCE(NULLIF(TRIM(tenant_id), ''), '*') AS tid
+                FROM videos
+                WHERE status NOT IN ('deleting', 'deleted')
+             ) ORDER BY tid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if !tenants.iter().any(|t| t == "*") {
+            tenants.insert(0, "*".to_string());
         }
-        .await;
-        match res {
-            Ok(()) => {
-                tx.commit().await?;
-                Ok(())
+
+        for batch in tenants.chunks(25) {
+            let mut tx = ImmediateTx::begin(&self.pool).await?;
+            let res = async {
+                for tenant_label in batch {
+                    sqlx::query(
+                        "WITH target_videos AS (
+                            SELECT id FROM videos v
+                            WHERE ((?1 = '*' AND (v.tenant_id IS NULL OR TRIM(v.tenant_id) = '')) OR v.tenant_id = ?1)
+                              AND v.status NOT IN ('deleting', 'deleted')
+                         ),
+                         latest_uploads AS (
+                            SELECT video_id, upload_bytes FROM (
+                                SELECT u.video_id,
+                                       CASE WHEN COALESCE(u.total_bytes, 0) > COALESCE(u.received_bytes, 0)
+                                            THEN COALESCE(u.total_bytes, 0)
+                                            ELSE COALESCE(u.received_bytes, 0)
+                                       END AS upload_bytes,
+                                       ROW_NUMBER() OVER (
+                                           PARTITION BY u.video_id
+                                           ORDER BY u.created_at DESC, u.rowid DESC
+                                       ) AS rn
+                                FROM upload_sessions u
+                                INNER JOIN target_videos tv ON tv.id = u.video_id
+                            ) WHERE rn = 1
+                         ),
+                         rendition_totals AS (
+                            SELECT r.video_id, SUM(COALESCE(r.size_bytes, 0)) AS rendition_bytes
+                            FROM renditions r
+                            INNER JOIN target_videos tv ON tv.id = r.video_id
+                            GROUP BY r.video_id
+                         )
+                         INSERT INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+                         SELECT
+                            ?1,
+                            COALESCE((SELECT SUM(upload_bytes) FROM latest_uploads), 0)
+                            + COALESCE((SELECT SUM(rendition_bytes) FROM rendition_totals), 0),
+                            ?2
+                         ON CONFLICT(tenant_id) DO UPDATE SET
+                            used_storage_bytes = excluded.used_storage_bytes,
+                            updated_at = excluded.updated_at",
+                    )
+                    .bind(tenant_label)
+                    .bind(&now_ts)
+                    .execute(tx.conn())
+                    .await
+                    .map_err(map_sqlx_err)?;
+                }
+                Ok::<(), CoreError>(())
             }
-            Err(err) => {
-                tx.rollback().await;
-                Err(err)
+            .await;
+            match res {
+                Ok(()) => tx.commit().await?,
+                Err(err) => {
+                    tx.rollback().await;
+                    return Err(err);
+                }
             }
         }
+        Ok(())
     }
 
     async fn finalize_leased_video_artifacts(
@@ -4702,27 +4736,50 @@ async fn ensure_tenant_counter_sqlite_tx(
         .filter(|s| !s.is_empty() && *s != "*")
         .unwrap_or("*")
         .to_string();
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM tenant_usage_counters WHERE tenant_id = ?1 LIMIT 1",
+    )
+    .bind(&label)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    if exists.is_some() {
+        return Ok(label);
+    }
+
     sqlx::query(
-        "INSERT OR IGNORE INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
+        "WITH target_videos AS (
+            SELECT id FROM videos v
+            WHERE ((?1 = '*' AND (v.tenant_id IS NULL OR TRIM(v.tenant_id) = '')) OR v.tenant_id = ?1)
+              AND v.status NOT IN ('deleting', 'deleted')
+         ),
+         latest_uploads AS (
+            SELECT video_id, upload_bytes FROM (
+                SELECT u.video_id,
+                       CASE WHEN COALESCE(u.total_bytes, 0) > COALESCE(u.received_bytes, 0)
+                            THEN COALESCE(u.total_bytes, 0)
+                            ELSE COALESCE(u.received_bytes, 0)
+                       END AS upload_bytes,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY u.video_id
+                           ORDER BY u.created_at DESC, u.rowid DESC
+                       ) AS rn
+                FROM upload_sessions u
+                INNER JOIN target_videos tv ON tv.id = u.video_id
+            ) WHERE rn = 1
+         ),
+         rendition_totals AS (
+            SELECT r.video_id, SUM(COALESCE(r.size_bytes, 0)) AS rendition_bytes
+            FROM renditions r
+            INNER JOIN target_videos tv ON tv.id = r.video_id
+            GROUP BY r.video_id
+         )
+         INSERT OR IGNORE INTO tenant_usage_counters (tenant_id, used_storage_bytes, updated_at)
          SELECT
             ?1,
-            COALESCE(SUM(
-                COALESCE(
-                    (SELECT CASE WHEN COALESCE(u.total_bytes, 0) > COALESCE(u.received_bytes, 0)
-                                 THEN COALESCE(u.total_bytes, 0)
-                                 ELSE COALESCE(u.received_bytes, 0)
-                            END
-                     FROM upload_sessions u WHERE u.video_id = v.id ORDER BY u.created_at DESC LIMIT 1),
-                    0
-                ) + COALESCE(
-                    (SELECT SUM(COALESCE(r.size_bytes, 0)) FROM renditions r WHERE r.video_id = v.id),
-                    0
-                )
-            ), 0),
-            ?2
-         FROM videos v
-         WHERE COALESCE(NULLIF(TRIM(v.tenant_id), ''), '*') = ?1
-           AND v.status NOT IN ('deleting', 'deleted')",
+            COALESCE((SELECT SUM(upload_bytes) FROM latest_uploads), 0)
+            + COALESCE((SELECT SUM(rendition_bytes) FROM rendition_totals), 0),
+            ?2",
     )
     .bind(&label)
     .bind(now_ts)
@@ -5715,10 +5772,14 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> CoreError {
         sqlx::Error::Database(db_err) => {
             if db_err.is_unique_violation() {
                 CoreError::Conflict(db_err.message().to_string())
+            } else if let Some(code) = db_err.code() {
+                CoreError::Database(format!("[SQLSTATE:{code}] {}", db_err.message()))
             } else {
                 CoreError::Database(db_err.message().to_string())
             }
         }
+        sqlx::Error::PoolTimedOut => CoreError::Database(format!("[SQLSTATE:POOL_TIMEOUT] {err}")),
+        sqlx::Error::Io(_) => CoreError::Database(format!("[SQLSTATE:IO] {err}")),
         other => CoreError::Database(other.to_string()),
     }
 }

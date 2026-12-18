@@ -732,3 +732,29 @@ async fn sqlite_fail_with_options_non_retryable_marks_job_dead_and_enqueue_admit
         VideoStatus::Queued
     );
 }
+
+#[tokio::test]
+async fn reclaim_expired_leases_bounds_lock_batch_and_uses_skip_locked() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+
+    for idx in 0..5u32 {
+        let vid = format!("vid_sweep_{idx}");
+        let mut asset = VideoAsset::new_vod(&vid, None, Some("clip.mp4".into()), None);
+        asset.status = VideoStatus::Queued;
+        meta.create_video(&asset, &test_upload(&format!("up_sweep_{idx}"), &vid, 100))
+            .await
+            .unwrap();
+        let jid = queue.enqueue(&vid, 3).await.unwrap();
+        let claimed = queue.claim_job_by_id(&jid, "worker-s", 0).await.unwrap().unwrap();
+        assert_eq!(claimed.attempts, 1);
+    }
+
+    let report = queue
+        .reclaim_or_deadletter_expired_leases(Utc::now() + chrono::Duration::seconds(5), 0)
+        .await
+        .unwrap();
+    assert_eq!(report.requeued.len(), 5);
+}

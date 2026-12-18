@@ -962,7 +962,7 @@ async fn worker_non_retryable_quota_failure_marks_job_dead_without_reclaim() {
                     "/v1/internal/workers/jobs/{}/fail",
                     manifest.job_id
                 ))
-                .header("Authorization", format!("Bearer {worker_secret}"))
+                .header("Authorization", format!("Bearer {}", manifest.lease_token))
                 .header("Content-Type", "application/json")
                 .body(Body::from(
                     json!({

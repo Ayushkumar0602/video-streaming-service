@@ -249,6 +249,36 @@ pub fn extract_client_ip_from_parts(
             if !is_trusted_proxy(normalized, trusted_proxies) {
                 return Some(normalized.to_string());
             }
+        } else {
+            // Stop at the first unparseable rightmost hop instead of trusting spoofed entries left of it.
+            break;
+        }
+    }
+
+    // Parse RFC 7239 `Forwarded: for=...` right-to-left outside quotes when XFF wasn't conclusive.
+    for value in headers.get_all("forwarded").iter().rev() {
+        if let Ok(raw) = value.to_str() {
+            for element in raw.rsplit(',') {
+                for param in element.split(';') {
+                    if let Some((k, v)) = param.trim().split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("for") {
+                            let clean = v.trim().trim_matches('"');
+                            let host_part = clean
+                                .strip_prefix('[')
+                                .and_then(|s| s.split(']').next())
+                                .unwrap_or_else(|| {
+                                    clean.rsplit_once(':').map_or(clean, |(h, _)| h)
+                                });
+                            if let Ok(parsed) = host_part.parse::<IpAddr>() {
+                                let normalized = normalize_ip(parsed);
+                                if !is_trusted_proxy(normalized, trusted_proxies) {
+                                    return Some(normalized.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -430,5 +460,40 @@ mod tests {
             &"http://example.com".parse().unwrap(),
             true
         ));
+
+        // Unparseable rightmost XFF token MUST halt leftward walk instead of trusting client-spoofed IP.
+        let mut req_malformed_right = Request::builder().body(Body::empty()).unwrap();
+        req_malformed_right.headers_mut().insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.99, unknown"),
+        );
+        req_malformed_right
+            .extensions_mut()
+            .insert(ConnectInfo(proxy_peer));
+        assert_eq!(
+            extract_client_ip(&req_malformed_right, &trusted),
+            "10.0.0.5"
+        );
+
+        // Precedence: valid Forwarded overrides X-Forwarded-Proto, and malformed rightmost proto fails closed.
+        let mut proto_hdrs = HeaderMap::new();
+        proto_hdrs.insert(
+            "forwarded",
+            HeaderValue::from_static("for=198.51.100.1;proto=http"),
+        );
+        proto_hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(
+            crate::common::extract_forwarded_proto(&proto_hdrs, true),
+            Some("http")
+        );
+        let mut bad_proto_hdrs = HeaderMap::new();
+        bad_proto_hdrs.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_static("https, bogus"),
+        );
+        assert_eq!(
+            crate::common::extract_forwarded_proto(&bad_proto_hdrs, true),
+            None
+        );
     }
 }

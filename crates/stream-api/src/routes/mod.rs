@@ -31,15 +31,12 @@ pub use stream_http_core::{
 use crate::rate_limit::rate_limit_middleware;
 use crate::AppState;
 
-fn health_probe_routes() -> Router<AppState> {
+fn health_routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(health::healthz))
         .route("/healthz/live", get(health::healthz_live))
         .route("/healthz/ready", get(health::healthz_ready))
-}
-
-fn health_routes() -> Router<AppState> {
-    health_probe_routes().route("/metrics", get(health::metrics))
+        .route("/metrics", get(health::metrics))
 }
 
 fn admin_control_plane_routes() -> Router<AppState> {
@@ -106,11 +103,19 @@ fn control_plane_base_router(state: AppState) -> Router {
         rate_limit_middleware,
     ));
 
-    let mut router = if public_metrics_exposed(&state.config) {
-        health_routes()
-    } else {
-        health_probe_routes()
-    };
+    let mut throttled_health = Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/healthz/ready", get(health::healthz_ready));
+    if public_metrics_exposed(&state.config) {
+        throttled_health = throttled_health.route("/metrics", get(health::metrics));
+    }
+    let throttled_health = throttled_health.layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit_middleware,
+    ));
+    let mut router = Router::new()
+        .route("/healthz/live", get(health::healthz_live))
+        .merge(throttled_health);
     if expose_admin {
         router = router.route(
             "/v1/diagnostics/logs",

@@ -461,7 +461,11 @@ pub async fn create_key(
     }
     let now = Utc::now();
     let expires_at = match req.ttl_days {
-        Some(0) => None,
+        Some(0) => {
+            return Err(ApiError(CoreError::Validation(
+                "ttl_days must be between 1 and 3650".into(),
+            )));
+        }
         Some(days) if days > 3650 => {
             return Err(ApiError(CoreError::Validation(
                 "ttl_days must be between 1 and 3650".into(),

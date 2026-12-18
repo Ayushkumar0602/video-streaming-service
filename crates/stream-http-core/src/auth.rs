@@ -279,7 +279,7 @@ impl AuthPolicy for JwtAuthPolicy {
 
         let roles = claims
             .roles
-            .unwrap_or_else(|| claims.role.into_iter().collect());
+            .unwrap_or_else(|| claims.role.clone().into_iter().collect());
         let tenant_id = claims
             .tenant_id
             .as_deref()
@@ -719,15 +719,30 @@ impl AuthPolicy for OidcJwksAuthPolicy {
 
         let roles = claims
             .roles
-            .unwrap_or_else(|| claims.role.into_iter().collect());
-        let tenant_id = claims
-            .extra
-            .get(&self.tenant_claim)
-            .and_then(|v| v.as_str())
-            .or(claims.tenant_id.as_deref())
+            .unwrap_or_else(|| claims.role.clone().into_iter().collect());
+        let claim_name = self.tenant_claim.trim();
+        let named_claim = match claim_name {
+            "tenant_id" => claims.tenant_id.as_deref(),
+            "sub" => claims.sub.as_deref(),
+            "iss" => claims.iss.as_deref(),
+            "role" => claims.role.as_deref(),
+            _ => None,
+        };
+        let extra_claim = claims.extra.get(claim_name).and_then(|v| v.as_str());
+        let resolved_claim = named_claim
+            .or(extra_claim)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        if !claim_name.is_empty()
+            && !claim_name.eq_ignore_ascii_case("tenant_id")
+            && resolved_claim.is_none()
+        {
+            return Err(CoreError::Unauthorized(format!(
+                "JWT missing required tenant claim '{claim_name}'"
+            )));
+        }
+        let tenant_id = resolved_claim;
         let subject = claims
             .sub
             .as_deref()
@@ -1192,6 +1207,14 @@ impl HotReloadableAuthPolicy {
         self.mode_code
             .store(encode_auth_mode(next.mode), Ordering::Release);
         *self.runtime.write().await = Arc::new(next);
+        if let Ok(mut guard) = self.revoked_key_ids.write() {
+            let active_ids: HashSet<&str> = db_keys
+                .iter()
+                .filter(|k| k.revoked_at.is_none())
+                .map(|k| k.id.as_str())
+                .collect();
+            guard.retain(|id| active_ids.contains(id.as_str()));
+        }
         Ok(())
     }
 
@@ -1212,6 +1235,9 @@ impl HotReloadableAuthPolicy {
         let trimmed = key_id.trim();
         if !trimmed.is_empty() {
             if let Ok(mut guard) = self.revoked_key_ids.write() {
+                if guard.len() >= 4096 {
+                    guard.clear();
+                }
                 guard.insert(trimmed.to_string());
             }
         }
@@ -2120,6 +2146,102 @@ mod tests {
             "unauthorized: unknown OIDC key id in JWKS"
         );
         assert!(!err4.to_string().contains("secret-probed-kid-999"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_tenant_claim_resolves_named_fields_and_fails_closed_when_custom_claim_missing() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use rsa::pkcs1v15::SigningKey;
+        use rsa::pkcs8::EncodePublicKey;
+        use rsa::signature::{SignatureEncoding, Signer};
+        use rsa::traits::PublicKeyParts;
+        use rsa::RsaPrivateKey;
+        use sha2::Sha256;
+
+        let mut rng = rand::thread_rng();
+        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let pub_key = priv_key.to_public_key();
+        let n_b64 = URL_SAFE_NO_PAD.encode(pub_key.n().to_bytes_be());
+        let e_b64 = URL_SAFE_NO_PAD.encode(pub_key.e().to_bytes_be());
+        let _ = pub_key.to_public_key_pem(rsa::pkcs8::LineEnding::LF);
+        let jwks_body = serde_json::json!({
+            "keys": [{ "kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig", "n": n_b64, "e": e_b64 }]
+        })
+        .to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jwks_app = axum::Router::new().route(
+            "/jwks.json",
+            axum::routing::get(move || {
+                let body = jwks_body.clone();
+                async move { ([("content-type", "application/json")], body) }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, jwks_app).await;
+        });
+
+        let sign_claims = |claims_json: serde_json::Value| {
+            let h = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({ "alg": "RS256", "kid": "k1" })).unwrap(),
+            );
+            let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims_json).unwrap());
+            let msg = format!("{h}.{p}");
+            let signing_key = SigningKey::<Sha256>::new(priv_key.clone());
+            let sig = signing_key.sign(msg.as_bytes()).to_bytes();
+            format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig))
+        };
+
+        // 1. Custom claim "org_id" present works; missing "org_id" MUST fail closed even if tenant_id is set.
+        let org_policy = OidcJwksAuthPolicy::new(
+            format!("http://127.0.0.1:{}/jwks.json", addr.port()),
+            None,
+            None,
+            "org_id",
+            true,
+        )
+        .unwrap();
+        let bad_tok = sign_claims(serde_json::json!({
+            "sub": "u-1",
+            "tenant_id": "fallback-tenant",
+            "roles": ["reader"],
+            "exp": Utc::now().timestamp() + 300
+        }));
+        let err = org_policy
+            .authorize(AuthContext {
+                bearer_token: Some(bad_tok),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "unauthorized");
+
+        // 2. Named field "sub" configured as tenant_claim MUST resolve claims.sub instead of yielding None from extra.
+        let sub_policy = OidcJwksAuthPolicy::new(
+            format!("http://127.0.0.1:{}/jwks.json", addr.port()),
+            None,
+            None,
+            "sub",
+            true,
+        )
+        .unwrap();
+        let sub_tok = sign_claims(serde_json::json!({
+            "sub": "tenant-from-sub",
+            "roles": ["uploader"],
+            "exp": Utc::now().timestamp() + 300
+        }));
+        let scope = sub_policy
+            .authorize(AuthContext {
+                bearer_token: Some(sub_tok),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(scope.tenant_id.as_deref(), Some("tenant-from-sub"));
 
         srv.abort();
     }

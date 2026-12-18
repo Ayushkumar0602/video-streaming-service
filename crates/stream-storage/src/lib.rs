@@ -566,28 +566,45 @@ impl StorageBackend for OpenDalStorage {
                 .map_err(map_opendal_err);
         }
 
-        let mut writer = self
+        let writer = self
             .op
             .writer_with(dst)
             .chunk(MULTIPART_COPY_PART_BYTES as usize)
             .concurrent(4)
             .await
             .map_err(map_opendal_err)?;
+        let mut abort_guard = PutStreamAbortGuard {
+            op: self.op.clone(),
+            key: dst.to_owned(),
+            writer: Some(writer),
+            committed: false,
+        };
         let mut offset = 0u64;
         while offset < size {
             let end = (offset + MULTIPART_COPY_PART_BYTES).min(size);
-            if let Err(err) = writer.copy_from(src, offset..end).await {
-                let _ = writer.abort().await;
-                let _ = self.op.delete(dst).await;
+            if let Err(err) = abort_guard
+                .writer
+                .as_mut()
+                .expect("writer present")
+                .copy_from(src, offset..end)
+                .await
+            {
+                abort_guard.abort_now().await;
                 return Err(map_opendal_err(err));
             }
             offset = end;
         }
-        if let Err(err) = writer.close().await {
-            let _ = writer.abort().await;
-            let _ = self.op.delete(dst).await;
+        let close_res = abort_guard
+            .writer
+            .as_mut()
+            .expect("writer present")
+            .close()
+            .await;
+        if let Err(err) = close_res {
+            abort_guard.abort_now().await;
             return Err(map_opendal_err(err));
         }
+        abort_guard.committed = true;
         Ok(())
     }
 
@@ -697,18 +714,37 @@ impl StorageBackend for OpenDalStorage {
         let root = self.local_root.as_deref()?;
         let clean = normalize_key(key).ok()?;
         let path = upload::join_validated_relative(root, clean).ok()?;
+        let canon_root = std::fs::canonicalize(root).ok()?;
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
                 if !meta.file_type().is_file() {
                     return None;
                 }
-                let canon_root = std::fs::canonicalize(root).ok()?;
                 let canon_path = std::fs::canonicalize(&path).ok()?;
                 if !canon_path.starts_with(&canon_root) {
                     return None;
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Verify deepest existing ancestor resolves within canonical storage root
+                // so missing target paths under a symlinked subdir cannot escape `root`.
+                let mut ancestor = path.parent();
+                while let Some(dir) = ancestor {
+                    match std::fs::symlink_metadata(dir) {
+                        Ok(_) => {
+                            let canon_dir = std::fs::canonicalize(dir).ok()?;
+                            if !canon_dir.starts_with(&canon_root) {
+                                return None;
+                            }
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            ancestor = dir.parent();
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            }
             Err(_) => return None,
         }
         Some(path)
@@ -1165,5 +1201,27 @@ mod tests {
             .expect("from_config azblob should wire AzureBlobSasSigner");
         assert!(presigned.contains("sv=2022-11-02"));
         assert!(presigned.contains("sig="));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_file_path_rejects_symlink_ancestor_when_target_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("storage_root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("videos")).unwrap();
+
+        let cfg = StorageConfig {
+            backend: StorageBackendKind::Local,
+            local_root: root.to_string_lossy().into_owned(),
+            ..StorageConfig::default()
+        };
+        let storage = OpenDalStorage::from_config(&cfg).await.unwrap();
+        assert!(
+            storage.local_file_path("videos/v1/new_output.mp4").is_none(),
+            "missing target under symlinked ancestor escaping root must be rejected"
+        );
     }
 }

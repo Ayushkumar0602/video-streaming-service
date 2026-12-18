@@ -11,9 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::rand::{SecureRandom, SystemRandom};
-use stream_core::{
-    is_loopback_host, AppConfig, CoreError, CoreResult, EncryptedSecret, SecretCipher,
-};
+use stream_core::{AppConfig, CoreError, CoreResult, EncryptedSecret, SecretCipher};
 use zeroize::{Zeroize, Zeroizing};
 
 const AES_256_KEY_LEN: usize = 32;
@@ -412,11 +410,10 @@ impl SecretCipher for NoopDevCipher {
     }
 }
 
-/// Rejects [`NoopDevCipher`] in hardened or non-dev configurations.
+/// Rejects [`NoopDevCipher`] in hardened or non-dev configurations (including loopback bind behind TLS proxies).
 pub fn validate_cipher_for_config(cfg: &AppConfig, cipher: &dyn SecretCipher) -> CoreResult<()> {
     if cipher.provider_name() == "noop_dev"
-        && (cfg.security.hardened
-            || (!cfg.security.allow_plaintext_dev_secrets && !is_loopback_host(&cfg.server.host)))
+        && (cfg.security.hardened || !cfg.security.allow_plaintext_dev_secrets)
     {
         return Err(CoreError::Validation(
             "NoopDevCipher cannot be used in non-dev/hardened deployments; configure STREAM_MASTER_KEY or KMS envelope encryption".into(),
@@ -635,8 +632,21 @@ mod tests {
         non_dev_cfg.security.allow_plaintext_dev_secrets = false;
         assert!(validate_cipher_for_config(&non_dev_cfg, &NoopDevCipher).is_err());
 
+        // Loopback bind host (e.g. behind nginx/ALB) must also reject NoopDevCipher when plaintext dev secrets are disabled.
+        let mut loopback_cfg = AppConfig::default();
+        loopback_cfg.server.host = "127.0.0.1".into();
+        loopback_cfg.security.hardened = false;
+        loopback_cfg.security.allow_plaintext_dev_secrets = false;
+        assert!(
+            validate_cipher_for_config(&loopback_cfg, &NoopDevCipher).is_err(),
+            "loopback bind must not bypass validate_cipher_for_config"
+        );
+
         non_dev_cfg.security.allow_plaintext_dev_secrets = true;
         assert!(validate_cipher_for_config(&non_dev_cfg, &NoopDevCipher).is_ok());
+
+        non_dev_cfg.security.hardened = true;
+        assert!(validate_cipher_for_config(&non_dev_cfg, &NoopDevCipher).is_err());
     }
 
     #[tokio::test]

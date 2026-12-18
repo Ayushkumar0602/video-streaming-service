@@ -107,8 +107,44 @@ pub fn parse_upload_id_xml(xml: &str) -> CoreResult<String> {
     Ok(id.to_string())
 }
 
-/// Builds Azure Blob `PutBlockList` XML payload for deterministic `000001`.. block IDs.
-pub fn build_azblob_block_list_xml(parts: &[CompletedPartSpec]) -> CoreResult<String> {
+const DEFAULT_AZBLOB_BLOCK_PREFIX: &str = "0000000000000000";
+
+fn extract_azblob_prefix(multipart_upload_id: &str) -> CoreResult<&str> {
+    let raw = multipart_upload_id.trim();
+    let stripped = raw.strip_prefix("azblob:").unwrap_or(raw);
+    if stripped.is_empty() || stripped == "azblob-block-list" {
+        return Ok(DEFAULT_AZBLOB_BLOCK_PREFIX);
+    }
+    if stripped.len() > 48
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CoreError::Validation(
+            "invalid Azure multipart upload identifier".into(),
+        ));
+    }
+    Ok(stripped)
+}
+
+/// Builds a uniform-length base64 Azure Blob block ID scoped to `multipart_upload_id`.
+pub fn azblob_block_id(multipart_upload_id: &str, part_number: u32) -> CoreResult<String> {
+    if part_number == 0 || part_number > 50_000 {
+        return Err(CoreError::Validation(format!(
+            "invalid multipart part_number {part_number}"
+        )));
+    }
+    let prefix = extract_azblob_prefix(multipart_upload_id)?;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
+    Ok(BASE64_STANDARD.encode(format!("{prefix}-{part_number:06}")))
+}
+
+/// Builds Azure Blob `PutBlockList` XML payload scoped to a specific `multipart_upload_id`.
+pub fn build_azblob_block_list_xml_with_upload(
+    multipart_upload_id: &str,
+    parts: &[CompletedPartSpec],
+) -> CoreResult<String> {
     if parts.is_empty() {
         return Err(CoreError::Validation(
             "complete_multipart_upload requires at least one uploaded part".into(),
@@ -122,23 +158,21 @@ pub fn build_azblob_block_list_xml(parts: &[CompletedPartSpec]) -> CoreResult<St
             "duplicate multipart part_number in Azure block list".into(),
         ));
     }
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use base64::Engine as _;
 
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>");
     for num in numbers {
-        if num == 0 || num > 50_000 {
-            return Err(CoreError::Validation(format!(
-                "invalid multipart part_number {num}"
-            )));
-        }
-        let block_id = BASE64_STANDARD.encode(format!("{num:06}"));
+        let block_id = azblob_block_id(multipart_upload_id, num)?;
         xml.push_str("<Latest>");
         xml.push_str(&block_id);
         xml.push_str("</Latest>");
     }
     xml.push_str("</BlockList>");
     Ok(xml)
+}
+
+/// Builds Azure Blob `PutBlockList` XML payload for legacy unprefixed block lists.
+pub fn build_azblob_block_list_xml(parts: &[CompletedPartSpec]) -> CoreResult<String> {
+    build_azblob_block_list_xml_with_upload("", parts)
 }
 
 const S3_MULTIPART_HTTP_TIMEOUT: Duration = Duration::from_secs(30);

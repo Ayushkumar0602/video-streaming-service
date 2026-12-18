@@ -8,18 +8,22 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
 use reqwest::redirect;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 use stream_core::{validate_webhook_target_url, CoreError, CoreResult};
-use tokio::sync::RwLock;
-use zeroize::Zeroize;
+use tokio::sync::{Mutex, RwLock};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ssrf::build_ssrf_safe_http_client;
 
 const DEFAULT_ECS_METADATA_BASE_URL: &str = "http://169.254.170.2";
 const DEFAULT_IMDS_BASE_URL: &str = "http://169.254.169.254";
 const IMDSV2_TOKEN_TTL_SECONDS: &str = "21600";
+const IMDSV2_TOKEN_TTL_SECS: i64 = 21_600;
 const CREDENTIAL_REFRESH_WINDOW_SECS: i64 = 60;
 const DYNAMIC_FALLBACK_TTL_SECS: i64 = 300;
+pub(crate) const CREDENTIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
+const CREDENTIAL_RETRY_MAX_ATTEMPTS: usize = 3;
 
 /// Resolved temporary or static AWS SigV4 credentials.
 #[derive(Clone, PartialEq, Eq)]
@@ -78,6 +82,9 @@ pub struct AwsCredentialChain {
     ssrf_http: reqwest::Client,
     imds_http: reqwest::Client,
     cache: Arc<RwLock<Option<CachedDynamicCreds>>>,
+    refresh_lock: Arc<Mutex<()>>,
+    imds_token_cache: Arc<RwLock<Option<(Zeroizing<String>, DateTime<Utc>)>>>,
+    last_failure_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl fmt::Debug for AwsCredentialChain {
@@ -147,6 +154,9 @@ impl AwsCredentialChain {
             ssrf_http,
             imds_http,
             cache: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
+            imds_token_cache: Arc::new(RwLock::new(None)),
+            last_failure_at: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -244,19 +254,90 @@ impl AwsCredentialChain {
             }
         }
 
-        let mut write_guard = self.cache.write().await;
-        if let Some(ref cached) = *write_guard {
-            if !needs_refresh(cached, Utc::now()) {
-                return Ok(cached.creds.clone());
+        // Singleflight mutex coalesces concurrent refreshes without holding `self.cache` across await points,
+        // so `try_resolve_cached_sync()` and concurrent `cache.read().await` never block on network I/O.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let stale_valid_creds = {
+            let guard = self.cache.read().await;
+            if let Some(ref cached) = *guard {
+                let now = Utc::now();
+                if !needs_refresh(cached, now) {
+                    return Ok(cached.creds.clone());
+                }
+                cached
+                    .creds
+                    .expires_at
+                    .filter(|exp| *exp > now)
+                    .map(|_| cached.creds.clone())
+            } else {
+                None
+            }
+        };
+
+        {
+            let last_fail = self.last_failure_at.lock().await;
+            if let Some(at) = *last_fail {
+                if at.elapsed() < CREDENTIAL_FAILURE_COOLDOWN {
+                    if let Some(stale) = stale_valid_creds {
+                        return Ok(stale);
+                    }
+                    return Err(CoreError::External(
+                        "AWS credential refresh in failure cooldown after prior upstream error"
+                            .into(),
+                    ));
+                }
             }
         }
 
-        let resolved = self.resolve_uncached_dynamic(region).await?;
-        *write_guard = Some(CachedDynamicCreds {
-            creds: resolved.clone(),
-            fetched_at: Utc::now(),
-        });
-        Ok(resolved)
+        match self.resolve_uncached_dynamic_with_retry(region).await {
+            Ok(resolved) => {
+                *self.last_failure_at.lock().await = None;
+                *self.cache.write().await = Some(CachedDynamicCreds {
+                    creds: resolved.clone(),
+                    fetched_at: Utc::now(),
+                });
+                Ok(resolved)
+            }
+            Err(err) => {
+                if !matches!(err, CoreError::Validation(_)) {
+                    *self.last_failure_at.lock().await = Some(std::time::Instant::now());
+                }
+                if let Some(stale) = stale_valid_creds {
+                    tracing::warn!(
+                        error = %err,
+                        "AWS credential refresh failed; serving unexpired cached credentials (stale-while-revalidate)"
+                    );
+                    return Ok(stale);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn resolve_uncached_dynamic_with_retry(
+        &self,
+        region: &str,
+    ) -> CoreResult<ResolvedAwsCredentials> {
+        let mut last_err = None;
+        for attempt in 0..CREDENTIAL_RETRY_MAX_ATTEMPTS {
+            match self.resolve_uncached_dynamic(region).await {
+                Ok(creds) => return Ok(creds),
+                Err(err) => {
+                    if matches!(err, CoreError::Validation(_))
+                        || attempt + 1 >= CREDENTIAL_RETRY_MAX_ATTEMPTS
+                    {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                    let base_ms = 40u64 << attempt;
+                    let mut byte = [0u8; 1];
+                    let _ = SystemRandom::new().fill(&mut byte);
+                    let jitter_ms = u64::from(byte[0] % 26);
+                    tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| CoreError::External("AWS credential refresh failed".into())))
     }
 
     async fn resolve_uncached_dynamic(&self, region: &str) -> CoreResult<ResolvedAwsCredentials> {
@@ -456,8 +537,16 @@ impl AwsCredentialChain {
         }
     }
 
-    async fn resolve_imdsv2_credentials(&self) -> CoreResult<ResolvedAwsCredentials> {
-        let base = self.imds_base_url.trim_end_matches('/');
+    async fn fetch_imds_token(&self, base: &str, force_refresh: bool) -> CoreResult<Zeroizing<String>> {
+        if !force_refresh {
+            let guard = self.imds_token_cache.read().await;
+            if let Some((ref tok, exp)) = *guard {
+                if Utc::now() < exp - chrono::Duration::seconds(CREDENTIAL_REFRESH_WINDOW_SECS) {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+
         let token_url = format!("{base}/latest/api/token");
         let token_resp = self
             .imds_http
@@ -476,69 +565,93 @@ impl AwsCredentialChain {
                 token_resp.status()
             )));
         }
-        let imds_token = token_resp.text().await.unwrap_or_default();
-        let imds_token = imds_token.trim();
-        if imds_token.is_empty() {
+        let raw_token = token_resp.text().await.unwrap_or_default();
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
             return Err(CoreError::External("IMDSv2 returned an empty token".into()));
         }
+        let tok = Zeroizing::new(trimmed.to_string());
+        let exp = Utc::now() + chrono::Duration::seconds(IMDSV2_TOKEN_TTL_SECS);
+        *self.imds_token_cache.write().await = Some((tok.clone(), exp));
+        Ok(tok)
+    }
 
-        let list_url = format!("{base}/latest/meta-data/iam/security-credentials/");
-        let roles_resp = self
-            .imds_http
-            .get(&list_url)
-            .header("X-aws-ec2-metadata-token", imds_token)
-            .send()
-            .await
-            .map_err(|err| CoreError::External(format!("IMDSv2 role list GET failed: {err}")))?;
-        if !roles_resp.status().is_success() {
-            return Err(CoreError::External(format!(
-                "IMDSv2 role list GET returned {}",
-                roles_resp.status()
-            )));
-        }
-        let roles_body = roles_resp.text().await.unwrap_or_default();
-        let role_name = roles_body
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .ok_or_else(|| CoreError::External("IMDSv2 returned no IAM role name".into()))?;
-        if role_name.contains('/')
-            || role_name.contains('\\')
-            || role_name.contains("..")
-            || role_name.contains('?')
-            || role_name.contains('#')
-        {
-            return Err(CoreError::External(
-                "IMDSv2 returned an invalid IAM role name".into(),
-            ));
-        }
+    async fn resolve_imdsv2_credentials(&self) -> CoreResult<ResolvedAwsCredentials> {
+        let base = self.imds_base_url.trim_end_matches('/');
+        for attempt in 0..2 {
+            let imds_token = self.fetch_imds_token(base, attempt > 0).await?;
 
-        let creds_url = format!("{base}/latest/meta-data/iam/security-credentials/{role_name}");
-        let creds_resp = self
-            .imds_http
-            .get(&creds_url)
-            .header("X-aws-ec2-metadata-token", imds_token)
-            .send()
-            .await
-            .map_err(|err| CoreError::External(format!("IMDSv2 credentials GET failed: {err}")))?;
-        if !creds_resp.status().is_success() {
-            return Err(CoreError::External(format!(
-                "IMDSv2 credentials GET returned {}",
-                creds_resp.status()
-            )));
-        }
-
-        let val: Value = creds_resp.json().await.map_err(|err| {
-            CoreError::External(format!("invalid IMDSv2 credentials JSON: {err}"))
-        })?;
-        if let Some(code) = val.get("Code").and_then(Value::as_str) {
-            if !code.eq_ignore_ascii_case("Success") {
+            let list_url = format!("{base}/latest/meta-data/iam/security-credentials/");
+            let roles_resp = self
+                .imds_http
+                .get(&list_url)
+                .header("X-aws-ec2-metadata-token", imds_token.as_str())
+                .send()
+                .await
+                .map_err(|err| CoreError::External(format!("IMDSv2 role list GET failed: {err}")))?;
+            if roles_resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                *self.imds_token_cache.write().await = None;
+                continue;
+            }
+            if !roles_resp.status().is_success() {
                 return Err(CoreError::External(format!(
-                    "IMDSv2 credentials error code '{code}'"
+                    "IMDSv2 role list GET returned {}",
+                    roles_resp.status()
                 )));
             }
+            let roles_body = roles_resp.text().await.unwrap_or_default();
+            let role_name = roles_body
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .ok_or_else(|| CoreError::External("IMDSv2 returned no IAM role name".into()))?;
+            if role_name.contains('/')
+                || role_name.contains('\\')
+                || role_name.contains("..")
+                || role_name.contains('?')
+                || role_name.contains('#')
+            {
+                return Err(CoreError::External(
+                    "IMDSv2 returned an invalid IAM role name".into(),
+                ));
+            }
+
+            let creds_url = format!("{base}/latest/meta-data/iam/security-credentials/{role_name}");
+            let creds_resp = self
+                .imds_http
+                .get(&creds_url)
+                .header("X-aws-ec2-metadata-token", imds_token.as_str())
+                .send()
+                .await
+                .map_err(|err| {
+                    CoreError::External(format!("IMDSv2 credentials GET failed: {err}"))
+                })?;
+            if creds_resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                *self.imds_token_cache.write().await = None;
+                continue;
+            }
+            if !creds_resp.status().is_success() {
+                return Err(CoreError::External(format!(
+                    "IMDSv2 credentials GET returned {}",
+                    creds_resp.status()
+                )));
+            }
+
+            let val: Value = creds_resp.json().await.map_err(|err| {
+                CoreError::External(format!("invalid IMDSv2 credentials JSON: {err}"))
+            })?;
+            if let Some(code) = val.get("Code").and_then(Value::as_str) {
+                if !code.eq_ignore_ascii_case("Success") {
+                    return Err(CoreError::External(format!(
+                        "IMDSv2 credentials error code '{code}'"
+                    )));
+                }
+            }
+            return parse_json_credentials(&val, "IMDSv2");
         }
-        parse_json_credentials(&val, "IMDSv2")
+        Err(CoreError::External(
+            "IMDSv2 rejected cached and refreshed session tokens".into(),
+        ))
     }
 }
 
@@ -941,5 +1054,133 @@ mod tests {
         let creds2 = chain.resolve().await.unwrap();
         assert_eq!(creds2.access_key_id, "ASIAIMDS123");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn aws_creds_singleflight_imds_token_cache_retry_and_stale_while_revalidate() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Mutex as TokioMutex;
+
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let cred_calls = Arc::new(AtomicUsize::new(0));
+        let fail_creds = Arc::new(AtomicBool::new(false));
+        let transient_once = Arc::new(AtomicBool::new(true));
+        let next_expiry = Arc::new(TokioMutex::new(Utc::now() + chrono::Duration::seconds(120)));
+
+        let token_srv = Arc::clone(&token_calls);
+        let cred_srv = Arc::clone(&cred_calls);
+        let fail_srv = Arc::clone(&fail_creds);
+        let transient_srv = Arc::clone(&transient_once);
+        let exp_srv = Arc::clone(&next_expiry);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let token_calls = Arc::clone(&token_srv);
+                let cred_calls = Arc::clone(&cred_srv);
+                let fail_creds = Arc::clone(&fail_srv);
+                let transient_once = Arc::clone(&transient_srv);
+                let next_expiry = Arc::clone(&exp_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let token_calls = Arc::clone(&token_calls);
+                        let cred_calls = Arc::clone(&cred_calls);
+                        let fail_creds = Arc::clone(&fail_creds);
+                        let transient_once = Arc::clone(&transient_once);
+                        let next_expiry = Arc::clone(&next_expiry);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let (status, body) = match (req.method().as_str(), path.as_str()) {
+                                ("PUT", "/latest/api/token") => {
+                                    token_calls.fetch_add(1, Ordering::SeqCst);
+                                    (StatusCode::OK, "cached-imds-tok".into())
+                                }
+                                ("GET", "/latest/meta-data/iam/security-credentials/") => {
+                                    (StatusCode::OK, "video-role\n".into())
+                                }
+                                (
+                                    "GET",
+                                    "/latest/meta-data/iam/security-credentials/video-role",
+                                ) => {
+                                    let n = cred_calls.fetch_add(1, Ordering::SeqCst);
+                                    tokio::time::sleep(Duration::from_millis(40)).await;
+                                    if fail_creds.load(Ordering::SeqCst) {
+                                        (StatusCode::INTERNAL_SERVER_ERROR, "upstream down".into())
+                                    } else if transient_once.swap(false, Ordering::SeqCst) {
+                                        (StatusCode::SERVICE_UNAVAILABLE, "retry me".into())
+                                    } else {
+                                        let exp = (*next_expiry.lock().await).to_rfc3339();
+                                        (
+                                            StatusCode::OK,
+                                            serde_json::json!({
+                                                "Code": "Success",
+                                                "AccessKeyId": format!("ASIASF{n}"),
+                                                "SecretAccessKey": "sf-secret",
+                                                "Token": "sf-session",
+                                                "Expiration": exp,
+                                            })
+                                            .to_string(),
+                                        )
+                                    }
+                                }
+                                _ => (StatusCode::NOT_FOUND, "not found".into()),
+                            };
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut chain = AwsCredentialChain::new().with_imds_base_url(format!("http://{addr}"));
+        chain.ignore_static_env = true;
+        chain.imds_disabled = false;
+
+        // 1. Concurrent cold calls must coalesce via singleflight & retry once on 503.
+        let futures = (0..6).map(|_| chain.resolve());
+        let results = futures_util::future::join_all(futures).await;
+        for res in results {
+            let c = res.expect("singleflight + retry should succeed");
+            assert!(c.access_key_id.starts_with("ASIASF"));
+        }
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cred_calls.load(Ordering::SeqCst), 2, "expected 1 transient 503 + 1 retry");
+
+        // 2. Simulate time advancing into the 60s refresh window (expires_at = +20s, not expired).
+        // Failing upstream refresh must serve stale-while-revalidate cached creds and NOT hold cache.write() across await.
+        if let Some(ref mut cached) = *chain.cache.write().await {
+            cached.creds.expires_at = Some(Utc::now() + chrono::Duration::seconds(20));
+        }
+        fail_creds.store(true, Ordering::SeqCst);
+        let reader_chain = chain.clone();
+        let slow_refresh = tokio::spawn(async move { reader_chain.resolve().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Cache lock must remain readable while refresh is in-flight over HTTP!
+        assert!(
+            chain.cache.try_read().is_ok(),
+            "cache RwLock write guard must not be held across network await"
+        );
+        let stale_ok = slow_refresh.await.unwrap().expect("stale-while-revalidate must return unexpired creds");
+        assert!(stale_ok.access_key_id.starts_with("ASIASF"));
+
+        // 3. Recovery refresh reuses cached IMDSv2 token without another PUT /latest/api/token.
+        tokio::time::sleep(CREDENTIAL_FAILURE_COOLDOWN + Duration::from_millis(20)).await;
+        fail_creds.store(false, Ordering::SeqCst);
+        *next_expiry.lock().await = Utc::now() + chrono::Duration::hours(1);
+        let refreshed = chain.resolve().await.unwrap();
+        assert!(refreshed.access_key_id.starts_with("ASIASF"));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1, "IMDSv2 token must be cached across refreshes");
     }
 }

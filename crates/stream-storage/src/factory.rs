@@ -253,25 +253,21 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
         _key: &str,
         _content_type: Option<&str>,
     ) -> CoreResult<Option<String>> {
-        Ok(Some("azblob-block-list".to_string()))
+        let raw = stream_core::new_id().replace('-', "");
+        Ok(Some(format!("azblob:{raw}")))
     }
 
     async fn presign_upload_part(
         &self,
         key: &str,
-        _multipart_upload_id: &str,
+        multipart_upload_id: &str,
         part_number: u32,
         content_length: Option<u64>,
         expires_in_secs: u64,
     ) -> CoreResult<Option<SignedPartTarget>> {
-        if part_number == 0 || part_number > 50_000 {
-            return Err(CoreError::Validation(format!(
-                "invalid Azure block part_number {part_number}"
-            )));
-        }
+        let block_id = crate::multipart::azblob_block_id(multipart_upload_id, part_number)?;
         let ttl = expires_in_secs.max(1);
         let sas_url = self.sign_sas(key, "cw", Utc::now(), ttl)?;
-        let block_id = BASE64_STANDARD.encode(format!("{part_number:06}"));
         let url = format!(
             "{sas_url}&comp=block&blockid={}",
             pct_encode(&block_id, true)
@@ -292,10 +288,13 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
     async fn complete_multipart_upload(
         &self,
         key: &str,
-        _multipart_upload_id: &str,
+        multipart_upload_id: &str,
         parts: &[CompletedPartSpec],
     ) -> CoreResult<()> {
-        let xml = crate::multipart::build_azblob_block_list_xml(parts)?;
+        let xml = crate::multipart::build_azblob_block_list_xml_with_upload(
+            multipart_upload_id,
+            parts,
+        )?;
         let sas_url = self.sign_sas(key, "cw", Utc::now(), 300)?;
         let commit_url = format!("{sas_url}&comp=blocklist");
         let resp = self
@@ -1003,5 +1002,60 @@ mod tests {
         ));
         assert!(url.contains("X-Goog-SignedHeaders=host"));
         assert!(url.contains("X-Goog-Signature="));
+    }
+
+    #[tokio::test]
+    async fn azblob_multipart_uses_unique_upload_prefixes_for_block_ids() {
+        let key_b64 = BASE64_STANDARD.encode(b"0123456789abcdef0123456789abcdef");
+        let signer = AzureBlobSasSigner::new(
+            "https://acct1.blob.core.windows.net",
+            "media-bucket",
+            "acct1",
+            &key_b64,
+        )
+        .unwrap();
+
+        let id1 = signer
+            .init_multipart_upload("uploads/shared/raw.mp4", Some("video/mp4"))
+            .await
+            .unwrap()
+            .expect("upload id1");
+        let id2 = signer
+            .init_multipart_upload("uploads/shared/raw.mp4", Some("video/mp4"))
+            .await
+            .unwrap()
+            .expect("upload id2");
+        assert_ne!(id1, id2, "each Azure multipart upload must use a unique block prefix");
+
+        let p1 = signer
+            .presign_upload_part("uploads/shared/raw.mp4", &id1, 1, Some(1024), 300)
+            .await
+            .unwrap()
+            .unwrap();
+        let p2 = signer
+            .presign_upload_part("uploads/shared/raw.mp4", &id2, 1, Some(1024), 300)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(p1.url, p2.url, "concurrent uploads must emit disjoint blockid parameters");
+
+        let expected_block = crate::multipart::azblob_block_id(&id1, 1).unwrap();
+        let encoded_block = pct_encode(&expected_block, true);
+        assert!(
+            p1.url.contains(&format!("&blockid={encoded_block}")),
+            "presigned URL {} missing expected blockid {}",
+            p1.url,
+            encoded_block
+        );
+
+        let xml = crate::multipart::build_azblob_block_list_xml_with_upload(
+            &id1,
+            &[CompletedPartSpec {
+                part_number: 1,
+                etag: "e1".into(),
+            }],
+        )
+        .unwrap();
+        assert!(xml.contains(&format!("<Latest>{expected_block}</Latest>")));
     }
 }

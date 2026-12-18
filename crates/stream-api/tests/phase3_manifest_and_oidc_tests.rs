@@ -1765,6 +1765,63 @@ impl MetadataStore for FailingBatchMeta {
     ) -> stream_core::CoreResult<Option<Box<dyn stream_core::MaintenanceLockGuard>>> {
         self.inner.try_acquire_maintenance_leader(lock_key).await
     }
+    async fn list_api_keys(&self) -> stream_core::CoreResult<Vec<stream_core::ApiKeyRecord>> {
+        self.inner.list_api_keys().await
+    }
+    async fn create_api_key(&self, record: &stream_core::ApiKeyRecord) -> stream_core::CoreResult<()> {
+        self.inner.create_api_key(record).await
+    }
+    async fn revoke_api_key(
+        &self,
+        id: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> stream_core::CoreResult<bool> {
+        self.inner.revoke_api_key(id, now).await
+    }
+    async fn touch_api_key_last_used(
+        &self,
+        id: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> stream_core::CoreResult<()> {
+        self.inner.touch_api_key_last_used(id, now).await
+    }
+    async fn rollback_deployment_manifest(
+        &self,
+        version: i64,
+        applied_by: Option<&str>,
+    ) -> stream_core::CoreResult<stream_core::DeploymentManifestRecord> {
+        self.inner.rollback_deployment_manifest(version, applied_by).await
+    }
+    async fn record_audit_event(
+        &self,
+        event: &stream_core::AuditEvent,
+    ) -> stream_core::CoreResult<()> {
+        self.inner.record_audit_event(event).await
+    }
+    async fn list_audit_events(
+        &self,
+        tenant_id: Option<&str>,
+        limit: u32,
+    ) -> stream_core::CoreResult<Vec<stream_core::AuditEvent>> {
+        self.inner.list_audit_events(tenant_id, limit).await
+    }
+    async fn count_active_videos_by_storage(
+        &self,
+        storage_location: &str,
+    ) -> stream_core::CoreResult<u64> {
+        self.inner
+            .count_active_videos_by_storage(storage_location)
+            .await
+    }
+    async fn health_check(&self) -> stream_core::CoreResult<()> {
+        self.inner.health_check().await
+    }
+    async fn get_tenant_usage(
+        &self,
+        tenant_id: &str,
+    ) -> stream_core::CoreResult<stream_core::TenantUsageSummary> {
+        self.inner.get_tenant_usage(tenant_id).await
+    }
 }
 
 #[tokio::test]

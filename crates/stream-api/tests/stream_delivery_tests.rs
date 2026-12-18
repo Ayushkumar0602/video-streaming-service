@@ -2074,6 +2074,34 @@ impl MetadataStore for CountingMetadataStore {
     ) -> CoreResult<Vec<UploadSession>> {
         self.inner.find_expired_uploads(older_than, limit).await
     }
+
+    async fn get_upload_resumption_meta(
+        &self,
+        upload_id: &str,
+    ) -> CoreResult<Option<stream_core::UploadResumptionMeta>> {
+        self.inner.get_upload_resumption_meta(upload_id).await
+    }
+
+    async fn enqueue_video_deletion(
+        &self,
+        job: &stream_core::DeletionJobRecord,
+    ) -> CoreResult<()> {
+        self.inner.enqueue_video_deletion(job).await
+    }
+
+    async fn record_audit_event(&self, event: &stream_core::AuditEvent) -> CoreResult<()> {
+        self.inner.record_audit_event(event).await
+    }
+
+    async fn get_runtime_policy(&self) -> CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
+        self.inner.get_runtime_policy().await
+    }
+
+    async fn list_storage_profiles(
+        &self,
+    ) -> CoreResult<Vec<stream_core::StorageProfileRecord>> {
+        self.inner.list_storage_profiles().await
+    }
 }
 
 struct QueryParamEdgeUrlSigner;
@@ -2984,6 +3012,34 @@ async fn concurrent_delete_during_slow_db_and_storage_reads_never_resurrects_cac
             limit: u32,
         ) -> CoreResult<Vec<UploadSession>> {
             self.inner.find_expired_uploads(older_than, limit).await
+        }
+
+        async fn get_upload_resumption_meta(
+            &self,
+            upload_id: &str,
+        ) -> CoreResult<Option<stream_core::UploadResumptionMeta>> {
+            self.inner.get_upload_resumption_meta(upload_id).await
+        }
+
+        async fn enqueue_video_deletion(
+            &self,
+            job: &stream_core::DeletionJobRecord,
+        ) -> CoreResult<()> {
+            self.inner.enqueue_video_deletion(job).await
+        }
+
+        async fn record_audit_event(&self, event: &stream_core::AuditEvent) -> CoreResult<()> {
+            self.inner.record_audit_event(event).await
+        }
+
+        async fn get_runtime_policy(&self) -> CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
+            self.inner.get_runtime_policy().await
+        }
+
+        async fn list_storage_profiles(
+            &self,
+        ) -> CoreResult<Vec<stream_core::StorageProfileRecord>> {
+            self.inner.list_storage_profiles().await
         }
     }
 

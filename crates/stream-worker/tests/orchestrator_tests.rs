@@ -246,6 +246,10 @@ impl StorageBackend for InMemoryStorage {
         Ok(())
     }
 
+    async fn cleanup_stale_staging(&self, _older_than_secs: u64) -> CoreResult<u64> {
+        Ok(0)
+    }
+
     async fn cleanup_stale_staging_excluding(
         &self,
         _older_than_secs: u64,
@@ -810,6 +814,98 @@ impl MetadataStore for InMemoryMetadata {
         *guard = Some(saved.clone());
         Ok(saved)
     }
+
+    async fn list_storage_profiles(
+        &self,
+    ) -> CoreResult<Vec<stream_core::StorageProfileRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn get_storage_profile(
+        &self,
+        _id: &str,
+    ) -> CoreResult<Option<stream_core::StorageProfileRecord>> {
+        Ok(None)
+    }
+
+    async fn list_active_upload_ids(
+        &self,
+        _cutoff: chrono::DateTime<Utc>,
+        _now: chrono::DateTime<Utc>,
+        limit: u32,
+    ) -> CoreResult<Vec<String>> {
+        let uploads = self.uploads.lock().unwrap();
+        Ok(uploads
+            .values()
+            .filter(|u| !u.completed)
+            .take(limit as usize)
+            .map(|u| u.id.clone())
+            .collect())
+    }
+
+    async fn upsert_worker_heartbeat(
+        &self,
+        _worker: &stream_core::AdminWorkerRecord,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn append_execution_log(&self, _entry: &stream_core::ExecutionLogEntry) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn prune_execution_logs(&self, _cutoff: chrono::DateTime<Utc>) -> CoreResult<u64> {
+        Ok(0)
+    }
+
+    async fn record_video_stage_timing(
+        &self,
+        _video_id: &str,
+        _stage: &str,
+        _duration_ms: u64,
+        _updated_at: chrono::DateTime<Utc>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn get_tenant_quota(
+        &self,
+        _tenant_id: &str,
+    ) -> CoreResult<Option<stream_core::TenantQuotaPolicy>> {
+        Ok(None)
+    }
+
+    async fn claim_next_deletion_job(
+        &self,
+        _now: chrono::DateTime<Utc>,
+    ) -> CoreResult<Option<stream_core::DeletionJobRecord>> {
+        Ok(None)
+    }
+
+    async fn finalize_leased_video_artifacts(
+        &self,
+        input: &stream_core::FinalizeVideoCompletion<'_>,
+    ) -> CoreResult<()> {
+        self.set_video_metadata(
+            input.video_id,
+            input.duration_secs,
+            input.source_width,
+            input.source_height,
+            input.has_dash,
+        )
+        .await?;
+        self.set_storyboard_key(input.video_id, input.storyboard_vtt_key)
+            .await?;
+        self.save_renditions(input.video_id, input.renditions).await?;
+        self.transition_video_status_with_outbox(
+            input.video_id,
+            VideoStatus::Ready,
+            Some(100),
+            None,
+            input.outbox_entry,
+        )
+        .await
+    }
 }
 
 #[derive(Default)]
@@ -953,6 +1049,14 @@ impl JobQueue for InMemoryQueue {
             delay,
         ));
         self.release_lease(job_id, worker_id).await
+    }
+
+    async fn reclaim_or_deadletter_expired_leases(
+        &self,
+        _now: chrono::DateTime<Utc>,
+        _retry_after_secs: i64,
+    ) -> CoreResult<stream_core::ExpiredLeaseSweepReport> {
+        Ok(stream_core::ExpiredLeaseSweepReport::default())
     }
 }
 
@@ -2727,7 +2831,10 @@ async fn orchestrator_heartbeat_guard_cancels_token_on_lease_conflict() {
         .await
         .expect("lease conflict cancellation timed out")
         .unwrap();
-    assert!(matches!(res, Err(CoreError::Cancelled)));
+    assert!(
+        matches!(res, Err(CoreError::Conflict(_))),
+        "lease loss on heartbeat must surface CoreError::Conflict instead of Cancelled, got: {res:?}"
+    );
     assert!(!ctx.staging_exists("job_1"));
     assert!(!ctx.cancellation.is_registered("vid_1"));
 }

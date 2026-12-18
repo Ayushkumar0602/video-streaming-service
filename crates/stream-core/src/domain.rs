@@ -1945,8 +1945,8 @@ impl Default for WorkerTranscodeOptions {
             encode_preset: "veryfast".to_string(),
             ffmpeg_threads: 0,
             max_fps: None,
-            segment_duration_secs: 4,
-            gop_size: 96,
+            segment_duration_secs: 2,
+            gop_size: 48,
             keyframe_interval_secs: 2,
             packaging_layout: PackagingLayout::default(),
             manifest_mode: ManifestMode::Vod,
@@ -1956,8 +1956,8 @@ impl Default for WorkerTranscodeOptions {
             chunk_max_parallel: 2,
             distributed_chunking: false,
             distributed_split_min_secs: default_distributed_split_min_secs(),
-            probe_timeout_secs: 30,
-            transcode_timeout_secs: 3600,
+            probe_timeout_secs: 60,
+            transcode_timeout_secs: 7200,
         }
     }
 }
@@ -2036,10 +2036,15 @@ pub struct WorkerJobManifest {
 }
 
 impl WorkerJobManifest {
-    /// Parses [`Self::job_kind`] into [`DistributedJobKind`], defaulting unknown/empty strings to `Full`.
-    pub fn parsed_job_kind(&self) -> DistributedJobKind {
-        self.job_kind.parse().unwrap_or(DistributedJobKind::Full)
+    /// Parses [`Self::job_kind`] into [`DistributedJobKind`], rejecting unknown values.
+    pub fn parsed_job_kind(&self) -> CoreResult<DistributedJobKind> {
+        self.job_kind.parse()
     }
+}
+
+/// Clamps transcode/upload progress percentage to `0..=100`.
+pub fn clamp_progress_pct(progress_pct: u8) -> u8 {
+    progress_pct.min(100)
 }
 
 impl Default for WorkerJobManifest {
@@ -2492,5 +2497,39 @@ mod tests {
         assert!(verify_job_token(secret, &token, "job_123", 2_000_000_001).is_err());
         let tampered = format!("{token}a");
         assert!(verify_job_token(secret, &tampered, "job_123", 1_999_999_000).is_err());
+    }
+
+    #[test]
+    fn parsed_job_kind_rejects_unknown_kind_and_progress_clamps_to_100() {
+        let manifest = WorkerJobManifest {
+            job_kind: "bogus_kind".to_string(),
+            ..WorkerJobManifest::default()
+        };
+        assert!(matches!(manifest.parsed_job_kind(), Err(CoreError::Validation(_))));
+        assert_eq!(
+            WorkerJobManifest {
+                job_kind: "stitch".to_string(),
+                ..WorkerJobManifest::default()
+            }
+            .parsed_job_kind()
+            .unwrap(),
+            DistributedJobKind::Stitch
+        );
+        assert_eq!(clamp_progress_pct(0), 0);
+        assert_eq!(clamp_progress_pct(99), 99);
+        assert_eq!(clamp_progress_pct(100), 100);
+        assert_eq!(clamp_progress_pct(250), 100);
+    }
+
+    #[test]
+    fn worker_transcode_options_default_matches_transcoder_config_defaults() {
+        let cfg = crate::config::TranscoderConfig::default();
+        let opts = WorkerTranscodeOptions::default();
+        assert_eq!(opts.segment_duration_secs, cfg.segment_duration_secs);
+        assert_eq!(opts.keyframe_interval_secs, cfg.keyframe_interval_secs);
+        assert_eq!(opts.packaging_layout, cfg.packaging_layout);
+        assert_eq!(opts.encode_preset, cfg.encode_preset);
+        assert_eq!(opts.probe_timeout_secs, cfg.probe_timeout_secs);
+        assert_eq!(opts.transcode_timeout_secs, cfg.transcode_timeout_secs);
     }
 }

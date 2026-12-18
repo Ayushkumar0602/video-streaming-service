@@ -47,6 +47,15 @@ pub enum CoreError {
     /// Operation was cancelled via cooperative cancellation token.
     #[error("operation cancelled")]
     Cancelled,
+    /// Operation or storage/metadata capability is unsupported on this backend.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// Caller exceeded request or concurrency rate limits.
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+    /// Unexpected internal invariant failure.
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 impl CoreError {
@@ -67,6 +76,9 @@ impl CoreError {
             Self::External(_) => "external",
             Self::Timeout(_) => "request_timeout",
             Self::Cancelled => "cancelled",
+            Self::Unsupported(_) => "unsupported",
+            Self::RateLimited(_) => "rate_limited",
+            Self::Internal(_) => "internal",
         }
     }
 
@@ -144,6 +156,9 @@ mod tests {
             (CoreError::External("hook".into()), "external"),
             (CoreError::Timeout("idle".into()), "request_timeout"),
             (CoreError::Cancelled, "cancelled"),
+            (CoreError::Unsupported("not impl".into()), "unsupported"),
+            (CoreError::RateLimited("slow down".into()), "rate_limited"),
+            (CoreError::Internal("oops".into()), "internal"),
         ];
 
         for (err, expected_code) in cases {

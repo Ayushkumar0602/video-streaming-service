@@ -1030,7 +1030,10 @@ impl MediaPipelineRunner {
         staging_dir: &Path,
         upload_started: &mut bool,
     ) -> Result<Option<WorkerCompletionReport>, RunnerFailure> {
-        match manifest.parsed_job_kind() {
+        let job_kind = manifest
+            .parsed_job_kind()
+            .map_err(RunnerFailure::plain)?;
+        match job_kind {
             DistributedJobKind::Chunk => {
                 return self
                     .run_chunk_pipeline(manifest, cancel, heartbeat, staging_dir, upload_started)

@@ -207,15 +207,33 @@ async fn vault_transit_envelope_cipher_roundtrips_and_never_stores_plaintext_dek
     assert!(!sealed_json.contains(&dek_b64));
     assert!(!sealed_json.contains("super-secret-r2-access-key-material"));
 
-    // Decrypt succeeds with matching context.
+    // Same cipher hits warm DEK cache populated by encrypt(); cold cipher exercises HTTP /decrypt.
     let opened = cipher
         .decrypt(context, &sealed)
         .await
-        .expect("decrypt succeeds");
+        .expect("warm decrypt succeeds");
     assert_eq!(opened, plaintext);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    let cold_wrapper = VaultTransitKmsWrapper::new(
+        &base_url,
+        "transit",
+        "stream-master",
+        vault_token,
+        Some(vault_namespace.to_string()),
+        10,
+        true,
+    )
+    .expect("construct cold VaultTransitKmsWrapper");
+    let cold_cipher = EnvelopeSecretCipher::new(cold_wrapper);
+    let cold_opened = cold_cipher
+        .decrypt(context, &sealed)
+        .await
+        .expect("cold HTTP decrypt succeeds");
+    assert_eq!(cold_opened, plaintext);
 
     // Wrong AAD context fails closed.
-    assert!(cipher
+    assert!(cold_cipher
         .decrypt("storage_profile:other", &sealed)
         .await
         .is_err());
@@ -223,7 +241,7 @@ async fn vault_transit_envelope_cipher_roundtrips_and_never_stores_plaintext_dek
     // Tampered wrapped DEK fails closed.
     let mut tampered = sealed.clone();
     tampered.wrapped_dek_b64 = Some(BASE64_STANDARD.encode(b"vault:v1:tampered"));
-    assert!(cipher.decrypt(context, &tampered).await.is_err());
+    assert!(cold_cipher.decrypt(context, &tampered).await.is_err());
 
     assert_eq!(requests.lock().unwrap().len(), 4);
 }
@@ -318,8 +336,13 @@ async fn aws_kms_http_wrapper_signs_sigv4_and_roundtrips_envelope_secret() {
         secret_access_key: "synthetic-secret-access-key-never-logged".into(),
         session_token: Some("sess-tok-kms-test".into()),
     };
+    let creds_cold = AwsKmsCredentials {
+        access_key_id: "AKIATESTEXAMPLE123".into(),
+        secret_access_key: "synthetic-secret-access-key-never-logged".into(),
+        session_token: Some("sess-tok-kms-test".into()),
+    };
     let wrapper = AwsKmsHttpWrapper::new(
-        Some(base_url),
+        Some(base_url.clone()),
         "us-west-2",
         "arn:aws:kms:us-west-2:123456789012:key/mock-key",
         creds,
@@ -345,10 +368,30 @@ async fn aws_kms_http_wrapper_signs_sigv4_and_roundtrips_envelope_secret() {
     let opened = cipher
         .decrypt("auth_policy:jwt", &sealed)
         .await
-        .expect("decrypt via aws_kms_http");
+        .expect("warm decrypt via aws_kms_http");
     assert_eq!(opened, b"hs256-signing-secret");
+    assert_eq!(requests.lock().unwrap().len(), 1);
 
-    assert!(cipher.decrypt("auth_policy:wrong", &sealed).await.is_err());
+    let cold_wrapper = AwsKmsHttpWrapper::new(
+        Some(base_url),
+        "us-west-2",
+        "arn:aws:kms:us-west-2:123456789012:key/mock-key",
+        creds_cold,
+        10,
+        true,
+    )
+    .expect("construct cold AwsKmsHttpWrapper");
+    let cold_cipher = EnvelopeSecretCipher::new(cold_wrapper);
+    let cold_opened = cold_cipher
+        .decrypt("auth_policy:jwt", &sealed)
+        .await
+        .expect("cold decrypt via aws_kms_http");
+    assert_eq!(cold_opened, b"hs256-signing-secret");
+
+    assert!(cold_cipher
+        .decrypt("auth_policy:wrong", &sealed)
+        .await
+        .is_err());
     assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
@@ -554,7 +597,7 @@ async fn aws_kms_http_signs_non_root_path_prefix_and_rejects_query_strings() {
         Some(format!("{base_url}/custom-kms")),
         region,
         "alias/prefix-test",
-        creds,
+        creds.clone(),
         10,
         true,
     )
@@ -568,8 +611,24 @@ async fn aws_kms_http_signs_non_root_path_prefix_and_rejects_query_strings() {
     let opened = cipher
         .decrypt("tenant:prefix-test", &sealed)
         .await
-        .expect("decrypt against /custom-kms");
+        .expect("warm decrypt against /custom-kms");
     assert_eq!(opened, b"prefix-secret-payload");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    let cold_wrapper = AwsKmsHttpWrapper::new(
+        Some(format!("{base_url}/custom-kms")),
+        region,
+        "alias/prefix-test",
+        creds,
+        10,
+        true,
+    )
+    .expect("construct cold AwsKmsHttpWrapper");
+    let cold_opened = EnvelopeSecretCipher::new(cold_wrapper)
+        .decrypt("tenant:prefix-test", &sealed)
+        .await
+        .expect("cold decrypt against /custom-kms");
+    assert_eq!(cold_opened, b"prefix-secret-payload");
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
 

@@ -252,22 +252,17 @@ pub struct WorkerCallbackAck {
 }
 
 fn resolve_job_token_secret(_state: &AppState) -> Option<String> {
-    for env_key in [
-        "STREAM_DISPATCH_WEBHOOK_SECRET",
-        "STREAM_WORKER_CONTROL_TOKEN",
-    ] {
-        if let Ok(v) = std::env::var(env_key) {
-            let trimmed = v.trim();
-            if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
-                return Some(trimmed.to_string());
-            }
-            if !trimmed.is_empty() {
-                warn!(
-                    env_var = env_key,
-                    min_bytes = MIN_HMAC_SECRET_BYTES,
-                    "ignoring worker job token secret shorter than minimum required bytes"
-                );
-            }
+    if let Ok(v) = std::env::var("STREAM_WORKER_CONTROL_TOKEN") {
+        let trimmed = v.trim();
+        if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
+            return Some(trimmed.to_string());
+        }
+        if !trimmed.is_empty() {
+            warn!(
+                env_var = "STREAM_WORKER_CONTROL_TOKEN",
+                min_bytes = MIN_HMAC_SECRET_BYTES,
+                "ignoring worker job token secret shorter than minimum required bytes"
+            );
         }
     }
     None
@@ -275,21 +270,16 @@ fn resolve_job_token_secret(_state: &AppState) -> Option<String> {
 
 fn resolve_worker_control_secrets(_state: &AppState) -> Vec<String> {
     let mut secrets = Vec::new();
-    for env_key in [
-        "STREAM_WORKER_CONTROL_TOKEN",
-        "STREAM_DISPATCH_WEBHOOK_SECRET",
-    ] {
-        if let Ok(v) = std::env::var(env_key) {
-            let trimmed = v.trim();
-            if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
-                secrets.push(trimmed.to_string());
-            } else if !trimmed.is_empty() {
-                warn!(
-                    env_var = env_key,
-                    min_bytes = MIN_HMAC_SECRET_BYTES,
-                    "ignoring worker control secret shorter than minimum required bytes"
-                );
-            }
+    if let Ok(v) = std::env::var("STREAM_WORKER_CONTROL_TOKEN") {
+        let trimmed = v.trim();
+        if trimmed.len() >= MIN_HMAC_SECRET_BYTES {
+            secrets.push(trimmed.to_string());
+        } else if !trimmed.is_empty() {
+            warn!(
+                env_var = "STREAM_WORKER_CONTROL_TOKEN",
+                min_bytes = MIN_HMAC_SECRET_BYTES,
+                "ignoring worker control secret shorter than minimum required bytes"
+            );
         }
     }
     secrets
@@ -313,12 +303,6 @@ fn ct_eq_secret(expected: &str, candidate: &str) -> bool {
     let expected_digest = Sha256::digest(expected.as_bytes());
     let candidate_digest = Sha256::digest(candidate.as_bytes());
     bool::from(expected_digest.ct_eq(&candidate_digest))
-}
-
-fn matches_worker_control_secret(state: &AppState, candidate: &str) -> bool {
-    resolve_worker_control_secrets(state)
-        .iter()
-        .any(|expected| ct_eq_secret(expected, candidate))
 }
 
 fn verify_worker_control_bearer(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -366,6 +350,7 @@ enum WorkerCallerAuth {
         claims: SignedJobClaims,
         raw_token: String,
     },
+    #[allow(dead_code)]
     ControlSecret,
 }
 
@@ -376,12 +361,9 @@ fn verify_worker_job_or_control(
 ) -> Result<WorkerCallerAuth, ApiError> {
     let token = extract_bearer_token(headers).ok_or_else(|| {
         ApiError(CoreError::Unauthorized(
-            "missing worker job or control bearer token".into(),
+            "missing worker job bearer token".into(),
         ))
     })?;
-    if matches_worker_control_secret(state, token) {
-        return Ok(WorkerCallerAuth::ControlSecret);
-    }
     let claims = verify_worker_bearer(state, headers, job_id)?;
     Ok(WorkerCallerAuth::JobToken {
         claims,
@@ -400,7 +382,16 @@ fn verify_scoped_job_token_header_or_query(
             "worker job token verifier secret is not configured".into(),
         ))
     })?;
-    let token = extract_bearer_token(headers)
+    let header_token = extract_bearer_token(headers);
+    if header_token.is_none()
+        && state.config.security.hardened
+        && query_token.is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(ApiError(CoreError::Unauthorized(
+            "query ?token= is disabled on internal worker routes in hardened mode; pass Authorization: Bearer <job_token>".into(),
+        )));
+    }
+    let token = header_token
         .or_else(|| query_token.map(str::trim).filter(|s| !s.is_empty()))
         .ok_or_else(|| {
             ApiError(CoreError::Unauthorized(
@@ -510,6 +501,13 @@ fn verify_active_lease_ownership_with_cancel(
                 return Err(ApiError(CoreError::Conflict(format!(
                     "stale job lease for '{job_id}': token=(worker='{token_worker}', attempt={token_attempt}), active=(worker='{active_worker_id}', attempt={active_attempt})"
                 ))));
+            }
+            if let Some(pw) = payload_worker_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if pw != token_worker {
+                    return Err(ApiError(CoreError::Conflict(format!(
+                        "stale job lease worker for '{job_id}': payload worker '{pw}' != active '{token_worker}'"
+                    ))));
+                }
             }
             if let Some(pa) = payload_attempt {
                 if pa != active_attempt {
@@ -1087,7 +1085,7 @@ async fn prepare_http_job_manifest(
     let source_get_url = match storage.presign_get(&source_key, presign_ttl).await {
         Ok(Some(url)) => Some(url),
         Ok(None) => Some(format!(
-            "{base_url}/v1/internal/workers/jobs/{}/source?token={job_token}",
+            "{base_url}/v1/internal/workers/jobs/{}/source",
             job.id
         )),
         Err(err) => {
@@ -2083,6 +2081,15 @@ async fn get_worker_job_status(
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
+    let _ = verify_active_lease_ownership_with_cancel(
+        &job_id,
+        job_record.as_ref(),
+        &auth,
+        None,
+        None,
+        true,
+        true,
+    )?;
     let video = state.metadata.get_video(&video_id).await?;
     let job_cancelled = job_record
         .as_ref()
@@ -2931,7 +2938,7 @@ async fn cleanup_worker_job(
     validate_job_id_segment(&job_id)?;
     let auth = verify_worker_job_or_control(&state, &headers, &job_id)?;
     let (video_id, job_record) = resolve_job_context(&state, &job_id, &auth).await?;
-    let _ = verify_active_lease_ownership_with_cancel(
+    let verified = verify_active_lease_ownership_with_cancel(
         &job_id,
         job_record.as_ref(),
         &auth,
@@ -3014,21 +3021,7 @@ async fn cleanup_worker_job(
     }
 
     if body.cancel {
-        let worker_id = body
-            .worker_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                job_record
-                    .as_ref()
-                    .and_then(|j| j.claimed_by.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(w_id) = worker_id {
-            let _ = state.queue.complete(&job_id, w_id).await;
-        }
+        let _ = state.queue.complete(&job_id, &verified.worker_id).await;
         let msg = body
             .reason
             .as_deref()
@@ -3039,7 +3032,7 @@ async fn cleanup_worker_job(
             &state,
             &job_id,
             &video_id,
-            worker_id,
+            Some(verified.worker_id.as_str()),
             "WARN",
             "cancelled",
             msg,
@@ -3067,10 +3060,50 @@ enum WorkerInvokePayload {
     Direct { job_id: String },
 }
 
+const WORKER_INVOKE_REPLAY_CACHE_CAP: usize = 10_000;
+
+struct BoundedReplayCache {
+    entries: std::sync::Mutex<HashMap<String, i64>>,
+    max_entries: usize,
+}
+
+impl BoundedReplayCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(16),
+        }
+    }
+
+    fn check_and_record(&self, replay_key: &str, expires_at: i64, now: i64) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= self.max_entries {
+            guard.retain(|_, exp| *exp >= now);
+            if guard.len() >= self.max_entries {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, exp)| **exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        if let Some(&existing_exp) = guard.get(replay_key) {
+            if existing_exp >= now {
+                return false;
+            }
+        }
+        guard.insert(replay_key.to_string(), expires_at.max(now));
+        true
+    }
+}
+
 #[derive(Clone)]
 struct WorkerHttpState {
     handler: Arc<dyn WorkerHttpHandler>,
     signing_secret: Option<String>,
+    replay_cache: Arc<BoundedReplayCache>,
     metrics: Option<Arc<dyn stream_core::MetricsRecorder>>,
     metrics_enabled: bool,
     metrics_auth_token: Option<String>,
@@ -3092,11 +3125,23 @@ pub fn build_worker_http_router_with_metrics(
     metrics_enabled: bool,
     metrics_auth_token: Option<String>,
 ) -> Router {
+    let signing_secret = signing_secret.map(|s| s.trim().to_string()).filter(|s| {
+        if s.is_empty() {
+            return false;
+        }
+        if s.len() < MIN_HMAC_SECRET_BYTES {
+            warn!(
+                min_bytes = MIN_HMAC_SECRET_BYTES,
+                "ignoring worker-http signing secret shorter than minimum required bytes"
+            );
+            return false;
+        }
+        true
+    });
     let state = WorkerHttpState {
         handler,
-        signing_secret: signing_secret
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        signing_secret,
+        replay_cache: Arc::new(BoundedReplayCache::new(WORKER_INVOKE_REPLAY_CACHE_CAP)),
         metrics,
         metrics_enabled,
         metrics_auth_token,
@@ -3184,11 +3229,41 @@ async fn handle_worker_invoke(
         );
     };
 
+    let now = Utc::now().timestamp();
     let has_sig_headers =
         headers.contains_key("x-stream-signature") || headers.contains_key("x-stream-timestamp");
     let hmac_verified = if has_sig_headers {
         match verify_stream_webhook_hmac(secret, &headers, &body) {
-            Ok(()) => true,
+            Ok(()) => {
+                let ts_raw = headers
+                    .get("x-stream-timestamp")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .trim();
+                let sig_raw = headers
+                    .get("x-stream-signature")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .trim();
+                let replay_key = format!(
+                    "hmac:{}",
+                    hex::encode(Sha256::digest(format!("{ts_raw}.{sig_raw}").as_bytes()))
+                );
+                if !state.replay_cache.check_and_record(
+                    &replay_key,
+                    now + WORKER_WEBHOOK_REPLAY_WINDOW_SECS,
+                    now,
+                ) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "replayed X-Stream-Signature request"
+                        })),
+                    );
+                }
+                true
+            }
             Err(msg) => {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -3229,10 +3304,26 @@ async fn handle_worker_invoke(
                 })),
             );
         };
-        if let Err(err) = verify_job_token(secret, tok, &job_id, Utc::now().timestamp()) {
+        let claims = match verify_job_token(secret, tok, &job_id, now) {
+            Ok(c) => c,
+            Err(err) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+                );
+            }
+        };
+        let tok_replay_key = format!("tok:{}", hex::encode(Sha256::digest(tok.as_bytes())));
+        if !state
+            .replay_cache
+            .check_and_record(&tok_replay_key, claims.exp_unix, now)
+        {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "replayed signed worker job token"
+                })),
             );
         }
     }
@@ -3355,6 +3446,7 @@ mod tests {
             job_token: Some(valid_tok),
             ..expired_env
         };
+        let valid_env_bytes = serde_json::to_vec(&valid_env).unwrap();
         let ok_resp = app
             .clone()
             .oneshot(
@@ -3362,12 +3454,27 @@ mod tests {
                     .method("POST")
                     .uri("/invoke")
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&valid_env).unwrap()))
+                    .body(Body::from(valid_env_bytes.clone()))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Replaying the same SignedExecutionEnvelope job_token MUST fail 401
+        let replay_tok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid_env_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_tok_resp.status(), StatusCode::UNAUTHORIZED);
 
         // Forged X-Stream-Signature -> 401
         let bad_sig_resp = app
@@ -3395,6 +3502,23 @@ mod tests {
         mac.update(direct_body);
         let sig_hdr = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         let direct_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .header("x-stream-timestamp", ts_now.clone())
+                    .header("x-stream-signature", sig_hdr.clone())
+                    .body(Body::from(&direct_body[..]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct_ok.status(), StatusCode::OK);
+
+        // Replaying the same X-Stream-Signature MUST fail 401
+        let replay_sig_resp = app
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -3407,7 +3531,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(direct_ok.status(), StatusCode::OK);
+        assert_eq!(replay_sig_resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -3425,5 +3549,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let short_app =
+            build_worker_http_router(Arc::new(StubWorkerHandler), Some("too-short".into()));
+        let short_resp = short_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"job_id":"job_1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

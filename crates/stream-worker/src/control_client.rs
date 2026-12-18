@@ -355,10 +355,18 @@ impl WorkerTransferAdapter for HttpObjectTransfer {
             })?;
 
         progress(1);
+        let is_internal_source =
+            url.contains("/v1/internal/workers/jobs/") && !url.contains("token=");
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-            res = self.http.get(url).send() => res.map_err(|err| {
+            res = async {
+                let mut req = self.http.get(url);
+                if is_internal_source {
+                    req = req.bearer_auth(&manifest.lease_token);
+                }
+                req.send().await
+            } => res.map_err(|err| {
                 CoreError::Storage(format!(
                     "failed downloading source '{}' via HTTP: {err}",
                     manifest.source_key

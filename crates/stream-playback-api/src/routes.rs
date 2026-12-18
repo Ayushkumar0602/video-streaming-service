@@ -240,10 +240,18 @@ pub async fn get_manifest_mpd(
         },
     )
     .await?;
-    let post_cache_base = prefix_base.or(template_base_opt);
-    let template =
-        apply_mpd_prefix_query_post_cache(template, post_cache_base, &id, prefix_query.as_deref());
-    let final_cached = if post_cache_base.is_none() {
+    let effective_rewrite_base = if prefix_query.is_some() {
+        prefix_base
+    } else {
+        template_base_opt
+    };
+    let template = apply_mpd_prefix_query_post_cache(
+        template,
+        effective_rewrite_base,
+        &id,
+        prefix_query.as_deref(),
+    );
+    let final_cached = if effective_rewrite_base.is_none() {
         apply_query_token_post_cache(template, &stream_auth, propagate_playback_token_to_mpd)
     } else {
         template
@@ -624,7 +632,13 @@ pub async fn get_stream_artifact(
         .unwrap_or(true);
 
     if if_range_allows {
-        if let Some(range_header) = headers.get(header::RANGE) {
+        let mut range_headers = headers.get_all(header::RANGE).iter();
+        if let Some(range_header) = range_headers.next() {
+            if range_headers.next().is_some() {
+                return Err(ApiError(CoreError::Validation(
+                    "multiple HTTP Range headers are not supported".into(),
+                )));
+            }
             let range_str = range_header
                 .to_str()
                 .map_err(|_| ApiError(CoreError::Validation("invalid HTTP Range header".into())))?;
@@ -1744,6 +1758,11 @@ where
                         }
                     }
                     if rx.changed().await.is_err() {
+                        if let Some(cached) = state.manifest_cache.get(&cache_key) {
+                            state.metrics.record_cache_lookup("manifest", true);
+                            state.metrics.record_manifest_singleflight_coalesced();
+                            return Ok((cached, true));
+                        }
                         break;
                     }
                 },

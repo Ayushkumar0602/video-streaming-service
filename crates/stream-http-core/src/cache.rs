@@ -225,25 +225,33 @@ pub struct ManifestInflightGuard {
 }
 
 impl ManifestInflightGuard {
+    fn remove_if_same_channel(&self, tx: &tokio::sync::watch::Sender<Option<SingleflightResult>>) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.key)
+            .is_some_and(|existing| existing.same_channel(tx))
+        {
+            guard.remove(&self.key);
+        }
+    }
+
     pub fn finish(mut self, result: SingleflightResult) {
         if let Some(tx) = self.tx.take() {
+            self.remove_if_same_channel(&tx);
             let _ = tx.send(Some(result));
         }
-        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.key);
     }
 }
 
 impl Drop for ManifestInflightGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
+            self.remove_if_same_channel(&tx);
             let _ = tx.send(Some(Err(ManifestSingleflightError {
                 kind: SingleflightErrorKind::External,
                 message: "manifest leader aborted".to_string(),
             })));
         }
-        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.key);
     }
 }
 
@@ -916,5 +924,27 @@ mod tests {
         }
 
         assert!(cache.len() <= 16);
+    }
+
+    #[test]
+    fn inflight_guard_finish_does_not_evict_concurrent_successor_leader() {
+        let cache = BoundedManifestCache::default();
+        let key = make_key("v_race", "master.m3u8", "");
+        let ManifestInflightSlot::Leader(leader1) = cache.try_begin_or_subscribe(&key) else {
+            panic!("expected first leader");
+        };
+        leader1.finish(Ok(make_val("first")));
+
+        let ManifestInflightSlot::Leader(leader2) = cache.try_begin_or_subscribe(&key) else {
+            panic!("expected second leader after first finished");
+        };
+        assert!(
+            matches!(
+                cache.try_begin_or_subscribe(&key),
+                ManifestInflightSlot::Follower(_)
+            ),
+            "second leader must remain active in map"
+        );
+        leader2.finish(Ok(make_val("second")));
     }
 }

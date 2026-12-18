@@ -814,3 +814,66 @@ async fn auto_mode_with_prefix_signer_clamps_mpd_cache_control_ttl_to_bucket() {
         "expected Auto prefix mode Cache-Control clamped to 45s bucket (half-TTL = 22s), got: {cc}"
     );
 }
+
+#[tokio::test]
+async fn stream_asset_rejects_duplicate_range_headers_and_allows_ows_range() {
+    let (_dir, state, storage) = setup_playback_state(true, AuthMode::Disabled, None).await;
+
+    let video_id = "vid_range_dup";
+    let mut video = VideoAsset::new_vod(
+        video_id,
+        Some("Range Test".into()),
+        Some("r.mp4".into()),
+        None,
+    );
+    video.status = VideoStatus::Ready;
+    video.storage_location = "local".into();
+    let upload = UploadSession {
+        id: "up_range_dup".into(),
+        video_id: video_id.into(),
+        target_key: StorageKeys::raw_source(video_id, "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 10,
+        received_bytes: 10,
+        completed: true,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    state.metadata.create_video(&video, &upload).await.unwrap();
+    let seg_key = StorageKeys::cmaf_file(video_id, "v_720p/seg.m4s").unwrap();
+    storage
+        .put_bytes(&seg_key, bytes::Bytes::from_static(b"0123456789"))
+        .await
+        .unwrap();
+
+    let app = build_playback_router(state);
+    let dup_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_range_dup/v_720p/seg.m4s")
+                .header(axum::http::header::RANGE, "bytes=0-1")
+                .header(axum::http::header::RANGE, "bytes=2-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), StatusCode::BAD_REQUEST);
+
+    let ows_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_range_dup/v_720p/seg.m4s")
+                .header(axum::http::header::RANGE, "bytes= 0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ows_res.status(), StatusCode::PARTIAL_CONTENT);
+    let body = ows_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"0123");
+}

@@ -378,7 +378,18 @@ pub fn rewrite_storyboard_vtt(raw: &str, public_base_url: Option<&str>, video_id
 
 /// Transforms relative cue image URIs inside a WebVTT storyboard file while preserving headers,
 /// `NOTE` blocks, timestamps, comments, root-relative paths, and `http(s)://` URLs.
-pub fn rewrite_storyboard_vtt_with_map<F>(raw: &str, mut transform_uri: F) -> String
+pub fn rewrite_storyboard_vtt_with_map<F>(raw: &str, transform_uri: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    rewrite_storyboard_vtt_inner(raw, false, transform_uri)
+}
+
+fn rewrite_storyboard_vtt_inner<F>(
+    raw: &str,
+    include_root_relative: bool,
+    mut transform_uri: F,
+) -> String
 where
     F: FnMut(&str) -> String,
 {
@@ -417,7 +428,7 @@ where
         }
 
         if trimmed.starts_with('#')
-            || trimmed.starts_with('/')
+            || (!include_root_relative && trimmed.starts_with('/'))
             || trimmed.contains("-->")
             || is_absolute_http_uri(trimmed)
         {
@@ -607,7 +618,7 @@ pub fn propagate_playback_token_to_vtt(raw: &str, token: &str) -> String {
         return raw.to_string();
     }
     let encoded_token = encode_query_component(trimmed_token);
-    rewrite_storyboard_vtt_with_map(raw, |uri| {
+    rewrite_storyboard_vtt_inner(raw, true, |uri| {
         if is_api_proxied_relative_uri(uri) {
             append_query_token(uri, &encoded_token)
         } else {
@@ -858,5 +869,16 @@ mod tests {
             ),
             "external sourceURL must stay untouched: {out}"
         );
+    }
+
+    #[test]
+    fn propagate_playback_token_to_vtt_rewrites_root_relative_and_relative_cues() {
+        let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nsprite.jpg#xywh=0,0,160,90\n\n00:00:04.000 --> 00:00:08.000\n/streams/v1/thumbnails/sprite.jpg#xywh=160,0,160,90\n\n00:00:08.000 --> 00:00:12.000\nhttps://cdn.example.com/videos/v1/thumbnails/sprite.jpg?Signature=abc#xywh=320,0,160,90\n";
+        let out = propagate_playback_token_to_vtt(vtt, "t=1");
+        assert!(out.contains("sprite.jpg?token=t%3D1#xywh=0,0,160,90\n"));
+        assert!(out.contains("/streams/v1/thumbnails/sprite.jpg?token=t%3D1#xywh=160,0,160,90\n"));
+        assert!(out.contains(
+            "https://cdn.example.com/videos/v1/thumbnails/sprite.jpg?Signature=abc#xywh=320,0,160,90\n"
+        ));
     }
 }

@@ -247,4 +247,13 @@ test('P2-19/P2-20/P2-21/P2-22 fail-closed permissions, redaction, async race gua
   assert.ok(appJs.includes('redactTokenQuery(state.customStreamUrl)'));
   assert.ok(appJs.includes('redactTokenQuery(resolvedUrl)'));
   assert.ok(mainJs.includes('closeTimelineDrawer()') && mainJs.includes("el('reveal-key-modal')?.classList.add('hidden')"));
+
+  // SEC-02: signIn passes allowPendingAuth so refreshCoreTelemetry throws 403/500 overview errors instead of exiting early
+  const refreshMatch = mainJs.match(/async function refreshCoreTelemetry\([\s\S]*?\n\}/);
+  assert.ok(refreshMatch, 'refreshCoreTelemetry definition missing');
+  const overviewErrIdx = refreshMatch[0].indexOf("overview.status !== 'fulfilled'");
+  const pendingAuthIdx = refreshMatch[0].indexOf('!allowPendingAuth && !state.authenticated');
+  assert.ok(overviewErrIdx !== -1 && pendingAuthIdx !== -1 && overviewErrIdx < pendingAuthIdx,
+    'refreshCoreTelemetry must throw overview.reason before !state.authenticated check');
+  assert.ok(mainJs.includes('allowPendingAuth: true'), 'signIn must pass allowPendingAuth: true');
 });

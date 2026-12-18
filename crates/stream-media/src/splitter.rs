@@ -266,16 +266,21 @@ pub fn build_concat_list_content_in_dir(
                 path.display()
             )));
         }
-        let check_path = match base_dir {
-            Some(dir) => dir.join(path),
-            None => path.to_path_buf(),
+        let mut walk_path = match base_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => PathBuf::new(),
         };
-        if let Ok(meta) = std::fs::symlink_metadata(&check_path) {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Validation(format!(
-                    "concat chunk path must not be a symbolic link: '{}'",
-                    check_path.display()
-                )));
+        for comp in path.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                walk_path.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&walk_path) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::Validation(format!(
+                            "concat chunk path must not traverse symbolic links: '{}'",
+                            walk_path.display()
+                        )));
+                    }
+                }
             }
         }
         let escaped = raw.replace('\'', "'\\''");
@@ -571,5 +576,23 @@ mod tests {
         assert!(should_split_for_probed_gop(None, 30.0, 20));
         assert!(!should_split_for_probed_gop(Some(45.0), 120.0, 20));
         assert!(should_split_for_probed_gop(Some(4.0), 120.0, 20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concat_list_rejects_intermediate_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("chunk_0000.mkv");
+        std::fs::write(&outside_file, b"ok").unwrap();
+        let sub_link = dir.path().join("linked_dir");
+        std::os::unix::fs::symlink(outside.path(), &sub_link).unwrap();
+
+        let err = build_concat_list_content_in_dir(
+            Some(dir.path()),
+            &[PathBuf::from("linked_dir/chunk_0000.mkv")],
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)));
     }
 }

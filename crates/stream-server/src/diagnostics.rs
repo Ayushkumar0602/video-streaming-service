@@ -190,24 +190,36 @@ fn redact_marker_values_ci(input: &str, marker_lower: &str) -> String {
         let start = cursor + rel;
         let mut val_start = start + marker_bytes.len();
         if marker_lower.ends_with(':') {
-            while val_start < bytes.len() && bytes[val_start] == b' ' {
+            while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
                 val_start += 1;
             }
         }
         out.push_str(&input[cursor..val_start]);
         let rest = &input[val_start..];
-        let full_header_value = matches!(marker_lower, "cookie:" | "set-cookie:");
-        let val_end = rest
-            .find(|c: char| {
-                if full_header_value {
-                    matches!(c, '\r' | '\n' | '"')
-                } else {
-                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
-                }
-            })
-            .unwrap_or(rest.len());
-        out.push_str("[redacted]");
-        cursor = val_start + val_end;
+        let full_header_value =
+            matches!(marker_lower, "authorization:" | "cookie:" | "set-cookie:");
+        if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            out.push(quote);
+            let inner_start = val_start + quote.len_utf8();
+            let inner_rest = &input[inner_start..];
+            let inner_end = inner_rest
+                .find(|c: char| c == quote || matches!(c, '\r' | '\n'))
+                .unwrap_or(inner_rest.len());
+            out.push_str("[redacted]");
+            cursor = inner_start + inner_end;
+        } else {
+            let val_end = rest
+                .find(|c: char| {
+                    if full_header_value {
+                        matches!(c, '\r' | '\n' | '"')
+                    } else {
+                        c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
+                    }
+                })
+                .unwrap_or(rest.len());
+            out.push_str("[redacted]");
+            cursor = val_start + val_end;
+        }
     }
     out.push_str(&input[cursor..]);
     out
@@ -348,10 +360,12 @@ mod tests {
                 api_key = "sk-live-secret-123",
                 auth_header = "Authorization: BEARER my-bearer-secret",
                 basic_header = "Authorization: Basic dXNlcjpwYXNz",
+                sigv4_header = "Authorization:\tAWS4-HMAC-SHA256 Credential=AKIA_SECRET/20261218/us-east-1/ecs/aws4_request, SignedHeaders=host, Signature=deadbeef",
+                sig_header = "Authorization: Signature keyId=\"k1\",signature=\"sigscheme-secret\"",
                 cookie_header = "Cookie: session=abc; stream_pb=cookie-secret-val",
                 set_cookie_header = "Set-Cookie: stream_pb=set-cookie-secret; HttpOnly",
                 api_hdr = "X-Api-Key: hdr-secret-999",
-                "rejected postgres://dbuser:pg-pass-secret@db.internal:5432/vss and https://cdn.example.com/seg.m4s?TOKEN=signed-pb-secret&Signature=aws-sig-secret"
+                "rejected postgres://dbuser:pg-pass-secret@db.internal:5432/vss token=\"quoted-token-secret\" and https://cdn.example.com/seg.m4s?TOKEN=signed-pb-secret&Signature=aws-sig-secret"
             );
         });
 
@@ -362,10 +376,14 @@ mod tests {
         assert!(!msg.contains("sk-live-secret-123"), "{msg}");
         assert!(!msg.contains("my-bearer-secret"), "{msg}");
         assert!(!msg.contains("dXNlcjpwYXNz"), "{msg}");
+        assert!(!msg.contains("AKIA_SECRET"), "{msg}");
+        assert!(!msg.contains("deadbeef"), "{msg}");
+        assert!(!msg.contains("sigscheme-secret"), "{msg}");
         assert!(!msg.contains("cookie-secret-val"), "{msg}");
         assert!(!msg.contains("set-cookie-secret"), "{msg}");
         assert!(!msg.contains("hdr-secret-999"), "{msg}");
         assert!(!msg.contains("pg-pass-secret"), "{msg}");
+        assert!(!msg.contains("quoted-token-secret"), "{msg}");
         assert!(!msg.contains("signed-pb-secret"), "{msg}");
         assert!(!msg.contains("aws-sig-secret"), "{msg}");
         assert!(msg.contains("[redacted]"), "{msg}");

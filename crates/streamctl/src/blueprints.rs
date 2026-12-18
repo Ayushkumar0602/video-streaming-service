@@ -689,8 +689,14 @@ pub fn render_multi_infra_blueprint(
                         "environment": {
                             "STREAM_SERVER__MODE": "api",
                             "STREAM_SERVER__PORT": "8080",
+                            "STREAM_SERVER__CORS_ALLOWED_ORIGINS": "${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}",
+                            "STREAM_SERVER__RATE_LIMIT_RPS": "${STREAM_RATE_LIMIT_RPS:-60}",
                             "STREAM_DATABASE__URL": "${STREAM_DATABASE_URL:-postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require}",
                             "STREAM_MASTER_KEY": "${STREAM_MASTER_KEY}",
+                            "STREAM_AUTH__MODE": "${STREAM_AUTH__MODE:-jwt}",
+                            "STREAM_AUTH__ALLOW_PUBLIC_STREAMS": "${STREAM_AUTH__ALLOW_PUBLIC_STREAMS:-false}",
+                            "STREAM_AUTH__JWT_HS256_SECRET": "${STREAM_AUTH__JWT_HS256_SECRET:?set STREAM_AUTH__JWT_HS256_SECRET}",
+                            "STREAM_AUTH__PLAYBACK_SIGNING_SECRET": "${STREAM_AUTH__PLAYBACK_SIGNING_SECRET:?set STREAM_AUTH__PLAYBACK_SIGNING_SECRET}",
                             "STREAM_SECURITY__ADMIN_LISTEN_ADDR": "0.0.0.0:9090",
                             "STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN": "false",
                             "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN": "${STREAM_ADMIN_BOOTSTRAP_TOKEN}",
@@ -711,7 +717,7 @@ pub fn render_multi_infra_blueprint(
                             "STREAM_DATABASE__URL": "${STREAM_DATABASE_URL:-postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require}",
                             "STREAM_MASTER_KEY": "${STREAM_MASTER_KEY}",
                             "STREAM_TRANSCODER__ACCEL": "cpu",
-                            "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS": "2",
+                            "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS": "1",
                             "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR": "0.0.0.0:9091"
                         },
                         "volumes": ["worker_tmp:/data/tmp"],
@@ -1033,6 +1039,19 @@ mod tests {
             render_multi_infra_blueprint("ec2-compose", &LocalBlueprintParams::default()).unwrap();
         assert!(ec2_compose.content.contains("ssl=on"));
         assert!(ec2_compose.content.contains("sslmode=require"));
+        assert!(ec2_compose
+            .content
+            .contains("STREAM_SERVER__RATE_LIMIT_RPS"));
+        assert!(ec2_compose
+            .content
+            .contains("STREAM_SERVER__CORS_ALLOWED_ORIGINS"));
+        assert!(ec2_compose.content.contains("STREAM_AUTH__MODE"));
+        assert!(ec2_compose
+            .content
+            .contains("STREAM_AUTH__JWT_HS256_SECRET"));
+        assert!(ec2_compose
+            .content
+            .contains("STREAM_AUTH__PLAYBACK_SIGNING_SECRET"));
 
         let mut sp_params = LocalBlueprintParams::default();
         sp_params.storage_provider = "r2".to_string();

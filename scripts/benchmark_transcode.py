@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -96,6 +97,7 @@ class BenchmarkResult:
     total_ms: float
     peak_rss_mb: float
     staging_disk_gib: float
+    aggregate_rss_mb: float | None = None
     stage_timings_ms: dict[str, float] = field(default_factory=dict)
     notes: str | None = None
 
@@ -198,6 +200,129 @@ def ru_maxrss_to_mb(ru_maxrss: int, platform_name: str | None = None) -> float:
 def measure_children_peak_rss_mb() -> float:
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return ru_maxrss_to_mb(usage.ru_maxrss)
+
+
+def _parse_ps_rss_rows(text: str) -> list[tuple[int, int, int]]:
+    """Parses `ps -eo pid=,ppid=,rss=` output into `(pid, ppid, rss_kib)` tuples."""
+    rows: list[tuple[int, int, int]] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            rows.append((int(parts[0]), int(parts[1]), int(parts[2])))
+        except ValueError:
+            continue
+    return rows
+
+
+def _read_proc_rss_rows() -> list[tuple[int, int, int]]:
+    """Reads `(pid, ppid, rss_kib)` rows from Linux `/proc` without spawning subprocesses."""
+    proc_root = Path("/proc")
+    rows: list[tuple[int, int, int]] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            rest = stat_text[rparen + 2 :].split()
+            ppid = int(rest[1])
+            rss_kib = 0
+            for line in (entry / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("VmRSS:"):
+                    rss_kib = int(line.split()[1])
+                    break
+            rows.append((pid, ppid, rss_kib))
+        except (OSError, ValueError, IndexError):
+            continue
+    return rows
+
+
+def sum_descendant_rss_mb(root_pid: int, proc_rows: list[tuple[int, int, int]]) -> float:
+    """Sums concurrent resident RSS (in MiB) across all live descendants of `root_pid`."""
+    children_by_ppid: dict[int, list[int]] = {}
+    rss_by_pid: dict[int, int] = {}
+    for pid, ppid, rss_kib in proc_rows:
+        rss_by_pid[pid] = max(0, rss_kib)
+        if pid != ppid:
+            children_by_ppid.setdefault(ppid, []).append(pid)
+
+    total_kib = 0
+    seen = {root_pid}
+    stack = list(children_by_ppid.get(root_pid, ()))
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        total_kib += rss_by_pid.get(pid, 0)
+        stack.extend(children_by_ppid.get(pid, ()))
+    return round(total_kib / 1024.0, 2)
+
+
+def sample_descendant_rss_mb(root_pid: int | None = None) -> float | None:
+    """Samples total live RSS (in MiB) of all descendant processes of `root_pid`."""
+    pid = os.getpid() if root_pid is None else root_pid
+    if Path("/proc").is_dir():
+        try:
+            return sum_descendant_rss_mb(pid, _read_proc_rss_rows())
+        except OSError:
+            return None
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,rss="],
+            shell=False,
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=2.0,
+        )
+        return sum_descendant_rss_mb(pid, _parse_ps_rss_rows(proc.stdout))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class DescendantRssSampler:
+    """Background sampler capturing peak aggregate RSS across concurrent child processes."""
+
+    def __init__(self, interval_secs: float = 0.1) -> None:
+        self._interval_secs = interval_secs
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._peak_mb: float | None = None
+        self._thread: threading.Thread | None = None
+
+    def _record_once(self) -> None:
+        sample = sample_descendant_rss_mb()
+        if sample is None:
+            return
+        with self._lock:
+            self._peak_mb = sample if self._peak_mb is None else max(self._peak_mb, sample)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval_secs):
+            self._record_once()
+
+    @property
+    def peak_mb(self) -> float | None:
+        with self._lock:
+            return self._peak_mb
+
+    def __enter__(self) -> DescendantRssSampler:
+        self._record_once()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self._record_once()
 
 
 def directory_size_bytes(path: Path) -> int:
@@ -619,173 +744,174 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
     t_total_start = time.perf_counter()
     t_encode_start = time.perf_counter()
 
-    if args.distributed_chunking and args.chunk_secs > 0:
-        chunks_dir = staging / "chunks"
-        src_chunks_dir = chunks_dir / "src"
-        src_chunks_dir.mkdir(parents=True, exist_ok=True)
+    with DescendantRssSampler() as rss_sampler:
+        if args.distributed_chunking and args.chunk_secs > 0:
+            chunks_dir = staging / "chunks"
+            src_chunks_dir = chunks_dir / "src"
+            src_chunks_dir.mkdir(parents=True, exist_ok=True)
 
-        t_split = time.perf_counter()
-        _run_cmd(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-y",
-                "-nostats",
-                "-i",
-                str(input_path),
-                "-map",
-                "0:v:0",
-                "-an",
-                "-c:v",
-                "copy",
-                "-f",
-                "segment",
-                "-segment_time",
-                str(args.chunk_secs),
-                "-reset_timestamps",
-                "1",
-                str(src_chunks_dir / "chunk_%04d.mkv"),
-            ]
-        )
-        _run_cmd(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-y",
-                "-nostats",
-                "-i",
-                str(input_path),
-                "-vn",
-                "-map",
-                "0:a:0",
-                "-af",
-                "aresample=async=1:first_pts=0",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-                "-avoid_negative_ts",
-                "make_zero",
-                "-movflags",
-                DIRECT_CMAF_MOVFLAGS,
-                str(encoded_dir / "audio.m4a"),
-            ]
-        )
-        stage_timings["split_and_audio_ms"] = round((time.perf_counter() - t_split) * 1000.0, 2)
-
-        chunk_files = sorted(src_chunks_dir.glob("chunk_*.mkv"))
-        if not chunk_files:
-            raise RuntimeError("GOP split produced 0 chunks")
-
-        t_chunks = time.perf_counter()
-        max_parallel = max(1, args.parallel_chunks)
-        per_chunk_threads = max(1, hw.cpu_cores // max_parallel)
-
-        def _transcode_chunk(idx_and_path: tuple[int, Path]) -> None:
-            idx, cpath = idx_and_path
-            cout = chunks_dir / f"out_{idx:04d}"
-            cout.mkdir(parents=True, exist_ok=True)
-            cmd = _build_ladder_cmd(
-                cpath,
-                cout,
-                rungs,
-                ffmpeg_codec,
-                args.preset,
-                target_fps,
-                args.segment_secs,
-                include_audio=False,
-                faststart=False,
-                threads=per_chunk_threads,
-            )
-            _run_cmd(cmd)
-
-        with ThreadPoolExecutor(max_workers=max_parallel) as pool:
-            futs = [pool.submit(_transcode_chunk, item) for item in enumerate(chunk_files)]
-            for fut in as_completed(futs):
-                fut.result()
-        stage_timings["chunk_encode_ms"] = round((time.perf_counter() - t_chunks) * 1000.0, 2)
-
-        t_concat = time.perf_counter()
-
-        def _concat_rung(rung: RungSpec) -> None:
-            list_file = chunks_dir / f"concat_{rung.name}.txt"
-            lines = [
-                f"file 'out_{idx:04d}/video_{rung.name}.mp4'\n"
-                for idx in range(len(chunk_files))
-            ]
-            list_file.write_text("".join(lines), encoding="utf-8")
-            # Direct single-pass fMP4 concat (moov before mdat) before CMAF packaging.
+            t_split = time.perf_counter()
             _run_cmd(
                 [
                     "ffmpeg",
                     "-hide_banner",
                     "-y",
                     "-nostats",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
                     "-i",
-                    str(list_file),
-                    "-c",
+                    str(input_path),
+                    "-map",
+                    "0:v:0",
+                    "-an",
+                    "-c:v",
                     "copy",
-                    "-movflags",
-                    DIRECT_CMAF_MOVFLAGS,
-                    str(encoded_dir / f"video_{rung.name}.mp4"),
+                    "-f",
+                    "segment",
+                    "-segment_time",
+                    str(args.chunk_secs),
+                    "-reset_timestamps",
+                    "1",
+                    str(src_chunks_dir / "chunk_%04d.mkv"),
                 ]
             )
+            _run_cmd(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-y",
+                    "-nostats",
+                    "-i",
+                    str(input_path),
+                    "-vn",
+                    "-map",
+                    "0:a:0",
+                    "-af",
+                    "aresample=async=1:first_pts=0",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-avoid_negative_ts",
+                    "make_zero",
+                    "-movflags",
+                    DIRECT_CMAF_MOVFLAGS,
+                    str(encoded_dir / "audio.m4a"),
+                ]
+            )
+            stage_timings["split_and_audio_ms"] = round((time.perf_counter() - t_split) * 1000.0, 2)
 
-        with ThreadPoolExecutor(max_workers=min(len(rungs), 4)) as pool:
-            futs = [pool.submit(_concat_rung, r) for r in rungs]
-            for fut in as_completed(futs):
-                fut.result()
-        stage_timings["stitch_concat_ms"] = round((time.perf_counter() - t_concat) * 1000.0, 2)
-        peak_disk_bytes = max(peak_disk_bytes, directory_size_bytes(staging))
-    else:
-        cmd = _build_ladder_cmd(
-            input_path,
-            encoded_dir,
-            rungs,
-            ffmpeg_codec,
-            args.preset,
-            target_fps,
-            args.segment_secs,
-            include_audio=True,
-            faststart=False,
+            chunk_files = sorted(src_chunks_dir.glob("chunk_*.mkv"))
+            if not chunk_files:
+                raise RuntimeError("GOP split produced 0 chunks")
+
+            t_chunks = time.perf_counter()
+            max_parallel = max(1, args.parallel_chunks)
+            per_chunk_threads = max(1, hw.cpu_cores // max_parallel)
+
+            def _transcode_chunk(idx_and_path: tuple[int, Path]) -> None:
+                idx, cpath = idx_and_path
+                cout = chunks_dir / f"out_{idx:04d}"
+                cout.mkdir(parents=True, exist_ok=True)
+                cmd = _build_ladder_cmd(
+                    cpath,
+                    cout,
+                    rungs,
+                    ffmpeg_codec,
+                    args.preset,
+                    target_fps,
+                    args.segment_secs,
+                    include_audio=False,
+                    faststart=False,
+                    threads=per_chunk_threads,
+                )
+                _run_cmd(cmd)
+
+            with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+                futs = [pool.submit(_transcode_chunk, item) for item in enumerate(chunk_files)]
+                for fut in as_completed(futs):
+                    fut.result()
+            stage_timings["chunk_encode_ms"] = round((time.perf_counter() - t_chunks) * 1000.0, 2)
+
+            t_concat = time.perf_counter()
+
+            def _concat_rung(rung: RungSpec) -> None:
+                list_file = chunks_dir / f"concat_{rung.name}.txt"
+                lines = [
+                    f"file 'out_{idx:04d}/video_{rung.name}.mp4'\n"
+                    for idx in range(len(chunk_files))
+                ]
+                list_file.write_text("".join(lines), encoding="utf-8")
+                # Direct single-pass fMP4 concat (moov before mdat) before CMAF packaging.
+                _run_cmd(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-y",
+                        "-nostats",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(list_file),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        DIRECT_CMAF_MOVFLAGS,
+                        str(encoded_dir / f"video_{rung.name}.mp4"),
+                    ]
+                )
+
+            with ThreadPoolExecutor(max_workers=min(len(rungs), 4)) as pool:
+                futs = [pool.submit(_concat_rung, r) for r in rungs]
+                for fut in as_completed(futs):
+                    fut.result()
+            stage_timings["stitch_concat_ms"] = round((time.perf_counter() - t_concat) * 1000.0, 2)
+            peak_disk_bytes = max(peak_disk_bytes, directory_size_bytes(staging))
+        else:
+            cmd = _build_ladder_cmd(
+                input_path,
+                encoded_dir,
+                rungs,
+                ffmpeg_codec,
+                args.preset,
+                target_fps,
+                args.segment_secs,
+                include_audio=True,
+                faststart=False,
+            )
+            _run_cmd(cmd)
+            peak_disk_bytes = max(peak_disk_bytes, directory_size_bytes(staging))
+
+        encode_ms = round((time.perf_counter() - t_encode_start) * 1000.0, 2)
+
+        t_pkg_start = time.perf_counter()
+        used_packager = _package_cmaf(
+            encoded_dir, cmaf_dir, rungs, args.packager, args.segment_secs
         )
-        _run_cmd(cmd)
-        peak_disk_bytes = max(peak_disk_bytes, directory_size_bytes(staging))
+        package_ms = round((time.perf_counter() - t_pkg_start) * 1000.0, 2)
+        stage_timings["package_ms"] = package_ms
 
-    encode_ms = round((time.perf_counter() - t_encode_start) * 1000.0, 2)
-
-    t_pkg_start = time.perf_counter()
-    used_packager = _package_cmaf(
-        encoded_dir, cmaf_dir, rungs, args.packager, args.segment_secs
-    )
-    package_ms = round((time.perf_counter() - t_pkg_start) * 1000.0, 2)
-    stage_timings["package_ms"] = package_ms
-
-    # Verify packaged master.m3u8 with ffprobe (and manifest.mpd when Shaka is used).
-    _run_cmd(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_name",
-            "-of",
-            "json",
-            str(cmaf_dir / "master.m3u8"),
-        ]
-    )
-    if used_packager == "shaka":
-        mpd_path = cmaf_dir / "manifest.mpd"
-        if not mpd_path.is_file() or mpd_path.stat().st_size == 0:
-            raise RuntimeError(f"Shaka packager did not produce non-empty {mpd_path}")
+        # Verify packaged master.m3u8 with ffprobe (and manifest.mpd when Shaka is used).
+        _run_cmd(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "json",
+                str(cmaf_dir / "master.m3u8"),
+            ]
+        )
+        if used_packager == "shaka":
+            mpd_path = cmaf_dir / "manifest.mpd"
+            if not mpd_path.is_file() or mpd_path.stat().st_size == 0:
+                raise RuntimeError(f"Shaka packager did not produce non-empty {mpd_path}")
 
     peak_disk_bytes = max(peak_disk_bytes, directory_size_bytes(staging))
     total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
@@ -809,9 +935,13 @@ def run_local_benchmark(args: argparse.Namespace, repo_root: Path, staging: Path
         package_ms=package_ms,
         total_ms=total_ms,
         peak_rss_mb=measure_children_peak_rss_mb(),
+        aggregate_rss_mb=rss_sampler.peak_mb,
         staging_disk_gib=bytes_to_gib(peak_disk_bytes),
         stage_timings_ms=stage_timings,
-        notes="peak_rss_mb reports RUSAGE_CHILDREN.ru_maxrss (peak single-child lifetime RSS)",
+        notes=(
+            "peak_rss_mb reports RUSAGE_CHILDREN.ru_maxrss (peak single-child lifetime RSS); "
+            "aggregate_rss_mb samples concurrent descendant RSS across parallel processes"
+        ),
     )
 
 
@@ -1168,6 +1298,9 @@ def render_markdown(result: BenchmarkResult) -> str:
         f"| Package (ms) | `{result.package_ms:.2f}` |",
         f"| Total Wall Time (ms) | `{result.total_ms:.2f}` |",
         f"| Peak RSS (MB) | `{result.peak_rss_mb:.2f}` |",
+        f"| Peak Aggregate Child RSS (MB) | `{result.aggregate_rss_mb:.2f}` |"
+        if result.aggregate_rss_mb is not None
+        else "| Peak Aggregate Child RSS (MB) | `n/a` |",
         f"| Staging Disk (GiB) | `{result.staging_disk_gib:.6f}` |",
     ]
     if result.stage_timings_ms:
@@ -1344,6 +1477,35 @@ def run_self_test() -> None:
     )
     assert "+faststart" not in ladder_cmd
     assert ladder_cmd.count(DIRECT_CMAF_MOVFLAGS) == 2
+
+    # Verify aggregate concurrent descendant RSS helper & markdown row rendering.
+    parsed_rows = _parse_ps_rss_rows("  100 1 20480\n  200 100 51200\n  201 100 30720\n  202 200 20480\n  999 1 999999\n")
+    assert sum_descendant_rss_mb(100, parsed_rows) == 100.0
+    md_with_agg = render_markdown(
+        BenchmarkResult(
+            timestamp_utc="2026-01-01T00:00:00+00:00",
+            git_sha="deadbee",
+            mode="local",
+            encoder="libx264",
+            preset="veryfast",
+            hardware=HardwareInfo("linux", "x86_64", "test", 4, 8.0, "none"),
+            rungs=["360p"],
+            max_fps=None,
+            distributed_chunking=True,
+            packager="ffmpeg",
+            duration_secs=10.0,
+            download_ms=0.0,
+            upload_ms=0.0,
+            upload_download_ms=0.0,
+            encode_ms=100.0,
+            package_ms=20.0,
+            total_ms=120.0,
+            peak_rss_mb=50.0,
+            aggregate_rss_mb=100.0,
+            staging_disk_gib=0.01,
+        )
+    )
+    assert "| Peak Aggregate Child RSS (MB) | `100.00` |" in md_with_agg
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -180,12 +180,13 @@ services:
     cpus: 2.0
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=0700,uid=10001,gid=10001
-      - /data/tmp:rw,noexec,nosuid,nodev,size=4g,mode=0700,uid=10001,gid=10001
+    volumes:
+      - worker_tmp:/data/tmp
     environment:
       STREAM_CONTROL_PLANE_URL: http://control-plane:8080
       STREAM_WORKER_CONTROL_TOKEN: ${STREAM_WORKER_CONTROL_TOKEN:?set STREAM_WORKER_CONTROL_TOKEN}
       STREAM_TRANSCODER__ACCEL: ${STREAM_TRANSCODER__ACCEL:-cpu}
-      STREAM_TRANSCODER__MAX_CONCURRENT_JOBS: ${STREAM_TRANSCODER__MAX_CONCURRENT_JOBS:-2}
+      STREAM_TRANSCODER__MAX_CONCURRENT_JOBS: ${STREAM_TRANSCODER__MAX_CONCURRENT_JOBS:-1}
       STREAM_TRANSCODER__RAW_STAGING_DIR: /data/tmp
       RUST_LOG: info
     depends_on:
@@ -197,6 +198,7 @@ services:
 
 volumes:
   pg_data:
+  worker_tmp:
 
 networks:
   stream-net:

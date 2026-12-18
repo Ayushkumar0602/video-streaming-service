@@ -243,8 +243,11 @@ pub async fn get_manifest_mpd(
     let post_cache_base = prefix_base.or(template_base_opt);
     let template =
         apply_mpd_prefix_query_post_cache(template, post_cache_base, &id, prefix_query.as_deref());
-    let final_cached =
-        apply_query_token_post_cache(template, &stream_auth, propagate_playback_token_to_mpd);
+    let final_cached = if post_cache_base.is_none() {
+        apply_query_token_post_cache(template, &stream_auth, propagate_playback_token_to_mpd)
+    } else {
+        template
+    };
     let (resp, status, bytes_served) =
         cached_manifest_response(&headers, &final_cached, &effective_policy)?;
 
@@ -1099,9 +1102,10 @@ fn redirect_cache_policy_with_ttl(
     stream_auth: &StreamAuth,
     delivery: &EffectiveDeliveryConfig,
 ) -> StreamCachePolicy {
-    let raw_ttl = if delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix
-        && delivery.cloudfront_prefix_bucket_secs > 0
-    {
+    let using_prefix = delivery.edge_signing_mode == EdgeSigningMode::CloudFrontPrefix
+        || (delivery.edge_signing_mode == EdgeSigningMode::Auto
+            && state.url_signer.supports_prefix_signing());
+    let raw_ttl = if using_prefix && delivery.cloudfront_prefix_bucket_secs > 0 {
         delivery
             .signed_url_ttl_secs
             .min(delivery.cloudfront_prefix_bucket_secs)

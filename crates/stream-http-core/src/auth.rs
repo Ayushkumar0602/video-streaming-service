@@ -107,7 +107,7 @@ impl AuthPolicy for ApiKeyAuthPolicy {
 
         Ok(TenantScope {
             tenant_id: entry.tenant_id.clone(),
-            subject: None,
+            subject: Some(format!("api-key:{}", hex::encode(&entry.digest[..4]))),
             roles: entry.roles.clone(),
         })
     }
@@ -1506,6 +1506,14 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(admin_scope.is_admin());
+        let expected_admin_sub =
+            format!("api-key:{}", hex::encode(&Sha256::digest(b"sk-admin")[..4]));
+        assert_eq!(
+            admin_scope.subject.as_deref(),
+            Some(expected_admin_sub.as_str())
+        );
+        assert!(!admin_scope.subject.as_deref().unwrap().contains("sk-admin"));
         assert!(admin_scope.is_admin());
         assert_eq!(admin_scope.tenant_id, None);
     }

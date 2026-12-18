@@ -451,7 +451,7 @@ pub fn render_multi_infra_blueprint(
                 "allowPrivilegeEscalation": false,
                 "capabilities": { "drop": ["ALL"] }
             });
-            let k8s_docs = vec![
+            let k8s_docs = [
                 json!({
                     "apiVersion": "v1",
                     "kind": "ServiceAccount",
@@ -1065,8 +1065,10 @@ mod tests {
 
     #[test]
     fn blueprints_emit_valid_applyable_k8s_yaml() {
-        let mut params = LocalBlueprintParams::default();
-        params.worker_image = "ghcr.io/example/worker:latest\n  malicious: true".to_string();
+        let params = LocalBlueprintParams {
+            worker_image: "ghcr.io/example/worker:latest\n  malicious: true".to_string(),
+            ..LocalBlueprintParams::default()
+        };
         let bundle = render_multi_infra_blueprint("eks-multi-cluster", &params).unwrap();
 
         // Separate CRD file from applyable Kubernetes manifests.
@@ -1099,9 +1101,7 @@ mod tests {
         assert!(ec2_compose
             .content
             .contains("STREAM_TRANSCODER__RAW_STAGING_DIR"));
-        assert!(ec2_compose
-            .content
-            .contains("STREAM_WORKER_CONTROL_TOKEN"));
+        assert!(ec2_compose.content.contains("STREAM_WORKER_CONTROL_TOKEN"));
         assert!(ec2_compose
             .content
             .contains("STREAM_SERVER__RATE_LIMIT_RPS"));
@@ -1116,8 +1116,10 @@ mod tests {
             .content
             .contains("STREAM_AUTH__PLAYBACK_SIGNING_SECRET"));
 
-        let mut sp_params = LocalBlueprintParams::default();
-        sp_params.storage_provider = "r2".to_string();
+        let sp_params = LocalBlueprintParams {
+            storage_provider: "r2".to_string(),
+            ..LocalBlueprintParams::default()
+        };
         let sp = render_storage_profile_blueprint(&sp_params).unwrap();
         assert!(sp.content.contains("${STREAM_STORAGE_ACCESS_KEY_ID}"));
         assert!(sp.content.contains("${STREAM_R2_ACCOUNT_ID}"));

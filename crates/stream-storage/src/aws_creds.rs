@@ -68,6 +68,8 @@ struct CachedDynamicCreds {
 /// 2. ECS Task Role / EKS Pod Identity container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`)
 /// 3. EKS IRSA Web Identity (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` via STS `AssumeRoleWithWebIdentity`)
 /// 4. EC2 IMDSv2 (`PUT /latest/api/token` + `GET /latest/meta-data/iam/security-credentials/...`)
+type ImdsTokenCache = Arc<RwLock<Option<(Zeroizing<String>, DateTime<Utc>)>>>;
+
 #[derive(Clone)]
 pub struct AwsCredentialChain {
     default_region: String,
@@ -83,7 +85,7 @@ pub struct AwsCredentialChain {
     imds_http: reqwest::Client,
     cache: Arc<RwLock<Option<CachedDynamicCreds>>>,
     refresh_lock: Arc<Mutex<()>>,
-    imds_token_cache: Arc<RwLock<Option<(Zeroizing<String>, DateTime<Utc>)>>>,
+    imds_token_cache: ImdsTokenCache,
     last_failure_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
@@ -537,7 +539,11 @@ impl AwsCredentialChain {
         }
     }
 
-    async fn fetch_imds_token(&self, base: &str, force_refresh: bool) -> CoreResult<Zeroizing<String>> {
+    async fn fetch_imds_token(
+        &self,
+        base: &str,
+        force_refresh: bool,
+    ) -> CoreResult<Zeroizing<String>> {
         if !force_refresh {
             let guard = self.imds_token_cache.read().await;
             if let Some((ref tok, exp)) = *guard {
@@ -588,7 +594,9 @@ impl AwsCredentialChain {
                 .header("X-aws-ec2-metadata-token", imds_token.as_str())
                 .send()
                 .await
-                .map_err(|err| CoreError::External(format!("IMDSv2 role list GET failed: {err}")))?;
+                .map_err(|err| {
+                    CoreError::External(format!("IMDSv2 role list GET failed: {err}"))
+                })?;
             if roles_resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
                 *self.imds_token_cache.write().await = None;
                 continue;
@@ -1156,7 +1164,11 @@ mod tests {
             assert!(c.access_key_id.starts_with("ASIASF"));
         }
         assert_eq!(token_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(cred_calls.load(Ordering::SeqCst), 2, "expected 1 transient 503 + 1 retry");
+        assert_eq!(
+            cred_calls.load(Ordering::SeqCst),
+            2,
+            "expected 1 transient 503 + 1 retry"
+        );
 
         // 2. Simulate time advancing into the 60s refresh window (expires_at = +20s, not expired).
         // Failing upstream refresh must serve stale-while-revalidate cached creds and NOT hold cache.write() across await.
@@ -1172,7 +1184,10 @@ mod tests {
             chain.cache.try_read().is_ok(),
             "cache RwLock write guard must not be held across network await"
         );
-        let stale_ok = slow_refresh.await.unwrap().expect("stale-while-revalidate must return unexpired creds");
+        let stale_ok = slow_refresh
+            .await
+            .unwrap()
+            .expect("stale-while-revalidate must return unexpired creds");
         assert!(stale_ok.access_key_id.starts_with("ASIASF"));
 
         // 3. Recovery refresh reuses cached IMDSv2 token without another PUT /latest/api/token.
@@ -1181,6 +1196,10 @@ mod tests {
         *next_expiry.lock().await = Utc::now() + chrono::Duration::hours(1);
         let refreshed = chain.resolve().await.unwrap();
         assert!(refreshed.access_key_id.starts_with("ASIASF"));
-        assert_eq!(token_calls.load(Ordering::SeqCst), 1, "IMDSv2 token must be cached across refreshes");
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            1,
+            "IMDSv2 token must be cached across refreshes"
+        );
     }
 }

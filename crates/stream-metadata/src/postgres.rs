@@ -4621,13 +4621,12 @@ async fn ensure_tenant_counter_pg_tx(
         .filter(|s| !s.is_empty() && *s != "*")
         .unwrap_or("*")
         .to_string();
-    let exists: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM tenant_usage_counters WHERE tenant_id = $1 LIMIT 1",
-    )
-    .bind(&label)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_sqlx_err)?;
+    let exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM tenant_usage_counters WHERE tenant_id = $1 LIMIT 1")
+            .bind(&label)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
     if exists.is_some() {
         return Ok(label);
     }

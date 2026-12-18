@@ -562,7 +562,9 @@ impl ClusterStorageResolver {
             created_at: now,
             updated_at: now,
         };
-        let saved = self.save_and_sync_profile(&record, expected_version).await?;
+        let saved = self
+            .save_and_sync_profile(&record, expected_version)
+            .await?;
         if saved.enabled {
             let backend_arc: Arc<dyn StorageBackend> = Arc::new(backend);
             self.backend_lru
@@ -692,7 +694,8 @@ impl ClusterStorageResolver {
         meta: &CachedProfileMeta,
     ) -> CoreResult<Arc<dyn StorageBackend>> {
         block_on_storage_future(async {
-            let secret_str = zeroize::Zeroizing::new(self.decrypt_profile_secret(&meta.record).await?);
+            let secret_str =
+                zeroize::Zeroizing::new(self.decrypt_profile_secret(&meta.record).await?);
             let storage = StorageProviderFactory::build_profile_backend(
                 &meta.record.provider,
                 &meta.cfg.bucket,

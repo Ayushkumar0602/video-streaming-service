@@ -449,7 +449,7 @@ const MAX_YAML_DEPTH: usize = 32;
 const MAX_YAML_NODES: usize = 100_000;
 fn is_yaml_block_scalar_header(line_without_comment: &str) -> bool {
     let trimmed = line_without_comment.trim_end();
-    let Some((prefix, rest)) = trimmed.rsplit_once(|c| c == '|' || c == '>') else {
+    let Some((prefix, rest)) = trimmed.rsplit_once(['|', '>']) else {
         return false;
     };
     let valid_prefix = prefix.is_empty()

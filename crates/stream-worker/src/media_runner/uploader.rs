@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use stream_core::{
-    CoreError, CoreResult, PackageArtifacts, StorageKeys, WorkerJobManifest,
-};
+use stream_core::{CoreError, CoreResult, PackageArtifacts, StorageKeys, WorkerJobManifest};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;

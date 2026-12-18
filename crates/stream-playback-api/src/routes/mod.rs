@@ -16,8 +16,8 @@ use axum::response::Response;
 use axum::routing::{any, get};
 use axum::Router;
 use stream_http_core::{
-    apply_http_layers, extract_client_ip, healthz_live, http_metrics_middleware, json_error_response,
-    public_metrics_exposed,
+    apply_http_layers, extract_client_ip, healthz_live, http_metrics_middleware,
+    json_error_response, public_metrics_exposed,
 };
 
 pub use abr::{

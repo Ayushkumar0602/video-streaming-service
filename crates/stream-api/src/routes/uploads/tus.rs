@@ -391,8 +391,6 @@ async fn patch_upload_inner(
     Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
 }
 
-/// `PUT /v1/uploads/{upload_id}` provides a single-request direct-streaming upload fast path.
-
 pub(super) struct UploadWriterLease {
     metadata: Arc<dyn MetadataStore>,
     upload_id: String,
@@ -515,7 +513,6 @@ pub(super) fn max_chunk_duration(state: &AppState) -> Duration {
     Duration::from_secs(secs)
 }
 
-
 pub(crate) fn map_stream_read_err(
     err: CoreError,
     exceeded: &AtomicBool,
@@ -531,7 +528,6 @@ pub(crate) fn map_stream_read_err(
         err
     }
 }
-
 
 pub(crate) fn bounded_body_reader(
     body: Body,
@@ -655,7 +651,6 @@ pub(crate) fn bounded_body_reader(
     )
 }
 
-
 fn validate_tus_resumable_required(headers: &HeaderMap) -> Option<Response> {
     match headers.get("tus-resumable").and_then(|v| v.to_str().ok()) {
         Some(v) if v.trim() == TUS_VERSION => None,
@@ -712,7 +707,6 @@ fn is_tus_patch_content_type(headers: &HeaderMap) -> bool {
         })
 }
 
-
 pub(crate) fn parse_optional_u64_header(
     headers: &HeaderMap,
     name: &str,
@@ -741,7 +735,6 @@ pub(crate) fn parse_optional_u64_header(
     Ok(Some(parsed))
 }
 
-
 pub(super) fn header_u64(value: u64) -> Result<HeaderValue, ApiError> {
     HeaderValue::from_str(&value.to_string()).map_err(|err| {
         ApiError(CoreError::Validation(format!(
@@ -749,4 +742,3 @@ pub(super) fn header_u64(value: u64) -> Result<HeaderValue, ApiError> {
         )))
     })
 }
-

@@ -115,14 +115,35 @@ mod tests {
         assert_eq!(parse_http_range("bytes=-50", 10), Ok((0, 9)));
         assert_eq!(parse_http_range("bytes=0-999", 10), Ok((0, 9)));
 
-        assert_eq!(parse_http_range("bytes=0-0", 0), Err(RangeError::Unsatisfiable));
-        assert_eq!(parse_http_range("bytes=10-12", 10), Err(RangeError::Unsatisfiable));
-        assert_eq!(parse_http_range("bytes=5-2", 10), Err(RangeError::Unsatisfiable));
-        assert_eq!(parse_http_range("bytes=0-1, 2-3", 10), Err(RangeError::Unsatisfiable));
-        assert_eq!(parse_http_range("bytes=-0", 10), Err(RangeError::Unsatisfiable));
+        assert_eq!(
+            parse_http_range("bytes=0-0", 0),
+            Err(RangeError::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_http_range("bytes=10-12", 10),
+            Err(RangeError::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_http_range("bytes=5-2", 10),
+            Err(RangeError::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_http_range("bytes=0-1, 2-3", 10),
+            Err(RangeError::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_http_range("bytes=-0", 10),
+            Err(RangeError::Unsatisfiable)
+        );
 
-        assert_eq!(parse_http_range("items=0-3", 10), Err(RangeError::Malformed));
+        assert_eq!(
+            parse_http_range("items=0-3", 10),
+            Err(RangeError::Malformed)
+        );
         assert_eq!(parse_http_range("bytes=-", 10), Err(RangeError::Malformed));
-        assert_eq!(parse_http_range("bytes=0-1,", 10), Err(RangeError::Malformed));
+        assert_eq!(
+            parse_http_range("bytes=0-1,", 10),
+            Err(RangeError::Malformed)
+        );
     }
 }

@@ -483,8 +483,16 @@ impl JobQueue for SqliteJobQueue {
         retry_after_secs: i64,
         retryable: bool,
     ) -> CoreResult<()> {
-        self.fail_with_options_inner(job_id, worker_id, error, retry_after_secs, retryable, None, None)
-            .await
+        self.fail_with_options_inner(
+            job_id,
+            worker_id,
+            error,
+            retry_after_secs,
+            retryable,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn fail_with_options_fenced(
@@ -1656,9 +1664,7 @@ fn i64_to_u32(value: i64, field: &str) -> CoreResult<u32> {
 fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {
     let attempts_raw: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
     let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
-    let dispatch_generation_raw: i64 = row
-        .try_get("dispatch_generation")
-        .map_err(map_sqlx_err)?;
+    let dispatch_generation_raw: i64 = row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
     let lease_expires_at_raw: Option<String> =
         row.try_get("lease_expires_at").map_err(map_sqlx_err)?;
     let next_run_at_raw: String = row.try_get("next_run_at").map_err(map_sqlx_err)?;

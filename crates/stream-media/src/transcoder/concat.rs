@@ -529,4 +529,3 @@ pub(super) fn validate_concat_rel_paths_no_symlinks(
     }
     Ok(())
 }
-

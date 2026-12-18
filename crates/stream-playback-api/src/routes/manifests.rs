@@ -139,7 +139,7 @@ pub async fn get_manifest_mpd(
             delivery.edge_signing_mode,
             EdgeSigningMode::CloudFrontPrefix | EdgeSigningMode::Auto
         ))
-    .then(|| delivery.public_base_url.as_deref())
+    .then_some(delivery.public_base_url.as_deref())
     .flatten()
     .map(str::trim)
     .filter(|s| !s.is_empty());

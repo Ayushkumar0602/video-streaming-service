@@ -42,10 +42,13 @@ class ExtractedRoute:
 def discover_axum_route_files(repo_root: Path) -> list[Path]:
     """Dynamically discover Rust route files across control-plane and playback crates."""
     control_routes_dir = repo_root / "crates" / "stream-api" / "src" / "routes"
-    playback_routes = repo_root / "crates" / "stream-playback-api" / "src" / "routes.rs"
-    files = sorted(control_routes_dir.glob("*.rs")) if control_routes_dir.is_dir() else []
-    if playback_routes.is_file():
-        files.append(playback_routes)
+    playback_routes_file = repo_root / "crates" / "stream-playback-api" / "src" / "routes.rs"
+    playback_routes_dir = repo_root / "crates" / "stream-playback-api" / "src" / "routes"
+    files = sorted(control_routes_dir.rglob("*.rs")) if control_routes_dir.is_dir() else []
+    if playback_routes_dir.is_dir():
+        files.extend(sorted(playback_routes_dir.rglob("*.rs")))
+    elif playback_routes_file.is_file():
+        files.append(playback_routes_file)
     return files
 
 
@@ -280,11 +283,12 @@ def check_axum_route_parity(repo_root: Path) -> list[str]:
         return [f"missing usage-docs directory at {usage_docs_dir}"]
 
     control_routes_dir = repo_root / "crates" / "stream-api" / "src" / "routes"
-    playback_routes = repo_root / "crates" / "stream-playback-api" / "src" / "routes.rs"
+    playback_routes_file = repo_root / "crates" / "stream-playback-api" / "src" / "routes.rs"
+    playback_routes_dir = repo_root / "crates" / "stream-playback-api" / "src" / "routes"
     if not control_routes_dir.is_dir():
         return [f"missing control-plane routes directory: {control_routes_dir}"]
-    if not playback_routes.is_file():
-        return [f"missing playback routes file: {playback_routes}"]
+    if not playback_routes_dir.is_dir() and not playback_routes_file.is_file():
+        return [f"missing playback routes directory/file: {playback_routes_dir} or {playback_routes_file}"]
 
     route_files = discover_axum_route_files(repo_root)
     if not route_files:

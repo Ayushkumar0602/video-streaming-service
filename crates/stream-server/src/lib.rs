@@ -1537,7 +1537,7 @@ fn spawn_api_stale_job_watchdog(
                         Ok(None) | Err(_) => continue,
                     };
                     tick_count = tick_count.wrapping_add(1);
-                    if tick_count % 10 == 0 {
+                    if tick_count.is_multiple_of(10) {
                         let _ = state
                             .metadata
                             .reconcile_tenant_usage_counters(Utc::now())

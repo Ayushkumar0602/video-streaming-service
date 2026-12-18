@@ -11,8 +11,8 @@ pub use auth_ops::{
     BoxAsyncRead, ByteStream, CachedManifest, ClusterControlBus, ClusterEvent, DiagnosticLogEntry,
     DiagnosticsLogStore, EdgeUrlSigner, InProcessControlBus, MaintenanceLockGuard, ManifestCache,
     ManifestCacheKey, MetricsRecorder, NoopDiagnosticsLogStore, NoopEdgeUrlSigner,
-    NoopManifestCache, NoopMetricsRecorder, NoopReadyStatusCache, NoopWebhookNotifier, ProgressSink,
-    ReadyStatusCache, ReadyVideoSummary, TenantScope, WebhookEvent, WebhookNotifier,
+    NoopManifestCache, NoopMetricsRecorder, NoopReadyStatusCache, NoopWebhookNotifier,
+    ProgressSink, ReadyStatusCache, ReadyVideoSummary, TenantScope, WebhookEvent, WebhookNotifier,
 };
 #[cfg(test)]
 pub(crate) use media::{existing_ancestor, statvfs_block_size};
@@ -34,8 +34,8 @@ pub use storage::{
     mask_secret, CompletedPartSpec, DefaultStorageResolver, EncryptedSecret,
     MultipartUploadStorage, ObjectMeta, PresignedUploadTarget, PresignedUrlStorage,
     R2StatusSummary, RuntimeR2Config, SecretCipher, SignedPartTarget, StagingGarbageCollector,
-    StorageBackend, StorageDeliveryHints, StorageObjectIo, StorageProfileRegistry,
-    StorageResolver, StorageRuntimeStatus, UploadHandle,
+    StorageBackend, StorageDeliveryHints, StorageObjectIo, StorageProfileRegistry, StorageResolver,
+    StorageRuntimeStatus, UploadHandle,
 };
 
 #[cfg(test)]

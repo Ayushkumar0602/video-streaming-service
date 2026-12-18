@@ -7,8 +7,8 @@ use super::auth_ops::MaintenanceLockGuard;
 use crate::{
     AdminJobRecord, AdminOverviewSnapshot, AdminUploadRecord, AdminVideoRecord, AdminWorkerRecord,
     ApiKeyRecord, AuditEvent, AuthPolicyState, CoreError, CoreResult, DeletionJobRecord,
-    DeploymentManifestRecord, ExecutionLogEntry, ExecutionLogFilter, IdempotencyRecord,
-    Rendition, RuntimePolicySnapshot, StorageProfileRecord, TenantQuotaPolicy, TenantUsageSummary,
+    DeploymentManifestRecord, ExecutionLogEntry, ExecutionLogFilter, IdempotencyRecord, Rendition,
+    RuntimePolicySnapshot, StorageProfileRecord, TenantQuotaPolicy, TenantUsageSummary,
     UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset, VideoCursor, VideoStatus,
     WebhookOutboxEntry,
 };
@@ -330,8 +330,10 @@ pub trait ControlPlaneConfigStore: Send + Sync {
     async fn revoke_api_key(&self, id: &str, now: DateTime<Utc>) -> CoreResult<bool>;
     async fn touch_api_key_last_used(&self, id: &str, now: DateTime<Utc>) -> CoreResult<()>;
     async fn get_auth_policy_state(&self) -> CoreResult<Option<AuthPolicyState>>;
-    async fn upsert_auth_policy_state(&self, policy: &AuthPolicyState)
-        -> CoreResult<AuthPolicyState>;
+    async fn upsert_auth_policy_state(
+        &self,
+        policy: &AuthPolicyState,
+    ) -> CoreResult<AuthPolicyState>;
 }
 
 /// Narrow ISP store for per-tenant quota policies and authoritative usage tracking.
@@ -343,8 +345,10 @@ pub trait TenantQuotaStore: Send + Sync {
         tenant_id: Option<&str>,
     ) -> CoreResult<Option<TenantQuotaPolicy>>;
     async fn list_tenant_quotas(&self) -> CoreResult<Vec<TenantQuotaPolicy>>;
-    async fn upsert_tenant_quota(&self, policy: &TenantQuotaPolicy)
-        -> CoreResult<TenantQuotaPolicy>;
+    async fn upsert_tenant_quota(
+        &self,
+        policy: &TenantQuotaPolicy,
+    ) -> CoreResult<TenantQuotaPolicy>;
     async fn delete_tenant_quota(&self, tenant_id: &str) -> CoreResult<bool>;
     async fn get_tenant_usage(&self, tenant_id: &str) -> CoreResult<TenantUsageSummary>;
     async fn check_and_reserve_tenant_quota(

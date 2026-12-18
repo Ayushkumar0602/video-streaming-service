@@ -9,8 +9,9 @@ use stream_core::{
     RuntimePolicySnapshot, StorageBackend, StorageKeys,
 };
 use stream_http_core::{
-    collect_media_playlist_uris, collect_storyboard_vtt_targets, rewrite_media_playlist_m3u8_with_map,
-    rewrite_mpd_base_url_with_query, rewrite_storyboard_vtt_with_map, ApiError,
+    collect_media_playlist_uris, collect_storyboard_vtt_targets,
+    rewrite_media_playlist_m3u8_with_map, rewrite_mpd_base_url_with_query,
+    rewrite_storyboard_vtt_with_map, ApiError,
 };
 
 use super::common::{

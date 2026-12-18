@@ -2082,10 +2082,7 @@ impl MetadataStore for CountingMetadataStore {
         self.inner.get_upload_resumption_meta(upload_id).await
     }
 
-    async fn enqueue_video_deletion(
-        &self,
-        job: &stream_core::DeletionJobRecord,
-    ) -> CoreResult<()> {
+    async fn enqueue_video_deletion(&self, job: &stream_core::DeletionJobRecord) -> CoreResult<()> {
         self.inner.enqueue_video_deletion(job).await
     }
 
@@ -2097,9 +2094,7 @@ impl MetadataStore for CountingMetadataStore {
         self.inner.get_runtime_policy().await
     }
 
-    async fn list_storage_profiles(
-        &self,
-    ) -> CoreResult<Vec<stream_core::StorageProfileRecord>> {
+    async fn list_storage_profiles(&self) -> CoreResult<Vec<stream_core::StorageProfileRecord>> {
         self.inner.list_storage_profiles().await
     }
 }
@@ -3032,7 +3027,9 @@ async fn concurrent_delete_during_slow_db_and_storage_reads_never_resurrects_cac
             self.inner.record_audit_event(event).await
         }
 
-        async fn get_runtime_policy(&self) -> CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
+        async fn get_runtime_policy(
+            &self,
+        ) -> CoreResult<Option<stream_core::RuntimePolicySnapshot>> {
             self.inner.get_runtime_policy().await
         }
 

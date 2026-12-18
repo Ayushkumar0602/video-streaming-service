@@ -28,9 +28,9 @@ use crate::error::ApiError;
 use crate::AppState;
 
 use super::auth::{
-    ct_eq_secret, resolve_job_token_secret, validate_job_id_segment,
-    verify_active_lease_ownership, verify_scoped_job_token_header_or_query,
-    verify_worker_control_bearer, verify_worker_job_or_control, WorkerCallerAuth,
+    ct_eq_secret, resolve_job_token_secret, validate_job_id_segment, verify_active_lease_ownership,
+    verify_scoped_job_token_header_or_query, verify_worker_control_bearer,
+    verify_worker_job_or_control, WorkerCallerAuth,
 };
 use super::callbacks::release_claimed_manifest_on_error;
 use super::{
@@ -156,7 +156,8 @@ async fn resolve_control_plane_base_url(
         }
     }
 
-    let trust_proxy = super::super::is_trusted_proxy_ip(peer_addr, &state.config.server.trusted_proxies);
+    let trust_proxy =
+        super::super::is_trusted_proxy_ip(peer_addr, &state.config.server.trusted_proxies);
     let forwarded_host = if trust_proxy {
         headers
             .get("x-forwarded-host")
@@ -331,7 +332,10 @@ fn resolve_extension(source_key: Option<&str>, original_filename: Option<&str>) 
     }
 }
 
-pub(super) fn build_webhook_outbox_entry(cfg: &AppConfig, event: WebhookEvent) -> Option<WebhookOutboxEntry> {
+pub(super) fn build_webhook_outbox_entry(
+    cfg: &AppConfig,
+    event: WebhookEvent,
+) -> Option<WebhookOutboxEntry> {
     let target_url = event
         .override_url
         .as_deref()

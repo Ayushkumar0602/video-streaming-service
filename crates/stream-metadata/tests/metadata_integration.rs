@@ -2931,9 +2931,21 @@ async fn deletion_fencing_rejects_stale_attempt_and_save_renditions_rejects_dele
 
 #[test]
 fn is_pg_transient_core_err_matches_sqlstate_codes_and_pool_io_errors() {
-    for code in ["40P01", "40001", "55P03", "57P01", "08006", "08003", "POOL_TIMEOUT", "IO"] {
+    for code in [
+        "40P01",
+        "40001",
+        "55P03",
+        "57P01",
+        "08006",
+        "08003",
+        "POOL_TIMEOUT",
+        "IO",
+    ] {
         let err = CoreError::Database(format!("[SQLSTATE:{code}] synthetic transient error"));
-        assert!(err.is_transient_db_error(), "expected transient match for {code}");
+        assert!(
+            err.is_transient_db_error(),
+            "expected transient match for {code}"
+        );
     }
     let permanent = CoreError::Database("[SQLSTATE:23503] foreign key violation".into());
     assert!(!permanent.is_transient_db_error());
@@ -2952,7 +2964,10 @@ async fn reconcile_tenant_usage_counters_batches_per_tenant_and_matches_exact_by
         let mut asset = VideoAsset::new_vod(&vid, None, Some("clip.mp4".into()), None);
         asset.tenant_id = Some(tid);
         store
-            .create_video(&asset, &test_upload(&format!("up_rec_{idx:02}"), &vid, 1000))
+            .create_video(
+                &asset,
+                &test_upload(&format!("up_rec_{idx:02}"), &vid, 1000),
+            )
             .await
             .unwrap();
         store
@@ -2984,7 +2999,10 @@ async fn reconcile_tenant_usage_counters_batches_per_tenant_and_matches_exact_by
         .fetch_one(store.pool())
         .await
         .unwrap();
-        assert_eq!(used, 1250, "tenant {tid} counter should reconcile to 1000 + 250");
+        assert_eq!(
+            used, 1250,
+            "tenant {tid} counter should reconcile to 1000 + 250"
+        );
     }
 }
 

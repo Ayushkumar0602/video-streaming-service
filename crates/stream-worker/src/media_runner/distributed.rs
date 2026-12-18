@@ -25,6 +25,7 @@ use super::uploader::{
 use super::MediaPipelineRunner;
 
 impl MediaPipelineRunner {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_run_distributed_split(
         &self,
         manifest: &WorkerJobManifest,
@@ -270,8 +271,11 @@ impl MediaPipelineRunner {
             .source_size(manifest)
             .await
             .unwrap_or(unknown_chunk_floor);
-        self.check_staging_headroom_async(est_chunk_bytes, &format!("chunk '{}'", manifest.source_key))
-            .await?;
+        self.check_staging_headroom_async(
+            est_chunk_bytes,
+            &format!("chunk '{}'", manifest.source_key),
+        )
+        .await?;
         let chunk_idx = manifest
             .chunk_index
             .or_else(|| chunk_meta.and_then(|m| m.chunk_index))
@@ -527,8 +531,11 @@ impl MediaPipelineRunner {
             .flat_map(|c| c.tracks.iter())
             .map(|t| (u64::from(t.bitrate_kbps).saturating_mul(125)).saturating_mul(est_chunk_secs))
             .fold(0u64, u64::saturating_add);
-        self.check_staging_headroom_async(est_stitch_bytes, &format!("stitch '{}'", manifest.job_id))
-            .await?;
+        self.check_staging_headroom_async(
+            est_stitch_bytes,
+            &format!("stitch '{}'", manifest.job_id),
+        )
+        .await?;
 
         let mut download_plan: Vec<(String, PathBuf)> = Vec::new();
         for chunk in &completed_chunks {
@@ -809,6 +816,4 @@ impl MediaPipelineRunner {
 
         Ok(Some(report))
     }
-
-
 }

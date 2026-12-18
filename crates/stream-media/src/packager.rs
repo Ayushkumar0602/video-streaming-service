@@ -748,8 +748,19 @@ struct AesKeyFilesGuard {
 
 impl Drop for AesKeyFilesGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.key_path);
-        let _ = std::fs::remove_file(&self.key_info_path);
+        let key_path = std::mem::take(&mut self.key_path);
+        let key_info_path = std::mem::take(&mut self.key_info_path);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(&key_path);
+                    let _ = std::fs::remove_file(&key_info_path);
+                });
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_file(&key_info_path);
     }
 }
 
@@ -809,14 +820,14 @@ async fn prepare_aes128_key_files(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
-            |err| {
+        tokio::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|err| {
                 CoreError::Media(format!(
                     "failed setting 0700 permissions on temporary AES-128 key directory '{}': {err}",
                     temp_dir.path().display()
                 ))
-            },
-        )?;
+            })?;
     }
 
     let key_path = temp_dir.path().join("_aes128.key");

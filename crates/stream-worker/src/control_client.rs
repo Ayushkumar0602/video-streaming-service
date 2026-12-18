@@ -955,14 +955,14 @@ impl DirectSqlWorkerClient {
     fn insert_context(&self, ctx: SqlJobContext) {
         self.jobs
             .lock()
-            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(ctx.job.id.clone(), ctx);
     }
 
     fn get_context(&self, job_id: &str) -> CoreResult<SqlJobContext> {
         self.jobs
             .lock()
-            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(job_id)
             .cloned()
             .ok_or_else(|| {
@@ -975,7 +975,7 @@ impl DirectSqlWorkerClient {
     fn remove_context(&self, job_id: &str) {
         self.jobs
             .lock()
-            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(job_id);
     }
 
@@ -983,7 +983,7 @@ impl DirectSqlWorkerClient {
     pub fn active_job_context_count(&self) -> usize {
         self.jobs
             .lock()
-            .expect("DirectSqlWorkerClient jobs lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
 

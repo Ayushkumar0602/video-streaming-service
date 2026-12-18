@@ -275,7 +275,7 @@ impl HttpWorkerControlClient {
             let mut guard = self
                 .job_tokens
                 .lock()
-                .expect("HttpWorkerControlClient job_tokens lock poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.insert(job_id.to_string(), token.to_string());
         }
     }

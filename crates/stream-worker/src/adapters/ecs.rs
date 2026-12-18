@@ -16,6 +16,7 @@ use stream_core::{
 
 use super::build_compute_http_client;
 use crate::dispatch::aws_creds::AwsCredentialChain;
+use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -26,6 +27,17 @@ pub struct AwsSigV4Config {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
+}
+
+impl Drop for AwsSigV4Config {
+    fn drop(&mut self) {
+        self.region.zeroize();
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+        if let Some(ref mut tok) = self.session_token {
+            tok.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for AwsSigV4Config {
@@ -475,9 +487,9 @@ impl ComputeExecutor for EcsTaskExecutor {
                 })?;
             AwsSigV4Config {
                 region: self.region.clone(),
-                access_key_id: resolved.access_key_id,
-                secret_access_key: resolved.secret_access_key,
-                session_token: resolved.session_token,
+                access_key_id: resolved.access_key_id.clone(),
+                secret_access_key: resolved.secret_access_key.clone(),
+                session_token: resolved.session_token.clone(),
             }
         };
 

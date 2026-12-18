@@ -17,6 +17,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 stream-core = { path = "../stream-core" }
 stream-media = { path = "../stream-media" }
+stream-storage = { path = "../stream-storage", default-features = false }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

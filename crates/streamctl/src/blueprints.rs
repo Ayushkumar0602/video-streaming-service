@@ -418,6 +418,7 @@ pub fn render_multi_infra_blueprint(
             )
         }
         "eks-multi-cluster" => {
+            let api_image = validate_blueprint_image("api_image", &params.api_image)?;
             let dispatch_crd = json!({
                 "api_version": "streamstudio.io/v1alpha1",
                 "kind": "DispatchPolicy",
@@ -446,6 +447,7 @@ pub fn render_multi_infra_blueprint(
                 "seccompProfile": { "type": "RuntimeDefault" }
             });
             let container_security = json!({
+                "readOnlyRootFilesystem": true,
                 "allowPrivilegeEscalation": false,
                 "capabilities": { "drop": ["ALL"] }
             });
@@ -537,13 +539,17 @@ pub fn render_multi_infra_blueprint(
                                 "securityContext": pod_security,
                                 "containers": [{
                                     "name": "control-plane",
-                                    "image": params.api_image,
+                                    "image": api_image,
                                     "args": ["--config", "/etc/stream/stream.toml"],
                                     "ports": [
                                         { "name": "http", "containerPort": 8080 },
                                         { "name": "admin", "containerPort": 9090 }
                                     ],
                                     "securityContext": container_security,
+                                    "resources": {
+                                        "requests": { "cpu": "250m", "memory": "512Mi" },
+                                        "limits": { "cpu": "1000m", "memory": "1Gi" }
+                                    },
                                     "readinessProbe": {
                                         "httpGet": { "path": "/healthz/ready", "port": "http" },
                                         "initialDelaySeconds": 5,
@@ -554,11 +560,17 @@ pub fn render_multi_infra_blueprint(
                                         "initialDelaySeconds": 10,
                                         "periodSeconds": 15
                                     },
-                                    "volumeMounts": [{
-                                        "name": "config",
-                                        "mountPath": "/etc/stream",
-                                        "readOnly": true
-                                    }],
+                                    "volumeMounts": [
+                                        {
+                                            "name": "config",
+                                            "mountPath": "/etc/stream",
+                                            "readOnly": true
+                                        },
+                                        {
+                                            "name": "tmp",
+                                            "mountPath": "/tmp"
+                                        }
+                                    ],
                                     "env": [
                                         { "name": "STREAM_SERVER__MODE", "value": "api" },
                                         { "name": "STREAM_SECURITY__ADMIN_LISTEN_ADDR", "value": "0.0.0.0:9090" },
@@ -570,10 +582,16 @@ pub fn render_multi_infra_blueprint(
                                         { "name": "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN", "valueFrom": { "secretKeyRef": { "name": "stream-secrets", "key": "admin-bootstrap-token" } } }
                                     ]
                                 }],
-                                "volumes": [{
-                                    "name": "config",
-                                    "configMap": { "name": "stream-config" }
-                                }]
+                                "volumes": [
+                                    {
+                                        "name": "config",
+                                        "configMap": { "name": "stream-config" }
+                                    },
+                                    {
+                                        "name": "tmp",
+                                        "emptyDir": { "sizeLimit": "64Mi" }
+                                    }
+                                ]
                             }
                         }
                     }
@@ -658,16 +676,27 @@ pub fn render_multi_infra_blueprint(
             let doc = json!({
                 "services": {
                     "postgres": {
-                        "image": "postgres:16-alpine",
+                        "image": "postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf",
                         "command": [
                             "postgres",
                             "-c", "ssl=on",
                             "-c", "ssl_cert_file=/etc/postgres-ssl/server.crt",
                             "-c", "ssl_key_file=/etc/postgres-ssl/server.key"
                         ],
+                        "read_only": true,
+                        "cap_drop": ["ALL"],
+                        "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
+                        "security_opt": ["no-new-privileges:true"],
+                        "pids_limit": 256,
+                        "mem_limit": "1g",
+                        "cpus": 1.0,
+                        "tmpfs": [
+                            "/tmp:rw,noexec,nosuid,nodev,size=64m",
+                            "/var/run/postgresql:rw,noexec,nosuid,nodev,size=16m"
+                        ],
                         "environment": {
                             "POSTGRES_USER": "stream",
-                            "POSTGRES_PASSWORD": "${STREAM_DB_PASSWORD}",
+                            "POSTGRES_PASSWORD": "${STREAM_DB_PASSWORD:?set STREAM_DB_PASSWORD}",
                             "POSTGRES_DB": "stream"
                         },
                         "healthcheck": {
@@ -680,11 +709,19 @@ pub fn render_multi_infra_blueprint(
                             "pg_data:/var/lib/postgresql/data",
                             "./certs:/etc/postgres-ssl:ro"
                         ],
-                        "networks": ["stream-net"]
+                        "networks": ["stream-net"],
+                        "restart": "unless-stopped"
                     },
                     "control-plane": {
                         "image": api_image,
                         "command": ["--config", "/etc/stream/stream.toml"],
+                        "read_only": true,
+                        "cap_drop": ["ALL"],
+                        "security_opt": ["no-new-privileges:true"],
+                        "pids_limit": 256,
+                        "mem_limit": "1g",
+                        "cpus": 1.0,
+                        "tmpfs": ["/tmp:rw,noexec,nosuid,nodev,size=64m,mode=0700,uid=10001,gid=10001"],
                         "ports": ["8080:8080", "127.0.0.1:9090:9090"],
                         "environment": {
                             "STREAM_SERVER__MODE": "api",
@@ -692,16 +729,24 @@ pub fn render_multi_infra_blueprint(
                             "STREAM_SERVER__CORS_ALLOWED_ORIGINS": "${STREAM_CORS_ALLOWED_ORIGINS:?set STREAM_CORS_ALLOWED_ORIGINS}",
                             "STREAM_SERVER__RATE_LIMIT_RPS": "${STREAM_RATE_LIMIT_RPS:-60}",
                             "STREAM_DATABASE__URL": "${STREAM_DATABASE_URL:-postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require}",
-                            "STREAM_MASTER_KEY": "${STREAM_MASTER_KEY}",
+                            "STREAM_MASTER_KEY": "${STREAM_MASTER_KEY:-}",
+                            "STREAM_KMS__PROVIDER": "${STREAM_KMS__PROVIDER:-local}",
                             "STREAM_AUTH__MODE": "${STREAM_AUTH__MODE:-jwt}",
                             "STREAM_AUTH__ALLOW_PUBLIC_STREAMS": "${STREAM_AUTH__ALLOW_PUBLIC_STREAMS:-false}",
                             "STREAM_AUTH__JWT_HS256_SECRET": "${STREAM_AUTH__JWT_HS256_SECRET:?set STREAM_AUTH__JWT_HS256_SECRET}",
                             "STREAM_AUTH__PLAYBACK_SIGNING_SECRET": "${STREAM_AUTH__PLAYBACK_SIGNING_SECRET:?set STREAM_AUTH__PLAYBACK_SIGNING_SECRET}",
+                            "STREAM_WORKER_CONTROL_TOKEN": "${STREAM_WORKER_CONTROL_TOKEN:?set STREAM_WORKER_CONTROL_TOKEN}",
                             "STREAM_SECURITY__ADMIN_LISTEN_ADDR": "0.0.0.0:9090",
                             "STREAM_SECURITY__PUBLIC_EXPOSE_ADMIN": "false",
-                            "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN": "${STREAM_ADMIN_BOOTSTRAP_TOKEN}",
+                            "STREAM_SECURITY__ADMIN_BOOTSTRAP_TOKEN": "${STREAM_ADMIN_BOOTSTRAP_TOKEN:?set STREAM_ADMIN_BOOTSTRAP_TOKEN}",
                             "STREAM_SECURITY__HARDENED": "true",
                             "STREAM_STORAGE__REDIRECT_SEGMENTS_TO_PUBLIC_URL": "true"
+                        },
+                        "healthcheck": {
+                            "test": ["CMD", "stream-control-plane", "--healthcheck"],
+                            "interval": "15s",
+                            "timeout": "5s",
+                            "retries": 5
                         },
                         "depends_on": {
                             "postgres": { "condition": "service_healthy" }
@@ -712,17 +757,25 @@ pub fn render_multi_infra_blueprint(
                     "worker": {
                         "image": worker_image,
                         "command": ["--config", "/etc/stream/stream.toml", "--mode", "worker"],
+                        "read_only": true,
+                        "cap_drop": ["ALL"],
+                        "security_opt": ["no-new-privileges:true"],
+                        "pids_limit": 512,
+                        "mem_limit": "4g",
+                        "cpus": 2.0,
+                        "tmpfs": ["/tmp:rw,noexec,nosuid,nodev,size=128m,mode=0700,uid=10001,gid=10001"],
                         "environment": {
                             "STREAM_SERVER__MODE": "worker",
-                            "STREAM_DATABASE__URL": "${STREAM_DATABASE_URL:-postgres://stream:${STREAM_DB_PASSWORD}@postgres:5432/stream?sslmode=require}",
-                            "STREAM_MASTER_KEY": "${STREAM_MASTER_KEY}",
+                            "STREAM_CONTROL_PLANE_URL": "http://control-plane:8080",
+                            "STREAM_WORKER_CONTROL_TOKEN": "${STREAM_WORKER_CONTROL_TOKEN:?set STREAM_WORKER_CONTROL_TOKEN}",
                             "STREAM_TRANSCODER__ACCEL": "cpu",
                             "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS": "1",
+                            "STREAM_TRANSCODER__RAW_STAGING_DIR": "/data/tmp",
                             "STREAM_OBSERVABILITY__WORKER_METRICS_LISTEN_ADDR": "0.0.0.0:9091"
                         },
                         "volumes": ["worker_tmp:/data/tmp"],
                         "depends_on": {
-                            "postgres": { "condition": "service_healthy" }
+                            "control-plane": { "condition": "service_healthy" }
                         },
                         "networks": ["stream-net"],
                         "restart": "unless-stopped"
@@ -1027,6 +1080,8 @@ mod tests {
         assert!(bundle.content.contains("livenessProbe:"));
         assert!(bundle.content.contains("readinessProbe:"));
         assert!(bundle.content.contains("runAsUser: 10001"));
+        assert!(bundle.content.contains("readOnlyRootFilesystem: true"));
+        assert!(bundle.content.contains("mountPath: /tmp"));
         assert!(bundle
             .content
             .contains("app.kubernetes.io/part-of: stream-studio"));
@@ -1039,6 +1094,14 @@ mod tests {
             render_multi_infra_blueprint("ec2-compose", &LocalBlueprintParams::default()).unwrap();
         assert!(ec2_compose.content.contains("ssl=on"));
         assert!(ec2_compose.content.contains("sslmode=require"));
+        assert!(ec2_compose.content.contains("read_only: true"));
+        assert!(ec2_compose.content.contains("no-new-privileges:true"));
+        assert!(ec2_compose
+            .content
+            .contains("STREAM_TRANSCODER__RAW_STAGING_DIR"));
+        assert!(ec2_compose
+            .content
+            .contains("STREAM_WORKER_CONTROL_TOKEN"));
         assert!(ec2_compose
             .content
             .contains("STREAM_SERVER__RATE_LIMIT_RPS"));

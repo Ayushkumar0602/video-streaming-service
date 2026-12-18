@@ -568,6 +568,40 @@ def check_banners_and_overclaims(repo_root: Path) -> list[str]:
     return errors
 
 
+def check_container_hardening_parity(repo_root: Path) -> list[str]:
+    """Verify Dockerfile targets and production compose manifests preserve non-root/hardened controls."""
+    errors: list[str] = []
+    dockerfile = repo_root / "Dockerfile"
+    if dockerfile.is_file():
+        df_text = dockerfile.read_text(encoding="utf-8")
+        for target in ("AS control-plane", "AS playback", "AS worker", "AS all-in-one"):
+            if target not in df_text:
+                errors.append(f"Dockerfile: missing multi-stage target `{target}`")
+        if "USER 10001:10001" not in df_text:
+            errors.append("Dockerfile: missing non-root `USER 10001:10001`")
+
+    prod_compose = repo_root / "docker-compose.production.yml"
+    if prod_compose.is_file():
+        pc_text = prod_compose.read_text(encoding="utf-8")
+        for token in (
+            "read_only: true",
+            "no-new-privileges:true",
+            "STREAM_SECURITY__HARDENED: \"true\"",
+            "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS",
+            "STREAM_TRANSCODER__RAW_STAGING_DIR",
+        ):
+            if token not in pc_text:
+                errors.append(f"docker-compose.production.yml: missing hardened token `{token}`")
+
+    dev_compose = repo_root / "docker-compose.yml"
+    if dev_compose.is_file():
+        dc_text = dev_compose.read_text(encoding="utf-8")
+        if "STREAM_TRANSCODER__MAX_CONCURRENT_JOBS" not in dc_text:
+            errors.append("docker-compose.yml: missing STREAM_TRANSCODER__MAX_CONCURRENT_JOBS concurrency cap")
+
+    return errors
+
+
 def run_self_test() -> int:
     sample_rust = r'''
     pub fn routes() -> Router<AppState> {
@@ -680,6 +714,7 @@ def main() -> int:
     errors.extend(check_usage_docs_feature_parity(args.repo_root))
     errors.extend(check_banners_and_overclaims(args.repo_root))
     errors.extend(check_markdown_links(args.repo_root))
+    errors.extend(check_container_hardening_parity(args.repo_root))
 
     if errors:
         print(f"Documentation parity check FAILED ({len(errors)} issue(s)):", file=sys.stderr)

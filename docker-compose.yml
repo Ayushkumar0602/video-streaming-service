@@ -24,6 +24,7 @@ services:
     environment:
       STREAM_STORAGE__LOCAL_ROOT: /data/storage
       STREAM_DATABASE__URL: sqlite:///data/stream.db?mode=rwc
+      STREAM_TRANSCODER__MAX_CONCURRENT_JOBS: ${STREAM_TRANSCODER__MAX_CONCURRENT_JOBS:-1}
       STREAM_TRANSCODER__RAW_STAGING_DIR: /data/tmp
       RUST_LOG: info
     healthcheck:

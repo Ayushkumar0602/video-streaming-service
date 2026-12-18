@@ -52,7 +52,46 @@ impl Drop for OtelGuard {
     }
 }
 
-/// Initializes `tracing_subscriber` with stdout formatting, in-memory diagnostics ring logging,
+struct ScrubbingStdoutWriter(Vec<u8>);
+
+impl ScrubbingStdoutWriter {
+    fn new() -> Self {
+        Self(Vec::with_capacity(256))
+    }
+
+    fn flush_line(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let raw = String::from_utf8_lossy(&self.0);
+        let scrubbed = crate::diagnostics::scrub_diagnostic_secrets(&raw);
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), scrubbed.as_bytes());
+        self.0.clear();
+    }
+}
+
+impl std::io::Write for ScrubbingStdoutWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        if self.0.ends_with(b"\n") {
+            self.flush_line();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_line();
+        std::io::stdout().flush()
+    }
+}
+
+impl Drop for ScrubbingStdoutWriter {
+    fn drop(&mut self) {
+        self.flush_line();
+    }
+}
+
+/// Initializes `tracing_subscriber` with scrubbed stdout formatting, in-memory diagnostics ring logging,
 /// and an optional OTLP/HTTP trace exporter when [`ObservabilityConfig::otlp_endpoint`] is set.
 pub fn init_tracing(
     diagnostics_logs: Arc<dyn DiagnosticsLogStore>,
@@ -67,7 +106,7 @@ pub fn init_tracing(
 
     let installed = tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(ScrubbingStdoutWriter::new))
         .with(RingLogLayer::new(diagnostics_logs))
         .with(otel_layer)
         .try_init()

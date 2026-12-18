@@ -1533,7 +1533,7 @@ pub struct PlaybackProbeReport {
 }
 
 /// Persisted dynamic API key record (`api_keys` table). Never stores or serializes raw secrets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyRecord {
     pub id: String,
     pub name: String,
@@ -1547,6 +1547,24 @@ pub struct ApiKeyRecord {
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for ApiKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("key_prefix", &self.key_prefix)
+            .field("key_hash_hex", &"[redacted]")
+            .field("roles", &self.roles)
+            .field("tenant_id", &self.tenant_id)
+            .field("created_by", &self.created_by)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("revoked_at", &self.revoked_at)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
 }
 
 impl ApiKeyRecord {
@@ -1721,14 +1739,28 @@ impl Default for WorkerCapabilities {
 ///
 /// Never exposes `STREAM_MASTER_KEY`; carries only the derived 16-byte key scoped to one asset.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct WorkerEncryptionSpec {
+    #[serde(default)]
     pub mode: String,
+    #[serde(default)]
     pub key_b64: Option<String>,
+    #[serde(default)]
     pub key_hex: Option<String>,
+    #[serde(default)]
     pub iv_hex: Option<String>,
+    #[serde(default)]
     pub key_uri: Option<String>,
+    #[serde(default)]
     pub key_id: Option<String>,
+}
+
+impl Drop for WorkerEncryptionSpec {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key_b64.zeroize();
+        self.key_hex.zeroize();
+        self.iv_hex.zeroize();
+    }
 }
 
 impl fmt::Debug for WorkerEncryptionSpec {

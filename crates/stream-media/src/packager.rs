@@ -17,6 +17,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::process::{
     harden_user_media_input_args, run_sandboxed_command, validate_existing_media_input_path,
@@ -756,7 +757,7 @@ async fn prepare_aes128_key_files(
         .ok_or_else(|| {
             CoreError::Validation("aes-128 encryption requires 16-byte key_hex".to_string())
         })?;
-    let key_bytes = decode_hex_16(key_hex, "encryption.key_hex")?;
+    let key_bytes = Zeroizing::new(decode_hex_16(key_hex, "encryption.key_hex")?);
     let raw_key_uri = enc.license_url.as_deref().ok_or_else(|| {
         CoreError::Validation(
             "aes-128 encryption requires non-empty license_url (key URI)".to_string(),
@@ -782,20 +783,15 @@ async fn prepare_aes128_key_files(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temp_dir = match tempfile::Builder::new()
+    let temp_dir = tempfile::Builder::new()
         .prefix(".stream_aes128_")
         .tempdir_in(parent_dir)
-    {
-        Ok(dir) => dir,
-        Err(_) => tempfile::Builder::new()
-            .prefix(".stream_aes128_")
-            .tempdir()
-            .map_err(|err| {
-                CoreError::Media(format!(
-                    "failed creating temporary AES-128 key directory: {err}"
-                ))
-            })?,
-    };
+        .map_err(|err| {
+            CoreError::Media(format!(
+                "failed creating private temporary AES-128 key directory in '{}': {err}",
+                parent_dir.display()
+            ))
+        })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -811,7 +807,7 @@ async fn prepare_aes128_key_files(
 
     let key_path = temp_dir.path().join("_aes128.key");
     let key_info_path = temp_dir.path().join("_aes128.keyinfo");
-    write_private_file(&key_path, &key_bytes)
+    write_private_file(&key_path, key_bytes.as_slice())
         .await
         .map_err(|err| {
             CoreError::Media(format!(
@@ -820,15 +816,15 @@ async fn prepare_aes128_key_files(
             ))
         })?;
 
-    let mut info_txt = format!("{key_uri}\n{}\n", key_path.display());
+    let mut info_txt = Zeroizing::new(format!("{key_uri}\n{}\n", key_path.display()));
     if let Some(iv) = enc
         .iv_hex
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let iv_bytes = decode_hex_16(iv, "encryption.iv_hex")?;
-        for byte in iv_bytes {
+        let iv_bytes = Zeroizing::new(decode_hex_16(iv, "encryption.iv_hex")?);
+        for byte in *iv_bytes {
             let _ = write!(info_txt, "{byte:02x}");
         }
         info_txt.push('\n');
@@ -853,15 +849,13 @@ async fn prepare_aes128_key_files(
 async fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(path).await?;
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let mut file = opts.open(path).await?;
     file.write_all(bytes).await?;
     file.flush().await?;
     Ok(())
@@ -1087,7 +1081,24 @@ async fn probe_track_h264_profile_and_level(
     }
 }
 
+fn validate_safe_output_dir(output_dir: &Path) -> CoreResult<()> {
+    let raw = output_dir.to_string_lossy();
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.contains('\0')
+        || raw.contains('\n')
+        || raw.contains('\r')
+        || raw.contains("://")
+    {
+        return Err(CoreError::Validation(format!(
+            "output_dir contains unsafe characters or URI scheme: '{raw}'"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_shaka_paths(req: &PackageRequest, audio_path: Option<&Path>) -> CoreResult<()> {
+    validate_safe_output_dir(&req.output_dir)?;
     let check = |label: &str, value: &str| -> CoreResult<()> {
         if value.contains(',') || value.contains('=') {
             return Err(CoreError::Validation(format!(
@@ -1117,6 +1128,7 @@ fn resolve_packager_concurrency(track_count: usize) -> usize {
 
 fn validate_package_request(req: &PackageRequest) -> CoreResult<()> {
     StorageKeys::cmaf_master_hls(&req.video_id)?;
+    validate_safe_output_dir(&req.output_dir)?;
     if req.tracks.is_empty() {
         return Err(CoreError::Validation(
             "package request must contain at least one encoded track".to_string(),
@@ -1639,5 +1651,62 @@ mod aes128_tests {
             );
             assert!(!out_dir.exists());
         }
+    }
+
+    #[tokio::test]
+    async fn packager_rejects_unsafe_output_dir_and_private_write_blocks_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_track = dir.path().join("video_360p.mp4");
+        tokio::fs::write(&good_track, b"dummy").await.unwrap();
+
+        for bad_out in ["-rf", "http://evil.invalid/out", "bad\nout"] {
+            let req = PackageRequest {
+                video_id: "vid_unsafe_out".to_string(),
+                tracks: vec![EncodedTrack {
+                    profile_name: "360p".into(),
+                    codec: Codec::H264,
+                    audio_codec: None,
+                    width: 640,
+                    height: 360,
+                    fps: Some(30.0),
+                    bitrate_kbps: 800,
+                    audio_kbps: None,
+                    file_path: good_track.clone(),
+                    size_bytes: Some(5),
+                }],
+                output_dir: PathBuf::from(bad_out),
+                manifest_mode: ManifestMode::Vod,
+                packager: PackagerMode::Ffmpeg,
+                packaging_layout: PackagingLayout::MultiSegment,
+                segment_duration_secs: 2,
+                encryption: None,
+            };
+            let err = FfmpegHlsFallbackPackager::new()
+                .package(req, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Validation(_)),
+                "expected Validation for unsafe output_dir '{bad_out}', got {err:?}"
+            );
+        }
+
+        // `prepare_aes128_key_files` must not fall back to system /tmp when parent_dir does not exist.
+        let missing_parent = dir.path().join("does_not_exist").join("out");
+        let enc = EncryptionSpec {
+            scheme: "aes-128".into(),
+            key_hex: Some("00112233445566778899aabbccddeeff".into()),
+            iv_hex: None,
+            license_url: Some("https://cdn.example.com/key".into()),
+            key_id: Some("v1:k-test".into()),
+        };
+        assert!(prepare_aes128_key_files(&missing_parent, &enc)
+            .await
+            .is_err());
+
+        // Existing file / symlink target must be rejected by create_new + O_NOFOLLOW.
+        let target_file = dir.path().join("existing.key");
+        tokio::fs::write(&target_file, b"existing").await.unwrap();
+        assert!(write_private_file(&target_file, b"new").await.is_err());
     }
 }

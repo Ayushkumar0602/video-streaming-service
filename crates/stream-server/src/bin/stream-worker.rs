@@ -51,6 +51,9 @@ struct Cli {
     /// Worker control bearer token for Control Plane `/v1/internal/workers/*` (`STREAM_WORKER_CONTROL_TOKEN`).
     #[arg(long)]
     control_token: Option<String>,
+    /// File containing the worker control bearer token (preferred over `--control-token`).
+    #[arg(long)]
+    control_token_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Cli {
@@ -120,11 +123,32 @@ async fn main() -> ExitCode {
         .or_else(|| std::env::var("STREAM_CONTROL_PLANE_URL").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let control_token = cli
+    let control_token = if let Some(path) = cli.control_token_file.as_ref() {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                error!(path = %path.display(), error = %err, "failed reading --control-token-file");
+                return ExitCode::FAILURE;
+            }
+        };
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            error!(path = %path.display(), "--control-token-file is empty");
+            return ExitCode::FAILURE;
+        }
+        Some(trimmed)
+    } else if let Some(token) = cli
         .control_token
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| resolve_worker_control_token_from_env(&cfg));
+    {
+        tracing::warn!(
+            "--control-token is deprecated because CLI arguments are visible in process listings; prefer --control-token-file or STREAM_WORKER_CONTROL_TOKEN"
+        );
+        Some(token)
+    } else {
+        resolve_worker_control_token_from_env(&cfg)
+    };
     if let Err(err) = async_main(cfg, job_id, claim_next, control_plane_url, control_token).await {
         error!(error = %err, "stream-worker terminated with error");
         return ExitCode::FAILURE;

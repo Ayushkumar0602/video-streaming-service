@@ -425,8 +425,14 @@ impl fmt::Debug for StorageConfig {
             .field("local_root", &self.local_root)
             .field("s3_bucket", &self.s3_bucket)
             .field("s3_region", &self.s3_region)
-            .field("s3_endpoint", &self.s3_endpoint)
-            .field("public_base_url", &self.public_base_url)
+            .field(
+                "s3_endpoint",
+                &self.s3_endpoint.as_deref().map(redact_url_userinfo),
+            )
+            .field(
+                "public_base_url",
+                &self.public_base_url.as_deref().map(redact_url_userinfo),
+            )
             .field("delete_raw_after_ready", &self.delete_raw_after_ready)
             .field(
                 "redirect_segments_to_public_url",
@@ -554,12 +560,29 @@ impl std::fmt::Debug for DatabaseConfig {
 
 fn redact_db_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some((scheme_user, rest)) = trimmed.split_once("://") {
-        if let Some((_, host_part)) = rest.split_once('@') {
-            return format!("{scheme_user}://[redacted]@{host_part}");
+    let base_redacted = redact_url_userinfo(trimmed);
+    if let Ok(mut parsed) = url::Url::parse(&base_redacted) {
+        let mut modified = false;
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                if matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "password" | "sslpassword" | "pass" | "secret" | "token"
+                ) {
+                    modified = true;
+                    (k.into_owned(), "REDACTED".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        if modified {
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+            return redact_url_userinfo(parsed.as_str());
         }
     }
-    trimmed.to_string()
+    base_redacted
 }
 
 impl Default for DatabaseConfig {
@@ -779,7 +802,7 @@ pub struct WebhookConfig {
 impl std::fmt::Debug for WebhookConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebhookConfig")
-            .field("url", &self.url)
+            .field("url", &self.url.as_deref().map(redact_url_userinfo))
             .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
             .field("timeout_secs", &self.timeout_secs)
             .field("max_retries", &self.max_retries)
@@ -917,9 +940,18 @@ impl fmt::Debug for QueueConfig {
             .field("redis_consumer_group", &self.redis_consumer_group)
             .field("redis_consumer_name", &self.redis_consumer_name)
             .field("redis_tls", &self.redis_tls)
-            .field("bridge_publish_url", &self.bridge_publish_url)
-            .field("bridge_receive_url", &self.bridge_receive_url)
-            .field("bridge_ack_url", &self.bridge_ack_url)
+            .field(
+                "bridge_publish_url",
+                &self.bridge_publish_url.as_deref().map(redact_url_userinfo),
+            )
+            .field(
+                "bridge_receive_url",
+                &self.bridge_receive_url.as_deref().map(redact_url_userinfo),
+            )
+            .field(
+                "bridge_ack_url",
+                &self.bridge_ack_url.as_deref().map(redact_url_userinfo),
+            )
             .field(
                 "bridge_auth_token",
                 &self.bridge_auth_token.as_ref().map(|_| "[redacted]"),
@@ -1025,7 +1057,10 @@ impl fmt::Debug for KmsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KmsConfig")
             .field("provider", &self.provider)
-            .field("endpoint", &self.endpoint)
+            .field(
+                "endpoint",
+                &self.endpoint.as_deref().map(redact_url_userinfo),
+            )
             .field("key_id", &self.key_id)
             .field("vault_mount", &self.vault_mount)
             .field(
@@ -1144,7 +1179,10 @@ impl std::fmt::Debug for AuthConfig {
             )
             .field("jwt_issuer", &self.jwt_issuer)
             .field("jwt_audience", &self.jwt_audience)
-            .field("oidc_jwks_uri", &self.oidc_jwks_uri)
+            .field(
+                "oidc_jwks_uri",
+                &self.oidc_jwks_uri.as_deref().map(redact_url_userinfo),
+            )
             .field("oidc_tenant_claim", &self.oidc_tenant_claim)
             .field("allow_public_streams", &self.allow_public_streams)
             .field(
@@ -1221,7 +1259,10 @@ impl std::fmt::Debug for ObservabilityConfig {
                 "metrics_auth_token",
                 &self.metrics_auth_token.as_ref().map(|_| "[redacted]"),
             )
-            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field(
+                "otlp_endpoint",
+                &self.otlp_endpoint.as_deref().map(redact_url_userinfo),
+            )
             .field("service_name", &self.service_name)
             .field(
                 "worker_metrics_listen_addr",
@@ -1654,6 +1695,14 @@ impl AppConfig {
         if let Some(url) = &self.webhooks.url {
             validate_webhook_target_url("webhooks.url", url, self.webhooks.allow_private_urls)?;
         }
+        if let Some(secret) = &self.webhooks.secret {
+            let trimmed = secret.trim();
+            if trimmed.is_empty() || trimmed.len() < MIN_HMAC_SECRET_BYTES {
+                return Err(CoreError::Validation(format!(
+                    "webhooks.secret must be at least {MIN_HMAC_SECRET_BYTES} bytes when set"
+                )));
+            }
+        }
         if self.webhooks.timeout_secs == 0 {
             return Err(CoreError::Validation(
                 "webhooks.timeout_secs must be greater than 0".to_string(),
@@ -1674,9 +1723,9 @@ impl AppConfig {
                 let mut seen_keys = HashSet::with_capacity(self.auth.api_keys.len());
                 for (idx, entry) in self.auth.api_keys.iter().enumerate() {
                     let trimmed_key = entry.key.trim();
-                    if trimmed_key.is_empty() {
+                    if trimmed_key.len() < 16 {
                         return Err(CoreError::Validation(format!(
-                            "auth.api_keys[{idx}].key must not be empty"
+                            "auth.api_keys[{idx}].key must be at least 16 characters"
                         )));
                     }
                     if !seen_keys.insert(trimmed_key) {
@@ -1735,11 +1784,9 @@ impl AppConfig {
                                 .to_string(),
                         )
                     })?;
-                validate_https_or_loopback_url(
-                    "auth.oidc_jwks_uri",
-                    jwks_uri,
-                    self.webhooks.allow_private_urls,
-                )?;
+                let allow_private_oidc =
+                    !self.security.hardened && self.webhooks.allow_private_urls;
+                validate_https_or_loopback_url("auth.oidc_jwks_uri", jwks_uri, allow_private_oidc)?;
             }
         }
 
@@ -1791,14 +1838,19 @@ impl AppConfig {
         }
 
         if let Some(token) = &self.observability.metrics_auth_token {
-            if token.trim().is_empty() {
+            if token.trim().len() < 16 {
                 return Err(CoreError::Validation(
-                    "observability.metrics_auth_token must not be empty when set".to_string(),
+                    "observability.metrics_auth_token must be at least 16 characters when set"
+                        .to_string(),
                 ));
             }
         }
         if let Some(endpoint) = &self.observability.otlp_endpoint {
-            validate_http_url("observability.otlp_endpoint", endpoint)?;
+            validate_webhook_target_url(
+                "observability.otlp_endpoint",
+                endpoint,
+                !self.security.hardened,
+            )?;
         }
         if self.observability.service_name.trim().is_empty() {
             return Err(CoreError::Validation(
@@ -1979,6 +2031,37 @@ impl AppConfig {
                     ));
                 }
             }
+            if let Some(ep) = &self.storage.s3_endpoint {
+                if !ep.trim().is_empty() {
+                    validate_https_or_loopback_url("storage.s3_endpoint", ep, false)?;
+                }
+            }
+            if let Some(pub_url) = &self.storage.public_base_url {
+                if !pub_url.trim().is_empty() {
+                    validate_https_or_loopback_url("storage.public_base_url", pub_url, false)?;
+                }
+            }
+            if let Some(wh_url) = &self.webhooks.url {
+                if !wh_url.trim().is_empty() {
+                    validate_https_or_loopback_url("webhooks.url", wh_url, false)?;
+                }
+            }
+            if let Some(otlp) = &self.observability.otlp_endpoint {
+                if !otlp.trim().is_empty() {
+                    validate_https_or_loopback_url("observability.otlp_endpoint", otlp, false)?;
+                }
+            }
+            for (field, maybe_url) in [
+                ("queue.bridge_publish_url", &self.queue.bridge_publish_url),
+                ("queue.bridge_receive_url", &self.queue.bridge_receive_url),
+                ("queue.bridge_ack_url", &self.queue.bridge_ack_url),
+            ] {
+                if let Some(url) = maybe_url {
+                    if !url.trim().is_empty() {
+                        validate_https_or_loopback_url(field, url, false)?;
+                    }
+                }
+            }
             validate_hardened_postgres_tls(&self.database.url)?;
             if self.security.allow_plaintext_dev_secrets {
                 return Err(CoreError::Validation(
@@ -2020,6 +2103,20 @@ impl AppConfig {
             {
                 return Err(CoreError::Validation(
                     "server.cors_allowed_origins must not contain '*' when security.hardened = true and auth/admin protection is enabled"
+                        .to_string(),
+                ));
+            }
+            if self.observability.metrics_enabled
+                && self
+                    .observability
+                    .metrics_auth_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Err(CoreError::Validation(
+                    "observability.metrics_auth_token is required when observability.metrics_enabled = true and security.hardened = true"
                         .to_string(),
                 ));
             }
@@ -2114,9 +2211,9 @@ impl AppConfig {
             )?;
         }
         if let Some(tok) = &self.queue.bridge_auth_token {
-            if tok.trim().is_empty() {
+            if tok.trim().len() < 16 {
                 return Err(CoreError::Validation(
-                    "queue.bridge_auth_token must not be empty when set".to_string(),
+                    "queue.bridge_auth_token must be at least 16 characters when set".to_string(),
                 ));
             }
         }
@@ -2187,9 +2284,9 @@ impl AppConfig {
         }
 
         if let Some(tok) = &self.kms.vault_token {
-            if tok.trim().is_empty() {
+            if tok.trim().len() < 8 {
                 return Err(CoreError::Validation(
-                    "kms.vault_token must not be empty when set".to_string(),
+                    "kms.vault_token must be at least 8 characters when set".to_string(),
                 ));
             }
         }
@@ -3138,6 +3235,8 @@ mod tests {
         });
         assert!(cfg.validate().is_err());
         cfg.auth.api_keys[0].key = "k-123".into();
+        assert!(cfg.validate().is_err());
+        cfg.auth.api_keys[0].key = "k-123456789012345".into();
         cfg.auth.api_keys[0].tenant_id = Some(" ".into());
         assert!(cfg.validate().is_err());
         // Non-admin API key without tenant_id is rejected
@@ -3149,7 +3248,7 @@ mod tests {
         assert!(cfg.validate().is_ok());
         // Duplicate API keys rejected
         cfg.auth.api_keys.push(ApiKeyEntry {
-            key: "k-123".into(),
+            key: "k-123456789012345".into(),
             tenant_id: Some("tenant-b".into()),
             roles: vec![],
         });
@@ -3497,6 +3596,8 @@ audio_kbps = 128
         assert!(cfg.validate().is_err());
 
         cfg.observability.metrics_auth_token = Some("scrape-secret".into());
+        assert!(cfg.validate().is_err());
+        cfg.observability.metrics_auth_token = Some("scrape-secret-1234".into());
         cfg.observability.service_name = "  ".into();
         assert!(cfg.validate().is_err());
 
@@ -3570,6 +3671,7 @@ audio_kbps = 128
         cfg.server.rate_limit_rps = 10;
         assert!(cfg.validate().is_err());
 
+        cfg.observability.metrics_auth_token = Some("metrics_secret_token_1234".into());
         cfg.server.cors_allowed_origins = vec!["https://studio.example.com".into()];
         cfg.validate().expect("properly hardened config passes");
 
@@ -3735,6 +3837,7 @@ audio_kbps = 128
         cfg.security.hardened = true;
         cfg.security.public_expose_admin = false;
         cfg.security.admin_bootstrap_token = Some("x".repeat(24));
+        cfg.observability.metrics_auth_token = Some("metrics_secret_token_1234".into());
         cfg.auth.mode = AuthMode::Disabled;
         cfg.security.allow_unauthenticated_ingest = true;
         cfg.server.rate_limit_rps = 10;
@@ -3768,6 +3871,7 @@ audio_kbps = 128
         cfg.security.hardened = true;
         cfg.security.public_expose_admin = false;
         cfg.security.admin_bootstrap_token = Some("x".repeat(24));
+        cfg.observability.metrics_auth_token = Some("metrics_secret_token_1234".into());
         cfg.auth.mode = AuthMode::Disabled;
         cfg.security.allow_unauthenticated_ingest = true;
         cfg.security.allow_unmetered_hardened = true;
@@ -3986,9 +4090,10 @@ audio_kbps = 128
         base.security.hardened = true;
         base.security.public_expose_admin = false;
         base.security.admin_bootstrap_token = Some("x".repeat(24));
+        base.observability.metrics_auth_token = Some("metrics_secret_token_1234".into());
         base.auth.mode = AuthMode::ApiKey;
         base.auth.api_keys = vec![ApiKeyEntry {
-            key: "sk-hard".into(),
+            key: "sk-hard-0123456789".into(),
             tenant_id: None,
             roles: vec!["admin".into()],
         }];
@@ -4070,9 +4175,44 @@ audio_kbps = 128
             .validate()
             .expect("redis_tls=true passes hardened validation");
 
-        let mut bad_csp = base;
+        let mut bad_csp = base.clone();
         bad_csp.security.csp_extra_media_origins =
             vec!["https://cdn.example.com; script-src 'unsafe-inline'".into()];
         assert!(bad_csp.validate().is_err());
+
+        // Redact DB URL userinfo containing `@` in passwords + query secrets.
+        let pg_at_pass =
+            "postgres://appuser:p@ss:word@db.example.com:5432/vss?sslmode=require&password=leak";
+        let redacted = redact_db_url(pg_at_pass);
+        assert!(!redacted.contains("p@ss"));
+        assert!(!redacted.contains("leak"));
+        assert!(redacted.contains("db.example.com"));
+        assert!(redacted.contains("[redacted]"));
+
+        // Hardened short secret / non-HTTPS URL / OTLP SSRF / missing metrics auth token checks.
+        let mut short_api_key = base.clone();
+        short_api_key.auth.api_keys = vec![ApiKeyEntry {
+            key: "short-key".into(),
+            tenant_id: None,
+            roles: vec!["admin".into()],
+        }];
+        assert!(short_api_key.validate().is_err());
+
+        let mut short_webhook_secret = base.clone();
+        short_webhook_secret.webhooks.secret = Some("too-short".into());
+        assert!(short_webhook_secret.validate().is_err());
+
+        let mut http_webhook = base.clone();
+        http_webhook.webhooks.url = Some("http://hooks.example.com/vss".into());
+        assert!(http_webhook.validate().is_err());
+
+        let mut metrics_no_token = base.clone();
+        metrics_no_token.observability.metrics_enabled = true;
+        metrics_no_token.observability.metrics_auth_token = None;
+        assert!(metrics_no_token.validate().is_err());
+
+        let mut otlp_imds = base;
+        otlp_imds.observability.otlp_endpoint = Some("http://169.254.169.254/v1/traces".into());
+        assert!(otlp_imds.validate().is_err());
     }
 }

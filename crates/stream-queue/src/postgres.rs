@@ -148,8 +148,8 @@ fn spawn_listener_task(pool: PgPool, signal: Arc<PgJobSignal>, cancel: Cancellat
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => return,
-                        recv = listener.recv() => match recv {
-                            Ok(_) => {
+                        recv = listener.try_recv() => match recv {
+                            Ok(Some(_)) | Ok(None) => {
                                 if let Some(sig) = weak_signal.upgrade() {
                                     sig.pending.store(true, Ordering::Release);
                                     sig.wake.notify_waiters();

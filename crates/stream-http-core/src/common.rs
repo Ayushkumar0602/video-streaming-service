@@ -292,19 +292,40 @@ pub fn spawn_control_bus_listener(
                         ready_cache.invalidate(&video_id);
                         manifest_cache.invalidate_video(&video_id);
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = storage_resolver.sync_from_store().await;
-                        let _ = runtime_policy.sync_from_store(&*metadata).await;
-                        manifest_cache.invalidate_all();
-                        if let Some(dyn_auth) = dynamic_auth(&auth) {
-                            let _ = dyn_auth.sync_from_store().await;
-                        }
+                    Ok(ClusterEvent::ControlBusResynced)
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        sync_all_control_bus_state(
+                            &storage_resolver,
+                            &runtime_policy,
+                            &metadata,
+                            &ready_cache,
+                            &manifest_cache,
+                            &auth,
+                        )
+                        .await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
     })
+}
+
+async fn sync_all_control_bus_state(
+    storage_resolver: &Arc<dyn StorageResolver>,
+    runtime_policy: &RuntimePolicyCache,
+    metadata: &Arc<dyn MetadataStore>,
+    ready_cache: &Arc<dyn ReadyStatusCache>,
+    manifest_cache: &Arc<dyn ManifestCache>,
+    auth: &Arc<dyn AuthPolicy>,
+) {
+    let _ = storage_resolver.sync_from_store().await;
+    let _ = runtime_policy.sync_from_store(&**metadata).await;
+    ready_cache.invalidate_all();
+    manifest_cache.invalidate_all();
+    if let Some(dyn_auth) = dynamic_auth(auth) {
+        let _ = dyn_auth.sync_from_store().await;
+    }
 }
 
 fn is_token_query_key(raw_key: &str) -> bool {

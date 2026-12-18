@@ -630,6 +630,13 @@ impl ReadyStatusCache for BoundedReadyStatusCache {
             inner.lru.remove(removed.seq);
         }
     }
+
+    fn invalidate_all(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.epochs.bump_all();
+        inner.entries.clear();
+        inner.lru = LruIndex::default();
+    }
 }
 
 #[cfg(test)]

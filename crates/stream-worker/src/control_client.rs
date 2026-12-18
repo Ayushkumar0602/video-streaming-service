@@ -2144,7 +2144,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         }
 
         match manifest.parsed_job_kind() {
-            DistributedJobKind::Chunk => {
+            Ok(DistributedJobKind::Chunk) => {
                 if !cmaf_only {
                     if let (Some(chunk_idx), Ok(storage)) = (
                         manifest.chunk_index,
@@ -2160,7 +2160,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                     }
                 }
             }
-            DistributedJobKind::Stitch => {
+            Ok(DistributedJobKind::Stitch) => {
                 if let Ok(storage) = self
                     .resolve_storage_for_video(&ctx_loc, ctx_tenant.as_deref())
                     .await
@@ -2176,7 +2176,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                     }
                 }
             }
-            DistributedJobKind::Full | DistributedJobKind::Split => {
+            Ok(DistributedJobKind::Full | DistributedJobKind::Split) | Err(_) => {
                 if cmaf_only {
                     match self
                         .resolve_storage_for_video(&ctx_loc, ctx_tenant.as_deref())

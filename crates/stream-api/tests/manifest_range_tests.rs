@@ -182,8 +182,9 @@ fn parse_http_range_rejects_unsatisfiable_and_malformed_headers() {
         parse_http_range("bytes=+0-5", 100),
         Err(RangeError::Malformed)
     );
+    assert_eq!(parse_http_range("bytes= 0-5", 100), Ok((0, 5)));
     assert_eq!(
-        parse_http_range("bytes= 0-5", 100),
+        parse_http_range("bytes=0 -5", 100),
         Err(RangeError::Malformed)
     );
 }

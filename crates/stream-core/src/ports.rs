@@ -19,12 +19,12 @@ use crate::{
     AdminVideoRecord, AdminWorkerRecord, ApiKeyRecord, AudioCodec, AuditEvent, AuthPolicyState,
     ChunkFanoutItem, Codec, ComputeAttachmentSpec, ComputeDispatchReceipt, ComputeDispatchRequest,
     CoreError, CoreResult, DeletionJobRecord, DeploymentManifestRecord, ExecutionLogEntry,
-    ExecutionLogFilter, ExpiredLeaseSweepReport, IdempotencyRecord, JobQueueSummary, ManifestMode,
+    ExecutionLogFilter, ExpiredLeaseSweepReport, IdempotencyRecord, ManifestMode,
     MediaEncryptionKey, MediaProbe, PackagerMode, PackagingLayout, Rendition,
     RuntimePolicySnapshot, StorageProfileInput, StorageProfileRecord, StorageProfileSettingsPatch,
     StorageProfileSummary, TenantQuotaPolicy, TenantUsageSummary, TranscodeJob,
-    UploadBacklogSummary, UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset,
-    VideoCursor, VideoLibrarySummary, VideoStatus, WebhookOutboxEntry,
+    UploadPartRecord, UploadResumptionMeta, UploadSession, VideoAsset,
+    VideoCursor, VideoStatus, WebhookOutboxEntry,
 };
 
 /// Exclusive lease guard protecting periodic distributed maintenance sweeps.
@@ -510,7 +510,7 @@ pub trait StorageBackend: Send + Sync {
         _multipart_upload_id: &str,
         _parts: &[CompletedPartSpec],
     ) -> CoreResult<()> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "multipart_presigned is not supported by this storage backend".into(),
         ))
     }
@@ -520,11 +520,15 @@ pub trait StorageBackend: Send + Sync {
         _key: &str,
         _multipart_upload_id: &str,
     ) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "abort_multipart_upload_by_key is not supported by this storage backend".into(),
+        ))
     }
     /// Reaps orphaned upload staging prefixes/objects older than `older_than_secs` on the backend.
     async fn cleanup_stale_staging(&self, _older_than_secs: u64) -> CoreResult<u64> {
-        Ok(0)
+        Err(CoreError::Unsupported(
+            "cleanup_stale_staging is not supported by this storage backend".into(),
+        ))
     }
     /// Reaps orphaned upload staging objects older than `older_than_secs`, skipping keys matching
     /// any prefix in `protected_prefixes` (e.g. active resumable upload prefixes).
@@ -618,7 +622,9 @@ pub trait MetadataStore: Send + Sync {
         _video_id: &str,
         _storyboard_key: Option<&str>,
     ) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "set_storyboard_key is not supported on this metadata store".into(),
+        ))
     }
     async fn set_video_encryption_mode(
         &self,
@@ -693,10 +699,14 @@ pub trait MetadataStore: Send + Sync {
         _tenant_scope: &str,
         _idempotency_key: &str,
     ) -> CoreResult<Option<IdempotencyRecord>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "idempotency registry is not supported on this metadata store".into(),
+        ))
     }
     async fn put_idempotency_record(&self, _record: &IdempotencyRecord) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "idempotency registry is not supported on this metadata store".into(),
+        ))
     }
     async fn create_video_idempotent(
         &self,
@@ -724,20 +734,28 @@ pub trait MetadataStore: Send + Sync {
         _now: DateTime<Utc>,
         _limit: u32,
     ) -> CoreResult<u64> {
-        Ok(0)
+        Err(CoreError::Unsupported(
+            "idempotency pruning is not supported on this metadata store".into(),
+        ))
     }
     async fn enqueue_webhook_outbox(&self, _entry: &WebhookOutboxEntry) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "webhook_outbox is not supported on this metadata store".into(),
+        ))
     }
     async fn claim_due_webhook_outbox(
         &self,
         _now: DateTime<Utc>,
         _limit: u32,
     ) -> CoreResult<Vec<WebhookOutboxEntry>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "webhook_outbox is not supported on this metadata store".into(),
+        ))
     }
     async fn mark_webhook_delivered(&self, _id: &str, _lease_token: &str) -> CoreResult<bool> {
-        Ok(true)
+        Err(CoreError::Unsupported(
+            "webhook_outbox is not supported on this metadata store".into(),
+        ))
     }
     async fn reschedule_webhook_outbox(
         &self,
@@ -748,16 +766,22 @@ pub trait MetadataStore: Send + Sync {
         _last_error: &str,
         _dead_letter: bool,
     ) -> CoreResult<bool> {
-        Ok(true)
+        Err(CoreError::Unsupported(
+            "webhook_outbox is not supported on this metadata store".into(),
+        ))
     }
     /// Verifies database connectivity for readiness probes.
     async fn health_check(&self) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "health_check is not implemented on this metadata store".into(),
+        ))
     }
 
     /// Appends an immutable control-plane security/mutation audit record.
     async fn record_audit_event(&self, _event: &AuditEvent) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "audit_events is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists newest-first audit events, optionally filtered to `tenant_id`.
@@ -766,17 +790,23 @@ pub trait MetadataStore: Send + Sync {
         _tenant_id: Option<&str>,
         _limit: u32,
     ) -> CoreResult<Vec<AuditEvent>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "audit_events is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists persisted multi-tenant/global storage profiles ordered by creation time.
     async fn list_storage_profiles(&self) -> CoreResult<Vec<StorageProfileRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "storage_profiles registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Loads a persisted storage profile by ID.
     async fn get_storage_profile(&self, _id: &str) -> CoreResult<Option<StorageProfileRecord>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "storage_profiles registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Creates or atomically updates a storage profile with optional optimistic CAS `expected_version`.
@@ -785,7 +815,7 @@ pub trait MetadataStore: Send + Sync {
         _profile: &StorageProfileRecord,
         _expected_version: Option<i64>,
     ) -> CoreResult<StorageProfileRecord> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "storage_profiles registry is not supported on this metadata store".into(),
         ))
     }
@@ -796,14 +826,16 @@ pub trait MetadataStore: Send + Sync {
         _id: &str,
         _tenant_id: Option<&str>,
     ) -> CoreResult<StorageProfileRecord> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "storage_profiles registry is not supported on this metadata store".into(),
         ))
     }
 
     /// Deletes a persisted storage profile by ID, returning `true` if a row existed.
     async fn delete_storage_profile(&self, _id: &str) -> CoreResult<bool> {
-        Ok(false)
+        Err(CoreError::Unsupported(
+            "storage_profiles registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists declarative platform deployment manifest revisions ordered newest-first.
@@ -811,7 +843,9 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _limit: u32,
     ) -> CoreResult<Vec<DeploymentManifestRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "deployment_manifests registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Loads a specific deployment manifest revision by version.
@@ -819,12 +853,16 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _version: i64,
     ) -> CoreResult<Option<DeploymentManifestRecord>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "deployment_manifests registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Loads the currently active deployment manifest revision.
     async fn get_active_deployment_manifest(&self) -> CoreResult<Option<DeploymentManifestRecord>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "deployment_manifests registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Persists a new active deployment manifest revision (marking prior active revisions superseded).
@@ -834,7 +872,7 @@ pub trait MetadataStore: Send + Sync {
         _manifest_yaml: &str,
         _applied_by: Option<&str>,
     ) -> CoreResult<DeploymentManifestRecord> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "deployment_manifests registry is not supported on this metadata store".into(),
         ))
     }
@@ -845,14 +883,16 @@ pub trait MetadataStore: Send + Sync {
         _version: i64,
         _applied_by: Option<&str>,
     ) -> CoreResult<DeploymentManifestRecord> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "deployment_manifests rollback is not supported on this metadata store".into(),
         ))
     }
 
     /// Loads the active hot-reloadable [`RuntimePolicySnapshot`] if one has been persisted.
     async fn get_runtime_policy(&self) -> CoreResult<Option<RuntimePolicySnapshot>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "runtime_policies registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Atomically persists the active [`RuntimePolicySnapshot`], incrementing its monotonic `version`.
@@ -860,36 +900,23 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _policy: &RuntimePolicySnapshot,
     ) -> CoreResult<RuntimePolicySnapshot> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "runtime_policies registry is not supported on this metadata store".into(),
         ))
     }
 
     /// Counts live non-deleted videos referencing `storage_location`.
     async fn count_active_videos_by_storage(&self, _storage_location: &str) -> CoreResult<u64> {
-        Ok(0)
+        Err(CoreError::Unsupported(
+            "count_active_videos_by_storage is not supported on this metadata store".into(),
+        ))
     }
 
     /// Aggregates bounded O(1) queue, upload backlog, and video library telemetry for `/v1/admin/overview`.
-    async fn get_admin_overview(&self, now: DateTime<Utc>) -> CoreResult<AdminOverviewSnapshot> {
-        Ok(AdminOverviewSnapshot {
-            generated_at: now,
-            server_mode: String::new(),
-            database_backend: "unknown".to_string(),
-            active_default_storage: String::new(),
-            queue: JobQueueSummary::default(),
-            uploads: UploadBacklogSummary::default(),
-            videos: VideoLibrarySummary::default(),
-            staging_pressure_active: false,
-            cost_hints: Vec::new(),
-            runtime_policy_version: None,
-            zombie_leases: 0,
-            online_workers: 0,
-            deletion_pending: 0,
-            deletion_dead_letter: 0,
-            outbox_pending: 0,
-            outbox_failed: 0,
-        })
+    async fn get_admin_overview(&self, _now: DateTime<Utc>) -> CoreResult<AdminOverviewSnapshot> {
+        Err(CoreError::Unsupported(
+            "get_admin_overview is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists up to `limit` (clamped `1..=200`) transcode jobs newest-first, optionally filtered by status.
@@ -898,7 +925,9 @@ pub trait MetadataStore: Send + Sync {
         _status_filter: Option<&str>,
         _limit: u32,
     ) -> CoreResult<Vec<AdminJobRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "list_admin_jobs is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists up to `limit` transcode jobs belonging directly to `video_id` newest-first.
@@ -923,46 +952,58 @@ pub trait MetadataStore: Send + Sync {
     /// Resets a `failed` or `cancelled` job back to `queued` and its parent video to `processing` (`queued_for_retry`).
     async fn retry_admin_job(
         &self,
-        job_id: &str,
+        _job_id: &str,
         _now: DateTime<Utc>,
     ) -> CoreResult<AdminJobRecord> {
-        Err(CoreError::NotFound(format!("job '{job_id}'")))
+        Err(CoreError::Unsupported(
+            "retry_admin_job is not supported on this metadata store".into(),
+        ))
     }
 
     /// Transitions a `queued` or `running` job to `cancelled` atomically.
     async fn cancel_admin_job(
         &self,
-        job_id: &str,
+        _job_id: &str,
         _now: DateTime<Utc>,
     ) -> CoreResult<AdminJobRecord> {
-        Err(CoreError::NotFound(format!("job '{job_id}'")))
+        Err(CoreError::Unsupported(
+            "cancel_admin_job is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists all persisted dynamic API keys newest-first (never returns plaintext keys).
     async fn list_api_keys(&self) -> CoreResult<Vec<ApiKeyRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "api_keys registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Persists a newly generated dynamic API key record.
     async fn create_api_key(&self, _record: &ApiKeyRecord) -> CoreResult<()> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "api_keys registry is not supported on this metadata store".into(),
         ))
     }
 
     /// Marks an API key `revoked_at = now` if not already revoked; returns `true` if updated.
     async fn revoke_api_key(&self, _id: &str, _now: DateTime<Utc>) -> CoreResult<bool> {
-        Ok(false)
+        Err(CoreError::Unsupported(
+            "api_keys registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Updates `last_used_at` timestamp for an authenticated API key.
     async fn touch_api_key_last_used(&self, _id: &str, _now: DateTime<Utc>) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "api_keys registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Loads persisted access-control policy (`auth_policy_state`), if configured dynamically.
     async fn get_auth_policy_state(&self) -> CoreResult<Option<AuthPolicyState>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "auth_policy_state is not supported on this metadata store".into(),
+        ))
     }
 
     /// Atomically persists dynamic access-control policy and increments its `version`.
@@ -970,14 +1011,16 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _policy: &AuthPolicyState,
     ) -> CoreResult<AuthPolicyState> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "auth_policy_state is not supported on this metadata store".into(),
         ))
     }
 
     /// Saves fingerprint/multipart/retention metadata for an upload session.
     async fn save_upload_resumption_meta(&self, _meta: &UploadResumptionMeta) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "upload_resumption_meta is not supported on this metadata store".into(),
+        ))
     }
 
     /// Loads fingerprint/multipart/retention metadata attached to `upload_id`.
@@ -985,7 +1028,9 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _upload_id: &str,
     ) -> CoreResult<Option<UploadResumptionMeta>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "upload_resumption_meta is not supported on this metadata store".into(),
+        ))
     }
 
     /// Finds the most recent active/resumable upload matching `(tenant_id, upload_fingerprint, total_bytes)`.
@@ -996,7 +1041,9 @@ pub trait MetadataStore: Send + Sync {
         _total_bytes: u64,
         _now: DateTime<Utc>,
     ) -> CoreResult<Option<UploadSession>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "find_resumable_upload is not supported on this metadata store".into(),
+        ))
     }
 
     /// Extends upload chunk retention (`last_activity_at` + `expires_at`) on chunk progress.
@@ -1006,12 +1053,16 @@ pub trait MetadataStore: Send + Sync {
         _last_activity_at: DateTime<Utc>,
         _expires_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "touch_upload_activity is not supported on this metadata store".into(),
+        ))
     }
 
     /// Upserts a completed multipart part record (`(upload_id, part_number)` idempotent).
     async fn upsert_multipart_part(&self, _part: &UploadPartRecord) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "upload_parts is not supported on this metadata store".into(),
+        ))
     }
 
     /// Upserts multiple multipart part records in a single batch/transaction.
@@ -1033,7 +1084,9 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _now: DateTime<Utc>,
     ) -> CoreResult<Option<DeletionJobRecord>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "deletion_outbox is not supported on this metadata store".into(),
+        ))
     }
 
     /// Marks a deletion job `completed`, records reclaimed bytes, and finalizes the video row to `deleted`.
@@ -1044,7 +1097,9 @@ pub trait MetadataStore: Send + Sync {
         _reclaimed_bytes: u64,
         _finished_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "deletion_outbox is not supported on this metadata store".into(),
+        ))
     }
 
     /// Fenced deletion completion verifying `status = 'processing'` and `attempts = expected_attempts`.
@@ -1068,7 +1123,9 @@ pub trait MetadataStore: Send + Sync {
         _next_retry_at: DateTime<Utc>,
         _updated_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "deletion_outbox is not supported on this metadata store".into(),
+        ))
     }
 
     /// Fenced deletion retry scheduling verifying `status = 'processing'` and `attempts = expected_attempts`.
@@ -1119,12 +1176,16 @@ pub trait MetadataStore: Send + Sync {
         _now: DateTime<Utc>,
         _limit: u32,
     ) -> CoreResult<Vec<String>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "list_active_upload_ids is not supported on this metadata store".into(),
+        ))
     }
 
     /// Upserts a live worker heartbeat snapshot for `/v1/admin/workers` and fleet telemetry.
     async fn upsert_worker_heartbeat(&self, _worker: &AdminWorkerRecord) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "upsert_worker_heartbeat is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists worker heartbeats ordered newest-first, flagging entries older than `stale_after_secs`.
@@ -1134,12 +1195,16 @@ pub trait MetadataStore: Send + Sync {
         _stale_after_secs: i64,
         _limit: u32,
     ) -> CoreResult<Vec<AdminWorkerRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "list_active_workers is not supported on this metadata store".into(),
+        ))
     }
 
     /// Persists a cross-node execution/error log entry into `execution_logs`.
     async fn append_execution_log(&self, _entry: &ExecutionLogEntry) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "execution_logs is not supported on this metadata store".into(),
+        ))
     }
 
     /// Queries persisted `execution_logs` ordered newest-first matching optional filters.
@@ -1147,12 +1212,16 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _filter: &ExecutionLogFilter,
     ) -> CoreResult<Vec<ExecutionLogEntry>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "execution_logs is not supported on this metadata store".into(),
+        ))
     }
 
     /// Deletes persisted `execution_logs` older than `cutoff`, returning rows deleted.
     async fn prune_execution_logs(&self, _cutoff: DateTime<Utc>) -> CoreResult<u64> {
-        Ok(0)
+        Err(CoreError::Unsupported(
+            "execution_logs is not supported on this metadata store".into(),
+        ))
     }
 
     /// Merges a stage duration (`stage -> duration_ms`) into `videos.stage_timings_json`.
@@ -1163,12 +1232,16 @@ pub trait MetadataStore: Send + Sync {
         _duration_ms: u64,
         _updated_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "record_video_stage_timing is not supported on this metadata store".into(),
+        ))
     }
 
     /// Returns serialized `videos.stage_timings_json` for a video.
     async fn get_video_stage_timings(&self, _video_id: &str) -> CoreResult<String> {
-        Ok("{}".to_string())
+        Err(CoreError::Unsupported(
+            "get_video_stage_timings is not supported on this metadata store".into(),
+        ))
     }
 
     /// Updates client-reported upload progress (`received_bytes`, `progress_pct`) for live tracking.
@@ -1181,7 +1254,9 @@ pub trait MetadataStore: Send + Sync {
         _now: DateTime<Utc>,
         _expires_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "update_upload_client_progress is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists upload sessions with progress/stall/expiry indicators for `/v1/admin/uploads`.
@@ -1191,7 +1266,9 @@ pub trait MetadataStore: Send + Sync {
         _limit: u32,
         _now: DateTime<Utc>,
     ) -> CoreResult<Vec<AdminUploadRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "list_admin_uploads is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists video assets with operational telemetry and stage timings for `/v1/admin/videos`.
@@ -1200,7 +1277,9 @@ pub trait MetadataStore: Send + Sync {
         _status_filter: Option<&str>,
         _limit: u32,
     ) -> CoreResult<Vec<AdminVideoRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "list_admin_videos is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists deletion outbox jobs newest-first for `/v1/admin/deletions`.
@@ -1209,16 +1288,20 @@ pub trait MetadataStore: Send + Sync {
         _status_filter: Option<&str>,
         _limit: u32,
     ) -> CoreResult<Vec<DeletionJobRecord>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "list_admin_deletions is not supported on this metadata store".into(),
+        ))
     }
 
     /// Re-queues a `failed` or `dead_letter` deletion job immediately for `/v1/admin/deletions/{id}/retry`.
     async fn retry_admin_deletion(
         &self,
-        deletion_id: &str,
+        _deletion_id: &str,
         _now: DateTime<Utc>,
     ) -> CoreResult<DeletionJobRecord> {
-        Err(CoreError::NotFound(format!("deletion '{deletion_id}'")))
+        Err(CoreError::Unsupported(
+            "retry_admin_deletion is not supported on this metadata store".into(),
+        ))
     }
 
     /// Lists webhook outbox entries newest-first for `/v1/admin/webhooks/outbox`.
@@ -1227,16 +1310,20 @@ pub trait MetadataStore: Send + Sync {
         _status_filter: Option<&str>,
         _limit: u32,
     ) -> CoreResult<Vec<WebhookOutboxEntry>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "list_admin_outbox is not supported on this metadata store".into(),
+        ))
     }
 
     /// Re-queues a `failed` or `delivered` webhook outbox entry for replay.
     async fn replay_admin_outbox(
         &self,
-        outbox_id: &str,
+        _outbox_id: &str,
         _now: DateTime<Utc>,
     ) -> CoreResult<WebhookOutboxEntry> {
-        Err(CoreError::NotFound(format!("outbox '{outbox_id}'")))
+        Err(CoreError::Unsupported(
+            "replay_admin_outbox is not supported on this metadata store".into(),
+        ))
     }
 
     /// Marks an exhausted zombie video as `failed` and enqueues an optional `video.failed` webhook.
@@ -1262,12 +1349,16 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _lock_key: i64,
     ) -> CoreResult<Option<Box<dyn MaintenanceLockGuard>>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "try_acquire_maintenance_leader is not supported on this metadata store".into(),
+        ))
     }
 
     /// Loads an explicit [`TenantQuotaPolicy`] row for `tenant_id` (`"*"` for global default).
     async fn get_tenant_quota(&self, _tenant_id: &str) -> CoreResult<Option<TenantQuotaPolicy>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "tenant_quotas registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Resolves the effective [`TenantQuotaPolicy`] for `tenant_id`, falling back to `"*"` if present.
@@ -1285,7 +1376,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Lists all configured [`TenantQuotaPolicy`] rows ordered by `tenant_id`.
     async fn list_tenant_quotas(&self) -> CoreResult<Vec<TenantQuotaPolicy>> {
-        Ok(Vec::new())
+        Err(CoreError::Unsupported(
+            "tenant_quotas registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Creates or updates a [`TenantQuotaPolicy`] for `policy.tenant_id`.
@@ -1293,24 +1386,23 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _policy: &TenantQuotaPolicy,
     ) -> CoreResult<TenantQuotaPolicy> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "tenant_quotas registry is not supported on this metadata store".into(),
         ))
     }
 
     /// Deletes a custom [`TenantQuotaPolicy`] row for `tenant_id`, returning `true` if a row existed.
     async fn delete_tenant_quota(&self, _tenant_id: &str) -> CoreResult<bool> {
-        Ok(false)
+        Err(CoreError::Unsupported(
+            "tenant_quotas registry is not supported on this metadata store".into(),
+        ))
     }
 
     /// Computes current storage bytes, active uploads, and active jobs for `tenant_id`.
-    async fn get_tenant_usage(&self, tenant_id: &str) -> CoreResult<TenantUsageSummary> {
-        Ok(TenantUsageSummary {
-            tenant_id: tenant_id.to_string(),
-            used_storage_bytes: 0,
-            active_uploads: 0,
-            active_jobs: 0,
-        })
+    async fn get_tenant_usage(&self, _tenant_id: &str) -> CoreResult<TenantUsageSummary> {
+        Err(CoreError::Unsupported(
+            "tenant usage tracking is not supported on this metadata store".into(),
+        ))
     }
 
     /// Atomically checks the tenant's effective quota and inserts `asset` + `upload` (and optional `idempotency`),
@@ -1332,7 +1424,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Recomputes `tenant_usage_counters.used_storage_bytes` from authoritative active rows.
     async fn reconcile_tenant_usage_counters(&self, _now: DateTime<Utc>) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "reconcile_tenant_usage_counters is not supported on this metadata store".into(),
+        ))
     }
 
     /// Atomically verifies the active worker lease and commits all video completion artifacts,
@@ -1341,7 +1435,7 @@ pub trait MetadataStore: Send + Sync {
         &self,
         _input: &FinalizeVideoCompletion<'_>,
     ) -> CoreResult<()> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "finalize_leased_video_artifacts is not supported on this metadata store".into(),
         ))
     }
@@ -1399,11 +1493,15 @@ pub trait JobQueue: Send + Sync {
         _worker_id: &str,
         _lease_secs: i64,
     ) -> CoreResult<Option<TranscodeJob>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "claim_job_by_id is not supported on this job queue".into(),
+        ))
     }
     /// Looks up a single durable job record by `job_id` without modifying its lease state.
     async fn get_job(&self, _job_id: &str) -> CoreResult<Option<TranscodeJob>> {
-        Ok(None)
+        Err(CoreError::Unsupported(
+            "get_job is not supported on this job queue".into(),
+        ))
     }
     async fn heartbeat(&self, job_id: &str, worker_id: &str, lease_secs: i64) -> CoreResult<()>;
     /// Renews the worker lease for `job_id` and checks whether the parent video was deleted or
@@ -1477,7 +1575,9 @@ pub trait JobQueue: Send + Sync {
     /// Releases a claimed lease cleanly back to `pending` (for SIGTERM / Spot / disk deferral)
     /// without consuming a retry attempt.
     async fn release_lease(&self, _job_id: &str, _worker_id: &str) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::Unsupported(
+            "release_lease is not supported on this job queue".into(),
+        ))
     }
     /// Releases a claimed lease cleanly back to `pending`, deferring re-claim by `delay`.
     async fn release_lease_after(
@@ -1510,7 +1610,9 @@ pub trait JobQueue: Send + Sync {
         _now: DateTime<Utc>,
         _retry_after_secs: i64,
     ) -> CoreResult<ExpiredLeaseSweepReport> {
-        Ok(ExpiredLeaseSweepReport::default())
+        Err(CoreError::Unsupported(
+            "reclaim_or_deadletter_expired_leases is not supported on this job queue".into(),
+        ))
     }
 
     /// Atomically transitions a leased `'full'`/`'split'` parent job to `'completed'` (`job_kind = 'split'`)
@@ -1523,7 +1625,7 @@ pub trait JobQueue: Send + Sync {
         _parent_meta_json: Option<&str>,
         _chunks: &[ChunkFanoutItem],
     ) -> CoreResult<Vec<TranscodeJob>> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "distributed chunk fan-out is not supported on this job queue".into(),
         ))
     }
@@ -1557,7 +1659,7 @@ pub trait JobQueue: Send + Sync {
         _expected_attempt: u32,
         _chunk_meta_json: &str,
     ) -> CoreResult<Option<TranscodeJob>> {
-        Err(CoreError::Validation(
+        Err(CoreError::Unsupported(
             "distributed chunk fan-in is not supported on this job queue".into(),
         ))
     }
@@ -2223,31 +2325,17 @@ pub struct OsStagingDiskProbe;
 
 impl StagingDiskProbe for OsStagingDiskProbe {
     fn free_bytes(&self, path: &Path) -> CoreResult<u64> {
-        let probe_path = existing_ancestor(path);
+        let probe_path = existing_ancestor(path).ok_or_else(|| {
+            CoreError::Storage(format!(
+                "staging directory '{}' has no existing filesystem ancestor",
+                path.display()
+            ))
+        })?;
         #[cfg(unix)]
         {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-
-            let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
-                CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
-            })?;
-            // SAFETY: `c_path` is a valid NUL-terminated CString pointing to an existing directory
-            // ancestor, `stat` is a C POD struct zero-initialized on the stack, and return code
-            // `rc == 0` is checked immediately before reading any fields.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(CoreError::Storage(format!(
-                    "statvfs failed on staging directory '{}': {err}",
-                    probe_path.display()
-                )));
-            }
+            let stat = statvfs_for_path(probe_path)?;
             #[allow(clippy::unnecessary_cast)]
-            let block_size = (stat.f_frsize as u64).max(stat.f_bsize as u64);
+            let block_size = statvfs_block_size(stat.f_frsize as u64, stat.f_bsize as u64);
             #[allow(clippy::unnecessary_cast)]
             let avail_blocks = stat.f_bavail as u64;
             Ok(block_size.saturating_mul(avail_blocks))
@@ -2260,24 +2348,17 @@ impl StagingDiskProbe for OsStagingDiskProbe {
     }
 
     fn total_bytes(&self, path: &Path) -> CoreResult<u64> {
-        let probe_path = existing_ancestor(path);
+        let probe_path = existing_ancestor(path).ok_or_else(|| {
+            CoreError::Storage(format!(
+                "staging directory '{}' has no existing filesystem ancestor",
+                path.display()
+            ))
+        })?;
         #[cfg(unix)]
         {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-
-            let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
-                CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
-            })?;
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-            if rc != 0 {
-                return Ok(0);
-            }
+            let stat = statvfs_for_path(probe_path)?;
             #[allow(clippy::unnecessary_cast)]
-            let block_size = (stat.f_frsize as u64).max(stat.f_bsize as u64);
+            let block_size = statvfs_block_size(stat.f_frsize as u64, stat.f_bsize as u64);
             #[allow(clippy::unnecessary_cast)]
             let total_blocks = stat.f_blocks as u64;
             Ok(block_size.saturating_mul(total_blocks))
@@ -2290,15 +2371,51 @@ impl StagingDiskProbe for OsStagingDiskProbe {
     }
 }
 
-fn existing_ancestor(path: &Path) -> &Path {
+fn statvfs_block_size(f_frsize: u64, f_bsize: u64) -> u64 {
+    if f_frsize > 0 {
+        f_frsize
+    } else {
+        f_bsize
+    }
+}
+
+#[cfg(unix)]
+fn statvfs_for_path(probe_path: &Path) -> CoreResult<libc::statvfs> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|err| {
+        CoreError::Validation(format!("staging path contains interior NUL byte: {err}"))
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated CString pointing to an existing directory
+    // ancestor, `stat` is a C POD struct zero-initialized on the stack, and return code
+    // `rc == 0` is checked immediately before reading any fields.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(CoreError::Storage(format!(
+            "statvfs failed on staging directory '{}': {err}",
+            probe_path.display()
+        )));
+    }
+    Ok(stat)
+}
+
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
     let mut cur = path;
     while !cur.exists() {
         match cur.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
-            _ => return Path::new("."),
+            _ => return None,
         }
     }
-    cur
+    Some(cur)
 }
 
 /// Non-blocking port for pushing newly queued transcode jobs to external compute backends.
@@ -2564,5 +2681,20 @@ mod tests {
         };
         assert!(global_admin.is_global_admin());
         assert!(authorize_tenant_access(&global_admin, Some("tenant-b"), "video").is_ok());
+    }
+
+    #[test]
+    fn os_staging_disk_probe_uses_f_frsize_over_f_bsize_and_rejects_relative_missing_ancestor() {
+        // When f_bsize (64 KiB preferred I/O) exceeds f_frsize (4 KiB fragment size), POSIX
+        // statvfs counts f_bavail/f_blocks in f_frsize units.
+        assert_eq!(statvfs_block_size(4096, 65536), 4096);
+        assert_eq!(statvfs_block_size(0, 8192), 8192);
+        assert!(existing_ancestor(Path::new("nonexistent-dir-xyz/sub")).is_none());
+        assert!(OsStagingDiskProbe
+            .free_bytes(Path::new("nonexistent-dir-xyz/sub"))
+            .is_err());
+        assert!(OsStagingDiskProbe
+            .total_bytes(Path::new("nonexistent-dir-xyz/sub"))
+            .is_err());
     }
 }

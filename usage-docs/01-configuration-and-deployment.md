@@ -49,7 +49,7 @@ The repository [`Dockerfile`](../Dockerfile) pins base images by `@sha256:` dige
   - **Container `command` Trap:** Because the image already sets `ENTRYPOINT ["stream-worker"]`, ECS/Kubernetes `command` / `args` MUST pass **only flags** such as `["--mode", "worker"]` or `["--mode", "worker-once", "--claim-next"]`. Passing `["stream-worker", "--mode", "worker"]` fails immediately with `error: unexpected argument 'stream-worker' found`.
 - `all-in-one`: unified `stream-server` + `streamctl` + `/app/web/` + media toolchain (`HEALTHCHECK ["stream-server", "--healthcheck"]`).
 
-[`docker-compose.production.yml`](../docker-compose.production.yml) runs the full 3-plane PostgreSQL stack with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `10001:10001` non-root UID/GID, bounded `tmpfs` scratch mounts, and shared `STREAM_MASTER_KEY` or `[kms]` settings forwarded identically to both `control-plane` and `playback`.
+[`docker-compose.production.yml`](../docker-compose.production.yml) runs the full 3-plane PostgreSQL stack with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `10001:10001` non-root UID/GID, bounded `/tmp` `tmpfs` mounts, a disk-backed `worker_tmp` `/data/tmp` volume, and shared `STREAM_MASTER_KEY` or `[kms]` settings forwarded identically to both `control-plane` and `playback`.
 
 #### Prebuilt Images (GitHub Container Registry & AWS CodeBuild / ECR)
 - **GitHub Container Registry (GHCR):**

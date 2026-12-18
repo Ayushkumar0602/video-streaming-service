@@ -717,6 +717,55 @@ impl JobQueue for PostgresJobQueue {
         parent_meta_json: Option<&str>,
         chunks: &[ChunkFanoutItem],
     ) -> CoreResult<Vec<TranscodeJob>> {
+        retry_pg_transient(|| {
+            self.enqueue_chunk_fanout_once(
+                parent_job_id,
+                worker_id,
+                expected_attempt,
+                parent_meta_json,
+                chunks,
+            )
+        })
+        .await
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        validate_non_empty(chunk_job_id, "chunk_job_id")?;
+        validate_non_empty(worker_id, "worker_id")?;
+        if expected_attempt == 0 {
+            return Err(CoreError::Validation(
+                "expected_attempt must be at least 1".to_string(),
+            ));
+        }
+        let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
+        retry_pg_transient(|| {
+            self.try_complete_chunk_and_enqueue_stitch_once(
+                chunk_job_id,
+                worker_id,
+                expected_attempt,
+                expected_attempt_i32,
+                chunk_meta_json,
+            )
+        })
+        .await
+    }
+}
+
+impl PostgresJobQueue {
+    async fn enqueue_chunk_fanout_once(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
         validate_non_empty(parent_job_id, "parent_job_id")?;
         validate_non_empty(worker_id, "worker_id")?;
         if expected_attempt == 0 {
@@ -728,6 +777,15 @@ impl JobQueue for PostgresJobQueue {
         let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Acquire parent `videos` lock BEFORE `jobs` lock to prevent AB-BA deadlocks with deletion/GC.
+        let _ = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM videos WHERE id = (SELECT video_id FROM jobs WHERE id = $1) FOR UPDATE",
+        )
+        .bind(parent_job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
         let parent_row = sqlx::query(
             "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts, j.job_kind, v.status AS video_status
              FROM jobs j
@@ -842,35 +900,6 @@ impl JobQueue for PostgresJobQueue {
         Ok(created)
     }
 
-    async fn try_complete_chunk_and_enqueue_stitch(
-        &self,
-        chunk_job_id: &str,
-        worker_id: &str,
-        expected_attempt: u32,
-        chunk_meta_json: &str,
-    ) -> CoreResult<Option<TranscodeJob>> {
-        validate_non_empty(chunk_job_id, "chunk_job_id")?;
-        validate_non_empty(worker_id, "worker_id")?;
-        if expected_attempt == 0 {
-            return Err(CoreError::Validation(
-                "expected_attempt must be at least 1".to_string(),
-            ));
-        }
-        let expected_attempt_i32 = u32_to_i32(expected_attempt, "expected_attempt")?;
-        retry_pg_transient(|| {
-            self.try_complete_chunk_and_enqueue_stitch_once(
-                chunk_job_id,
-                worker_id,
-                expected_attempt,
-                expected_attempt_i32,
-                chunk_meta_json,
-            )
-        })
-        .await
-    }
-}
-
-impl PostgresJobQueue {
     async fn reclaim_or_deadletter_expired_leases_once(
         &self,
         now: DateTime<Utc>,

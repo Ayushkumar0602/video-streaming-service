@@ -134,7 +134,10 @@ function updateLivePulseBar(overview) {
   el('pulse-outbox-btn')?.classList.toggle('pulse-alert', outFailed > 0);
 }
 
-async function refreshCoreTelemetry(reqSeq = state.refreshSeq) {
+async function refreshCoreTelemetry(
+  reqSeq = state.refreshSeq,
+  { allowPendingAuth = false } = {},
+) {
   const [overview, jobs, storageStatus, uploadsRes, workersRes] = await Promise.allSettled([
     api.getOverview(),
     api.listJobs('', 40),
@@ -142,10 +145,11 @@ async function refreshCoreTelemetry(reqSeq = state.refreshSeq) {
     api.listUploads('active', 12),
     api.listWorkers(100),
   ]);
-  if (reqSeq !== state.refreshSeq || !state.authenticated) return false;
+  if (reqSeq !== state.refreshSeq) return false;
   if (overview.status !== 'fulfilled') {
     throw overview.reason;
   }
+  if (!allowPendingAuth && !state.authenticated) return false;
   const ov = overview.value;
   state.overview = ov;
   if (jobs.status === 'fulfilled') state.jobs = jobs.value || [];
@@ -220,7 +224,7 @@ async function signIn(apiBase, token, remember) {
 
   try {
     await loadWhoamiAndPermissions();
-    await refreshCoreTelemetry();
+    await refreshCoreTelemetry(state.refreshSeq, { allowPendingAuth: true });
     saveStoredSession(state.rememberSession, state.apiBase, state.token);
     state.authenticated = true;
     el('login-token').value = '';

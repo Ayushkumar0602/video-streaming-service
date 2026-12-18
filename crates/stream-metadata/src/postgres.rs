@@ -2353,40 +2353,10 @@ impl MetadataStore for PostgresMetadataStore {
         reclaimed_bytes: u64,
         finished_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        let mut tx = self.begin_tx().await?;
-        let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
-
-        let res = sqlx::query(
-            "UPDATE deletion_jobs
-             SET status = 'completed',
-                 reclaimed_bytes = $1,
-                 last_error = NULL,
-                 updated_at = $2
-             WHERE id = $3 AND status NOT IN ('completed', 'dead_letter')",
-        )
-        .bind(reclaimed_i64)
-        .bind(finished_at)
-        .bind(job_id)
-        .execute(&mut *tx)
+        retry_pg_transient(|| {
+            self.complete_deletion_job_once(job_id, video_id, reclaimed_bytes, None, finished_at)
+        })
         .await
-        .map_err(map_sqlx_err)?;
-
-        if res.rows_affected() == 1 {
-            sqlx::query(
-                "UPDATE videos
-                 SET status = 'deleted',
-                     updated_at = $1
-                 WHERE id = $2",
-            )
-            .bind(finished_at)
-            .bind(video_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        }
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
     }
 
     async fn complete_deletion_job_fenced(
@@ -2397,45 +2367,16 @@ impl MetadataStore for PostgresMetadataStore {
         expected_attempts: u32,
         finished_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        let mut tx = self.begin_tx().await?;
-        let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
-        let expected_i32 = u32_to_i32(expected_attempts, "expected_attempts")?;
-
-        let updated = sqlx::query(
-            "UPDATE deletion_jobs
-             SET status = 'completed',
-                 reclaimed_bytes = $1,
-                 last_error = NULL,
-                 updated_at = $2
-             WHERE id = $3 AND status = 'processing' AND attempts = $4",
-        )
-        .bind(reclaimed_i64)
-        .bind(finished_at)
-        .bind(job_id)
-        .bind(expected_i32)
-        .execute(&mut *tx)
+        retry_pg_transient(|| {
+            self.complete_deletion_job_once(
+                job_id,
+                video_id,
+                reclaimed_bytes,
+                Some(expected_attempts),
+                finished_at,
+            )
+        })
         .await
-        .map_err(map_sqlx_err)?;
-        if updated.rows_affected() != 1 {
-            return Err(CoreError::Conflict(format!(
-                "deletion job '{job_id}' attempt {expected_attempts} lease expired or state changed"
-            )));
-        }
-
-        sqlx::query(
-            "UPDATE videos
-             SET status = 'deleted',
-                 updated_at = $1
-             WHERE id = $2",
-        )
-        .bind(finished_at)
-        .bind(video_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
     }
 
     async fn fail_deletion_job(
@@ -3519,6 +3460,86 @@ impl PostgresMetadataStore {
 }
 
 impl PostgresMetadataStore {
+    async fn complete_deletion_job_once(
+        &self,
+        job_id: &str,
+        video_id: &str,
+        reclaimed_bytes: u64,
+        expected_attempts: Option<u32>,
+        finished_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let mut tx = self.begin_tx().await?;
+        let reclaimed_i64 = u64_to_i64(reclaimed_bytes, "reclaimed_bytes")?;
+        let expected_i32 = expected_attempts
+            .map(|att| u32_to_i32(att, "expected_attempts"))
+            .transpose()?;
+
+        // Lock parent `videos` row BEFORE `deletion_jobs` to maintain canonical `videos -> child` lock order.
+        let _ = sqlx::query_scalar::<_, String>("SELECT id FROM videos WHERE id = $1 FOR UPDATE")
+            .bind(video_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        let rows_affected = if let Some(expected_attempt_i32) = expected_i32 {
+            let updated = sqlx::query(
+                "UPDATE deletion_jobs
+                 SET status = 'completed',
+                     reclaimed_bytes = $1,
+                     last_error = NULL,
+                     updated_at = $2
+                 WHERE id = $3 AND status = 'processing' AND attempts = $4",
+            )
+            .bind(reclaimed_i64)
+            .bind(finished_at)
+            .bind(job_id)
+            .bind(expected_attempt_i32)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            if updated.rows_affected() != 1 {
+                return Err(CoreError::Conflict(format!(
+                    "deletion job '{job_id}' attempt {} lease expired or state changed",
+                    expected_attempts.unwrap_or_default()
+                )));
+            }
+            1
+        } else {
+            sqlx::query(
+                "UPDATE deletion_jobs
+                 SET status = 'completed',
+                     reclaimed_bytes = $1,
+                     last_error = NULL,
+                     updated_at = $2
+                 WHERE id = $3 AND status NOT IN ('completed', 'dead_letter')",
+            )
+            .bind(reclaimed_i64)
+            .bind(finished_at)
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .rows_affected()
+        };
+
+        if rows_affected == 1 {
+            sqlx::query(
+                "UPDATE videos
+                 SET status = 'deleted',
+                     updated_at = $1
+                 WHERE id = $2",
+            )
+            .bind(finished_at)
+            .bind(video_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
     async fn retry_admin_job_once(
         &self,
         job_id: &str,

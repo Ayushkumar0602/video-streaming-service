@@ -130,9 +130,21 @@ def http_json(
     return status, json.loads(raw.decode("utf-8")) if raw else None
 
 
-def download_source(base_url: str, manifest: dict[str, Any], dest: Path, max_bytes: int = 64 * 1024**3) -> None:
+def _ensure_not_cancelled(cancel_ev: threading.Event | None, detail: str) -> None:
+    if _SHUTDOWN_REQUESTED.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+        raise JobCancelledError(detail)
+
+
+def download_source(
+    base_url: str,
+    manifest: dict[str, Any],
+    dest: Path,
+    max_bytes: int = 64 * 1024**3,
+    cancel_ev: threading.Event | None = None,
+) -> None:
     job_id = validate_safe_id(str(manifest["job_id"]), "job_id")
     job_token = str(manifest["lease_token"])
+    _ensure_not_cancelled(cancel_ev, "job cancelled before source download")
     src_url = manifest.get("source_get_url")
     headers: dict[str, str] = {}
     if src_url:
@@ -144,19 +156,27 @@ def download_source(base_url: str, manifest: dict[str, Any], dest: Path, max_byt
         url = f"{base_url}/v1/internal/workers/jobs/{job_id}/source"
         headers["Authorization"] = f"Bearer {job_token}"
 
-    with _HTTP_OPENER.open(urllib.request.Request(url, headers=headers), timeout=120.0) as resp, dest.open("wb") as out:
-        cl = resp.headers.get("Content-Length")
-        if cl and cl.isdigit() and int(cl) > max_bytes:
-            raise RuntimeError(f"source Content-Length {cl} exceeds limit {max_bytes}")
-        copied = 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            copied += len(chunk)
-            if copied > max_bytes:
-                raise RuntimeError(f"source download exceeded limit {max_bytes} bytes")
-            out.write(chunk)
+    try:
+        with _HTTP_OPENER.open(urllib.request.Request(url, headers=headers), timeout=120.0) as resp, dest.open("wb") as out:
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                raise RuntimeError(f"source Content-Length {cl} exceeds limit {max_bytes}")
+            copied = 0
+            while True:
+                _ensure_not_cancelled(cancel_ev, "job cancelled during source download")
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > max_bytes:
+                    raise RuntimeError(f"source download exceeded limit {max_bytes} bytes")
+                out.write(chunk)
+    except BaseException:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def run_cmd(cmd: list[str], cancel_ev: threading.Event, timeout: float = 600.0) -> None:
@@ -172,8 +192,7 @@ def run_cmd(cmd: list[str], cancel_ev: threading.Event, timeout: float = 600.0) 
         deadline = time.monotonic() + timeout
         try:
             while proc.poll() is None:
-                if cancel_ev.is_set() or _SHUTDOWN_REQUESTED.is_set():
-                    raise JobCancelledError("job cancelled via heartbeat or worker shutdown")
+                _ensure_not_cancelled(cancel_ev, "job cancelled via heartbeat or worker shutdown")
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"command timed out: {cmd[0]}")
                 time.sleep(0.2)
@@ -268,7 +287,7 @@ def process_job(base: str, manifest: dict[str, Any], worker_id: str) -> None:
         try:
             t0 = time.monotonic()
             src = work / f"source.{ext}"
-            download_source(base, manifest, src)
+            download_source(base, manifest, src, cancel_ev=cancel_ev)
             timings["download"] = int((time.monotonic() - t0) * 1000)
             dur, src_w, src_h, has_audio = probe_video(src)
             try:
@@ -414,6 +433,14 @@ def run_self_test() -> int:
         assert exc.code == 302
     else:
         raise AssertionError("expected redirect rejection")
+    ev = threading.Event()
+    ev.set()
+    try:
+        download_source("http://127.0.0.1:8080", {"job_id": "job_1", "lease_token": "tok"}, Path("/tmp/unused"), cancel_ev=ev)
+    except JobCancelledError:
+        pass
+    else:
+        raise AssertionError("expected JobCancelledError when cancel_ev is pre-set")
     print("custom-python-worker --self-test: OK")
     return 0
 

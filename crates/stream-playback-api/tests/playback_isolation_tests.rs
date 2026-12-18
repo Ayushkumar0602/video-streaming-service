@@ -689,6 +689,34 @@ async fn warm_manifest_cache_updates_dash_mpd_prefix_signatures_after_rollover()
         .expect("mpd template should be cached");
     assert!(!cached_mpd.body.contains("sig1"));
 
+    // Verify API playback ?token= is never leaked onto CDN-routed <SegmentTemplate> URIs
+    let mpd_with_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_mpd_rollover/manifest.mpd?token=ignored.when.cdn.prefix")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mpd_with_tok.status(), StatusCode::OK);
+    let mpd_tok_text = String::from_utf8(
+        mpd_with_tok
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !mpd_tok_text.contains("token=ignored.when.cdn.prefix"),
+        "API token must not be appended to CDN-routed DASH templates: {mpd_tok_text}"
+    );
+
     signer.bucket.store(2, std::sync::atomic::Ordering::SeqCst);
 
     let mpd2 = app
@@ -716,5 +744,73 @@ async fn warm_manifest_cache_updates_dash_mpd_prefix_signatures_after_rollover()
     assert!(
         !mpd2_text.contains("sig1"),
         "served stale sig1: {mpd2_text}"
+    );
+}
+
+#[tokio::test]
+async fn auto_mode_with_prefix_signer_clamps_mpd_cache_control_ttl_to_bucket() {
+    let (_dir, mut state, storage) = setup_playback_state(true, AuthMode::Disabled, None).await;
+    let video_id = "vid_auto_ttl";
+    let mut video = VideoAsset::new_vod(
+        video_id,
+        Some("Auto TTL".into()),
+        Some("auto.mp4".into()),
+        None,
+    );
+    video.status = VideoStatus::Ready;
+    video.has_dash = true;
+    video.storage_location = "local".into();
+    let upload = UploadSession {
+        id: "up_auto_ttl".into(),
+        video_id: video_id.into(),
+        target_key: StorageKeys::raw_source(video_id, "mp4").unwrap(),
+        storage_upload_id: None,
+        total_bytes: 128,
+        received_bytes: 128,
+        completed: true,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    state.metadata.create_video(&video, &upload).await.unwrap();
+    let mpd_key = StorageKeys::cmaf_manifest_dash(video_id).unwrap();
+    let mpd_raw = r#"<?xml version="1.0" encoding="utf-8"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v_720p"><SegmentTemplate initialization="v_720p/init.mp4" media="v_720p/seg_$Number%05d$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
+    storage
+        .put_bytes(&mpd_key, bytes::Bytes::from_static(mpd_raw.as_bytes()))
+        .await
+        .unwrap();
+
+    state.config.storage.public_base_url = Some("https://cdn.example.com".to_string());
+    state.config.storage.edge_signing_mode = stream_core::EdgeSigningMode::Auto;
+    state.config.storage.signed_url_ttl_secs = 300;
+    state.url_signer = Arc::new(RolloverPrefixSigner {
+        bucket: std::sync::atomic::AtomicU64::new(1),
+    });
+    let mut policy = state.runtime_policy.get().await;
+    policy.abr_player.direct_segment_uris = true;
+    policy.edge_delivery.edge_signing_mode = Some("auto".into());
+    policy.edge_delivery.signed_url_ttl_secs = 300;
+    policy.edge_delivery.cloudfront_prefix_bucket_secs = 45;
+    state.runtime_policy.set(policy).await;
+
+    let app = build_playback_router(state);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/streams/vid_auto_ttl/manifest.mpd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cc = res
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cc.contains("max-age=22") && !cc.contains("max-age=150"),
+        "expected Auto prefix mode Cache-Control clamped to 45s bucket (half-TTL = 22s), got: {cc}"
     );
 }

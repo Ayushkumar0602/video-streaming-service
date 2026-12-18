@@ -26,16 +26,7 @@ use crate::{compute_future_ts, map_sqlx_err, validate_non_empty};
 const JOB_ENQUEUED_CHANNEL: &str = "job_enqueued";
 
 fn is_pg_transient_core_err(err: &CoreError) -> bool {
-    match err {
-        CoreError::Database(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            lower.contains("deadlock detected")
-                || lower.contains("40p01")
-                || lower.contains("40001")
-                || lower.contains("could not serialize access")
-        }
-        _ => false,
-    }
+    err.is_transient_db_error()
 }
 
 struct PgJobSignal {
@@ -88,10 +79,21 @@ impl PostgresJobQueue {
         let pool = PgPoolOptions::new()
             .max_connections(cfg.max_connections.max(1))
             .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs.max(1)))
+            .idle_timeout(Some(Duration::from_secs(300)))
+            .max_lifetime(Some(Duration::from_secs(1800)))
+            .test_before_acquire(true)
             .after_connect(move |conn, _meta| {
                 Box::pin(async move {
-                    let sql = format!("SET statement_timeout = {statement_timeout_ms}");
-                    sqlx::query(&sql).execute(conn).await.map(|_| ())
+                    sqlx::query(&format!("SET statement_timeout = {statement_timeout_ms}"))
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("SET lock_timeout = 5000")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("SET idle_in_transaction_session_timeout = 30000")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
                 })
             })
             .connect(cfg.url.trim())
@@ -382,17 +384,30 @@ impl JobQueue for PostgresJobQueue {
 
         let updated_row = sqlx::query(
             "WITH candidate AS (
-                 SELECT j.id
-                 FROM jobs j
-                 INNER JOIN videos v ON v.id = j.video_id
-                 WHERE v.status NOT IN ('deleted', 'deleting')
-                   AND j.attempts < j.max_attempts
-                   AND (
-                       (j.status = 'pending' AND j.next_run_at <= $2)
-                       OR (j.status = 'leased' AND j.lease_expires_at <= $2)
-                   )
-                 ORDER BY j.created_at ASC, j.id ASC
-                 FOR UPDATE OF j SKIP LOCKED
+                 SELECT id, created_at FROM (
+                     (SELECT j.id, j.created_at
+                      FROM jobs j
+                      INNER JOIN videos v ON v.id = j.video_id
+                      WHERE v.status NOT IN ('deleted', 'deleting')
+                        AND j.attempts < j.max_attempts
+                        AND j.status = 'pending'
+                        AND j.next_run_at <= $2
+                      ORDER BY j.created_at ASC, j.id ASC
+                      LIMIT 1
+                      FOR UPDATE OF j SKIP LOCKED)
+                     UNION ALL
+                     (SELECT j.id, j.created_at
+                      FROM jobs j
+                      INNER JOIN videos v ON v.id = j.video_id
+                      WHERE v.status NOT IN ('deleted', 'deleting')
+                        AND j.attempts < j.max_attempts
+                        AND j.status = 'leased'
+                        AND j.lease_expires_at <= $2
+                      ORDER BY j.created_at ASC, j.id ASC
+                      LIMIT 1
+                      FOR UPDATE OF j SKIP LOCKED)
+                 ) sub
+                 ORDER BY created_at ASC, id ASC
                  LIMIT 1
              )
              UPDATE jobs
@@ -906,37 +921,66 @@ impl PostgresJobQueue {
         retry_after_secs: i64,
     ) -> CoreResult<ExpiredLeaseSweepReport> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        // Acquire videos row locks in canonical ID order BEFORE locking jobs to prevent AB-BA deadlocks.
-        let _locked_videos: Vec<String> = sqlx::query_scalar(
-            "SELECT v.id
-             FROM videos v
-             WHERE EXISTS (
-                 SELECT 1 FROM jobs j
-                 WHERE j.video_id = v.id
-                   AND j.status = 'leased'
-                   AND j.lease_expires_at IS NOT NULL
-                   AND j.lease_expires_at <= $1
-             )
-             ORDER BY v.id ASC
-             FOR UPDATE OF v",
+        // Bounded candidate scan first so we never take unbounded locks on `videos` during outages.
+        let candidates = sqlx::query(
+            "SELECT id, video_id
+             FROM jobs
+             WHERE status = 'leased'
+               AND lease_expires_at IS NOT NULL
+               AND lease_expires_at <= $1
+             ORDER BY lease_expires_at ASC, id ASC
+             LIMIT 100",
         )
         .bind(now)
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        if candidates.is_empty() {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(ExpiredLeaseSweepReport::default());
+        }
+        let mut candidate_job_ids = Vec::with_capacity(candidates.len());
+        let mut candidate_video_ids = Vec::with_capacity(candidates.len());
+        for c in &candidates {
+            candidate_job_ids.push(c.try_get::<String, _>("id").map_err(map_sqlx_err)?);
+            candidate_video_ids.push(c.try_get::<String, _>("video_id").map_err(map_sqlx_err)?);
+        }
+        candidate_video_ids.sort();
+        candidate_video_ids.dedup();
+
+        // Acquire bounded videos row locks in canonical ID order BEFORE locking jobs to prevent AB-BA deadlocks.
+        let locked_videos: Vec<String> = sqlx::query_scalar(
+            "SELECT v.id
+             FROM videos v
+             WHERE v.id = ANY($1)
+             ORDER BY v.id ASC
+             FOR UPDATE OF v SKIP LOCKED",
+        )
+        .bind(&candidate_video_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if locked_videos.is_empty() {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(ExpiredLeaseSweepReport::default());
+        }
 
         let expired_rows = sqlx::query(
             "SELECT j.id, j.video_id, j.attempts, j.max_attempts, j.claimed_by,
                     j.job_kind, j.parent_job_id, v.status AS video_status
              FROM jobs j
              INNER JOIN videos v ON v.id = j.video_id
-             WHERE j.status = 'leased'
+             WHERE j.id = ANY($1)
+               AND j.video_id = ANY($2)
+               AND j.status = 'leased'
                AND j.lease_expires_at IS NOT NULL
-               AND j.lease_expires_at <= $1
+               AND j.lease_expires_at <= $3
              ORDER BY j.lease_expires_at ASC, j.id ASC
              LIMIT 100
              FOR UPDATE OF j SKIP LOCKED",
         )
+        .bind(&candidate_job_ids)
+        .bind(&locked_videos)
         .bind(now)
         .fetch_all(&mut *tx)
         .await

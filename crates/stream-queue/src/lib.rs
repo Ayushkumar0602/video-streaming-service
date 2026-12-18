@@ -1399,10 +1399,14 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> CoreError {
         sqlx::Error::Database(db_err) => {
             if db_err.is_unique_violation() {
                 CoreError::Conflict(db_err.message().to_string())
+            } else if let Some(code) = db_err.code() {
+                CoreError::Database(format!("[SQLSTATE:{code}] {}", db_err.message()))
             } else {
                 CoreError::Database(db_err.message().to_string())
             }
         }
+        sqlx::Error::PoolTimedOut => CoreError::Database(format!("[SQLSTATE:POOL_TIMEOUT] {err}")),
+        sqlx::Error::Io(_) => CoreError::Database(format!("[SQLSTATE:IO] {err}")),
         other => CoreError::Database(other.to_string()),
     }
 }

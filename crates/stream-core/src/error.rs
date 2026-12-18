@@ -69,6 +69,32 @@ impl CoreError {
             Self::Cancelled => "cancelled",
         }
     }
+
+    /// Returns true if this database error carries a retryable SQLSTATE or transient pool/IO marker.
+    pub fn is_transient_db_error(&self) -> bool {
+        match self {
+            Self::Database(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("[sqlstate:40p01]")
+                    || lower.contains("[sqlstate:40001]")
+                    || lower.contains("[sqlstate:55p03]")
+                    || lower.contains("[sqlstate:57p01]")
+                    || lower.contains("[sqlstate:08006]")
+                    || lower.contains("[sqlstate:08003]")
+                    || lower.contains("[sqlstate:pool_timeout]")
+                    || lower.contains("[sqlstate:io]")
+                    || lower.contains("deadlock detected")
+                    || lower.contains("40p01")
+                    || lower.contains("40001")
+                    || lower.contains("could not serialize access")
+                    || lower.contains("lock timeout")
+                    || lower.contains("canceling statement due to lock timeout")
+                    || lower.contains("pool timed out")
+                    || lower.contains("connection closed")
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Convenience result alias using [`CoreError`].

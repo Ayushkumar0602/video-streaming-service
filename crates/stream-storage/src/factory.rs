@@ -349,15 +349,18 @@ impl GcsV4SignedUrlSigner {
         bucket: impl Into<String>,
         sa_json: &str,
     ) -> CoreResult<Self> {
-        let parsed: GcsServiceAccountJson = serde_json::from_str(sa_json).map_err(|err| {
+        let mut parsed: GcsServiceAccountJson = serde_json::from_str(sa_json).map_err(|err| {
             CoreError::Validation(format!("invalid GCS service account JSON: {err}"))
         })?;
         if parsed.client_email.trim().is_empty() {
+            parsed.private_key.zeroize();
             return Err(CoreError::Validation(
                 "GCS service account JSON missing client_email".into(),
             ));
         }
-        let rsa_key = RsaPrivateKey::from_pkcs8_pem(parsed.private_key.trim()).map_err(|err| {
+        let rsa_res = RsaPrivateKey::from_pkcs8_pem(parsed.private_key.trim());
+        parsed.private_key.zeroize();
+        let rsa_key = rsa_res.map_err(|err| {
             CoreError::Validation(format!(
                 "invalid GCS service account private_key PEM: {err}"
             ))
@@ -737,10 +740,13 @@ pub(crate) fn build_custom_presigner_from_config(
                             .and_then(|path| std::fs::read_to_string(path).ok())
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
-                    });
+                    })
+                    .map(zeroize::Zeroizing::new);
                 if let Some(sa_json) = sa_json {
                     let signer = GcsV4SignedUrlSigner::from_service_account_json(
-                        endpoint, bucket, &sa_json,
+                        endpoint,
+                        bucket,
+                        sa_json.as_str(),
                     )?;
                     return Ok(Some(Arc::new(signer)));
                 }

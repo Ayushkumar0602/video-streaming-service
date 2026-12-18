@@ -285,6 +285,11 @@ async fn aws_kms_http_wrapper_signs_sigv4_and_roundtrips_envelope_secret() {
                 )
             }
             "TrentService.Decrypt" => {
+                assert_eq!(
+                    body["KeyId"].as_str(),
+                    Some("arn:aws:kms:us-west-2:123456789012:key/mock-key"),
+                    "Decrypt must pin KeyId to configured key"
+                );
                 let blob_b64 = body["CiphertextBlob"].as_str().unwrap_or_default();
                 match wrapped_srv.lock().unwrap().get(blob_b64) {
                     Some((dek_b64, expected_ctx)) if expected_ctx == &enc_ctx => (
@@ -761,10 +766,11 @@ async fn cluster_list_profiles_does_not_decrypt_or_rebuild_operators() {
         false,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_max_cached_backends(2);
 
-    // Only the 3 healthy profiles decrypted on startup; corrupt row skipped without failing.
-    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 3);
+    // Lazy loading: startup and list_profiles/sync_from_store perform 0 decrypts!
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 0);
     for _ in 0..10 {
         let listed = resolver
             .list_profiles(&TenantScope::default(), true)
@@ -772,9 +778,77 @@ async fn cluster_list_profiles_does_not_decrypt_or_rebuild_operators() {
             .unwrap();
         assert_eq!(listed.len(), 3);
     }
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 0);
+
+    // Explicit sync_from_store on unchanged rows also performs 0 decrypts!
+    resolver.sync_from_store().await.unwrap();
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 0);
+
+    // First resolve("p1") lazily decrypts p1 once; repeated resolve("p1") hits LRU cache.
+    assert!(resolver.resolve("p1").is_ok());
+    assert!(resolver.resolve("p1").is_ok());
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 1);
+
+    // Resolving p2 then p3 overflows max_cached_backends=2 and evicts p1!
+    assert!(resolver.resolve("p2").is_ok());
+    assert!(resolver.resolve("p3").is_ok());
     assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 3);
 
-    // Explicit sync_from_store on unchanged rows performs 0 decrypts!
-    resolver.sync_from_store().await.unwrap();
-    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 3);
+    assert!(resolver.resolve("p1").is_ok());
+    assert_eq!(
+        cipher.decrypt_calls.load(Ordering::SeqCst),
+        4,
+        "evicted p1 must be lazily decrypted again on next resolve"
+    );
+}
+
+#[tokio::test]
+async fn aws_kms_decrypt_rejects_mismatched_response_key_id() {
+    use stream_storage::KmsKeyWrapper;
+
+    let (base_url, _) = spawn_mock_kms_server(|_, _, headers, body| {
+        let target = headers
+            .get("x-amz-target")
+            .map(String::as_str)
+            .unwrap_or_default();
+        match target {
+            "TrentService.Decrypt" => {
+                assert_eq!(
+                    body["KeyId"].as_str(),
+                    Some("arn:aws:kms:us-west-2:123456789012:key/expected-key")
+                );
+                (
+                    StatusCode::OK,
+                    json!({
+                        "KeyId": "arn:aws:kms:us-west-2:123456789012:key/wrong-key",
+                        "Plaintext": BASE64_STANDARD.encode([7u8; 32]),
+                    }),
+                )
+            }
+            _ => (StatusCode::BAD_REQUEST, json!({})),
+        }
+    })
+    .await;
+
+    let wrapper = AwsKmsHttpWrapper::new(
+        Some(base_url),
+        "us-west-2",
+        "arn:aws:kms:us-west-2:123456789012:key/expected-key",
+        AwsKmsCredentials {
+            access_key_id: "AKIATEST123".into(),
+            secret_access_key: "sec123".into(),
+            session_token: None,
+        },
+        5,
+        true,
+    )
+    .unwrap();
+    let err = wrapper
+        .decrypt_data_key("ctx", b"opaque-blob")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("KeyId mismatch"),
+        "expected KeyId mismatch error, got {err}"
+    );
 }

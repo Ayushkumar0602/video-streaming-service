@@ -167,7 +167,7 @@ pub async fn list_videos(
     headers: HeaderMap,
     cached_scope: Option<Extension<TenantScope>>,
     Query(query): Query<ListVideosQuery>,
-) -> Result<Json<ListVideosResponse>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let scope = authorize_request(
         &state,
         &headers,
@@ -247,10 +247,13 @@ pub async fn list_videos(
         )?);
     }
 
-    Ok(Json(ListVideosResponse {
-        videos,
-        next_cursor,
-    }))
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(ListVideosResponse {
+            videos,
+            next_cursor,
+        }),
+    ))
 }
 
 /// `GET /v1/videos/{id}` returns full metadata, delivery URLs, and renditions for a video.
@@ -426,6 +429,9 @@ fn should_set_secure_playback_cookie(
     let trust_proxy = super::is_trusted_proxy_ip(peer_addr, &state.config.server.trusted_proxies);
     if !super::is_https_request(headers, uri, trust_proxy) {
         return false;
+    }
+    if state.config.security.hardened {
+        return true;
     }
 
     let header_host = headers

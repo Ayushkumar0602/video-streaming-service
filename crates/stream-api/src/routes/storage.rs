@@ -18,7 +18,8 @@ use stream_storage::{probe_storage_playback_cors, probe_storage_roundtrip};
 
 use crate::error::ApiError;
 use crate::state::{
-    authorize_admin_or_request, record_control_audit_event, require_admin_access, AuditRecordInput,
+    authorize_admin_or_request, record_control_audit_event, require_admin_access,
+    require_write_access, AuditRecordInput,
 };
 use crate::AppState;
 
@@ -330,6 +331,8 @@ pub async fn list_storage_profiles(
     .await?;
     if !state.auth.is_enforced() {
         require_admin_access(&state, &headers, &scope, "list storage profiles")?;
+    } else {
+        require_write_access(&state, &scope, "list storage profiles")?;
     }
     let registry = profile_registry(&state)?;
     let profiles = registry

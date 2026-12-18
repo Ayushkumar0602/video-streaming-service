@@ -693,6 +693,30 @@ async fn rbac_fail_closed_blocks_empty_roles_upload_mutations_and_cross_tenant_o
         .unwrap();
     assert_eq!(huge_ttl_res.status(), StatusCode::BAD_REQUEST);
 
+    // Zero ttl_days is also rejected (never silently creates a never-expiring key).
+    let zero_ttl_res = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/admin/auth/keys")
+                .header("X-Admin-Token", bootstrap)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "zero-ttl-key",
+                        "roles": ["viewer"],
+                        "tenant_id": "tenant-a",
+                        "ttl_days": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_ttl_res.status(), StatusCode::BAD_REQUEST);
+
     // Round-2 P0: A tenant-scoped caller holding the "admin" role MUST NOT bypass global admin isolation.
     let scoped_admin_a_key = "ak-scoped-admin-a";
     metadata
@@ -775,6 +799,13 @@ async fn rbac_fail_closed_blocks_empty_roles_upload_mutations_and_cross_tenant_o
         .await
         .unwrap();
     assert_eq!(list_cross.status(), StatusCode::OK);
+    assert_eq!(
+        list_cross
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let list_json = read_json(list_cross).await;
     assert!(
         list_json["videos"]

@@ -487,6 +487,13 @@ pub fn extract_forwarded_proto(
     if !trust_proxy_headers {
         return None;
     }
+    for value in headers.get_all("forwarded").iter().rev() {
+        if let Ok(raw) = value.to_str() {
+            if let Some(proto) = parse_rfc7239_forwarded_proto(raw) {
+                return Some(proto);
+            }
+        }
+    }
     for value in headers.get_all("x-forwarded-proto").iter().rev() {
         if let Ok(raw) = value.to_str() {
             for hop in raw.rsplit(',') {
@@ -497,13 +504,10 @@ pub fn extract_forwarded_proto(
                 if clean.eq_ignore_ascii_case("http") {
                     return Some("http");
                 }
-            }
-        }
-    }
-    for value in headers.get_all("forwarded").iter().rev() {
-        if let Ok(raw) = value.to_str() {
-            if let Some(proto) = parse_rfc7239_forwarded_proto(raw) {
-                return Some(proto);
+                // Stop at first invalid/unparseable rightmost hop instead of walking left into client-spoofed values.
+                if !clean.is_empty() {
+                    return None;
+                }
             }
         }
     }
@@ -578,14 +582,17 @@ async fn security_headers_middleware(
             }
         })
         .collect();
-    let frame_ancestors_val = if clean_ancestors.is_empty() {
+    let is_admin_route = path.starts_with("/admin") || path.starts_with("/v1/admin");
+    let frame_ancestors_val = if is_admin_route {
+        "'none'".to_string()
+    } else if clean_ancestors.is_empty() {
         "'self'".to_string()
     } else {
         clean_ancestors.join(" ")
     };
 
     if !headers.contains_key(header::X_FRAME_OPTIONS)
-        && (path.starts_with("/admin") || clean_ancestors.is_empty())
+        && (is_admin_route || clean_ancestors.is_empty())
     {
         headers.insert(
             header::X_FRAME_OPTIONS,
@@ -620,9 +627,19 @@ async fn security_headers_middleware(
         };
         if let Some(ref pub_url) = state.config.storage.public_base_url {
             push_origin(pub_url);
-        }
-        if let Some(ref s3_ep) = state.config.storage.s3_endpoint {
-            push_origin(s3_ep);
+        } else if let Some(ref s3_ep) = state.config.storage.s3_endpoint {
+            if let Ok(parsed) = reqwest::Url::parse(s3_ep.trim()) {
+                let is_internal_host = parsed.host_str().is_some_and(|h| {
+                    stream_core::is_loopback_host(h)
+                        || h.ends_with(".internal")
+                        || h.ends_with(".local")
+                        || h.parse::<std::net::IpAddr>()
+                            .is_ok_and(stream_core::is_forbidden_ssrf_ip)
+                });
+                if !is_internal_host {
+                    push_origin(s3_ep);
+                }
+            }
         }
         for origin in state.storage_resolver.active_storage_origins() {
             push_origin(&origin);
@@ -643,7 +660,7 @@ async fn security_headers_middleware(
             format!(" {}", origins.join(" "))
         };
         let csp = format!(
-            "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{origin_suffix}; media-src 'self' blob:{origin_suffix}; connect-src 'self'{origin_suffix}; object-src 'none'; frame-ancestors {frame_ancestors_val}"
+            "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{origin_suffix}; media-src 'self' blob:{origin_suffix}; connect-src 'self'{origin_suffix}; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors {frame_ancestors_val}"
         );
         if let Ok(val) = HeaderValue::from_str(&csp) {
             headers.insert(header::CONTENT_SECURITY_POLICY, val);
@@ -828,12 +845,13 @@ pub fn build_cors_layer_with_security(allowed_origins: &[String], hardened: bool
 
 /// Returns `true` when `/metrics` should be exposed on the public listener.
 pub fn public_metrics_exposed(config: &AppConfig) -> bool {
+    let has_token = config
+        .observability
+        .metrics_auth_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     config.security.public_expose_admin
-        || config
-            .observability
-            .metrics_auth_token
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
+        || (!config.security.hardened && config.security.admin_listen_addr.is_none() && has_token)
 }
 
 /// Response payload returned by `GET /healthz/live`.
@@ -996,5 +1014,21 @@ mod tests {
             HeaderValue::from_static(r#"proto=https;for="Hop;proto=http", for=edge;proto=http"#),
         );
         assert_eq!(extract_forwarded_proto(&headers, true), Some("http"));
+    }
+
+    #[test]
+    fn public_metrics_exposed_respects_dual_listener_hardened_isolation() {
+        let mut cfg = AppConfig::default();
+        cfg.observability.metrics_auth_token = Some("scrape-secret".into());
+        cfg.security.public_expose_admin = false;
+        cfg.security.admin_listen_addr = Some("0.0.0.0:9090".into());
+        cfg.security.hardened = true;
+        assert!(!public_metrics_exposed(&cfg));
+
+        cfg.security.admin_listen_addr = None;
+        assert!(!public_metrics_exposed(&cfg));
+
+        cfg.security.hardened = false;
+        assert!(public_metrics_exposed(&cfg));
     }
 }

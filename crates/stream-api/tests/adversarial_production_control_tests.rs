@@ -1647,6 +1647,43 @@ async fn adversarial_oidc_policy_viewer_storage_rbac_metrics_gating_and_dynamic_
         .unwrap();
     assert_eq!(viewer_del.status(), StatusCode::FORBIDDEN);
 
+    let viewer_list_profiles = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/storage/profiles")
+                .header(header::AUTHORIZATION, "Bearer viewer-t1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_list_profiles.status(), StatusCode::FORBIDDEN);
+
+    let admin_csp_resp = admin_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/admin/overview")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let admin_csp = admin_csp_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        admin_csp.contains("frame-ancestors 'none'") && !admin_csp.contains("legacy.example.com"),
+        "admin routes must force frame-ancestors 'none': {admin_csp}"
+    );
+
     // 3. PUT /v1/admin/auth/policy with mode="oidc" MUST reject IMDS SSRF (400) and accept valid HTTPS JWKS (200)!
     let bad_oidc = admin_app
         .clone()

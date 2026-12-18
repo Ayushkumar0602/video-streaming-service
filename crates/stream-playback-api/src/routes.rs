@@ -2095,11 +2095,45 @@ async fn not_found_handler() -> StatusCode {
 
 /// Builds the playback API sub-routes (`/watch/{id}` and `/v1/videos/{id}/abr-config`)
 /// with HTTP request metrics instrumentation.
+async fn rate_limit_with_prefix(
+    state: PlaybackState,
+    prefix: &'static str,
+    metric_label: &'static str,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if state.streams_rate_limiter.is_disabled() {
+        return next.run(req).await;
+    }
+
+    let client_ip = extract_client_ip(&req, state.streams_rate_limiter.trusted_proxies());
+    let key = format!("{prefix}:ip:{client_ip}");
+    if state.streams_rate_limiter.check(&key) {
+        return next.run(req).await;
+    }
+
+    state.metrics.record_rate_limit_rejected(metric_label);
+    let mut resp = json_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "playback rate limit exceeded",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 pub fn playback_api_routes(state: PlaybackState) -> Router {
     let metrics = Arc::clone(&state.metrics);
     Router::new()
         .route("/watch/{id}", get(watch_video))
         .route("/v1/videos/{id}/abr-config", get(get_video_abr_config))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            |State(st): State<PlaybackState>, req, next| async move {
+                rate_limit_with_prefix(st, "playback_api", "playback_api_ip", req, next).await
+            },
+        ))
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,
@@ -2112,25 +2146,7 @@ async fn streams_rate_limit_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if state.streams_rate_limiter.is_disabled() {
-        return next.run(req).await;
-    }
-
-    let client_ip = extract_client_ip(&req, state.streams_rate_limiter.trusted_proxies());
-    let key = format!("streams:ip:{client_ip}");
-    if state.streams_rate_limiter.check(&key) {
-        return next.run(req).await;
-    }
-
-    state.metrics.record_rate_limit_rejected("streams_ip");
-    let mut resp = json_error_response(
-        StatusCode::TOO_MANY_REQUESTS,
-        "rate_limited",
-        "stream delivery rate limit exceeded",
-    );
-    resp.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    resp
+    rate_limit_with_prefix(state, "streams", "streams_ip", req, next).await
 }
 
 /// Builds the `/streams/{id}/*` delivery routes with optional high-throughput burst rate limiting
@@ -2167,16 +2183,22 @@ pub fn build_playback_router(state: PlaybackState) -> Router {
     let metrics = Arc::clone(&state.metrics);
     let expose_metrics = public_metrics_exposed(&state.config);
 
-    let mut health_router = Router::new()
+    let mut throttled_health = Router::new()
         .route("/healthz", get(playback_healthz))
-        .route("/healthz/live", get(healthz_live))
         .route("/healthz/ready", get(playback_healthz_ready));
     if expose_metrics {
-        health_router = health_router.route("/metrics", get(playback_metrics));
+        throttled_health = throttled_health.route("/metrics", get(playback_metrics));
     } else {
-        health_router = health_router.route("/metrics", any(not_found_handler));
+        throttled_health = throttled_health.route("/metrics", any(not_found_handler));
     }
-    let health_router = health_router
+    let health_router = Router::new()
+        .route("/healthz/live", get(healthz_live))
+        .merge(throttled_health.layer(middleware::from_fn_with_state(
+            state.clone(),
+            |State(st): State<PlaybackState>, req, next| async move {
+                rate_limit_with_prefix(st, "ops", "playback_ops_ip", req, next).await
+            },
+        )))
         .layer(middleware::from_fn_with_state(
             metrics,
             http_metrics_middleware,

@@ -1401,9 +1401,7 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 job_id,
                 &worker_id,
                 lease_secs,
-                self.get_context(job_id)
-                    .ok()
-                    .map(|c| c.job.attempts.max(1)),
+                self.get_context(job_id).ok().map(|c| c.job.attempts.max(1)),
                 self.get_context(job_id)
                     .ok()
                     .map(|c| c.job.dispatch_generation.max(1)),

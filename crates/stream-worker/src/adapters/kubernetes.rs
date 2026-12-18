@@ -819,6 +819,46 @@ impl ComputeExecutor for KubernetesJobExecutor {
     }
 }
 
+fn sanitize_k8s_label_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while cleaned.starts_with(['-', '_', '.']) {
+        cleaned.remove(0);
+    }
+    while cleaned.ends_with(['-', '_', '.']) {
+        cleaned.pop();
+    }
+    if cleaned == trimmed && !cleaned.is_empty() && cleaned.len() <= 63 {
+        return cleaned;
+    }
+    use sha2::Digest as _;
+    let suffix = format!(
+        "{:08x}",
+        sha2::Sha256::digest(trimmed.as_bytes())[..4]
+            .iter()
+            .fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
+    );
+    let max_prefix = 63 - 1 - suffix.len();
+    let mut prefix: String = cleaned.chars().take(max_prefix).collect();
+    while prefix.ends_with(['-', '_', '.']) {
+        prefix.pop();
+    }
+    if prefix.is_empty() {
+        format!("id-{suffix}")
+    } else {
+        format!("{prefix}-{suffix}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,45 +1109,5 @@ mod tests {
                 "{key}={v}"
             );
         }
-    }
-}
-
-fn sanitize_k8s_label_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let mut cleaned: String = trimmed
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while cleaned.starts_with(['-', '_', '.']) {
-        cleaned.remove(0);
-    }
-    while cleaned.ends_with(['-', '_', '.']) {
-        cleaned.pop();
-    }
-    if cleaned == trimmed && !cleaned.is_empty() && cleaned.len() <= 63 {
-        return cleaned;
-    }
-    use sha2::Digest as _;
-    let suffix = format!(
-        "{:08x}",
-        sha2::Sha256::digest(trimmed.as_bytes())[..4]
-            .iter()
-            .fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
-    );
-    let max_prefix = 63 - 1 - suffix.len();
-    let mut prefix: String = cleaned.chars().take(max_prefix).collect();
-    while prefix.ends_with(['-', '_', '.']) {
-        prefix.pop();
-    }
-    if prefix.is_empty() {
-        format!("id-{suffix}")
-    } else {
-        format!("{prefix}-{suffix}")
     }
 }

@@ -5,9 +5,9 @@ mod heartbeat;
 mod single_pass;
 mod uploader;
 
-use std::path::PathBuf;
 #[cfg(test)]
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,11 +29,11 @@ use crate::disk::OsStagingDiskProbe;
 use crate::orchestrator::WorkerConfig;
 use crate::CancellationRegistry;
 
-pub(crate) use heartbeat::{resolve_executor_kind, TempDirGuard};
 use heartbeat::{
     backoff_with_jitter, validate_path_segment, CancelRegistrationGuard, RunnerFailure,
     RunnerHeartbeatGuard,
 };
+pub(crate) use heartbeat::{resolve_executor_kind, TempDirGuard};
 pub use uploader::{ArtifactUploadItem, StreamArtifactUploader, StreamUploaderConfig, UploadPhase};
 
 /// Runtime configuration for [`MediaPipelineRunner`] without database or secret fields.
@@ -580,7 +580,6 @@ impl MediaPipelineRunner {
         }
     }
 
-
     async fn check_active_state(
         &self,
         manifest: &WorkerJobManifest,
@@ -767,7 +766,9 @@ mod headroom_tests {
                 _job_id: &str,
                 _req: &WorkerHeartbeatRequest,
             ) -> CoreResult<stream_core::WorkerHeartbeatResponse> {
-                Err(CoreError::Conflict("lease stolen by newer generation".into()))
+                Err(CoreError::Conflict(
+                    "lease stolen by newer generation".into(),
+                ))
             }
             async fn presign_uploads(
                 &self,
@@ -776,10 +777,19 @@ mod headroom_tests {
             ) -> CoreResult<Vec<PresignedUploadTarget>> {
                 Ok(Vec::new())
             }
-            async fn report_progress(&self, _job_id: &str, _pct: u8, _stage: &str) -> CoreResult<()> {
+            async fn report_progress(
+                &self,
+                _job_id: &str,
+                _pct: u8,
+                _stage: &str,
+            ) -> CoreResult<()> {
                 Ok(())
             }
-            async fn complete(&self, _job_id: &str, _report: &WorkerCompletionReport) -> CoreResult<()> {
+            async fn complete(
+                &self,
+                _job_id: &str,
+                _report: &WorkerCompletionReport,
+            ) -> CoreResult<()> {
                 Ok(())
             }
             async fn fail(&self, _job_id: &str, _err: &str, _retryable: bool) -> CoreResult<()> {
@@ -892,4 +902,3 @@ mod headroom_tests {
         assert_eq!(control.cleanup_calls.load(Ordering::SeqCst), 0);
     }
 }
-

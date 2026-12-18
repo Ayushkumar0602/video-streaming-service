@@ -109,7 +109,6 @@ pub async fn dry_run_manifest(
     }))
 }
 
-
 /// `POST /v1/admin/manifest/apply` validates, reconciles profiles, persists a new revision, and audits.
 pub async fn apply_manifest(
     State(state): State<AppState>,
@@ -813,7 +812,6 @@ fn parse_manifest_payload(raw_body: &str) -> Result<PlatformManifestV1, ApiError
     Ok(PlatformManifestV1::parse_yaml_or_json(trimmed)?)
 }
 
-
 pub(super) struct PersistedPolicyEvents {
     pub(super) saved_runtime: RuntimePolicySnapshot,
     pub(super) auth_policy_version: Option<i64>,
@@ -858,7 +856,10 @@ pub(super) async fn persist_runtime_policy_only(
     let prev_auth = state.runtime_policy.get().await.auth;
     let auth_policy_version =
         if state.dynamic_auth().is_some() && !auth_spec_equivalent(&policy.auth, &prev_auth) {
-            Some(super::super::auth_admin::persist_auth_policy_from_manifest(state, &policy.auth).await?)
+            Some(
+                super::super::auth_admin::persist_auth_policy_from_manifest(state, &policy.auth)
+                    .await?,
+            )
         } else {
             None
         };
@@ -888,7 +889,6 @@ async fn broadcast_persisted_policy_events(state: &AppState, events: &PersistedP
         .await;
 }
 
-
 pub(super) async fn persist_redacted_revision(
     state: &AppState,
     manifest: &PlatformManifestV1,
@@ -903,4 +903,3 @@ pub(super) async fn persist_redacted_revision(
         .save_deployment_manifest(&checksum, &yaml, applied_by.as_deref())
         .await?)
 }
-

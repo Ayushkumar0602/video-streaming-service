@@ -28,23 +28,25 @@ use crate::process::{
 };
 use crate::splitter::{
     build_audio_extract_args_with_start_offset, build_chunk_video_args_with_hw_options,
-    build_concat_list_content_in_dir, build_gop_split_args_with_reset,
-    should_split_for_probed_gop, should_split_transcode,
+    build_concat_list_content_in_dir, build_gop_split_args_with_reset, should_split_for_probed_gop,
+    should_split_transcode,
 };
 use crate::{
     can_remux_compatible_rung_with_constraints, select_encoder, AbrLadderPlanner, AbrPlan,
     DetectedEncoder, FfprobeInspector,
 };
 
-pub use concat::{
-    collect_sorted_chunks_with, collect_valid_chunks_parallel, collect_valid_chunks_parallel_with,
-    concat_rungs_parallel_with,
-};
 use concat::{
     collect_sorted_chunks, concat_rungs_parallel_with_progress, resolve_chunk_probe_concurrency,
     resolve_concat_concurrency, run_direct_cmaf_concat_job, validate_concat_rel_paths_no_symlinks,
     ChunksDirGuard, RungConcatJob,
 };
+pub use concat::{
+    collect_sorted_chunks_with, collect_valid_chunks_parallel, collect_valid_chunks_parallel_with,
+    concat_rungs_parallel_with,
+};
+#[cfg(test)]
+use ffmpeg_args::generate_storyboard_nonfatal;
 pub use ffmpeg_args::{
     build_ffmpeg_args, build_ffmpeg_args_with_hw_options, build_ffmpeg_args_with_options,
     build_remux_copy_args, build_storyboard_args, build_storyboard_vtt, build_thumbnail_args,
@@ -57,8 +59,6 @@ use ffmpeg_args::{
     generate_storyboard_nonfatal_with_timeout, plan_audio_kbps, resolve_tonemap_hdr,
     run_ffmpeg_subprocess,
 };
-#[cfg(test)]
-use ffmpeg_args::generate_storyboard_nonfatal;
 
 pub(super) const DEFAULT_AUDIO_KBPS: u32 = 128;
 pub(super) const STORYBOARD_THUMB_WIDTH: u32 = 160;
@@ -594,12 +594,8 @@ impl FfmpegTranscoder {
                 single_rung = (plan.rungs.len() == 1),
                 "remuxing compatible top H.264 rung without re-encoding"
             );
-            let remux_args = build_remux_copy_args(
-                &req.input_path,
-                &req.output_dir,
-                remux_profile,
-                remux_audio,
-            );
+            let remux_args =
+                build_remux_copy_args(&req.input_path, &req.output_dir, remux_profile, remux_audio);
             let remux_progress = if plan.rungs.len() == 1 {
                 Some((req.probe.duration_secs, &progress))
             } else {
@@ -683,9 +679,13 @@ impl FfmpegTranscoder {
             let sibling_cancel = cancel.child_token();
             let (thumb_res, storyboard_res) = tokio::join!(
                 async {
-                    let res =
-                        run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &sibling_cancel)
-                            .await;
+                    let res = run_ffmpeg_subprocess(
+                        &thumb_args,
+                        None,
+                        self.transcode_timeout,
+                        &sibling_cancel,
+                    )
+                    .await;
                     if res.is_err() {
                         sibling_cancel.cancel();
                     }

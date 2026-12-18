@@ -228,12 +228,14 @@ async fn sandbox_caps_unbounded_single_line_output() {
         );
     }
 
-    let cb_lens = seen_line_lens.lock().unwrap();
-    for &len in cb_lens.iter() {
-        assert!(
-            len <= 8 * 1024,
-            "stdout line callback must be capped at 8 KiB, got {len} bytes"
-        );
+    {
+        let cb_lens = seen_line_lens.lock().unwrap();
+        for &len in cb_lens.iter() {
+            assert!(
+                len <= 8 * 1024,
+                "stdout line callback must be capped at 8 KiB, got {len} bytes"
+            );
+        }
     }
 
     // Without a line callback, stdout accumulates up to max_stdout_bytes cleanly.

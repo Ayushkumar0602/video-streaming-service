@@ -13,8 +13,8 @@ pub use multipart::{
     complete_upload, presign_upload_parts, report_upload_progress, PresignUploadPartsRequest,
     PresignUploadPartsResponse, ReportUploadProgressRequest, ReportUploadProgressResponse,
 };
-pub use tus::{head_upload, patch_upload};
 pub(crate) use tus::{bounded_body_reader, map_stream_read_err, parse_optional_u64_header};
+pub use tus::{head_upload, patch_upload};
 
 pub(super) const TUS_VERSION: &str = "1.0.0";
 pub(super) const TUS_EXTENSIONS: &str = "creation";
@@ -87,4 +87,3 @@ pub(super) struct PutUploadResponse {
     pub(super) video_id: String,
     pub(super) status: &'static str,
 }
-

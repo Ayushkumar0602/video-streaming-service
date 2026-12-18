@@ -617,7 +617,6 @@ async fn create_video_inner(
     Ok((StatusCode::CREATED, resp_headers, Json(payload)).into_response())
 }
 
-
 pub async fn put_upload(
     State(state): State<AppState>,
     AxumPath(upload_id): AxumPath<String>,
@@ -768,7 +767,6 @@ fn parse_upload_strategy(raw: Option<&str>) -> Result<UploadStrategyKind, ApiErr
     }
 }
 
-
 fn parse_optional_upload_length(
     headers: &HeaderMap,
     max_upload_bytes: u64,
@@ -808,7 +806,6 @@ pub(super) fn parse_required_u64_header(headers: &HeaderMap, name: &str) -> Resu
         )))
     })
 }
-
 
 fn parse_upload_metadata(raw: &str) -> Result<HashMap<String, String>, ApiError> {
     let mut map = HashMap::new();

@@ -66,7 +66,10 @@ pub(super) fn ct_eq_secret(expected: &str, candidate: &str) -> bool {
     bool::from(expected_digest.ct_eq(&candidate_digest))
 }
 
-pub(super) fn verify_worker_control_bearer(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+pub(super) fn verify_worker_control_bearer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
     let secrets = resolve_worker_control_secrets(state);
     if secrets.is_empty() {
         return Err(ApiError(CoreError::Unauthorized(

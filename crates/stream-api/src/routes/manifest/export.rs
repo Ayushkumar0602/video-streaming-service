@@ -71,8 +71,6 @@ pub async fn list_revisions(
     Ok(Json(records.into_iter().map(Into::into).collect()))
 }
 
-/// `POST /v1/admin/manifest/dry-run` validates and diffs a proposed manifest without mutating state.
-
 /// `GET /v1/admin/runtime-policy` returns the active hot-reloadable runtime policy snapshot.
 pub async fn get_runtime_policy(
     State(state): State<AppState>,
@@ -90,7 +88,6 @@ pub async fn get_runtime_policy(
     let snapshot = load_effective_runtime_policy(&state).await?;
     Ok(Json(snapshot.redacted()))
 }
-
 
 async fn export_live_storage_profiles(state: &AppState) -> Option<Vec<StorageProfileManifestSpec>> {
     let reg = state.storage_resolver.as_profile_registry()?;
@@ -288,7 +285,6 @@ pub(super) fn policy_from_deployment_manifest(
     next
 }
 
-
 pub(super) fn detect_restart_required_fields(
     state: &AppState,
     deployment: Option<&PlatformManifestV1>,
@@ -372,7 +368,6 @@ pub(super) fn detect_restart_required_fields(
     fields
 }
 
-
 pub(super) fn compute_batch_diff_items(
     current: &RuntimePolicySnapshot,
     next: &RuntimePolicySnapshot,
@@ -438,8 +433,10 @@ pub(super) fn compute_batch_diff_items(
     diffs
 }
 
-
-pub(super) fn compute_manifest_diff(current: &PlatformManifestV1, next: &PlatformManifestV1) -> Vec<String> {
+pub(super) fn compute_manifest_diff(
+    current: &PlatformManifestV1,
+    next: &PlatformManifestV1,
+) -> Vec<String> {
     let mut diffs = Vec::new();
     if current.spec.compute != next.spec.compute {
         diffs.push(format!(

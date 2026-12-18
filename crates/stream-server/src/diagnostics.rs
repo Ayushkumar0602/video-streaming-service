@@ -270,7 +270,7 @@ fn redact_marker_values_ci(input: &str, marker_lower: &str) -> String {
             let inner_start = val_start + quote.len_utf8();
             let inner_rest = &input[inner_start..];
             let inner_end = inner_rest
-                .find(|c: char| c == quote || matches!(c, '\r' | '\n'))
+                .find([quote, '\r', '\n'])
                 .unwrap_or(inner_rest.len());
             out.push_str("[redacted]");
             cursor = inner_start + inner_end;
@@ -281,8 +281,7 @@ fn redact_marker_values_ci(input: &str, marker_lower: &str) -> String {
                 if enclosed_in_double_quote {
                     find_unescaped_quote_or_eol(rest)
                 } else {
-                    rest.find(|c: char| matches!(c, '\r' | '\n'))
-                        .unwrap_or(rest.len())
+                    rest.find(['\r', '\n']).unwrap_or(rest.len())
                 }
             } else {
                 rest.find(|c: char| {

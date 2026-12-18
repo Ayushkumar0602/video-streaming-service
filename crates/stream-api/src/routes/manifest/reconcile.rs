@@ -13,9 +13,7 @@ use stream_core::{
 use crate::error::ApiError;
 use crate::AppState;
 
-use super::apply::{
-    persist_redacted_revision, persist_runtime_policy_only, PersistedPolicyEvents,
-};
+use super::apply::{persist_redacted_revision, persist_runtime_policy_only, PersistedPolicyEvents};
 
 pub(super) fn collect_playback_plane_warnings(
     playback: Option<&PlaybackPlaneSpec>,
@@ -108,7 +106,6 @@ pub(super) fn auth_spec_equivalent(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("tenant_id")
 }
-
 
 fn manifest_profile_to_input(
     prof: &StorageProfileManifestSpec,
@@ -653,4 +650,3 @@ pub(super) fn tenant_quota_differs(
         || existing.max_video_duration_secs != quota.max_video_duration_secs
         || existing.max_source_pixels != quota.max_source_pixels
 }
-

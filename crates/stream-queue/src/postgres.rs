@@ -579,8 +579,16 @@ impl JobQueue for PostgresJobQueue {
         retry_after_secs: i64,
         retryable: bool,
     ) -> CoreResult<()> {
-        self.fail_with_options_inner(job_id, worker_id, error, retry_after_secs, retryable, None, None)
-            .await
+        self.fail_with_options_inner(
+            job_id,
+            worker_id,
+            error,
+            retry_after_secs,
+            retryable,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn fail_with_options_fenced(
@@ -796,8 +804,9 @@ impl PostgresJobQueue {
         let claimed_by: Option<String> = parent_row.try_get("claimed_by").map_err(map_sqlx_err)?;
         let attempts_raw: i32 = parent_row.try_get("attempts").map_err(map_sqlx_err)?;
         let max_attempts_raw: i32 = parent_row.try_get("max_attempts").map_err(map_sqlx_err)?;
-        let dispatch_generation_raw: i32 =
-            parent_row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
+        let dispatch_generation_raw: i32 = parent_row
+            .try_get("dispatch_generation")
+            .map_err(map_sqlx_err)?;
         let job_kind: String = parent_row.try_get("job_kind").map_err(map_sqlx_err)?;
         let video_id: String = parent_row.try_get("video_id").map_err(map_sqlx_err)?;
         let video_status: String = parent_row.try_get("video_status").map_err(map_sqlx_err)?;
@@ -1189,8 +1198,9 @@ impl PostgresJobQueue {
         let claimed_by: Option<String> = chunk_row.try_get("claimed_by").map_err(map_sqlx_err)?;
         let attempts_raw: i32 = chunk_row.try_get("attempts").map_err(map_sqlx_err)?;
         let max_attempts_raw: i32 = chunk_row.try_get("max_attempts").map_err(map_sqlx_err)?;
-        let dispatch_generation_raw: i32 =
-            chunk_row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
+        let dispatch_generation_raw: i32 = chunk_row
+            .try_get("dispatch_generation")
+            .map_err(map_sqlx_err)?;
         let job_kind: String = chunk_row.try_get("job_kind").map_err(map_sqlx_err)?;
         let parent_job_id: Option<String> =
             chunk_row.try_get("parent_job_id").map_err(map_sqlx_err)?;
@@ -1548,8 +1558,7 @@ impl PostgresJobQueue {
         let status: String = row.try_get("status").map_err(map_sqlx_err)?;
         let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
         let attempts: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
-        let dispatch_generation: i32 =
-            row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
+        let dispatch_generation: i32 = row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
         let attempt_mismatch = expected_attempt_i32.is_some_and(|exp| attempts != exp);
         let gen_mismatch = expected_gen_i32.is_some_and(|exp| dispatch_generation != exp);
         if status != "leased"
@@ -1738,9 +1747,7 @@ fn i32_to_u32(value: i32, field: &str) -> CoreResult<u32> {
 fn row_to_transcode_job(row: &PgRow) -> CoreResult<TranscodeJob> {
     let attempts_raw: i32 = row.try_get("attempts").map_err(map_sqlx_err)?;
     let max_attempts_raw: i32 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
-    let dispatch_generation_raw: i32 = row
-        .try_get("dispatch_generation")
-        .map_err(map_sqlx_err)?;
+    let dispatch_generation_raw: i32 = row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
     let parent_job_id: Option<String> = row.try_get("parent_job_id").unwrap_or(None);
     let job_kind: String = row
         .try_get::<String, _>("job_kind")

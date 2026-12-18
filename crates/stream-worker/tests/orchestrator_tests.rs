@@ -815,9 +815,7 @@ impl MetadataStore for InMemoryMetadata {
         Ok(saved)
     }
 
-    async fn list_storage_profiles(
-        &self,
-    ) -> CoreResult<Vec<stream_core::StorageProfileRecord>> {
+    async fn list_storage_profiles(&self) -> CoreResult<Vec<stream_core::StorageProfileRecord>> {
         Ok(Vec::new())
     }
 
@@ -850,7 +848,10 @@ impl MetadataStore for InMemoryMetadata {
         Ok(())
     }
 
-    async fn append_execution_log(&self, _entry: &stream_core::ExecutionLogEntry) -> CoreResult<()> {
+    async fn append_execution_log(
+        &self,
+        _entry: &stream_core::ExecutionLogEntry,
+    ) -> CoreResult<()> {
         Ok(())
     }
 
@@ -896,7 +897,8 @@ impl MetadataStore for InMemoryMetadata {
         .await?;
         self.set_storyboard_key(input.video_id, input.storyboard_vtt_key)
             .await?;
-        self.save_renditions(input.video_id, input.renditions).await?;
+        self.save_renditions(input.video_id, input.renditions)
+            .await?;
         self.transition_video_status_with_outbox(
             input.video_id,
             VideoStatus::Ready,

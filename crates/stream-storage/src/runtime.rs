@@ -838,13 +838,20 @@ mod tests {
             .await
             .unwrap();
 
-        let mode = std::fs::metadata(&persist_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&persist_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "r2-runtime.json must be 0600");
         let entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
-        assert!(entries.is_empty(), "temp files must be cleaned up after atomic persist");
+        assert!(
+            entries.is_empty(),
+            "temp files must be cleaned up after atomic persist"
+        );
     }
 }

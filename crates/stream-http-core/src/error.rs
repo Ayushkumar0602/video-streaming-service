@@ -98,8 +98,7 @@ mod tests {
             ApiError(CoreError::Unsupported("multipart not available".into())).into_response();
         assert_eq!(unsupported_resp.status(), StatusCode::NOT_IMPLEMENTED);
 
-        let rate_limited_resp =
-            ApiError(CoreError::RateLimited("too fast".into())).into_response();
+        let rate_limited_resp = ApiError(CoreError::RateLimited("too fast".into())).into_response();
         assert_eq!(rate_limited_resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
         let internal_resp = ApiError(CoreError::Internal("secret detail".into())).into_response();

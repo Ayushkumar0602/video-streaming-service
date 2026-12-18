@@ -193,7 +193,8 @@ async fn cached_ffmpeg_flag_output(
     }
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", flag]);
-    let out = run_sandboxed_command(cmd, SubprocessLimits::for_probe(timeout), cancel, None).await?;
+    let out =
+        run_sandboxed_command(cmd, SubprocessLimits::for_probe(timeout), cancel, None).await?;
     if !out.status.success() {
         return Err(CoreError::Media(format!(
             "ffmpeg {flag} probe failed (status {}): {}",
@@ -538,9 +539,24 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
     };
 
     let (encoders_res, filters_res, hwaccels_res, ffprobe_available, shaka_available) = tokio::join!(
-        cached_ffmpeg_flag_output("-encoders", &ENCODERS_OUTPUT_CACHE, DEFAULT_PROBE_TIMEOUT, &cancel),
-        cached_ffmpeg_flag_output("-filters", &FILTERS_OUTPUT_CACHE, DEFAULT_PROBE_TIMEOUT, &cancel),
-        cached_ffmpeg_flag_output("-hwaccels", &HWACCELS_OUTPUT_CACHE, DEFAULT_PROBE_TIMEOUT, &cancel),
+        cached_ffmpeg_flag_output(
+            "-encoders",
+            &ENCODERS_OUTPUT_CACHE,
+            DEFAULT_PROBE_TIMEOUT,
+            &cancel
+        ),
+        cached_ffmpeg_flag_output(
+            "-filters",
+            &FILTERS_OUTPUT_CACHE,
+            DEFAULT_PROBE_TIMEOUT,
+            &cancel
+        ),
+        cached_ffmpeg_flag_output(
+            "-hwaccels",
+            &HWACCELS_OUTPUT_CACHE,
+            DEFAULT_PROBE_TIMEOUT,
+            &cancel
+        ),
         ffprobe_fut,
         shaka_fut,
     );

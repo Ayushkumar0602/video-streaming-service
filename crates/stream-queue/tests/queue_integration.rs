@@ -751,7 +751,11 @@ async fn reclaim_expired_leases_bounds_lock_batch_and_uses_skip_locked() {
             .await
             .unwrap();
         let jid = queue.enqueue(&vid, 3).await.unwrap();
-        let claimed = queue.claim_job_by_id(&jid, "worker-s", 0).await.unwrap().unwrap();
+        let claimed = queue
+            .claim_job_by_id(&jid, "worker-s", 0)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(claimed.attempts, 1);
     }
 
@@ -763,7 +767,8 @@ async fn reclaim_expired_leases_bounds_lock_batch_and_uses_skip_locked() {
 }
 
 #[tokio::test]
-async fn aba_worker_reclaim_with_same_worker_id_and_reset_attempts_rejected_by_dispatch_generation() {
+async fn aba_worker_reclaim_with_same_worker_id_and_reset_attempts_rejected_by_dispatch_generation()
+{
     let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
         .await
         .unwrap();
@@ -891,7 +896,11 @@ async fn cancel_siblings_cancels_both_pending_and_leased_jobs() {
         .await
         .unwrap();
     let parent_id = queue.enqueue("vid_sib", 2).await.unwrap();
-    let parent = queue.claim_job_by_id(&parent_id, "split-w", 60).await.unwrap().unwrap();
+    let parent = queue
+        .claim_job_by_id(&parent_id, "split-w", 60)
+        .await
+        .unwrap()
+        .unwrap();
     let children = queue
         .enqueue_chunk_fanout(
             &parent.id,
@@ -920,8 +929,16 @@ async fn cancel_siblings_cancels_both_pending_and_leased_jobs() {
         .unwrap();
 
     // Claim chunk 0 AND chunk 1, leave chunk 2 pending. Non-retryably fail chunk 0.
-    let c0 = queue.claim_job_by_id(&children[0].id, "w0", 60).await.unwrap().unwrap();
-    let _c1 = queue.claim_job_by_id(&children[1].id, "w1", 60).await.unwrap().unwrap();
+    let c0 = queue
+        .claim_job_by_id(&children[0].id, "w0", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let _c1 = queue
+        .claim_job_by_id(&children[1].id, "w1", 60)
+        .await
+        .unwrap()
+        .unwrap();
     queue
         .fail_with_options(&c0.id, "w0", "fatal chunk error", 0, false)
         .await
@@ -933,6 +950,10 @@ async fn cancel_siblings_cancels_both_pending_and_leased_jobs() {
             .fetch_one(meta.pool())
             .await
             .unwrap();
-        assert_eq!(status, "cancelled", "sibling {} must be cancelled even when leased", sib.id);
+        assert_eq!(
+            status, "cancelled",
+            "sibling {} must be cancelled even when leased",
+            sib.id
+        );
     }
 }

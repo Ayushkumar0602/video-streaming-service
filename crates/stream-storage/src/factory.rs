@@ -291,10 +291,8 @@ impl CustomObjectPresigner for AzureBlobSasSigner {
         multipart_upload_id: &str,
         parts: &[CompletedPartSpec],
     ) -> CoreResult<()> {
-        let xml = crate::multipart::build_azblob_block_list_xml_with_upload(
-            multipart_upload_id,
-            parts,
-        )?;
+        let xml =
+            crate::multipart::build_azblob_block_list_xml_with_upload(multipart_upload_id, parts)?;
         let sas_url = self.sign_sas(key, "cw", Utc::now(), 300)?;
         let commit_url = format!("{sas_url}&comp=blocklist");
         let resp = self
@@ -1031,7 +1029,10 @@ mod tests {
             .await
             .unwrap()
             .expect("upload id2");
-        assert_ne!(id1, id2, "each Azure multipart upload must use a unique block prefix");
+        assert_ne!(
+            id1, id2,
+            "each Azure multipart upload must use a unique block prefix"
+        );
 
         let p1 = signer
             .presign_upload_part("uploads/shared/raw.mp4", &id1, 1, Some(1024), 300)
@@ -1043,7 +1044,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(p1.url, p2.url, "concurrent uploads must emit disjoint blockid parameters");
+        assert_ne!(
+            p1.url, p2.url,
+            "concurrent uploads must emit disjoint blockid parameters"
+        );
 
         let expected_block = crate::multipart::azblob_block_id(&id1, 1).unwrap();
         let encoded_block = pct_encode(&expected_block, true);

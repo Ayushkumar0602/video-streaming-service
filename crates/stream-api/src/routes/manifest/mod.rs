@@ -114,4 +114,3 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/admin/runtime-policy", get(get_runtime_policy))
 }
-

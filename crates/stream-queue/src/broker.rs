@@ -1952,8 +1952,16 @@ impl JobQueue for BrokerBackedJobQueue {
         retry_after_secs: i64,
         retryable: bool,
     ) -> CoreResult<()> {
-        self.fail_with_options_fenced(job_id, worker_id, error, retry_after_secs, retryable, None, None)
-            .await
+        self.fail_with_options_fenced(
+            job_id,
+            worker_id,
+            error,
+            retry_after_secs,
+            retryable,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn fail_with_options_fenced(
@@ -2684,7 +2692,11 @@ mod tests {
 
         // Deliver the message on the STILL-OPEN first reader socket without reconnecting.
         release_second.notify_one();
-        let next = queue.broker.receive_job(Duration::from_millis(500)).await.unwrap();
+        let next = queue
+            .broker
+            .receive_job(Duration::from_millis(500))
+            .await
+            .unwrap();
         assert_eq!(next.as_ref().map(|m| m.job_id.as_str()), Some("j_500"));
         assert!(
             accept_count.load(Ordering::SeqCst) <= 2,
@@ -2782,7 +2794,11 @@ mod tests {
             Arc::new(SqliteJobQueue::new(meta.pool().clone())),
             Arc::new(broker),
         );
-        queue.insert_pending_ack_for_test("old-job", "1-0", Instant::now() - Duration::from_secs(7200));
+        queue.insert_pending_ack_for_test(
+            "old-job",
+            "1-0",
+            Instant::now() - Duration::from_secs(7200),
+        );
         queue.insert_pending_ack_for_test("fresh-job", "2-0", Instant::now());
         queue.prune_expired_pending_acks();
         assert_eq!(queue.pending_ack_len(), 1);

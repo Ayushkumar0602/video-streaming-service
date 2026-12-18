@@ -14,9 +14,7 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use stream_core::{
-    verify_job_token, CoreResult, SignedExecutionEnvelope, MIN_HMAC_SECRET_BYTES,
-};
+use stream_core::{verify_job_token, CoreResult, SignedExecutionEnvelope, MIN_HMAC_SECRET_BYTES};
 use subtle::ConstantTimeEq;
 use tracing::warn;
 
@@ -685,7 +683,10 @@ mod tests {
             mac.update(ts.as_bytes());
             mac.update(b".");
             mac.update(body);
-            (ts, format!("sha256={}", hex::encode(mac.finalize().into_bytes())))
+            (
+                ts,
+                format!("sha256={}", hex::encode(mac.finalize().into_bytes())),
+            )
         };
 
         let body1 = br#"{"job_id":"job_slow_1"}"#;

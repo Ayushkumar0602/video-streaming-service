@@ -574,6 +574,7 @@ fn build_client(cli: &Cli, stderr: &mut dyn Write) -> CliResult<ControlPlaneClie
     ControlPlaneClient::new(&conn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_bundle_from_args(
     files: &[PathBuf],
     recursive: bool,

@@ -1224,7 +1224,9 @@ mod tests {
         };
         let storage = OpenDalStorage::from_config(&cfg).await.unwrap();
         assert!(
-            storage.local_file_path("videos/v1/new_output.mp4").is_none(),
+            storage
+                .local_file_path("videos/v1/new_output.mp4")
+                .is_none(),
             "missing target under symlinked ancestor escaping root must be rejected"
         );
     }

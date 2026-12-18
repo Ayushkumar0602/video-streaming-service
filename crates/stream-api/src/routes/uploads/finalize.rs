@@ -251,7 +251,6 @@ pub(super) async fn finalize_and_queue_upload_inner(
     Ok(())
 }
 
-
 async fn cleanup_deleted_upload(
     storage: &Arc<dyn stream_core::StorageBackend>,
     session: &UploadSession,
@@ -263,4 +262,3 @@ async fn cleanup_deleted_upload(
         let _ = storage.delete_prefix(&upload_prefix).await;
     }
 }
-

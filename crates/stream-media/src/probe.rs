@@ -259,7 +259,7 @@ impl FfprobeInspector {
             .map_err(|err| CoreError::Media(format!("invalid ffprobe JSON: {err}")))?;
         let video_start_time = select_primary_video_stream(&parsed.streams)
             .and_then(|s| s.start_time.as_ref())
-            .and_then(|v| parse_duration_value(v))
+            .and_then(parse_duration_value)
             .transpose()
             .ok()
             .flatten()
@@ -270,7 +270,7 @@ impl FfprobeInspector {
             .iter()
             .find(|s| s.codec_type.as_deref() == Some("audio"))
             .and_then(|s| s.start_time.as_ref())
-            .and_then(|v| parse_duration_value(v))
+            .and_then(parse_duration_value)
             .transpose()
             .ok()
             .flatten()

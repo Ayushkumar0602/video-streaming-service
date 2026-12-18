@@ -37,9 +37,7 @@ impl MediaPipelineRunner {
         staging_dir: &Path,
         upload_started: &mut bool,
     ) -> Result<Option<WorkerCompletionReport>, RunnerFailure> {
-        let job_kind = manifest
-            .parsed_job_kind()
-            .map_err(RunnerFailure::plain)?;
+        let job_kind = manifest.parsed_job_kind().map_err(RunnerFailure::plain)?;
         match job_kind {
             DistributedJobKind::Chunk => {
                 return self
@@ -456,7 +454,6 @@ impl MediaPipelineRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-
     async fn stage_source_with_progress(
         &self,
         manifest: &WorkerJobManifest,
@@ -583,5 +580,4 @@ impl MediaPipelineRunner {
         let _ = progress_task.await;
         result
     }
-
 }

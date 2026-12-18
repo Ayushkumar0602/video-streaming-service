@@ -77,6 +77,7 @@ pub struct PlatformManifestSpec {
 }
 
 /// Tagged multi-infra compute executor configuration (`type: embedded | kubernetes_job | ecs_task | external_webhook`).
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComputeExecutorSpec {
@@ -3612,9 +3613,11 @@ spec:
         };
         assert!(validate_compute_attachment(&https_evil_k8s_path, false).is_err());
 
-        let mut bad_prof = StorageProfileManifestSpec::default();
-        bad_prof.id = "bad profile!".into();
-        bad_prof.provider = "local".into();
+        let bad_prof = StorageProfileManifestSpec {
+            id: "bad profile!".into(),
+            provider: "local".into(),
+            ..StorageProfileManifestSpec::default()
+        };
         assert!(validate_storage_profile(&bad_prof, false, &[]).is_err());
 
         manifest.spec.media_defaults.profiles = vec!["custom-4k".into()];
@@ -3649,9 +3652,13 @@ spec:
     type: aws_kms
     key_ref: alias/vss-prod
 "#;
-        let doc: PlatformManifestV1 = serde_yaml::from_str(tagged_yaml).expect("tagged yaml parses");
+        let doc: PlatformManifestV1 =
+            serde_yaml::from_str(tagged_yaml).expect("tagged yaml parses");
         assert_eq!(doc.spec.compute.worker_executor, "ecs_task");
-        assert_eq!(doc.spec.compute.ecs_cluster.as_deref(), Some("prod-cluster"));
+        assert_eq!(
+            doc.spec.compute.ecs_cluster.as_deref(),
+            Some("prod-cluster")
+        );
         assert_eq!(doc.spec.metadata_store.provider, "postgres");
         assert_eq!(doc.spec.job_queue.provider, "redis_streams");
         assert_eq!(doc.spec.secrets_kms.provider, "aws_kms");

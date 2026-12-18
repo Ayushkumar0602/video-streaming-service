@@ -1768,7 +1768,10 @@ impl MetadataStore for FailingBatchMeta {
     async fn list_api_keys(&self) -> stream_core::CoreResult<Vec<stream_core::ApiKeyRecord>> {
         self.inner.list_api_keys().await
     }
-    async fn create_api_key(&self, record: &stream_core::ApiKeyRecord) -> stream_core::CoreResult<()> {
+    async fn create_api_key(
+        &self,
+        record: &stream_core::ApiKeyRecord,
+    ) -> stream_core::CoreResult<()> {
         self.inner.create_api_key(record).await
     }
     async fn revoke_api_key(
@@ -1790,7 +1793,9 @@ impl MetadataStore for FailingBatchMeta {
         version: i64,
         applied_by: Option<&str>,
     ) -> stream_core::CoreResult<stream_core::DeploymentManifestRecord> {
-        self.inner.rollback_deployment_manifest(version, applied_by).await
+        self.inner
+            .rollback_deployment_manifest(version, applied_by)
+            .await
     }
     async fn record_audit_event(
         &self,

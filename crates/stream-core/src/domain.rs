@@ -1129,14 +1129,7 @@ pub fn mint_job_token_with_lease(
     attempt: i32,
 ) -> CoreResult<String> {
     mint_job_token_with_generation(
-        secret,
-        job_id,
-        video_id,
-        tenant_id,
-        exp_unix,
-        worker_id,
-        attempt,
-        None,
+        secret, job_id, video_id, tenant_id, exp_unix, worker_id, attempt, None,
     )
 }
 
@@ -2505,7 +2498,10 @@ mod tests {
             job_kind: "bogus_kind".to_string(),
             ..WorkerJobManifest::default()
         };
-        assert!(matches!(manifest.parsed_job_kind(), Err(CoreError::Validation(_))));
+        assert!(matches!(
+            manifest.parsed_job_kind(),
+            Err(CoreError::Validation(_))
+        ));
         assert_eq!(
             WorkerJobManifest {
                 job_kind: "stitch".to_string(),

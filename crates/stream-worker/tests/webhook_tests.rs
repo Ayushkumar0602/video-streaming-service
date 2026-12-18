@@ -932,6 +932,7 @@ async fn orchestrator_terminal_failure_and_upload_expiry_commit_video_failed_out
         source_key: upload.target_key.clone(),
         attempts: 3,
         max_attempts: 3,
+        dispatch_generation: 1,
         claimed_by: Some("worker-1".into()),
         lease_expires_at: None,
         next_run_at: Utc::now(),

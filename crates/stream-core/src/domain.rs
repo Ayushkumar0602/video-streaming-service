@@ -762,6 +762,8 @@ pub struct TranscodeJob {
     pub chunk_index: Option<u32>,
     #[serde(default)]
     pub chunk_meta_json: Option<String>,
+    #[serde(default = "default_dispatch_generation")]
+    pub dispatch_generation: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1063,6 +1065,8 @@ pub struct SignedJobClaims {
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_generation: Option<u32>,
 }
 
 /// Stateless signed execution envelope sent to HTTP/serverless compute workers.
@@ -1124,6 +1128,30 @@ pub fn mint_job_token_with_lease(
     worker_id: impl Into<String>,
     attempt: i32,
 ) -> CoreResult<String> {
+    mint_job_token_with_generation(
+        secret,
+        job_id,
+        video_id,
+        tenant_id,
+        exp_unix,
+        worker_id,
+        attempt,
+        None,
+    )
+}
+
+/// Mints a lease-bound HMAC-SHA256 `job_token` carrying `worker_id`, `attempt`, and monotonic `dispatch_generation`.
+#[allow(clippy::too_many_arguments)]
+pub fn mint_job_token_with_generation(
+    secret: &str,
+    job_id: impl Into<String>,
+    video_id: impl Into<String>,
+    tenant_id: Option<String>,
+    exp_unix: i64,
+    worker_id: impl Into<String>,
+    attempt: i32,
+    dispatch_generation: Option<u32>,
+) -> CoreResult<String> {
     mint_job_token(
         secret,
         &SignedJobClaims {
@@ -1133,6 +1161,7 @@ pub fn mint_job_token_with_lease(
             exp_unix,
             worker_id: Some(worker_id.into()),
             attempt: Some(attempt),
+            dispatch_generation,
         },
     )
 }
@@ -2439,6 +2468,7 @@ mod tests {
             exp_unix: 2_000_000_000,
             worker_id: Some("worker-a".into()),
             attempt: Some(2),
+            dispatch_generation: None,
         };
         let token = mint_job_token(secret, &claims).unwrap();
         let verified = verify_job_token(secret, &token, "job_123", 1_999_999_000).unwrap();

@@ -4571,23 +4571,31 @@ impl MetadataStore for SqliteMetadataStore {
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
-            let job_row =
-                sqlx::query("SELECT status, claimed_by, attempts FROM jobs WHERE id = ?1")
-                    .bind(input.job_id)
-                    .fetch_optional(tx.conn())
-                    .await
-                    .map_err(map_sqlx_err)?
-                    .ok_or_else(|| CoreError::NotFound(format!("job '{}'", input.job_id)))?;
+            let job_row = sqlx::query(
+                "SELECT status, claimed_by, attempts, dispatch_generation FROM jobs WHERE id = ?1",
+            )
+            .bind(input.job_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| CoreError::NotFound(format!("job '{}'", input.job_id)))?;
             let job_status: String = job_row.try_get("status").map_err(map_sqlx_err)?;
             let claimed_by: Option<String> = job_row.try_get("claimed_by").map_err(map_sqlx_err)?;
             let attempts: i64 = job_row.try_get("attempts").map_err(map_sqlx_err)?;
+            let dispatch_generation: i64 = job_row
+                .try_get("dispatch_generation")
+                .map_err(map_sqlx_err)?;
+            let generation_mismatch = input
+                .expected_dispatch_generation
+                .is_some_and(|exp| dispatch_generation != i64::from(exp));
             if !(job_status.eq_ignore_ascii_case("leased")
                 || job_status.eq_ignore_ascii_case("running"))
                 || claimed_by.as_deref().map(str::trim) != Some(input.worker_id)
                 || attempts != i64::from(input.attempt)
+                || generation_mismatch
             {
                 return Err(CoreError::Conflict(format!(
-                    "stale job lease for '{}': status='{}', claimed_by={claimed_by:?}, attempt={attempts}",
+                    "stale job lease for '{}': status='{}', claimed_by={claimed_by:?}, attempt={attempts}, dispatch_generation={dispatch_generation}",
                     input.job_id, job_status
                 )));
             }
@@ -5732,11 +5740,11 @@ impl ImmediateTx {
 
     async fn commit(mut self) -> CoreResult<()> {
         let mut conn = self.conn.take().expect("transaction already finalized");
-        sqlx::query("COMMIT")
-            .execute(&mut *conn)
-            .await
-            .map(|_| ())
-            .map_err(map_sqlx_err)
+        if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(map_sqlx_err(err));
+        }
+        Ok(())
     }
 
     async fn rollback(mut self) {
@@ -6288,4 +6296,52 @@ fn row_to_admin_video_record(row: &SqliteRow) -> CoreResult<AdminVideoRecord> {
         created_at: from_sqlite_ts(&created_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_raw, "updated_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImmediateTx;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn immediate_tx_rolls_back_instead_of_leaking_connection_on_commit_error() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE parents (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE children (
+                id INTEGER PRIMARY KEY,
+                parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut tx = ImmediateTx::begin(&pool).await.unwrap();
+        sqlx::query("INSERT INTO children (id, parent_id) VALUES (1, 999)")
+            .execute(tx.conn())
+            .await
+            .unwrap();
+        assert!(
+            tx.commit().await.is_err(),
+            "deferred FK constraint must fail COMMIT"
+        );
+
+        // Connection returned to single-conn pool MUST NOT have a dangling open transaction.
+        let tx2 = ImmediateTx::begin(&pool).await.expect(
+            "pooled connection must be rolled back on COMMIT failure so subsequent BEGIN IMMEDIATE succeeds",
+        );
+        tx2.rollback().await;
+    }
 }

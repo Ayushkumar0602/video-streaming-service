@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 use stream_core::{
-    is_aes128_encryption_mode, mint_job_token_with_lease, new_id, resolve_aes128_derivation_secret,
+    is_aes128_encryption_mode, mint_job_token_with_generation, new_id,
+    resolve_aes128_derivation_secret,
     resolve_effective_packaging_layout, verify_job_token, AdminJobRecord, AdminWorkerRecord,
     AppConfig, ClusterEvent, ComputeDispatchRequest, CoreError, CoreResult, DistributedChunkMeta,
     EncryptionKeyProvider, ExecutionLogEntry, FinalizeVideoCompletion, HeartbeatOutcome, Rendition,
@@ -422,6 +423,7 @@ fn validate_job_id_segment(job_id: &str) -> Result<(), ApiError> {
 struct VerifiedLeaseOwner {
     worker_id: String,
     attempt: i32,
+    dispatch_generation: u32,
 }
 
 fn is_leased_job_status(status: &str) -> bool {
@@ -479,6 +481,7 @@ fn verify_active_lease_ownership_with_cancel(
             )))
         })?;
     let active_attempt = i32::try_from(job.attempt).unwrap_or(i32::MAX);
+    let active_generation = job.dispatch_generation.max(1);
 
     match auth {
         WorkerCallerAuth::JobToken { claims, .. } => {
@@ -497,9 +500,15 @@ fn verify_active_lease_ownership_with_cancel(
                     "job token for '{job_id}' is missing lease attempt claim"
                 )))
             })?;
-            if token_worker != active_worker_id || token_attempt != active_attempt {
+            if token_worker != active_worker_id
+                || token_attempt != active_attempt
+                || claims
+                    .dispatch_generation
+                    .is_some_and(|tok_gen| tok_gen != active_generation)
+            {
                 return Err(ApiError(CoreError::Conflict(format!(
-                    "stale job lease for '{job_id}': token=(worker='{token_worker}', attempt={token_attempt}), active=(worker='{active_worker_id}', attempt={active_attempt})"
+                    "stale job lease for '{job_id}': token=(worker='{token_worker}', attempt={token_attempt}, gen={:?}), active=(worker='{active_worker_id}', attempt={active_attempt}, gen={active_generation})",
+                    claims.dispatch_generation
                 ))));
             }
             if let Some(pw) = payload_worker_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -519,6 +528,7 @@ fn verify_active_lease_ownership_with_cancel(
             Ok(VerifiedLeaseOwner {
                 worker_id: token_worker.to_string(),
                 attempt: token_attempt,
+                dispatch_generation: active_generation,
             })
         }
         WorkerCallerAuth::ControlSecret => {
@@ -548,6 +558,7 @@ fn verify_active_lease_ownership_with_cancel(
             Ok(VerifiedLeaseOwner {
                 worker_id: active_worker_id.to_string(),
                 attempt: active_attempt,
+                dispatch_generation: active_generation,
             })
         }
     }
@@ -583,7 +594,7 @@ async fn notify_dispatch_bridge_for_jobs(
                 storage_location: video.storage_location.clone(),
                 tenant_id: video.tenant_id.clone(),
                 attempt: Some(job.attempts.max(1)),
-                dispatch_generation: None,
+                dispatch_generation: Some(job.dispatch_generation.max(1)),
             },
         );
     }
@@ -1057,7 +1068,7 @@ async fn prepare_http_job_manifest(
         .unwrap_or(7200)
         .max(lease_secs * 2);
     let exp_unix = Utc::now().timestamp() + token_ttl_secs;
-    let job_token = match mint_job_token_with_lease(
+    let job_token = match mint_job_token_with_generation(
         token_secret,
         job.id.clone(),
         job.video_id.clone(),
@@ -1065,6 +1076,7 @@ async fn prepare_http_job_manifest(
         exp_unix,
         claimed_worker_id,
         attempt,
+        Some(job.dispatch_generation.max(1)),
     ) {
         Ok(tok) => tok,
         Err(err) => {
@@ -1422,6 +1434,9 @@ async fn heartbeat_worker_job(
                             claim_worker_ok
                                 && req_worker_ok
                                 && claims.attempt == Some(active_attempt)
+                                && claims
+                                    .dispatch_generation
+                                    .is_none_or(|g| g == j.dispatch_generation.max(1))
                         }
                         WorkerCallerAuth::ControlSecret => {
                             req.worker_id.trim().is_empty()
@@ -1482,9 +1497,16 @@ async fn heartbeat_worker_job(
         })
         .await;
 
+    let expected_attempt = u32::try_from(verified.attempt.max(1)).ok();
     match state
         .queue
-        .heartbeat_checked(&job_id, &worker_id, lease_secs)
+        .heartbeat_checked_fenced(
+            &job_id,
+            &worker_id,
+            lease_secs,
+            expected_attempt,
+            Some(verified.dispatch_generation),
+        )
         .await
     {
         Ok(HeartbeatOutcome::Continue) => Ok(Json(WorkerHeartbeatResponse {
@@ -1606,7 +1628,7 @@ async fn presign_worker_uploads(
                                     "worker job token signing secret is not configured".into(),
                                 ))
                             })?;
-                            mint_job_token_with_lease(
+                            mint_job_token_with_generation(
                                 &secret,
                                 job_id.clone(),
                                 video_id.clone(),
@@ -1614,6 +1636,7 @@ async fn presign_worker_uploads(
                                 Utc::now().timestamp() + presign_ttl as i64,
                                 verified.worker_id.clone(),
                                 verified.attempt,
+                                Some(verified.dispatch_generation),
                             )?
                         }
                     };
@@ -1740,7 +1763,7 @@ async fn presign_worker_downloads(
                                     "worker job token signing secret is not configured".into(),
                                 ))
                             })?;
-                            mint_job_token_with_lease(
+                            mint_job_token_with_generation(
                                 &secret,
                                 job_id.clone(),
                                 video_id.clone(),
@@ -1748,6 +1771,7 @@ async fn presign_worker_downloads(
                                 Utc::now().timestamp() + presign_ttl as i64,
                                 verified.worker_id.clone(),
                                 verified.attempt,
+                                Some(verified.dispatch_generation),
                             )?
                         }
                     };
@@ -2257,10 +2281,11 @@ async fn complete_worker_split_fanout(
     let expected_attempt = u32::try_from(verified.attempt.max(1)).unwrap_or(1);
     let created = state
         .queue
-        .enqueue_chunk_fanout(
+        .enqueue_chunk_fanout_fenced(
             &job_id,
             &verified.worker_id,
             expected_attempt,
+            Some(verified.dispatch_generation),
             Some(&parent_meta_json),
             &body.chunks,
         )
@@ -2375,10 +2400,11 @@ async fn complete_worker_chunk(
     let expected_attempt = u32::try_from(verified.attempt.max(1)).unwrap_or(1);
     let stitch_opt = state
         .queue
-        .try_complete_chunk_and_enqueue_stitch(
+        .try_complete_chunk_and_enqueue_stitch_fenced(
             &job_id,
             &verified.worker_id,
             expected_attempt,
+            Some(verified.dispatch_generation),
             &chunk_meta_json,
         )
         .await?;
@@ -2437,12 +2463,19 @@ async fn complete_job_if_leased(
         j.status.eq_ignore_ascii_case("completed")
             && j.claimed_by.as_deref().map(str::trim) == Some(verified_owner.worker_id.as_str())
             && i32::try_from(j.attempt).unwrap_or(i32::MAX) == verified_owner.attempt
+            && j.dispatch_generation.max(1) == verified_owner.dispatch_generation
     }) {
         return Ok(false);
     }
+    let expected_attempt = u32::try_from(verified_owner.attempt.max(1)).ok();
     match state
         .queue
-        .complete(job_id, &verified_owner.worker_id)
+        .complete_fenced(
+            job_id,
+            &verified_owner.worker_id,
+            expected_attempt,
+            Some(verified_owner.dispatch_generation),
+        )
         .await
     {
         Ok(()) => Ok(true),
@@ -2456,6 +2489,7 @@ async fn complete_job_if_leased(
                         && j.claimed_by.as_deref().map(str::trim)
                             == Some(verified_owner.worker_id.as_str())
                         && i32::try_from(j.attempt).unwrap_or(i32::MAX) == verified_owner.attempt
+                        && j.dispatch_generation.max(1) == verified_owner.dispatch_generation
                 });
             if video_already_ready && latest_matching_completed {
                 Ok(false)
@@ -2563,6 +2597,7 @@ async fn report_worker_complete(
         job_id: &job_id,
         worker_id: &verified.worker_id,
         attempt: verified.attempt,
+        expected_dispatch_generation: Some(verified.dispatch_generation),
         video_id: &video_id,
         duration_secs: body.duration_secs.unwrap_or(0.0),
         source_width: body.source_width.unwrap_or(0),
@@ -2714,14 +2749,17 @@ async fn fail_worker_job_inner(
         )));
     }
 
+    let expected_attempt = u32::try_from(verified.attempt.max(1)).ok();
     if let Err(err) = state
         .queue
-        .fail_with_options(
+        .fail_with_options_fenced(
             job_id,
             &verified.worker_id,
             error_message,
             retry_after_secs.max(0),
             retryable,
+            expected_attempt,
+            Some(verified.dispatch_generation),
         )
         .await
     {
@@ -2870,24 +2908,22 @@ async fn release_worker_job(
         }));
     }
 
-    let release_res = match body.defer_after_secs.filter(|&s| s > 0) {
-        Some(secs) => {
-            state
-                .queue
-                .release_lease_after(
-                    &job_id,
-                    &verified.worker_id,
-                    std::time::Duration::from_secs(secs),
-                )
-                .await
-        }
-        None => {
-            state
-                .queue
-                .release_lease(&job_id, &verified.worker_id)
-                .await
-        }
-    };
+    let expected_attempt = u32::try_from(verified.attempt.max(1)).ok();
+    let defer_delay = body
+        .defer_after_secs
+        .filter(|&s| s > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::ZERO);
+    let release_res = state
+        .queue
+        .release_lease_after_fenced(
+            &job_id,
+            &verified.worker_id,
+            defer_delay,
+            expected_attempt,
+            Some(verified.dispatch_generation),
+        )
+        .await;
     if let Err(err) = release_res {
         return Err(ApiError(err));
     }
@@ -3398,6 +3434,7 @@ mod tests {
                 exp_unix: 100,
                 worker_id: None,
                 attempt: None,
+                dispatch_generation: None,
             },
         )
         .unwrap();
@@ -3439,6 +3476,7 @@ mod tests {
                 exp_unix: Utc::now().timestamp() + 300,
                 worker_id: None,
                 attempt: None,
+                dispatch_generation: None,
             },
         )
         .unwrap();

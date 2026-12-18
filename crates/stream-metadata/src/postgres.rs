@@ -3443,23 +3443,31 @@ impl PostgresMetadataStore {
                 .map_err(map_sqlx_err)?
                 .ok_or_else(|| CoreError::NotFound(format!("video '{}'", input.video_id)))?;
 
-        let job_row =
-            sqlx::query("SELECT status, claimed_by, attempts FROM jobs WHERE id = $1 FOR UPDATE")
-                .bind(input.job_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?
-                .ok_or_else(|| CoreError::NotFound(format!("job '{}'", input.job_id)))?;
+        let job_row = sqlx::query(
+            "SELECT status, claimed_by, attempts, dispatch_generation FROM jobs WHERE id = $1 FOR UPDATE",
+        )
+        .bind(input.job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| CoreError::NotFound(format!("job '{}'", input.job_id)))?;
         let job_status: String = job_row.try_get("status").map_err(map_sqlx_err)?;
         let claimed_by: Option<String> = job_row.try_get("claimed_by").map_err(map_sqlx_err)?;
         let attempts: i32 = job_row.try_get("attempts").map_err(map_sqlx_err)?;
+        let dispatch_generation: i32 = job_row
+            .try_get("dispatch_generation")
+            .map_err(map_sqlx_err)?;
+        let generation_mismatch = input
+            .expected_dispatch_generation
+            .is_some_and(|exp| dispatch_generation != i32::try_from(exp).unwrap_or(i32::MAX));
         if !(job_status.eq_ignore_ascii_case("leased")
             || job_status.eq_ignore_ascii_case("running"))
             || claimed_by.as_deref().map(str::trim) != Some(input.worker_id)
             || attempts != input.attempt
+            || generation_mismatch
         {
             return Err(CoreError::Conflict(format!(
-                "stale job lease for '{}': status='{}', claimed_by={claimed_by:?}, attempt={attempts}",
+                "stale job lease for '{}': status='{}', claimed_by={claimed_by:?}, attempt={attempts}, dispatch_generation={dispatch_generation}",
                 input.job_id, job_status
             )));
         }

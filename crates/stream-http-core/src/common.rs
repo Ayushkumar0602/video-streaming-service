@@ -433,36 +433,35 @@ pub fn current_request_peer_addr() -> Option<std::net::SocketAddr> {
     REQUEST_PEER_ADDR.try_with(|addr| *addr).ok().flatten()
 }
 
-fn parse_rfc7239_forwarded_proto(raw: &str) -> Option<&'static str> {
-    // Parse RFC 7239 Forwarded elements right-to-left (rightmost proxy hop first).
-    for element in raw.rsplit(',') {
-        let mut rest = element.trim();
-        while !rest.is_empty() {
-            // Split on `;` outside double quotes cleanly.
-            let mut in_quotes = false;
-            let mut escaped = false;
-            let mut split_at = rest.len();
-            for (idx, ch) in rest.char_indices() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                match ch {
-                    '\\' if in_quotes => escaped = true,
-                    '"' => in_quotes = !in_quotes,
-                    ';' if !in_quotes => {
-                        split_at = idx;
-                        break;
-                    }
-                    _ => {}
-                }
+fn split_outside_quotes(input: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            c if c == delim && !in_quotes => {
+                parts.push(input[start..idx].trim());
+                start = idx + ch.len_utf8();
             }
-            let param = rest[..split_at].trim();
-            rest = if split_at < rest.len() {
-                rest[split_at + 1..].trim()
-            } else {
-                ""
-            };
+            _ => {}
+        }
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
+fn parse_rfc7239_forwarded_proto(raw: &str) -> Option<&'static str> {
+    // Parse RFC 7239 Forwarded elements right-to-left (rightmost proxy hop first),
+    // splitting both comma elements and semicolon parameters outside double quotes.
+    for element in split_outside_quotes(raw, ',').into_iter().rev() {
+        for param in split_outside_quotes(element, ';') {
             if let Some((key, val)) = param.split_once('=') {
                 if key.trim().eq_ignore_ascii_case("proto") {
                     let clean = val.trim().trim_matches('"');
@@ -977,4 +976,25 @@ pub fn build_worker_metrics_router(
             ),
         )
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_parser_respects_quoted_commas_and_semicolons() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "forwarded",
+            HeaderValue::from_static(r#"for="192.0.2.1,proto=http";proto=https, by="edge,1""#),
+        );
+        assert_eq!(extract_forwarded_proto(&headers, true), Some("https"));
+
+        headers.insert(
+            "forwarded",
+            HeaderValue::from_static(r#"proto=https;for="Hop;proto=http", for=edge;proto=http"#),
+        );
+        assert_eq!(extract_forwarded_proto(&headers, true), Some("http"));
+    }
 }

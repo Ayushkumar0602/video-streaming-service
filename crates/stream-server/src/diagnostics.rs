@@ -172,6 +172,22 @@ fn redact_url_userinfo_in_text(input: &str) -> String {
     out
 }
 
+fn find_unescaped_quote_or_eol(s: &str) -> usize {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' | '\r' | '\n' => return idx,
+            _ => {}
+        }
+    }
+    s.len()
+}
+
 fn redact_marker_values_ci(input: &str, marker_lower: &str) -> String {
     let bytes = input.as_bytes();
     let marker_bytes = marker_lower.as_bytes();
@@ -208,15 +224,21 @@ fn redact_marker_values_ci(input: &str, marker_lower: &str) -> String {
             out.push_str("[redacted]");
             cursor = inner_start + inner_end;
         } else {
-            let val_end = rest
-                .find(|c: char| {
-                    if full_header_value {
-                        matches!(c, '\r' | '\n' | '"')
-                    } else {
-                        c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
-                    }
+            let enclosed_in_double_quote =
+                full_header_value && input[..start].trim_end().ends_with('"');
+            let val_end = if full_header_value {
+                if enclosed_in_double_quote {
+                    find_unescaped_quote_or_eol(rest)
+                } else {
+                    rest.find(|c: char| matches!(c, '\r' | '\n'))
+                        .unwrap_or(rest.len())
+                }
+            } else {
+                rest.find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
                 })
-                .unwrap_or(rest.len());
+                .unwrap_or(rest.len())
+            };
             out.push_str("[redacted]");
             cursor = val_start + val_end;
         }
@@ -362,6 +384,8 @@ mod tests {
                 basic_header = "Authorization: Basic dXNlcjpwYXNz",
                 sigv4_header = "Authorization:\tAWS4-HMAC-SHA256 Credential=AKIA_SECRET/20261218/us-east-1/ecs/aws4_request, SignedHeaders=host, Signature=deadbeef",
                 sig_header = "Authorization: Signature keyId=\"k1\",signature=\"sigscheme-secret\"",
+                digest_header = "Authorization: Digest username=\"alice\", realm=\"vss\", response=\"digest-secret-hash\"",
+                json_header = "{\"auth\":\"Authorization: Digest username=\\\"bob\\\", response=\\\"json-digest-secret\\\"\",\"ok\":true}",
                 cookie_header = "Cookie: session=abc; stream_pb=cookie-secret-val",
                 set_cookie_header = "Set-Cookie: stream_pb=set-cookie-secret; HttpOnly",
                 api_hdr = "X-Api-Key: hdr-secret-999",
@@ -379,6 +403,20 @@ mod tests {
         assert!(!msg.contains("AKIA_SECRET"), "{msg}");
         assert!(!msg.contains("deadbeef"), "{msg}");
         assert!(!msg.contains("sigscheme-secret"), "{msg}");
+        assert!(!msg.contains("digest-secret-hash"), "{msg}");
+        assert!(!msg.contains("alice"), "{msg}");
+        assert!(!msg.contains("json-digest-secret"), "{msg}");
+        assert!(
+            msg.contains("\"ok\":true") || msg.contains("\\\"ok\\\":true"),
+            "{msg}"
+        );
+        assert!(!msg.contains("digest-secret-hash"), "{msg}");
+        assert!(!msg.contains("alice"), "{msg}");
+        assert!(!msg.contains("json-digest-secret"), "{msg}");
+        assert!(
+            msg.contains("\"ok\":true") || msg.contains("\\\"ok\\\":true"),
+            "{msg}"
+        );
         assert!(!msg.contains("cookie-secret-val"), "{msg}");
         assert!(!msg.contains("set-cookie-secret"), "{msg}");
         assert!(!msg.contains("hdr-secret-999"), "{msg}");

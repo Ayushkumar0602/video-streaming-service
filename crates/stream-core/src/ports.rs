@@ -1822,6 +1822,7 @@ pub trait ReadyStatusCache: Send + Sync {
         }
     }
     fn invalidate(&self, video_id: &str);
+    fn invalidate_all(&self) {}
 }
 
 /// No-op [`ReadyStatusCache`] used when ready-status caching is disabled or in unit tests.
@@ -2167,6 +2168,7 @@ pub enum ClusterEvent {
     ApiKeyRevoked { key_id: String },
     VideoInvalidated { video_id: String },
     VideoCancelled { video_id: String },
+    ControlBusResynced,
 }
 
 /// Port for cross-pod cache invalidation, storage profile hot-reload, and job cancellation sync.

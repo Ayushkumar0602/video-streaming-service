@@ -89,6 +89,23 @@ impl std::fmt::Debug for PostgresNotifyControlBus {
     }
 }
 
+const MAX_PG_NOTIFY_PAYLOAD_BYTES: usize = 7900;
+
+fn serialize_notify_payload(origin_instance_id: &str, event: &ClusterEvent) -> CoreResult<String> {
+    let payload = serde_json::to_string(&NotifyPayload::Envelope {
+        origin_instance_id: origin_instance_id.to_string(),
+        event: event.clone(),
+    })
+    .map_err(|err| CoreError::External(format!("failed to serialize cluster event: {err}")))?;
+    if payload.len() > MAX_PG_NOTIFY_PAYLOAD_BYTES {
+        return Err(CoreError::Validation(format!(
+            "cluster notify payload ({} bytes) exceeds safe PostgreSQL pg_notify cap ({MAX_PG_NOTIFY_PAYLOAD_BYTES} bytes)",
+            payload.len()
+        )));
+    }
+    Ok(payload)
+}
+
 impl PostgresNotifyControlBus {
     /// Connects a dedicated [`PgListener`] on `stream_control_events` and spawns a resilient
     /// reconnect loop forwarding remote pod notifications into an in-memory broadcast channel.
@@ -115,21 +132,15 @@ impl PostgresNotifyControlBus {
                                 channel = PG_CONTROL_CHANNEL,
                                 "postgres cluster control bus listener active"
                             );
-                            // Trigger catch-up sync for all subscribers on initial connect and reconnect.
-                            let _ =
-                                listener_tx.send(ClusterEvent::RuntimePolicyChanged { version: 0 });
-                            let _ = listener_tx.send(ClusterEvent::StorageProfileChanged {
-                                profile_id: "*".to_string(),
-                                version: 0,
-                            });
-                            let _ =
-                                listener_tx.send(ClusterEvent::AuthPolicyChanged { version: 0 });
+                            // Trigger full catch-up resync (policies, storage profiles, auth keys, caches)
+                            // on initial connect and explicit reconnect.
+                            let _ = listener_tx.send(ClusterEvent::ControlBusResynced);
                             loop {
                                 tokio::select! {
                                     biased;
                                     _ = shutdown.cancelled() => return,
-                                    msg = listener.recv() => match msg {
-                                        Ok(notification) => {
+                                    msg = listener.try_recv() => match msg {
+                                        Ok(Some(notification)) => {
                                             reconnect_attempt = 0;
                                             if let Some(ev) = should_forward_notify_payload(
                                                 notification.payload(),
@@ -137,6 +148,12 @@ impl PostgresNotifyControlBus {
                                             ) {
                                                 let _ = listener_tx.send(ev);
                                             }
+                                        }
+                                        Ok(None) => {
+                                            // sqlx 0.8 PgListener eagerly reconnected after a socket drop;
+                                            // force full state catch-up so missed revocations/cancels cannot stick.
+                                            warn!("postgres control bus listener reconnected after stream gap; resyncing caches");
+                                            let _ = listener_tx.send(ClusterEvent::ControlBusResynced);
                                         }
                                         Err(err) => {
                                             warn!(error = %err, "postgres control bus listener disconnected; reconnecting");
@@ -172,11 +189,7 @@ impl PostgresNotifyControlBus {
 #[async_trait]
 impl ClusterControlBus for PostgresNotifyControlBus {
     async fn publish(&self, event: ClusterEvent) -> CoreResult<()> {
-        let payload = serde_json::to_string(&NotifyPayload::Envelope {
-            origin_instance_id: self.instance_id.clone(),
-            event: event.clone(),
-        })
-        .map_err(|err| CoreError::External(format!("failed to serialize cluster event: {err}")))?;
+        let payload = serialize_notify_payload(&self.instance_id, &event)?;
         sqlx::query("SELECT pg_notify($1, $2)")
             .bind(PG_CONTROL_CHANNEL)
             .bind(payload)
@@ -274,5 +287,14 @@ mod tests {
             samples.len() > 1,
             "expected jittered variation across samples: {samples:?}"
         );
+    }
+
+    #[test]
+    fn control_bus_payload_exceeding_7900_bytes_rejected_safely() {
+        let oversized = ClusterEvent::VideoInvalidated {
+            video_id: "v".repeat(8000),
+        };
+        let err = serialize_notify_payload("pod-a", &oversized).unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)));
     }
 }

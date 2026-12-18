@@ -6,7 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 #[cfg(feature = "redis-queue")]
 use std::pin::Pin;
-use std::sync::Arc;
+#[cfg(feature = "redis-queue")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex as StdMutex};
 #[cfg(feature = "redis-queue")]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -34,7 +36,11 @@ use tokio::io::{
 };
 #[cfg(feature = "redis-queue")]
 use tokio::net::TcpStream;
+#[cfg(feature = "redis-queue")]
+use tokio::sync::mpsc;
 use tokio::sync::Notify;
+#[cfg(feature = "redis-queue")]
+use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "redis-queue")]
 const MAX_RESP_LINE_BYTES: usize = 64 * 1024;
@@ -328,6 +334,28 @@ impl RedisConnection {
             .map_err(|err| CoreError::External(format!("failed flushing Redis command: {err}")))?;
         read_resp_value(&mut self.reader, 0).await
     }
+
+    async fn send_pipelined_2(
+        &mut self,
+        args1: &[&[u8]],
+        args2: &[&[u8]],
+    ) -> CoreResult<(RespValue, RespValue)> {
+        let mut encoded = encode_resp_command(args1);
+        encoded.extend_from_slice(&encode_resp_command(args2));
+        self.reader
+            .get_mut()
+            .write_all(&encoded)
+            .await
+            .map_err(|err| CoreError::External(format!("failed writing Redis pipeline: {err}")))?;
+        self.reader
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|err| CoreError::External(format!("failed flushing Redis pipeline: {err}")))?;
+        let r1 = read_resp_value(&mut self.reader, 0).await?;
+        let r2 = read_resp_value(&mut self.reader, 0).await?;
+        Ok((r1, r2))
+    }
 }
 
 #[cfg(feature = "redis-queue")]
@@ -471,14 +499,22 @@ fn read_resp_value<'a, R: AsyncBufRead + Unpin + Send>(
 }
 
 #[cfg(feature = "redis-queue")]
+fn cached_root_cert_store() -> &'static rustls::RootCertStore {
+    static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        root_store
+    })
+}
+
+#[cfg(feature = "redis-queue")]
 fn default_tls_client_config() -> CoreResult<Arc<rustls::ClientConfig>> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| CoreError::External(format!("failed configuring Redis TLS: {err}")))?
-        .with_root_certificates(root_store)
+        .with_root_certificates(cached_root_cert_store().clone())
         .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
@@ -594,7 +630,7 @@ fn parse_xreadgroup_response(resp: RespValue) -> CoreResult<Option<BrokerJobMess
 #[cfg(feature = "redis-queue")]
 struct ParsedAutoclaimResponse {
     next_cursor: Option<String>,
-    message: Option<BrokerJobMessage>,
+    messages: Vec<BrokerJobMessage>,
     poison_ids: Vec<String>,
 }
 
@@ -605,7 +641,7 @@ fn parse_xautoclaim_response(resp: RespValue) -> CoreResult<ParsedAutoclaimRespo
         RespValue::Array(None) | RespValue::BulkString(None) => {
             return Ok(ParsedAutoclaimResponse {
                 next_cursor: None,
-                message: None,
+                messages: Vec::new(),
                 poison_ids: Vec::new(),
             });
         }
@@ -634,6 +670,7 @@ fn parse_xautoclaim_response(resp: RespValue) -> CoreResult<ParsedAutoclaimRespo
             )));
         }
     };
+    let mut messages = Vec::new();
     let mut poison_ids = Vec::new();
     for entry in entries {
         let peek_id = match &entry {
@@ -650,13 +687,7 @@ fn parse_xautoclaim_response(resp: RespValue) -> CoreResult<ParsedAutoclaimRespo
             _ => None,
         };
         match parse_stream_entry(entry) {
-            Ok(Some(msg)) => {
-                return Ok(ParsedAutoclaimResponse {
-                    next_cursor: Some(next_cursor),
-                    message: Some(msg),
-                    poison_ids,
-                });
-            }
+            Ok(Some(msg)) => messages.push(msg),
             Ok(None) => {
                 if let Some(id) = peek_id {
                     poison_ids.push(id);
@@ -676,7 +707,7 @@ fn parse_xautoclaim_response(resp: RespValue) -> CoreResult<ParsedAutoclaimRespo
     }
     Ok(ParsedAutoclaimResponse {
         next_cursor: Some(next_cursor),
-        message: None,
+        messages,
         poison_ids,
     })
 }
@@ -689,8 +720,28 @@ const DEFAULT_REDIS_STREAM_MAXLEN: usize = 100_000;
 const DEFAULT_REDIS_AUTOCLAIM_MIN_IDLE: Duration = Duration::from_secs(300);
 #[cfg(feature = "redis-queue")]
 const DEFAULT_REDIS_AUTOCLAIM_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(feature = "redis-queue")]
+const DEFAULT_REDIS_READER_BLOCK_MS: u64 = 2_000;
 #[cfg(feature = "http-bridge")]
 const MAX_HTTP_BRIDGE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(feature = "redis-queue")]
+struct ReaderDropGuard {
+    cancel: CancellationToken,
+}
+
+#[cfg(feature = "redis-queue")]
+impl Drop for ReaderDropGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[cfg(feature = "redis-queue")]
+struct RedisReaderHandle {
+    rx: Arc<tokio::sync::Mutex<mpsc::Receiver<CoreResult<BrokerJobMessage>>>>,
+    _guard: Arc<ReaderDropGuard>,
+}
 
 #[cfg(feature = "redis-queue")]
 #[derive(Clone)]
@@ -705,10 +756,11 @@ pub struct RedisStreamsBroker {
     autoclaim_interval: Duration,
     tls_config: Option<Arc<rustls::ClientConfig>>,
     cmd_conn: Arc<tokio::sync::Mutex<Option<RedisConnection>>>,
-    read_conn: Arc<tokio::sync::Mutex<Option<RedisConnection>>>,
     group_ensured: Arc<tokio::sync::Mutex<bool>>,
     last_autoclaim: Arc<tokio::sync::Mutex<Option<Instant>>>,
     autoclaim_cursor: Arc<tokio::sync::Mutex<String>>,
+    autoclaim_buffer: Arc<tokio::sync::Mutex<VecDeque<BrokerJobMessage>>>,
+    reader: Arc<tokio::sync::Mutex<Option<RedisReaderHandle>>>,
 }
 
 #[cfg(feature = "redis-queue")]
@@ -764,10 +816,11 @@ impl RedisStreamsBroker {
             autoclaim_interval: DEFAULT_REDIS_AUTOCLAIM_INTERVAL,
             tls_config: None,
             cmd_conn: Arc::new(tokio::sync::Mutex::new(None)),
-            read_conn: Arc::new(tokio::sync::Mutex::new(None)),
             group_ensured: Arc::new(tokio::sync::Mutex::new(false)),
             last_autoclaim: Arc::new(tokio::sync::Mutex::new(None)),
             autoclaim_cursor: Arc::new(tokio::sync::Mutex::new("0-0".to_string())),
+            autoclaim_buffer: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            reader: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -919,11 +972,11 @@ impl RedisStreamsBroker {
         slot: &tokio::sync::Mutex<Option<RedisConnection>>,
         args: &[&[u8]],
         timeout: Duration,
+        retry_on_io_error: bool,
     ) -> CoreResult<RespValue> {
         let mut guard = slot.lock().await;
-        for attempt in 0..2 {
-            // Take ownership before awaiting I/O so future cancellation drops and closes the socket
-            // rather than leaving an unread/partial RESP2 response in the slot.
+        let max_attempts = if retry_on_io_error { 2 } else { 1 };
+        for attempt in 0..max_attempts {
             let mut conn = match guard.take() {
                 Some(c) => c,
                 None => self.connect_and_auth().await?,
@@ -935,7 +988,7 @@ impl RedisStreamsBroker {
                 }
                 Ok(Err(err)) => {
                     drop(conn);
-                    if attempt == 1 {
+                    if attempt + 1 >= max_attempts {
                         return Err(err);
                     }
                 }
@@ -943,6 +996,42 @@ impl RedisStreamsBroker {
                     drop(conn);
                     return Err(CoreError::External(format!(
                         "Redis command timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+            }
+        }
+        unreachable!("loop returns before exit")
+    }
+
+    async fn exec_pipelined_2_on(
+        &self,
+        slot: &tokio::sync::Mutex<Option<RedisConnection>>,
+        args1: &[&[u8]],
+        args2: &[&[u8]],
+        timeout: Duration,
+    ) -> CoreResult<(RespValue, RespValue)> {
+        let mut guard = slot.lock().await;
+        for attempt in 0..2 {
+            let mut conn = match guard.take() {
+                Some(c) => c,
+                None => self.connect_and_auth().await?,
+            };
+            match tokio::time::timeout(timeout, conn.send_pipelined_2(args1, args2)).await {
+                Ok(Ok(vals)) => {
+                    *guard = Some(conn);
+                    return Ok(vals);
+                }
+                Ok(Err(err)) => {
+                    drop(conn);
+                    if attempt == 1 {
+                        return Err(err);
+                    }
+                }
+                Err(_) => {
+                    drop(conn);
+                    return Err(CoreError::External(format!(
+                        "Redis pipelined command timed out after {}ms",
                         timeout.as_millis()
                     )));
                 }
@@ -968,6 +1057,7 @@ impl RedisStreamsBroker {
                     b"MKSTREAM",
                 ],
                 self.io_timeout,
+                true,
             )
             .await?;
         match resp {
@@ -1012,9 +1102,10 @@ impl RedisStreamsBroker {
                     min_idle_ms.as_bytes(),
                     cursor.as_bytes(),
                     b"COUNT",
-                    b"1",
+                    b"50",
                 ],
                 self.io_timeout,
+                true,
             )
             .await
         {
@@ -1042,7 +1133,7 @@ impl RedisStreamsBroker {
                 }
                 for poison_id in parsed.poison_ids {
                     let _ = self
-                        .exec_on(
+                        .exec_pipelined_2_on(
                             &self.cmd_conn,
                             &[
                                 b"XACK",
@@ -1050,17 +1141,159 @@ impl RedisStreamsBroker {
                                 self.consumer_group.as_bytes(),
                                 poison_id.as_bytes(),
                             ],
+                            &[b"XDEL", self.stream_key.as_bytes(), poison_id.as_bytes()],
                             self.io_timeout,
                         )
                         .await;
                 }
-                Ok(parsed.message)
+                let mut iter = parsed.messages.into_iter();
+                let first = iter.next();
+                if let Some(first_msg) = first {
+                    let mut buf = self.autoclaim_buffer.lock().await;
+                    buf.extend(iter);
+                    return Ok(Some(first_msg));
+                }
+                Ok(None)
             }
             Err(err) => {
                 tracing::debug!(error = %err, "failed parsing Redis XAUTOCLAIM response");
                 Ok(None)
             }
         }
+    }
+
+    async fn ensure_reader_started(
+        &self,
+        block_hint: Duration,
+    ) -> Arc<tokio::sync::Mutex<mpsc::Receiver<CoreResult<BrokerJobMessage>>>> {
+        let mut guard = self.reader.lock().await;
+        if let Some(handle) = guard.as_ref() {
+            return Arc::clone(&handle.rx);
+        }
+        let (tx, rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let rx_arc = Arc::new(tokio::sync::Mutex::new(rx));
+        let broker = self.clone();
+        let task_cancel = cancel.clone();
+        let block_ms = block_hint
+            .as_millis()
+            .clamp(50, DEFAULT_REDIS_READER_BLOCK_MS as u128) as u64;
+        tokio::spawn(async move {
+            let mut conn: Option<RedisConnection> = None;
+            loop {
+                if task_cancel.is_cancelled() {
+                    break;
+                }
+                let mut active_conn = match conn.take() {
+                    Some(c) => c,
+                    None => {
+                        let connect_fut = broker.connect_and_auth();
+                        let connected = tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => break,
+                            res = connect_fut => res,
+                        };
+                        match connected {
+                            Ok(c) => c,
+                            Err(err) => {
+                                let _ = tx.send(Err(err)).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = task_cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                                }
+                            }
+                        }
+                    }
+                };
+                let block_ms_str = block_ms.to_string();
+                let read_timeout = Duration::from_millis(block_ms) + broker.io_timeout;
+                let xread_args: [&[u8]; 9] = [
+                    b"XREADGROUP",
+                    b"GROUP",
+                    broker.consumer_group.as_bytes(),
+                    broker.consumer_name.as_bytes(),
+                    b"COUNT",
+                    b"1",
+                    b"BLOCK",
+                    block_ms_str.as_bytes(),
+                    b"STREAMS",
+                ];
+                let xread_full: [&[u8]; 11] = [
+                    xread_args[0],
+                    xread_args[1],
+                    xread_args[2],
+                    xread_args[3],
+                    xread_args[4],
+                    xread_args[5],
+                    xread_args[6],
+                    xread_args[7],
+                    xread_args[8],
+                    broker.stream_key.as_bytes(),
+                    b">",
+                ];
+                let read_res = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    res = tokio::time::timeout(
+                        read_timeout,
+                        active_conn.send_command(&xread_full),
+                    ) => res,
+                };
+                let resp = match read_res {
+                    Ok(Ok(val)) => val,
+                    Ok(Err(err)) => {
+                        drop(active_conn);
+                        tracing::debug!(error = %err, "Redis reader connection error; reconnecting");
+                        continue;
+                    }
+                    Err(_) => {
+                        drop(active_conn);
+                        tracing::debug!("Redis reader XREADGROUP timed out; reconnecting");
+                        continue;
+                    }
+                };
+                if let RespValue::Error(ref msg) = resp {
+                    if msg.contains("NOGROUP") {
+                        conn = Some(active_conn);
+                        *broker.group_ensured.lock().await = false;
+                        if let Err(err) = broker.ensure_group().await {
+                            let _ = tx.send(Err(err)).await;
+                        }
+                        continue;
+                    }
+                }
+                match parse_xreadgroup_response(resp) {
+                    Ok(Some(msg)) => {
+                        conn = Some(active_conn);
+                        let send_fut = tx.send(Ok(msg));
+                        tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => break,
+                            res = send_fut => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        conn = Some(active_conn);
+                    }
+                    Err(err) => {
+                        // Drop socket on malformed/unexpected framing (e.g., stale reply after
+                        // server interruption) so the next loop opens a clean RESP2 stream.
+                        drop(active_conn);
+                        tracing::debug!(error = %err, "Redis XREADGROUP framing error; reconnecting socket");
+                    }
+                }
+            }
+        });
+        *guard = Some(RedisReaderHandle {
+            rx: Arc::clone(&rx_arc),
+            _guard: Arc::new(ReaderDropGuard { cancel }),
+        });
+        rx_arc
     }
 }
 
@@ -1089,6 +1322,7 @@ impl QueueBrokerTransport for RedisStreamsBroker {
                     msg.video_id.as_bytes(),
                 ],
                 self.io_timeout,
+                false,
             )
             .await?;
         let _entry_id = resp_bytes_to_string(resp, "XADD")?;
@@ -1096,15 +1330,26 @@ impl QueueBrokerTransport for RedisStreamsBroker {
     }
 
     async fn receive_job(&self, max_wait: Duration) -> CoreResult<Option<BrokerJobMessage>> {
+        if let Some(buffered) = self.autoclaim_buffer.lock().await.pop_front() {
+            return Ok(Some(buffered));
+        }
         self.ensure_group().await?;
         if let Some(claimed) = self.try_autoclaim_once().await? {
             return Ok(Some(claimed));
         }
-        for attempt in 0..2 {
-            let block_ms_str;
-            let resp = if max_wait.is_zero() {
-                self.exec_on(
-                    &self.read_conn,
+        if max_wait.is_zero() {
+            let rx_opt = self.reader.lock().await.as_ref().map(|h| Arc::clone(&h.rx));
+            if let Some(rx_arc) = rx_opt {
+                let mut rx = rx_arc.lock().await;
+                return match rx.try_recv() {
+                    Ok(Ok(msg)) => Ok(Some(msg)),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Ok(None),
+                };
+            }
+            let resp = self
+                .exec_on(
+                    &self.cmd_conn,
                     &[
                         b"XREADGROUP",
                         b"GROUP",
@@ -1117,41 +1362,19 @@ impl QueueBrokerTransport for RedisStreamsBroker {
                         b">",
                     ],
                     self.io_timeout,
+                    false,
                 )
-                .await?
-            } else {
-                let block_ms = max_wait.as_millis().clamp(1, i64::MAX as u128);
-                block_ms_str = block_ms.to_string();
-                self.exec_on(
-                    &self.read_conn,
-                    &[
-                        b"XREADGROUP",
-                        b"GROUP",
-                        self.consumer_group.as_bytes(),
-                        self.consumer_name.as_bytes(),
-                        b"COUNT",
-                        b"1",
-                        b"BLOCK",
-                        block_ms_str.as_bytes(),
-                        b"STREAMS",
-                        self.stream_key.as_bytes(),
-                        b">",
-                    ],
-                    max_wait + self.io_timeout,
-                )
-                .await?
-            };
-
-            if let RespValue::Error(ref msg) = resp {
-                if attempt == 0 && msg.contains("NOGROUP") {
-                    *self.group_ensured.lock().await = false;
-                    self.ensure_group().await?;
-                    continue;
-                }
-            }
+                .await?;
             return parse_xreadgroup_response(resp);
         }
-        Ok(None)
+
+        let rx_arc = self.ensure_reader_started(max_wait).await;
+        let mut rx = rx_arc.lock().await;
+        match tokio::time::timeout(max_wait, rx.recv()).await {
+            Ok(Some(Ok(msg))) => Ok(Some(msg)),
+            Ok(Some(Err(err))) => Err(err),
+            Ok(None) | Err(_) => Ok(None),
+        }
     }
 
     async fn ack_job(&self, receipt: &str) -> CoreResult<()> {
@@ -1161,8 +1384,8 @@ impl QueueBrokerTransport for RedisStreamsBroker {
                 "Redis stream receipt_handle must not be empty".to_string(),
             ));
         }
-        let resp = self
-            .exec_on(
+        let (xack_resp, _xdel_resp) = self
+            .exec_pipelined_2_on(
                 &self.cmd_conn,
                 &[
                     b"XACK",
@@ -1170,21 +1393,12 @@ impl QueueBrokerTransport for RedisStreamsBroker {
                     self.consumer_group.as_bytes(),
                     trimmed.as_bytes(),
                 ],
+                &[b"XDEL", self.stream_key.as_bytes(), trimmed.as_bytes()],
                 self.io_timeout,
             )
             .await?;
-        match resp {
-            RespValue::Integer(_) => {
-                // Best-effort XDEL reclaims processed stream entries immediately after XACK.
-                let _ = self
-                    .exec_on(
-                        &self.cmd_conn,
-                        &[b"XDEL", self.stream_key.as_bytes(), trimmed.as_bytes()],
-                        self.io_timeout,
-                    )
-                    .await;
-                Ok(())
-            }
+        match xack_resp {
+            RespValue::Integer(_) => Ok(()),
             RespValue::Error(msg) => Err(CoreError::External(format!("Redis XACK failed: {msg}"))),
             other => Err(CoreError::External(format!(
                 "unexpected Redis XACK reply: {other:?}"
@@ -1429,6 +1643,10 @@ impl QueueBrokerTransport for HttpQueueBridgeBroker {
     }
 }
 
+const PENDING_ACK_TTL: Duration = Duration::from_secs(1800);
+const MAX_PENDING_ACKS: usize = 10_000;
+const HEALTHY_BROKER_EMPTY_DB_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
+
 /// Decorator around durable SQL [`JobQueue`] using push broker dispatch for fast worker wake
 /// and SQL CAS `claim_job_by_id` to guarantee at-most-once active lease per job despite duplicates.
 #[derive(Clone)]
@@ -1436,8 +1654,9 @@ pub struct BrokerBackedJobQueue {
     durable: Arc<dyn JobQueue>,
     broker: Arc<dyn QueueBrokerTransport>,
     wake: Arc<Notify>,
-    prefetched: Arc<std::sync::Mutex<VecDeque<BrokerJobMessage>>>,
-    pending_acks: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    prefetched: Arc<StdMutex<VecDeque<BrokerJobMessage>>>,
+    pending_acks: Arc<StdMutex<HashMap<String, (String, Instant)>>>,
+    last_empty_db_poll: Arc<StdMutex<Option<Instant>>>,
 }
 
 impl BrokerBackedJobQueue {
@@ -1446,9 +1665,69 @@ impl BrokerBackedJobQueue {
             durable,
             broker,
             wake: Arc::new(Notify::new()),
-            prefetched: Arc::new(std::sync::Mutex::new(VecDeque::new())),
-            pending_acks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            prefetched: Arc::new(StdMutex::new(VecDeque::new())),
+            pending_acks: Arc::new(StdMutex::new(HashMap::new())),
+            last_empty_db_poll: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    fn mark_durable_poll_needed(&self) {
+        *self
+            .last_empty_db_poll
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn insert_pending_ack(&self, job_id: String, receipt: String, inserted_at: Instant) {
+        let mut guard = self.pending_acks.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (_, ts)| inserted_at.saturating_duration_since(*ts) < PENDING_ACK_TTL);
+        if guard.len() >= MAX_PENDING_ACKS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(job_id, (receipt, inserted_at));
+    }
+
+    fn take_pending_ack(&self, job_id: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut guard = self.pending_acks.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < PENDING_ACK_TTL);
+        guard.remove(job_id).map(|(receipt, _)| receipt)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_pending_ack_for_test(
+        &self,
+        job_id: &str,
+        receipt: &str,
+        inserted_at: Instant,
+    ) {
+        self.pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id.to_string(), (receipt.to_string(), inserted_at));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_expired_pending_acks(&self) {
+        let now = Instant::now();
+        self.pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < PENDING_ACK_TTL);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_ack_len(&self) -> usize {
+        self.pending_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     async fn ack_best_effort(&self, job_id: &str, receipt: &str) {
@@ -1468,6 +1747,7 @@ impl BrokerBackedJobQueue {
 impl JobQueue for BrokerBackedJobQueue {
     async fn enqueue(&self, video_id: &str, max_attempts: u32) -> CoreResult<String> {
         let job_id = self.durable.enqueue(video_id, max_attempts).await?;
+        self.mark_durable_poll_needed();
         let msg = BrokerJobMessage::new(job_id.clone(), video_id.to_string());
         if let Err(err) = self.broker.publish_job(&msg).await {
             tracing::warn!(
@@ -1494,6 +1774,7 @@ impl JobQueue for BrokerBackedJobQueue {
         else {
             return Ok(None);
         };
+        self.mark_durable_poll_needed();
         let msg = BrokerJobMessage::new(job_id.clone(), video_id.to_string());
         if let Err(err) = self.broker.publish_job(&msg).await {
             tracing::warn!(
@@ -1513,6 +1794,7 @@ impl JobQueue for BrokerBackedJobQueue {
         worker_id: &str,
         lease_secs: i64,
     ) -> CoreResult<Option<TranscodeJob>> {
+        let mut broker_healthy_empty = false;
         loop {
             let next_msg = {
                 let mut q = self.prefetched.lock().unwrap_or_else(|p| p.into_inner());
@@ -1522,8 +1804,12 @@ impl JobQueue for BrokerBackedJobQueue {
                 Some(m) => m,
                 None => match self.broker.receive_job(Duration::from_millis(0)).await {
                     Ok(Some(m)) => m,
-                    Ok(None) => break,
+                    Ok(None) => {
+                        broker_healthy_empty = true;
+                        break;
+                    }
                     Err(err) => {
+                        self.mark_durable_poll_needed();
                         tracing::warn!(
                             broker = self.broker.broker_name(),
                             error = %err,
@@ -1539,11 +1825,9 @@ impl JobQueue for BrokerBackedJobQueue {
                 .claim_job_by_id(&msg.job_id, worker_id, lease_secs)
                 .await?
             {
+                self.mark_durable_poll_needed();
                 if let Some(receipt) = msg.receipt_handle {
-                    self.pending_acks
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(job.id.clone(), receipt);
+                    self.insert_pending_ack(job.id.clone(), receipt, Instant::now());
                 }
                 return Ok(Some(job));
             }
@@ -1552,7 +1836,27 @@ impl JobQueue for BrokerBackedJobQueue {
                 self.ack_best_effort(&msg.job_id, &receipt).await;
             }
         }
-        self.durable.claim_next(worker_id, lease_secs).await
+        if broker_healthy_empty {
+            let skip_db_poll = self
+                .last_empty_db_poll
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|t| t.elapsed() < HEALTHY_BROKER_EMPTY_DB_FALLBACK_COOLDOWN);
+            if skip_db_poll {
+                return Ok(None);
+            }
+        }
+        let job = self.durable.claim_next(worker_id, lease_secs).await?;
+        let mut last_poll = self
+            .last_empty_db_poll
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *last_poll = if job.is_none() && broker_healthy_empty {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        Ok(job)
     }
 
     async fn claim_job_by_id(
@@ -1623,12 +1927,7 @@ impl JobQueue for BrokerBackedJobQueue {
                 expected_dispatch_generation,
             )
             .await?;
-        let receipt = self
-            .pending_acks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(job_id);
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = self.take_pending_ack(job_id) {
             self.ack_best_effort(job_id, &receipt).await;
         }
         Ok(())
@@ -1678,12 +1977,7 @@ impl JobQueue for BrokerBackedJobQueue {
                 expected_dispatch_generation,
             )
             .await?;
-        let receipt = self
-            .pending_acks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(job_id);
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = self.take_pending_ack(job_id) {
             self.ack_best_effort(job_id, &receipt).await;
         }
         Ok(())
@@ -1721,15 +2015,11 @@ impl JobQueue for BrokerBackedJobQueue {
                 expected_dispatch_generation,
             )
             .await?;
-        let receipt = self
-            .pending_acks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(job_id);
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = self.take_pending_ack(job_id) {
             self.ack_best_effort(job_id, &receipt).await;
         }
         if delay.is_zero() {
+            self.mark_durable_poll_needed();
             self.wake.notify_one();
         }
         Ok(())
@@ -1801,6 +2091,7 @@ impl JobQueue for BrokerBackedJobQueue {
             }
         }
         if !report.requeued.is_empty() {
+            self.mark_durable_poll_needed();
             self.wake.notify_waiters();
         }
         Ok(report)
@@ -1845,13 +2136,11 @@ impl JobQueue for BrokerBackedJobQueue {
                 chunks,
             )
             .await?;
-        let receipt = self
-            .pending_acks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(parent_job_id);
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = self.take_pending_ack(parent_job_id) {
             self.ack_best_effort(parent_job_id, &receipt).await;
+        }
+        if !created.is_empty() {
+            self.mark_durable_poll_needed();
         }
         for child in &created {
             let msg = BrokerJobMessage::new(child.id.clone(), child.video_id.clone());
@@ -1905,15 +2194,11 @@ impl JobQueue for BrokerBackedJobQueue {
                 chunk_meta_json,
             )
             .await?;
-        let receipt = self
-            .pending_acks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(chunk_job_id);
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = self.take_pending_ack(chunk_job_id) {
             self.ack_best_effort(chunk_job_id, &receipt).await;
         }
         if let Some(ref stitch_job) = stitch_opt {
+            self.mark_durable_poll_needed();
             let msg = BrokerJobMessage::new(stitch_job.id.clone(), stitch_job.video_id.clone());
             if let Err(err) = self.broker.publish_job(&msg).await {
                 tracing::warn!(
@@ -2293,5 +2578,214 @@ mod tests {
             true,
         )
         .is_ok());
+    }
+
+    #[cfg(feature = "redis-queue")]
+    #[tokio::test]
+    async fn redis_consumer_local_wake_does_not_abort_xreadgroup_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_srv = Arc::clone(&accept_count);
+        let xread_started = Arc::new(Notify::new());
+        let xread_started_srv = Arc::clone(&xread_started);
+        let release_second = Arc::new(Notify::new());
+        let release_second_srv = Arc::clone(&release_second);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_srv.fetch_add(1, Ordering::SeqCst);
+                let started = Arc::clone(&xread_started_srv);
+                let release = Arc::clone(&release_second_srv);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = sock.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let argc: usize = hdr.trim().trim_start_matches('*').parse().unwrap_or(0);
+                        if argc == 0 {
+                            continue;
+                        }
+                        let mut parts = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            let mut len_line = String::new();
+                            reader.read_line(&mut len_line).await.unwrap();
+                            let len: usize =
+                                len_line.trim().trim_start_matches('$').parse().unwrap();
+                            let mut buf = vec![0u8; len + 2];
+                            reader.read_exact(&mut buf).await.unwrap();
+                            parts.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                        }
+                        match parts[0].as_str() {
+                            "XGROUP" => {
+                                let _ = write_half.write_all(b"+OK\r\n").await;
+                            }
+                            "XAUTOCLAIM" => {
+                                let _ = write_half.write_all(b"*2\r\n$3\r\n0-0\r\n*0\r\n").await;
+                            }
+                            "XREADGROUP" => {
+                                started.notify_one();
+                                release.notified().await;
+                                let _ = write_half
+                                    .write_all(
+                                        b"*1\r\n*2\r\n$11\r\nstream:jobs\r\n*1\r\n*2\r\n$3\r\n5-0\r\n*4\r\n$6\r\njob_id\r\n$5\r\nj_500\r\n$8\r\nvideo_id\r\n$5\r\nv_500\r\n",
+                                    )
+                                    .await;
+                            }
+                            _ => {
+                                let _ = write_half.write_all(b":1\r\n").await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let meta = SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("wake.db").display()
+        ))
+        .await
+        .unwrap();
+        let durable = Arc::new(SqliteJobQueue::new(meta.pool().clone()));
+        let broker = Arc::new(
+            RedisStreamsBroker::new(
+                format!("redis://{addr}"),
+                "stream:jobs",
+                "workers",
+                "w-keepalive",
+                false,
+            )
+            .unwrap(),
+        );
+        let queue = BrokerBackedJobQueue::new(durable, broker);
+
+        // Start wait_until_ready, wait for XREADGROUP to enter blocking read on the server,
+        // then wake locally multiple times via `wake.notify_one()`. The persistent reader socket
+        // must NOT be torn down or re-accepted on wake!
+        let q_wait = queue.clone();
+        let wait_task = tokio::spawn(async move {
+            q_wait.wait_until_ready(Duration::from_secs(2)).await;
+        });
+        xread_started.notified().await;
+        queue.wake.notify_one();
+        wait_task.await.unwrap();
+
+        // Deliver the message on the STILL-OPEN first reader socket without reconnecting.
+        release_second.notify_one();
+        let next = queue.broker.receive_job(Duration::from_millis(500)).await.unwrap();
+        assert_eq!(next.as_ref().map(|m| m.job_id.as_str()), Some("j_500"));
+        assert!(
+            accept_count.load(Ordering::SeqCst) <= 2,
+            "expected cmd_conn + 1 persistent reader socket (no teardown on wake), got {}",
+            accept_count.load(Ordering::SeqCst)
+        );
+        srv.abort();
+    }
+
+    #[cfg(feature = "redis-queue")]
+    #[tokio::test]
+    async fn redis_xautoclaim_batches_multiple_entries_and_evicts_expired_pending_acks() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_cmds);
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = sock.into_split();
+            let mut reader = BufReader::new(read_half);
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let argc: usize = hdr.trim().trim_start_matches('*').parse().unwrap_or(0);
+                if argc == 0 {
+                    continue;
+                }
+                let mut parts = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    let mut len_line = String::new();
+                    reader.read_line(&mut len_line).await.unwrap();
+                    let len: usize = len_line.trim().trim_start_matches('$').parse().unwrap();
+                    let mut buf = vec![0u8; len + 2];
+                    reader.read_exact(&mut buf).await.unwrap();
+                    parts.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                }
+                let cmd = parts[0].as_str();
+                seen_srv.lock().unwrap().push(parts.clone());
+                let reply: &[u8] = match cmd {
+                    "XGROUP" => b"+OK\r\n",
+                    "XAUTOCLAIM" => {
+                        b"*2\r\n$3\r\n0-0\r\n*2\r\n*2\r\n$3\r\n9-1\r\n*4\r\n$6\r\njob_id\r\n$4\r\npel1\r\n$8\r\nvideo_id\r\n$2\r\nv1\r\n*2\r\n$3\r\n9-2\r\n*4\r\n$6\r\njob_id\r\n$4\r\npel2\r\n$8\r\nvideo_id\r\n$2\r\nv2\r\n"
+                    }
+                    _ => b"*-1\r\n",
+                };
+                write_half.write_all(reply).await.unwrap();
+            }
+        });
+
+        let broker = RedisStreamsBroker::new(
+            format!("redis://{addr}"),
+            "stream:jobs",
+            "workers",
+            "w-batch",
+            false,
+        )
+        .unwrap()
+        .with_autoclaim(Duration::from_millis(500), Duration::from_secs(60));
+
+        let m1 = broker
+            .receive_job(Duration::from_millis(20))
+            .await
+            .unwrap()
+            .expect("first batched PEL entry");
+        let m2 = broker
+            .receive_job(Duration::ZERO)
+            .await
+            .unwrap()
+            .expect("second batched PEL entry served from local autoclaim buffer");
+        assert_eq!(m1.job_id, "pel1");
+        assert_eq!(m2.job_id, "pel2");
+
+        // Verify COUNT 50 was passed to XAUTOCLAIM
+        {
+            let cmds = seen_cmds.lock().unwrap();
+            let auto = cmds.iter().find(|c| c[0] == "XAUTOCLAIM").unwrap();
+            assert_eq!(auto.last().map(String::as_str), Some("50"));
+        }
+
+        // Verify expired pending_acks eviction helper prunes stale receipts
+        let dir = tempfile::tempdir().unwrap();
+        let meta = SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("acks.db").display()
+        ))
+        .await
+        .unwrap();
+        let queue = BrokerBackedJobQueue::new(
+            Arc::new(SqliteJobQueue::new(meta.pool().clone())),
+            Arc::new(broker),
+        );
+        queue.insert_pending_ack_for_test("old-job", "1-0", Instant::now() - Duration::from_secs(7200));
+        queue.insert_pending_ack_for_test("fresh-job", "2-0", Instant::now());
+        queue.prune_expired_pending_acks();
+        assert_eq!(queue.pending_ack_len(), 1);
+        srv.abort();
     }
 }

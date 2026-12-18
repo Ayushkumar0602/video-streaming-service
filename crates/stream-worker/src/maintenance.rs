@@ -264,6 +264,11 @@ impl MaintenanceCoordinator {
                             | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 let _ = resolver.sync_from_store().await;
                             }
+                            Ok(ClusterEvent::ControlBusResynced) => {
+                                let _ = resolver.sync_from_store().await;
+                                wake_del.notify_one();
+                                wake_ob.notify_one();
+                            }
                             Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }

@@ -562,6 +562,42 @@ mod tests {
         assert!(hot_auth.sync_from_store_changed().await.unwrap());
         assert!(!hot_auth.sync_from_store_changed().await.unwrap());
 
+        // ControlBusResynced must invalidate manifest_cache, ready_cache, and reload revoked API keys.
+        manifest_cache.put(
+            key.clone(),
+            CachedManifest {
+                body: Arc::from("#EXTM3U\n"),
+                etag: "\"e2\"".to_string(),
+                content_type: "application/vnd.apple.mpegurl",
+                manifest_mode: ManifestMode::Vod,
+            },
+        );
+        state.ready_cache.put(
+            "vid-bus-auth",
+            Arc::new(stream_core::ReadyVideoSummary {
+                tenant_id: None,
+                manifest_mode: ManifestMode::Vod,
+                has_dash: false,
+                storage_location: "local".to_string(),
+            }),
+        );
+        assert!(manifest_cache.get(&key).is_some());
+        assert!(state.ready_cache.get("vid-bus-auth").is_some());
+
+        control_bus
+            .publish(ClusterEvent::ControlBusResynced)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            manifest_cache.get(&key).is_none(),
+            "ClusterEvent::ControlBusResynced must invalidate manifest_cache"
+        );
+        assert!(
+            state.ready_cache.get("vid-bus-auth").is_none(),
+            "ClusterEvent::ControlBusResynced must invalidate ready_cache"
+        );
+
         shutdown.cancel();
         let _ = bus_task.await;
     }

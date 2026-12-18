@@ -990,6 +990,7 @@ impl MediaPipelineRunner {
 
         shutdown_watcher.abort();
         heartbeat.stop_and_await().await;
+        let lease_lost = heartbeat.is_lease_lost();
 
         let final_res = match outcome {
             Ok(Some(report)) => Ok(report),
@@ -999,6 +1000,7 @@ impl MediaPipelineRunner {
                     &manifest,
                     &cancel,
                     shutdown_triggered.load(Ordering::Acquire),
+                    lease_lost,
                     upload_started,
                     failure,
                 )
@@ -1009,6 +1011,7 @@ impl MediaPipelineRunner {
         let status_label = match &final_res {
             Ok(_) => "ready",
             Err(CoreError::Cancelled) => "cancelled",
+            Err(CoreError::Conflict(_)) => "lease_lost",
             Err(_) => "failed",
         };
         self.metrics.record_transcode_job(
@@ -2526,6 +2529,7 @@ impl MediaPipelineRunner {
         manifest: &WorkerJobManifest,
         cancel: &CancellationToken,
         shutdown_triggered: bool,
+        lease_lost: bool,
         upload_started: bool,
         failure: RunnerFailure,
     ) -> CoreResult<WorkerCompletionReport> {
@@ -2536,6 +2540,14 @@ impl MediaPipelineRunner {
         }
 
         let deleted_remotely = matches!(active_state, Ok(WorkerActiveState::Cancelled));
+        if lease_lost && !deleted_remotely {
+            // Another worker reclaimed the job lease; stop local work cleanly without
+            // mutating remote uploads, job status, or cancellation flags.
+            return Err(CoreError::Conflict(
+                "worker lease lost during transcode execution".into(),
+            ));
+        }
+
         if upload_started || deleted_remotely {
             let _ = self
                 .control
@@ -2611,6 +2623,7 @@ impl Drop for CancelRegistrationGuard {
 struct RunnerHeartbeatGuard {
     stop_token: CancellationToken,
     locally_completed: Arc<AtomicBool>,
+    lease_lost: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -2629,6 +2642,8 @@ impl RunnerHeartbeatGuard {
         let loop_token = stop_token.clone();
         let locally_completed = Arc::new(AtomicBool::new(false));
         let loop_completed = Arc::clone(&locally_completed);
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let loop_lease_lost = Arc::clone(&lease_lost);
 
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -2677,8 +2692,9 @@ impl RunnerHeartbeatGuard {
                                         job_id = %manifest.job_id,
                                         worker_id = %config.worker_id,
                                         error = %err,
-                                        "stopping heartbeat and cancelling active job after lease loss"
+                                        "stopping heartbeat and aborting local execution after lease loss"
                                     );
+                                    loop_lease_lost.store(true, Ordering::Release);
                                     cancel.cancel();
                                 }
                                 break;
@@ -2695,8 +2711,13 @@ impl RunnerHeartbeatGuard {
         Self {
             stop_token,
             locally_completed,
+            lease_lost,
             handle: Some(handle),
         }
+    }
+
+    fn is_lease_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::Acquire)
     }
 
     async fn stop_and_await(&mut self) {
@@ -2939,6 +2960,162 @@ mod headroom_tests {
         assert!(
             crate::disk::has_staging_headroom_for_job(&ok, Path::new("/tmp"), 512, 1024).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn lease_loss_on_heartbeat_returns_conflict_without_cancelling_or_cleaning_remote_job() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct ConflictHeartbeatControl {
+            cancel_calls: AtomicUsize,
+            fail_calls: AtomicUsize,
+            cleanup_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkerControlClient for ConflictHeartbeatControl {
+            async fn claim_next(
+                &self,
+                _cap: &WorkerCapabilities,
+            ) -> CoreResult<Option<WorkerJobManifest>> {
+                Ok(None)
+            }
+            async fn claim_by_id(
+                &self,
+                _job_id: &str,
+                _cap: &WorkerCapabilities,
+            ) -> CoreResult<Option<WorkerJobManifest>> {
+                Ok(None)
+            }
+            async fn heartbeat(
+                &self,
+                _job_id: &str,
+                _req: &WorkerHeartbeatRequest,
+            ) -> CoreResult<stream_core::WorkerHeartbeatResponse> {
+                Err(CoreError::Conflict("lease stolen by newer generation".into()))
+            }
+            async fn presign_uploads(
+                &self,
+                _job_id: &str,
+                _keys: &[String],
+            ) -> CoreResult<Vec<PresignedUploadTarget>> {
+                Ok(Vec::new())
+            }
+            async fn report_progress(&self, _job_id: &str, _pct: u8, _stage: &str) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn complete(&self, _job_id: &str, _report: &WorkerCompletionReport) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn fail(&self, _job_id: &str, _err: &str, _retryable: bool) -> CoreResult<()> {
+                self.fail_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn cancel_job(&self, _job_id: &str, _reason: &str) -> CoreResult<()> {
+                self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn cleanup_partial_uploads(
+                &self,
+                _job_id: &str,
+                _manifest: &WorkerJobManifest,
+                _cmaf_only: bool,
+            ) -> CoreResult<()> {
+                self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct NoopInspector;
+        #[async_trait::async_trait]
+        impl stream_core::MediaInspector for NoopInspector {
+            async fn probe(&self, _input: &Path) -> CoreResult<stream_core::MediaProbe> {
+                unreachable!()
+            }
+        }
+        struct NoopTranscoder;
+        #[async_trait::async_trait]
+        impl stream_core::TranscodeEngine for NoopTranscoder {
+            async fn transcode(
+                &self,
+                _req: stream_core::TranscodeRequest,
+                _progress: stream_core::ProgressSink,
+                _cancel: CancellationToken,
+            ) -> CoreResult<stream_core::TranscodeArtifacts> {
+                unreachable!()
+            }
+        }
+        struct NoopPackager;
+        #[async_trait::async_trait]
+        impl stream_core::Packager for NoopPackager {
+            async fn package(
+                &self,
+                _req: stream_core::PackageRequest,
+                _cancel: CancellationToken,
+            ) -> CoreResult<stream_core::PackageArtifacts> {
+                unreachable!()
+            }
+        }
+
+        let control = Arc::new(ConflictHeartbeatControl::default());
+        let manifest = WorkerJobManifest {
+            job_id: "job_lease_lost_1".into(),
+            video_id: "vid_lease_lost_1".into(),
+            storage_location: "local".into(),
+            source_key: "uploads/raw.mp4".into(),
+            source_ext: "mp4".into(),
+            source_size_bytes: Some(1024),
+            attempt: 1,
+            lease_token: "tok".into(),
+            lease_secs: 30,
+            ..WorkerJobManifest::default()
+        };
+        let mut cfg = MediaRunnerConfig::from_app_and_worker(
+            &stream_core::AppConfig::default(),
+            &crate::WorkerConfig::default(),
+            "w1",
+        );
+        cfg.max_concurrent_jobs = 1;
+        let cancel = CancellationToken::new();
+        let active_jobs = Arc::new(AtomicU32::new(1));
+        let mut hb = RunnerHeartbeatGuard::spawn(
+            control.clone(),
+            manifest.clone(),
+            cfg.clone(),
+            Arc::new(LowDiskProbe(10 * 1024 * 1024)),
+            active_jobs,
+            Duration::from_millis(15),
+            cancel.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .expect("heartbeat 409 conflict must cancel local token promptly");
+        hb.stop_and_await().await;
+        assert!(hb.is_lease_lost());
+
+        let runner = MediaPipelineRunner::new(
+            control.clone(),
+            Arc::new(NoopInspector),
+            Arc::new(NoopTranscoder),
+            Arc::new(NoopPackager),
+            cfg,
+        );
+        let err = runner
+            .handle_runner_failure(
+                &manifest,
+                &cancel,
+                false,
+                hb.is_lease_lost(),
+                true,
+                RunnerFailure::plain(CoreError::Cancelled),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(_)), "got {err:?}");
+        assert_eq!(control.cancel_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.fail_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.cleanup_calls.load(Ordering::SeqCst), 0);
     }
 }
 

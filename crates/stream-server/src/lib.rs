@@ -1538,11 +1538,27 @@ fn spawn_api_stale_job_watchdog(
                         guard.release().await;
                         continue;
                     };
+                    let active_running = state
+                        .metadata
+                        .list_admin_jobs(Some("running"), 500)
+                        .await
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    let mut remaining_capacity = dispatch_policy
+                        .max_concurrent_jobs
+                        .saturating_sub(active_running);
+                    if remaining_capacity == 0 {
+                        guard.release().await;
+                        continue;
+                    }
                     let now = Utc::now();
                     if last_dispatched.len() > 500 {
                         last_dispatched.retain(|_, ts| (now - *ts).num_seconds() < 300);
                     }
                     for job in queued {
+                        if remaining_capacity == 0 {
+                            break;
+                        }
                         if job.claimed_by.is_some() || (now - job.updated_at).num_seconds() < 30 {
                             continue;
                         }
@@ -1556,6 +1572,7 @@ fn spawn_api_stale_job_watchdog(
                             Ok(v) => (v.storage_location, v.tenant_id),
                             Err(_) => continue,
                         };
+                        remaining_capacity -= 1;
                         last_dispatched.insert(job.job_id.clone(), now);
                         state.dispatch_bridge.notify_job_enqueued(
                             dispatch_policy.clone(),

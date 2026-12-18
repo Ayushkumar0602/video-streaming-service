@@ -578,11 +578,10 @@ impl KubernetesJobExecutor {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("/tmp/stream-scratch");
-        container["volumeMounts"] = json!([{
+        let mut volume_mounts = vec![json!({
             "name": "scratch",
             "mountPath": scratch_mount_for_vol,
-        }]);
-
+        })];
         let mut empty_dir = serde_json::Map::new();
         if let Some(limit) = self
             .template
@@ -593,14 +592,27 @@ impl KubernetesJobExecutor {
         {
             empty_dir.insert("sizeLimit".into(), Value::String(limit.to_string()));
         }
+        let mut volumes = vec![json!({
+            "name": "scratch",
+            "emptyDir": Value::Object(empty_dir),
+        })];
+        if scratch_mount_for_vol != "/tmp" {
+            volume_mounts.push(json!({
+                "name": "tmp",
+                "mountPath": "/tmp",
+            }));
+            volumes.push(json!({
+                "name": "tmp",
+                "emptyDir": { "sizeLimit": "128Mi" },
+            }));
+        }
+        container["volumeMounts"] = Value::Array(volume_mounts);
 
         let mut pod_spec = json!({
             "restartPolicy": "Never",
+            "automountServiceAccountToken": false,
             "containers": [container],
-            "volumes": [{
-                "name": "scratch",
-                "emptyDir": Value::Object(empty_dir),
-            }],
+            "volumes": volumes,
         });
         if let Some(ref sa) = self.service_account {
             pod_spec["serviceAccountName"] = Value::String(sa.clone());
@@ -623,11 +635,10 @@ impl KubernetesJobExecutor {
         }
         let mut sc = serde_json::Map::new();
         if self.template.run_as_non_root {
+            let uid = self.template.run_as_user.unwrap_or(10001);
             sc.insert("runAsNonRoot".into(), Value::Bool(true));
-            sc.insert(
-                "runAsUser".into(),
-                Value::Number(self.template.run_as_user.unwrap_or(10001).into()),
-            );
+            sc.insert("runAsUser".into(), Value::Number(uid.into()));
+            sc.insert("fsGroup".into(), Value::Number(uid.into()));
         } else if let Some(uid) = self.template.run_as_user {
             sc.insert("runAsUser".into(), Value::Number(uid.into()));
         }
@@ -1025,6 +1036,18 @@ mod tests {
                 .pointer("/spec/template/spec/containers/0/volumeMounts/0/mountPath")
                 .and_then(Value::as_str),
             Some("/var/tmp/scratch")
+        );
+        assert_eq!(
+            manifest
+                .pointer("/spec/template/spec/containers/0/volumeMounts/1/mountPath")
+                .and_then(Value::as_str),
+            Some("/tmp")
+        );
+        assert_eq!(
+            manifest
+                .pointer("/spec/template/spec/automountServiceAccountToken")
+                .and_then(Value::as_bool),
+            Some(false)
         );
         for key in ["streamstudio.io/job-id", "streamstudio.io/video-id"] {
             let v = manifest

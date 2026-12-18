@@ -3135,14 +3135,32 @@ impl BoundedReplayCache {
     }
 }
 
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct WorkerInvokeQuery {
+    #[serde(default)]
+    sync: bool,
+}
+
 #[derive(Clone)]
 struct WorkerHttpState {
     handler: Arc<dyn WorkerHttpHandler>,
     signing_secret: Option<String>,
     replay_cache: Arc<BoundedReplayCache>,
+    concurrency: Arc<tokio::sync::Semaphore>,
     metrics: Option<Arc<dyn stream_core::MetricsRecorder>>,
     metrics_enabled: bool,
     metrics_auth_token: Option<String>,
+}
+
+const DEFAULT_WORKER_HTTP_CONCURRENCY: usize = 4;
+
+fn configured_worker_http_concurrency() -> usize {
+    std::env::var("STREAM_TRANSCODER__MAX_CONCURRENT_JOBS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_WORKER_HTTP_CONCURRENCY)
+        .clamp(1, 64)
 }
 
 /// Builds the stateless HTTP serverless worker router (`--mode worker-http`).
@@ -3161,6 +3179,25 @@ pub fn build_worker_http_router_with_metrics(
     metrics_enabled: bool,
     metrics_auth_token: Option<String>,
 ) -> Router {
+    build_worker_http_router_with_limits(
+        handler,
+        signing_secret,
+        metrics,
+        metrics_enabled,
+        metrics_auth_token,
+        configured_worker_http_concurrency(),
+    )
+}
+
+/// Builds the stateless HTTP serverless worker router with an explicit concurrency bound.
+pub fn build_worker_http_router_with_limits(
+    handler: Arc<dyn WorkerHttpHandler>,
+    signing_secret: Option<String>,
+    metrics: Option<Arc<dyn stream_core::MetricsRecorder>>,
+    metrics_enabled: bool,
+    metrics_auth_token: Option<String>,
+    max_concurrent: usize,
+) -> Router {
     let signing_secret = signing_secret.map(|s| s.trim().to_string()).filter(|s| {
         if s.is_empty() {
             return false;
@@ -3178,6 +3215,7 @@ pub fn build_worker_http_router_with_metrics(
         handler,
         signing_secret,
         replay_cache: Arc::new(BoundedReplayCache::new(WORKER_INVOKE_REPLAY_CACHE_CAP)),
+        concurrency: Arc::new(tokio::sync::Semaphore::new(max_concurrent.clamp(1, 64))),
         metrics,
         metrics_enabled,
         metrics_auth_token,
@@ -3252,6 +3290,23 @@ fn verify_stream_webhook_hmac(
 
 async fn handle_worker_invoke(
     State(state): State<WorkerHttpState>,
+    axum::extract::Query(query): axum::extract::Query<WorkerInvokeQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, HeaderMap, Json<serde_json::Value>) {
+    let (status, json) = handle_worker_invoke_inner(state, query, headers, body).await;
+    let mut resp_headers = HeaderMap::new();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        if let Ok(v) = axum::http::HeaderValue::from_str("5") {
+            resp_headers.insert(axum::http::header::RETRY_AFTER, v);
+        }
+    }
+    (status, resp_headers, json)
+}
+
+async fn handle_worker_invoke_inner(
+    state: WorkerHttpState,
+    query: WorkerInvokeQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -3364,27 +3419,78 @@ async fn handle_worker_invoke(
         }
     }
 
-    match state.handler.execute_job_id(&job_id).await {
-        Ok(execution_ref) => (
-            StatusCode::OK,
+    let trimmed_job_id = job_id.trim();
+    if trimmed_job_id.is_empty()
+        || trimmed_job_id == "."
+        || trimmed_job_id == ".."
+        || trimmed_job_id.contains('/')
+        || trimmed_job_id.contains('\\')
+        || trimmed_job_id.bytes().any(|b| b.is_ascii_control())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "ok": true,
-                "job_id": job_id,
-                "execution_ref": execution_ref,
+                "ok": false,
+                "error": "invalid job_id in worker-http invoke payload",
             })),
-        ),
-        Err(err) => {
-            tracing::error!(error = %err, job_id = %job_id, "worker-http invoke failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "job_id": job_id,
-                    "error": "internal worker execution error",
-                })),
-            )
-        }
+        );
     }
+
+    let Ok(permit) = Arc::clone(&state.concurrency).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "job_id": job_id,
+                "error": "worker concurrency saturated; retry after backoff",
+            })),
+        );
+    };
+
+    if query.sync {
+        let _permit = permit;
+        return match state.handler.execute_job_id(&job_id).await {
+            Ok(execution_ref) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "job_id": job_id,
+                    "execution_ref": execution_ref,
+                })),
+            ),
+            Err(err) => {
+                tracing::error!(error = %err, job_id = %job_id, "worker-http invoke failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "job_id": job_id,
+                        "error": "internal worker execution error",
+                    })),
+                )
+            }
+        };
+    }
+
+    let handler = Arc::clone(&state.handler);
+    let bg_job_id = job_id.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Err(err) = handler.execute_job_id(&bg_job_id).await {
+            tracing::error!(error = %err, job_id = %bg_job_id, "worker-http async invoke failed");
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "ok": true,
+            "accepted": true,
+            "status": "accepted",
+            "job_id": job_id,
+            "execution_ref": format!("async:{job_id}"),
+        })),
+    )
 }
 
 #[cfg(test)]
@@ -3497,7 +3603,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
 
         // Replaying the same SignedExecutionEnvelope job_token MUST fail 401
         let replay_tok_resp = app
@@ -3544,7 +3650,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/invoke")
+                    .uri("/invoke?sync=true")
                     .header("content-type", "application/json")
                     .header("x-stream-timestamp", ts_now.clone())
                     .header("x-stream-signature", sig_hdr.clone())
@@ -3602,5 +3708,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(short_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn worker_http_invoke_async_returns_202_immediately_and_enforces_backpressure() {
+        use tokio::sync::Notify;
+
+        struct SlowWorkerHandler {
+            release: Arc<Notify>,
+        }
+        #[async_trait]
+        impl WorkerHttpHandler for SlowWorkerHandler {
+            async fn execute_job_id(&self, job_id: &str) -> CoreResult<String> {
+                self.release.notified().await;
+                Ok(format!("done-{job_id}"))
+            }
+        }
+
+        let release = Arc::new(Notify::new());
+        let secret = "0123456789abcdef0123456789abcdef".to_string();
+        let app = build_worker_http_router_with_limits(
+            Arc::new(SlowWorkerHandler {
+                release: Arc::clone(&release),
+            }),
+            Some(secret.clone()),
+            None,
+            false,
+            None,
+            1,
+        );
+
+        let sign = |body: &[u8]| -> (String, String) {
+            let ts = Utc::now().timestamp().to_string();
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(ts.as_bytes());
+            mac.update(b".");
+            mac.update(body);
+            (ts, format!("sha256={}", hex::encode(mac.finalize().into_bytes())))
+        };
+
+        let body1 = br#"{"job_id":"job_slow_1"}"#;
+        let (ts1, sig1) = sign(body1);
+        let resp1 = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .header("x-stream-timestamp", ts1)
+                    .header("x-stream-signature", sig1)
+                    .body(Body::from(&body1[..]))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("async /invoke must return 202 without waiting for transcode")
+        .unwrap();
+        assert_eq!(resp1.status(), StatusCode::ACCEPTED);
+
+        // Second concurrent invoke when capacity=1 must fail fast with 503 + Retry-After.
+        let body2 = br#"{"job_id":"job_slow_2"}"#;
+        let (ts2, sig2) = sign(body2);
+        let resp2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .header("x-stream-timestamp", ts2)
+                    .header("x-stream-signature", sig2)
+                    .body(Body::from(&body2[..]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp2
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+
+        release.notify_waiters();
     }
 }

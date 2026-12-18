@@ -71,7 +71,7 @@ test('pipeline funnel and stage timing SVG charts render clean non-empty markup'
 
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { AdminApiClient, normalizeBaseUrl } from './api.js';
+import { AdminApiClient, clearStoredSession, loadStoredSession, normalizeBaseUrl, saveStoredSession } from './api.js';
 import { buildComputeBatchPayload, renderComputePolicy, submitComputePolicy } from './views/compute.js';
 
 test('WEB-03 and WEB-01/04/05 security invariants hold across Admin and Studio UI', () => {
@@ -256,4 +256,78 @@ test('P2-19/P2-20/P2-21/P2-22 fail-closed permissions, redaction, async race gua
   assert.ok(overviewErrIdx !== -1 && pendingAuthIdx !== -1 && overviewErrIdx < pendingAuthIdx,
     'refreshCoreTelemetry must throw overview.reason before !state.authenticated check');
   assert.ok(mainJs.includes('allowPendingAuth: true'), 'signIn must pass allowPendingAuth: true');
+});
+
+test('SEC-13 memory-only admin tokens, origin allowlist, and Studio playback cookie migration', () => {
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origStorage = globalThis.sessionStorage;
+
+  const store = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.window = {
+    location: { origin: 'https://admin.stream.example.com' },
+    STREAM_ALLOWED_API_ORIGINS: ['https://api.stream.example.com'],
+  };
+  globalThis.document = {
+    querySelector: () => null,
+  };
+
+  try {
+    assert.equal(
+      normalizeBaseUrl('https://admin.stream.example.com///'),
+      'https://admin.stream.example.com',
+    );
+    assert.equal(
+      normalizeBaseUrl('https://api.stream.example.com/v1/..'),
+      'https://api.stream.example.com',
+    );
+    assert.throws(
+      () => normalizeBaseUrl('https://attacker.example.com'),
+      /Untrusted cross-origin API Base URL/,
+    );
+    assert.throws(
+      () => normalizeBaseUrl('http://api.stream.example.com'),
+      /Untrusted cross-origin API Base URL/,
+    );
+
+    saveStoredSession(true, 'https://api.stream.example.com', 'super-secret-admin-jwt');
+    const savedRaw = store.get('stream_admin_console_session_v2');
+    assert.ok(typeof savedRaw === 'string' && !savedRaw.includes('super-secret-admin-jwt'));
+    assert.deepEqual(loadStoredSession(), {
+      apiBase: 'https://api.stream.example.com',
+      token: '',
+    });
+
+    // Legacy stored sessions with a `token` key must be scrubbed on load.
+    store.set(
+      'stream_admin_console_session_v2',
+      JSON.stringify({ apiBase: 'https://admin.stream.example.com', token: 'legacy-leaked-tok' }),
+    );
+    assert.deepEqual(loadStoredSession(), {
+      apiBase: 'https://admin.stream.example.com',
+      token: '',
+    });
+    const scrubbedRaw = store.get('stream_admin_console_session_v2');
+    assert.ok(typeof scrubbedRaw === 'string' && !scrubbedRaw.includes('legacy-leaked-tok'));
+    clearStoredSession();
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origStorage;
+  }
+
+  const mainJs = fs.readFileSync(new URL('./main.js', import.meta.url), 'utf8');
+  assert.ok(!mainJs.includes('signIn(saved.apiBase, saved.token'), 'bootstrap must not auto-sign-in from stored tokens');
+
+  const studioAppJs = fs.readFileSync(new URL('../../app.js', import.meta.url), 'utf8');
+  assert.ok(studioAppJs.includes('function isTrustedApiOrigin('), 'Studio must validate apiBase against same-origin/allowlist');
+  assert.ok(studioAppJs.includes('/playback-session'), 'Studio must mint HttpOnly playback cookie via POST /v1/videos/{id}/playback-session');
+  assert.ok(studioAppJs.includes('playbackCookieVideos'), 'Studio must track active playback cookie videos');
+  assert.ok(studioAppJs.includes('xhr.withCredentials = true'), 'Studio hls.js xhrSetup must enable credentials for playback cookies');
+  assert.ok(studioAppJs.includes('request.allowCrossSiteCredentials = true'), 'Studio Shaka filter must enable credentials for playback cookies');
 });

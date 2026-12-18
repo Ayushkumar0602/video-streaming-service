@@ -14,21 +14,84 @@ export function escapeHtml(raw) {
     .replace(/'/g, '&#39;');
 }
 
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
+function getAllowedApiOrigins() {
+  const origins = new Set();
+  if (typeof window !== 'undefined' && Array.isArray(window.STREAM_ALLOWED_API_ORIGINS)) {
+    for (const raw of window.STREAM_ALLOWED_API_ORIGINS) {
+      try {
+        origins.add(new URL(String(raw)).origin);
+      } catch {
+        // Ignore invalid allowlist entry.
+      }
+    }
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="stream-allowed-api-origins"]');
+    const content = meta?.getAttribute?.('content') || '';
+    for (const item of content.split(',')) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      try {
+        origins.add(new URL(trimmed).origin);
+      } catch {
+        // Ignore invalid allowlist entry.
+      }
+    }
+  }
+  return origins;
+}
+
+export function isTrustedApiOrigin(parsedUrl) {
+  if (!parsedUrl) return false;
+  const pageOrigin =
+    typeof window !== 'undefined' && window.location ? String(window.location.origin || '') : '';
+  if (!pageOrigin || pageOrigin === 'null') {
+    return parsedUrl.protocol === 'https:' || isLoopbackHostname(parsedUrl.hostname);
+  }
+  let pageUrl;
+  try {
+    pageUrl = new URL(pageOrigin);
+  } catch {
+    return parsedUrl.protocol === 'https:' || isLoopbackHostname(parsedUrl.hostname);
+  }
+  if (parsedUrl.origin === pageUrl.origin) {
+    return true;
+  }
+  if (isLoopbackHostname(parsedUrl.hostname) && isLoopbackHostname(pageUrl.hostname)) {
+    return true;
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    return false;
+  }
+  return getAllowedApiOrigins().has(parsedUrl.origin);
+}
+
 export function normalizeBaseUrl(raw) {
   const trimmed = String(raw || '').trim();
   const fallback = typeof window !== 'undefined' && window.location ? window.location.origin : '';
   if (!trimmed) {
     return fallback;
   }
+  let parsed;
   try {
-    const parsed = new URL(trimmed, fallback || undefined);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('API Base URL must use http:// or https://');
-    }
-    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    parsed = new URL(trimmed, fallback || undefined);
   } catch (err) {
     throw new Error(err?.message || 'Invalid API Base URL');
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('API Base URL must use http:// or https://');
+  }
+  if (!isTrustedApiOrigin(parsed)) {
+    throw new Error(
+      `Untrusted cross-origin API Base URL (${parsed.origin}): use same-origin, loopback, or allowlisted https:// origin`
+    );
+  }
+  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
 }
 
 export function looksLikeJwt(token) {
@@ -99,22 +162,28 @@ export function loadStoredSession() {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
+    const apiBase = normalizeBaseUrl(parsed.apiBase);
+    if (Object.prototype.hasOwnProperty.call(parsed, 'token')) {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify({ apiBase }));
+    }
+    // Admin tokens remain strictly in-memory; only the non-secret apiBase preference is restored.
     return {
-      apiBase: normalizeBaseUrl(parsed.apiBase),
-      token: String(parsed.token || ''),
+      apiBase,
+      token: '',
     };
   } catch {
     return null;
   }
 }
 
-export function saveStoredSession(remember, apiBase, token) {
+export function saveStoredSession(remember, apiBase, _token) {
   if (!remember) {
     clearStoredSession();
     return;
   }
   try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ apiBase, token }));
+    const normalizedBase = normalizeBaseUrl(apiBase);
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ apiBase: normalizedBase }));
   } catch {
     // Ignore storage quota errors.
   }

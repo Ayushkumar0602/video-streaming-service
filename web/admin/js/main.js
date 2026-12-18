@@ -225,7 +225,7 @@ async function signIn(apiBase, token, remember) {
   try {
     await loadWhoamiAndPermissions();
     await refreshCoreTelemetry(state.refreshSeq, { allowPendingAuth: true });
-    saveStoredSession(state.rememberSession, state.apiBase, state.token);
+    saveStoredSession(state.rememberSession, state.apiBase);
     state.authenticated = true;
     el('login-token').value = '';
     el('hdr-api-base').textContent = state.apiBase;
@@ -381,7 +381,6 @@ function bootstrap() {
   if (saved) {
     el('login-api-base').value = saved.apiBase;
     el('login-remember-session').checked = true;
-    signIn(saved.apiBase, saved.token, true);
   }
 }
 

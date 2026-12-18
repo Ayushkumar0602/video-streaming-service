@@ -44,6 +44,7 @@
     shakaPrevTrackId: null,
     lastShakaBandwidthPersistedAt: 0,
     prefetchedManifests: new Set(),
+    playbackCookieVideos: new Set(),
     storyboard: {
       vttUrl: null,
       cues: [],
@@ -89,12 +90,85 @@
     return 'http://127.0.0.1:8080';
   }
 
+  function isLoopbackHostname(hostname) {
+    const host = String(hostname || '').toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  }
+
+  function getAllowedApiOrigins() {
+    const origins = new Set();
+    if (Array.isArray(window.STREAM_ALLOWED_API_ORIGINS)) {
+      for (const raw of window.STREAM_ALLOWED_API_ORIGINS) {
+        try {
+          origins.add(new URL(String(raw)).origin);
+        } catch {
+          // Ignore invalid origin entries.
+        }
+      }
+    }
+    const meta = document.querySelector?.('meta[name="stream-allowed-api-origins"]');
+    const content = meta?.getAttribute?.('content') || '';
+    for (const item of content.split(',')) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      try {
+        origins.add(new URL(trimmed).origin);
+      } catch {
+        // Ignore invalid origin entries.
+      }
+    }
+    return origins;
+  }
+
+  function isTrustedApiOrigin(parsedUrl) {
+    if (!parsedUrl) return false;
+    const pageOrigin = String(window.location?.origin || '');
+    if (!pageOrigin || pageOrigin === 'null') {
+      return parsedUrl.protocol === 'https:' || isLoopbackHostname(parsedUrl.hostname);
+    }
+    let pageUrl;
+    try {
+      pageUrl = new URL(pageOrigin);
+    } catch {
+      return parsedUrl.protocol === 'https:' || isLoopbackHostname(parsedUrl.hostname);
+    }
+    if (parsedUrl.origin === pageUrl.origin) {
+      return true;
+    }
+    if (isLoopbackHostname(parsedUrl.hostname) && isLoopbackHostname(pageUrl.hostname)) {
+      return true;
+    }
+    if (parsedUrl.protocol !== 'https:') {
+      return false;
+    }
+    return getAllowedApiOrigins().has(parsedUrl.origin);
+  }
+
+  function isSameOriginAsPage(targetUrl) {
+    try {
+      const pageOrigin = String(window.location?.origin || '');
+      if (!pageOrigin || pageOrigin === 'null') return false;
+      const target = new URL(targetUrl, pageOrigin);
+      return target.origin === pageOrigin;
+    } catch {
+      return false;
+    }
+  }
+
   function normalizeBaseUrl(raw) {
     const trimmed = (raw || '').trim().replace(/\/+$/, '');
     const candidate = trimmed || defaultApiBase();
     try {
       const parsed = new URL(candidate, window.location.origin);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return defaultApiBase();
+      }
+      if (!isTrustedApiOrigin(parsed)) {
+        logEvent(
+          'warn',
+          `Rejected untrusted cross-origin API Base (${parsed.origin}); reverting to ${defaultApiBase()}`,
+          'general',
+        );
         return defaultApiBase();
       }
       return parsed.origin + parsed.pathname.replace(/\/+$/, '');
@@ -784,17 +858,19 @@
 
   async function apiFetch(path, options = {}) {
     const url = apiUrl(path);
-    const headers = isApiOriginUrl(url)
+    const sameApi = isApiOriginUrl(url);
+    const headers = sameApi
       ? authHeaders(options.headers || {})
       : { ...(options.headers || {}) };
-    return fetch(url, { ...options, headers });
+    const credentials = options.credentials || (sameApi ? 'include' : 'same-origin');
+    return fetch(url, { ...options, headers, credentials });
   }
 
   function prefetchVideoManifest(video) {
     if (!video || video.status !== 'ready' || !video.hls_url) return;
     if (state.prefetchedManifests.has(video.id)) return;
     state.prefetchedManifests.add(video.id);
-    apiFetch(withPlaybackToken(video.hls_url, video.playback_token)).catch(() => { });
+    apiFetch(withPlaybackToken(video.hls_url, video.playback_token, video.id)).catch(() => { });
   }
 
   function normalizeStorageLocation(raw) {
@@ -858,21 +934,65 @@
   let lastWatchQueueSig = '';
   let lastLibrarySig = '';
 
-  function withPlaybackToken(urlStr, playbackToken) {
-    if (!urlStr || !playbackToken) return urlStr;
+  function extractStreamVideoId(urlStr) {
+    const m = String(urlStr || '').match(/\/streams\/([^/?#]+)\//);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  function hasActivePlaybackCookie(videoId) {
+    return Boolean(videoId && state.playbackCookieVideos.has(videoId));
+  }
+
+  async function ensurePlaybackSession(video) {
+    if (!video || !video.id) return false;
+    // SameSite=Lax HttpOnly playback cookies work natively when UI & API share an origin.
+    if (!isSameOriginAsPage(state.apiBase)) {
+      state.playbackCookieVideos.delete(video.id);
+      return false;
+    }
+    try {
+      const res = await apiFetch(`/v1/videos/${encodeURIComponent(video.id)}/playback-session`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (res.status === 204) {
+        state.playbackCookieVideos.add(video.id);
+        posterUrlCache.delete(video.id);
+        return true;
+      }
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && data.cookie_enabled === false && data.playback_token) {
+          video.playback_token = data.playback_token;
+        }
+      }
+    } catch {
+      // Fall back to query-token mode when cookie minting is unavailable.
+    }
+    state.playbackCookieVideos.delete(video.id);
+    return false;
+  }
+
+  function withPlaybackToken(urlStr, playbackToken, videoId = null) {
+    if (!urlStr) return urlStr;
+    const resolvedVideoId = videoId || extractStreamVideoId(urlStr) || state.selectedVideo?.id || null;
+    if (hasActivePlaybackCookie(resolvedVideoId)) {
+      return urlStr;
+    }
+    if (!playbackToken) return urlStr;
     if (/[?&]token=/i.test(urlStr)) return urlStr;
     return `${urlStr}${urlStr.includes('?') ? '&' : '?'}token=${encodeURIComponent(playbackToken)}`;
   }
 
   function stablePosterUrl(video) {
     const base = apiUrl(video.poster_url);
-    if (!video.playback_token) return base;
+    if (hasActivePlaybackCookie(video.id) || !video.playback_token) return base;
     const now = Date.now();
     const cached = posterUrlCache.get(video.id);
     if (cached && cached.base === base && now - cached.cachedAt < 600_000) {
       return cached.signed;
     }
-    const signed = withPlaybackToken(base, video.playback_token);
+    const signed = withPlaybackToken(base, video.playback_token, video.id);
     posterUrlCache.set(video.id, { base, signed, cachedAt: now });
     return signed;
   }
@@ -1323,6 +1443,8 @@
       if (selSeq !== activeSelectionSeq) return;
       state.selectedVideo = video;
       state.customStreamUrl = '';
+      await ensurePlaybackSession(video);
+      if (selSeq !== activeSelectionSeq) return;
       if (updateHistory && window.history && typeof window.history.replaceState === 'function') {
         window.history.replaceState(null, '', `?video=${encodeURIComponent(video.id)}`);
       }
@@ -1618,7 +1740,10 @@
       return signedUrl;
     }
     try {
-      const res = await fetch(signedUrl, { headers: authHeaders() });
+      const res = await fetch(signedUrl, {
+        headers: authHeaders(),
+        credentials: isApiOriginUrl(signedUrl) ? 'include' : 'same-origin',
+      });
       if (!res.ok || state.storyboard.fetchToken !== token) return '';
       const blob = await res.blob();
       if (state.storyboard.fetchToken !== token) return '';
@@ -1640,7 +1765,7 @@
       return;
     }
 
-    const vttUrl = withPlaybackToken(apiUrl(rawVttPath), video.playback_token);
+    const vttUrl = withPlaybackToken(apiUrl(rawVttPath), video.playback_token, video.id);
     if (state.storyboard.vttUrl === vttUrl && state.storyboard.cues.length > 0) {
       if (dom.scrubBarWrap) {
         dom.scrubBarWrap.classList.remove('hidden');
@@ -1654,7 +1779,9 @@
     state.storyboard.vttUrl = vttUrl;
 
     try {
-      const fetchOpts = isApiOriginUrl(vttUrl) ? { headers: authHeaders() } : {};
+      const fetchOpts = isApiOriginUrl(vttUrl)
+        ? { headers: authHeaders(), credentials: 'include' }
+        : {};
       const res = await fetch(vttUrl, fetchOpts);
       if (!res.ok || state.storyboard.fetchToken !== token) {
         if (state.storyboard.fetchToken === token) clearStoryboard();
@@ -1803,6 +1930,7 @@
     const video = state.selectedVideo;
     if (!video || video.status !== 'ready') return;
 
+    await ensurePlaybackSession(video);
     await destroyPlayers();
     dom.protoHlsBtn.classList.toggle('active', state.protocol === 'hls');
     dom.protoDashBtn.classList.toggle('active', state.protocol === 'dash');
@@ -1813,6 +1941,7 @@
       const mpdUrl = withPlaybackToken(
         apiUrl(video.dash_url || `/streams/${video.id}/manifest.mpd`),
         video.playback_token,
+        video.id,
       );
       await attachShakaDash(mpdUrl);
     } else {
@@ -1991,7 +2120,11 @@
         startFragPrefetch: false,
         ...hlsAbrOverrides,
         xhrSetup: (xhr, url) => {
-          if (sendAuth && (!url || isApiOriginUrl(url))) {
+          const sameApi = !url || isApiOriginUrl(url);
+          if (sameApi && hasActivePlaybackCookie(state.selectedVideo?.id)) {
+            xhr.withCredentials = true;
+          }
+          if (sendAuth && sameApi) {
             xhr.setRequestHeader('Authorization', `Bearer ${state.authToken}`);
           }
         },
@@ -2229,11 +2362,17 @@
     dom.telEngine.textContent = 'shaka-player (DASH)';
     dom.qualityHud.classList.remove('hidden');
 
-    if (state.authToken && isApiOriginUrl(mpdUrl)) {
+    const sendCookie = hasActivePlaybackCookie(state.selectedVideo?.id);
+    if ((state.authToken || sendCookie) && isApiOriginUrl(mpdUrl)) {
       player.getNetworkingEngine().registerRequestFilter((_type, request) => {
         const uri = request.uris?.[0];
         if (!uri || isApiOriginUrl(uri)) {
-          request.headers.Authorization = `Bearer ${state.authToken}`;
+          if (sendCookie) {
+            request.allowCrossSiteCredentials = true;
+          }
+          if (state.authToken) {
+            request.headers.Authorization = `Bearer ${state.authToken}`;
+          }
         }
       });
     }
@@ -3330,6 +3469,8 @@
     dom.applyConfigBtn.addEventListener('click', () => {
       state.apiBase = normalizeBaseUrl(dom.apiBaseInput.value);
       dom.apiBaseInput.value = state.apiBase;
+      state.playbackCookieVideos.clear();
+      posterUrlCache.clear();
       const enteredToken = dom.authTokenInput.value.trim();
       if (enteredToken) {
         state.authToken = enteredToken;

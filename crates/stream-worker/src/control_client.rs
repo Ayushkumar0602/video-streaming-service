@@ -910,7 +910,7 @@ impl DirectSqlWorkerClient {
                     storage_location: ctx.storage_location.clone(),
                     tenant_id: ctx.tenant_id.clone(),
                     attempt: Some(job.attempts.max(1)),
-                    dispatch_generation: None,
+                    dispatch_generation: Some(job.dispatch_generation.max(1)),
                 },
             );
         }

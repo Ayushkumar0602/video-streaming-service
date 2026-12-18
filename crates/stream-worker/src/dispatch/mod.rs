@@ -331,6 +331,14 @@ impl ComputeDispatchBridge {
     /// has been durably committed to the queue. Never blocks or fails the caller.
     pub fn notify_job_enqueued(&self, spec: ComputeAttachmentSpec, req: ComputeDispatchRequest) {
         let executor_label = normalized_executor_kind(&spec.worker_executor);
+        if req.job_id.trim().is_empty() || req.video_id.trim().is_empty() {
+            tracing::warn!(
+                target: "stream_worker::dispatch",
+                executor = %executor_label,
+                "ignoring compute dispatch request with empty job_id or video_id"
+            );
+            return;
+        }
         if executor_label == "embedded" {
             tracing::debug!(
                 target: "stream_worker::dispatch",

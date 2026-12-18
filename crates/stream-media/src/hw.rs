@@ -1,6 +1,7 @@
 //! Hardware encoder and external media binary capability detection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex as StdMutex, OnceLock};
 
 use stream_core::{AccelMode, CoreError, CoreResult, PackagerMode};
 pub use stream_core::{DetectedEncoder, MediaCapabilities};
@@ -170,6 +171,48 @@ pub fn build_encoder_probe_args(enc: DetectedEncoder) -> Vec<String> {
     args
 }
 
+static ENCODERS_OUTPUT_CACHE: OnceLock<String> = OnceLock::new();
+static FILTERS_OUTPUT_CACHE: OnceLock<String> = OnceLock::new();
+static HWACCELS_OUTPUT_CACHE: OnceLock<String> = OnceLock::new();
+static USABLE_ENCODER_CACHE: OnceLock<StdMutex<HashMap<DetectedEncoder, bool>>> = OnceLock::new();
+static HW_SCALE_SUPPORT_CACHE: OnceLock<StdMutex<HashMap<DetectedEncoder, bool>>> = OnceLock::new();
+static FFPROBE_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
+static SHAKA_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
+
+async fn cached_ffmpeg_flag_output(
+    flag: &str,
+    cache: &OnceLock<String>,
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<String> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if let Some(cached) = cache.get() {
+        return Ok(cached.clone());
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", flag]);
+    let out = run_sandboxed_command(cmd, SubprocessLimits::for_probe(timeout), cancel, None).await?;
+    if !out.status.success() {
+        return Err(CoreError::Media(format!(
+            "ffmpeg {flag} probe failed (status {}): {}",
+            out.status,
+            out.stderr_tail_joined().trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let _ = cache.set(stdout.clone());
+    Ok(stdout)
+}
+
+pub(crate) async fn cached_ffmpeg_encoders_output(
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+) -> CoreResult<String> {
+    cached_ffmpeg_flag_output("-encoders", &ENCODERS_OUTPUT_CACHE, timeout, cancel).await
+}
+
 /// Probes whether `enc` can initialize and encode a single null frame via `ffmpeg`.
 pub async fn probe_encoder_usable(enc: DetectedEncoder) -> bool {
     probe_encoder_usable_with_cancel(enc, &CancellationToken::new())
@@ -181,6 +224,14 @@ pub(crate) async fn probe_encoder_usable_with_cancel(
     enc: DetectedEncoder,
     cancel: &CancellationToken,
 ) -> CoreResult<bool> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let cache = USABLE_ENCODER_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&enc) {
+        return Ok(cached);
+    }
+
     let args = build_encoder_probe_args(enc);
     let mut cmd = Command::new("ffmpeg");
     cmd.args(&args);
@@ -193,7 +244,13 @@ pub(crate) async fn probe_encoder_usable_with_cancel(
     )
     .await
     {
-        Ok(out) if out.status.success() => Ok(true),
+        Ok(out) if out.status.success() => {
+            cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(enc, true);
+            Ok(true)
+        }
         Ok(out) => {
             tracing::debug!(
                 encoder = enc.as_str(),
@@ -201,6 +258,10 @@ pub(crate) async fn probe_encoder_usable_with_cancel(
                 stderr = out.stderr_tail_joined().trim(),
                 "hardware encoder probe failed; encoder is unusable on this host"
             );
+            cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(enc, false);
             Ok(false)
         }
         Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
@@ -372,37 +433,47 @@ pub(crate) async fn probe_hw_scale_support_with_cancel(
     timeout: std::time::Duration,
     cancel: &CancellationToken,
 ) -> CoreResult<bool> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
     if hw_scale_filter_name(enc).is_none() {
         return Ok(false);
     }
-
-    let limits = SubprocessLimits::for_probe(timeout);
-    let mut filters_cmd = Command::new("ffmpeg");
-    filters_cmd.args(["-hide_banner", "-filters"]);
-    let mut hwaccels_cmd = Command::new("ffmpeg");
-    hwaccels_cmd.args(["-hide_banner", "-hwaccels"]);
+    let cache = HW_SCALE_SUPPORT_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&enc) {
+        return Ok(cached);
+    }
 
     let (filters_res, hwaccels_res) = tokio::join!(
-        run_sandboxed_command(filters_cmd, limits, cancel, None),
-        run_sandboxed_command(hwaccels_cmd, limits, cancel, None),
+        cached_ffmpeg_flag_output("-filters", &FILTERS_OUTPUT_CACHE, timeout, cancel),
+        cached_ffmpeg_flag_output("-hwaccels", &HWACCELS_OUTPUT_CACHE, timeout, cancel),
     );
 
     let filters_output = match filters_res {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(s) => s,
         Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
         _ => return Ok(false),
     };
     let hwaccels_output = match hwaccels_res {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(s) => s,
         Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
         _ => return Ok(false),
     };
 
     if !supports_hw_scale_from_probes(&filters_output, &hwaccels_output, enc) {
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(enc, false);
         return Ok(false);
     }
 
-    probe_hw_scale_init_with_cancel(enc, timeout, cancel).await
+    let supported = probe_hw_scale_init_with_cancel(enc, timeout, cancel).await?;
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(enc, supported);
+    Ok(supported)
 }
 
 static ZSCALE_FILTER_SUPPORT_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -439,42 +510,47 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
     let cancel = CancellationToken::new();
     let limits = SubprocessLimits::for_probe(DEFAULT_PROBE_TIMEOUT);
 
-    let mut ffmpeg_cmd = Command::new("ffmpeg");
-    ffmpeg_cmd.args(["-hide_banner", "-encoders"]);
-    let mut filters_cmd = Command::new("ffmpeg");
-    filters_cmd.args(["-hide_banner", "-filters"]);
-    let mut hwaccels_cmd = Command::new("ffmpeg");
-    hwaccels_cmd.args(["-hide_banner", "-hwaccels"]);
-    let mut ffprobe_cmd = Command::new("ffprobe");
-    ffprobe_cmd.arg("-version");
-    let mut shaka_cmd = Command::new("packager");
-    shaka_cmd.arg("--version");
+    let ffprobe_fut = async {
+        if let Some(&v) = FFPROBE_AVAILABLE_CACHE.get() {
+            return v;
+        }
+        let mut cmd = Command::new("ffprobe");
+        cmd.arg("-version");
+        let ok = matches!(
+            run_sandboxed_command(cmd, limits, &cancel, None).await,
+            Ok(out) if out.status.success()
+        );
+        let _ = FFPROBE_AVAILABLE_CACHE.set(ok);
+        ok
+    };
+    let shaka_fut = async {
+        if let Some(&v) = SHAKA_AVAILABLE_CACHE.get() {
+            return v;
+        }
+        let mut cmd = Command::new("packager");
+        cmd.arg("--version");
+        let ok = matches!(
+            run_sandboxed_command(cmd, limits, &cancel, None).await,
+            Ok(out) if out.status.success()
+        );
+        let _ = SHAKA_AVAILABLE_CACHE.set(ok);
+        ok
+    };
 
-    let (ffmpeg_res, filters_res, hwaccels_res, ffprobe_res, shaka_res) = tokio::join!(
-        run_sandboxed_command(ffmpeg_cmd, limits, &cancel, None),
-        run_sandboxed_command(filters_cmd, limits, &cancel, None),
-        run_sandboxed_command(hwaccels_cmd, limits, &cancel, None),
-        run_sandboxed_command(ffprobe_cmd, limits, &cancel, None),
-        run_sandboxed_command(shaka_cmd, limits, &cancel, None),
+    let (encoders_res, filters_res, hwaccels_res, ffprobe_available, shaka_available) = tokio::join!(
+        cached_ffmpeg_flag_output("-encoders", &ENCODERS_OUTPUT_CACHE, DEFAULT_PROBE_TIMEOUT, &cancel),
+        cached_ffmpeg_flag_output("-filters", &FILTERS_OUTPUT_CACHE, DEFAULT_PROBE_TIMEOUT, &cancel),
+        cached_ffmpeg_flag_output("-hwaccels", &HWACCELS_OUTPUT_CACHE, DEFAULT_PROBE_TIMEOUT, &cancel),
+        ffprobe_fut,
+        shaka_fut,
     );
 
-    let (ffmpeg_available, encoders_output) = match ffmpeg_res {
-        Ok(out) if out.status.success() => {
-            (true, String::from_utf8_lossy(&out.stdout).into_owned())
-        }
+    let (ffmpeg_available, encoders_output) = match encoders_res {
+        Ok(out) => (true, out),
         _ => (false, String::new()),
     };
-    let filters_output = match filters_res {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        _ => String::new(),
-    };
-    let hwaccels_output = match hwaccels_res {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        _ => String::new(),
-    };
-
-    let ffprobe_available = matches!(ffprobe_res, Ok(out) if out.status.success());
-    let shaka_available = matches!(shaka_res, Ok(out) if out.status.success());
+    let filters_output = filters_res.unwrap_or_default();
+    let hwaccels_output = hwaccels_res.unwrap_or_default();
     let encoder = if !ffmpeg_available {
         DetectedEncoder::Libx264
     } else if accel == AccelMode::Auto {
@@ -504,7 +580,7 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
     let supports_hw_scale = if ffmpeg_available
         && supports_hw_scale_from_probes(&filters_output, &hwaccels_output, encoder)
     {
-        probe_hw_scale_init_with_cancel(encoder, DEFAULT_PROBE_TIMEOUT, &cancel)
+        probe_hw_scale_support_with_cancel(encoder, DEFAULT_PROBE_TIMEOUT, &cancel)
             .await
             .unwrap_or(false)
     } else {

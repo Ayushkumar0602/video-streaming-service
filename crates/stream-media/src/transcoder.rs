@@ -17,9 +17,9 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::hw::{
-    cuda_device_index, has_encoder, probe_encoder_usable_with_cancel,
-    probe_hw_scale_support_with_cancel, probe_zscale_filter_support_with_cancel, vaapi_device,
-    AUTO_ENCODER_PRIORITY,
+    cached_ffmpeg_encoders_output, cuda_device_index, has_encoder,
+    probe_encoder_usable_with_cancel, probe_hw_scale_support_with_cancel,
+    probe_zscale_filter_support_with_cancel, vaapi_device, AUTO_ENCODER_PRIORITY,
 };
 use crate::process::{
     harden_user_media_input_args, run_sandboxed_command, validate_existing_media_input_path,
@@ -126,32 +126,7 @@ impl FfmpegTranscoder {
             return Ok(DetectedEncoder::Libx264);
         }
 
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-encoders"]);
-
-        let output = run_sandboxed_command(
-            cmd,
-            SubprocessLimits::for_probe(self.probe_timeout),
-            cancel,
-            None,
-        )
-        .await
-        .map_err(|err| match err {
-            CoreError::Media(msg) => {
-                CoreError::Media(format!("failed probing ffmpeg encoders: {msg}"))
-            }
-            other => other,
-        })?;
-
-        if !output.status.success() {
-            return Err(CoreError::Media(format!(
-                "ffmpeg encoder probe failed (status {}): {}",
-                output.status,
-                output.stderr_tail_joined().trim()
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = cached_ffmpeg_encoders_output(self.probe_timeout, cancel).await?;
         if accel == AccelMode::Auto {
             for candidate in AUTO_ENCODER_PRIORITY {
                 if cancel.is_cancelled() {
@@ -1015,52 +990,76 @@ impl FfmpegTranscoder {
             })?;
 
         let max_fps_blocks_remux = max_fps_exceeds_cap(req.probe.fps, req.max_fps);
-        let remux_candidate = !video_only_chunk
+        let top_remux_profile = if !video_only_chunk
             && !max_fps_blocks_remux
             && req.remux_if_compatible
-            && plan.rungs.len() == 1;
-        let remux_only = if remux_candidate {
-            let inspector = FfprobeInspector::new().with_timeout(self.probe_timeout);
-            let constraints = inspector
-                .probe_remux_constraints(&req.input_path, &cancel)
-                .await;
-            can_remux_compatible_rung_with_constraints(
-                &req.probe,
-                &plan.rungs[0],
-                constraints,
-                req.segment_duration_secs,
-            )
+            && !plan.rungs.is_empty()
+        {
+            if let Some(top_rung) = plan.rungs.iter().max_by_key(|r| r.target_height) {
+                let inspector = FfprobeInspector::new().with_timeout(self.probe_timeout);
+                let constraints = inspector
+                    .probe_remux_constraints(&req.input_path, &cancel)
+                    .await;
+                if can_remux_compatible_rung_with_constraints(
+                    &req.probe,
+                    top_rung,
+                    constraints,
+                    req.segment_duration_secs,
+                ) {
+                    Some(top_rung.profile.name.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            false
+            None
         };
 
-        if remux_only {
+        if let Some(ref remux_profile) = top_remux_profile {
+            let remux_audio = plan.rungs.len() == 1 && plan.include_audio;
             tracing::info!(
                 video_id = %req.video_id,
-                profile = %plan.rungs[0].profile.name,
-                "remuxing compatible H.264/AAC source stream without re-encoding"
+                profile = %remux_profile,
+                single_rung = (plan.rungs.len() == 1),
+                "remuxing compatible top H.264 rung without re-encoding"
             );
             let remux_args = build_remux_copy_args(
                 &req.input_path,
                 &req.output_dir,
-                &plan.rungs[0].profile.name,
-                plan.include_audio,
+                remux_profile,
+                remux_audio,
             );
-            run_ffmpeg_subprocess(
-                &remux_args,
-                Some((req.probe.duration_secs, &progress)),
-                self.transcode_timeout,
-                &cancel,
-            )
-            .await?;
-        } else {
+            let remux_progress = if plan.rungs.len() == 1 {
+                Some((req.probe.duration_secs, &progress))
+            } else {
+                None
+            };
+            run_ffmpeg_subprocess(&remux_args, remux_progress, self.transcode_timeout, &cancel)
+                .await?;
+        }
+
+        let encode_rungs: Vec<_> = plan
+            .rungs
+            .iter()
+            .filter(|r| top_remux_profile.as_deref() != Some(r.profile.name.as_str()))
+            .cloned()
+            .collect();
+        if !encode_rungs.is_empty() {
+            let mut encode_req = req.clone();
+            encode_req.profiles = encode_rungs.iter().map(|r| r.profile.clone()).collect();
+            let encode_plan = AbrPlan {
+                rungs: encode_rungs,
+                ..plan.clone()
+            };
             let mut cur_encoder = encoder;
             let mut cur_hw_scale = supports_hw_scale && is_zero_copy_hw_compatible(&req.probe);
             loop {
                 match self
                     .run_video_transcode_pass(
-                        &req,
-                        &plan,
+                        &encode_req,
+                        &encode_plan,
                         cur_encoder,
                         cur_hw_scale,
                         video_only_chunk,
@@ -1112,14 +1111,23 @@ impl FfmpegTranscoder {
 
             let poster = req.output_dir.join("poster.jpg");
             let thumb_args = build_thumbnail_args(visual_source, &poster, req.probe.duration_secs);
+            let sibling_cancel = cancel.child_token();
             let (thumb_res, storyboard_res) = tokio::join!(
-                run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &cancel),
+                async {
+                    let res =
+                        run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &sibling_cancel)
+                            .await;
+                    if res.is_err() {
+                        sibling_cancel.cancel();
+                    }
+                    res
+                },
                 generate_storyboard_nonfatal_with_timeout(
                     visual_source,
                     &req.output_dir,
                     req.probe.duration_secs,
                     self.transcode_timeout,
-                    &cancel,
+                    &sibling_cancel,
                 ),
             );
             thumb_res?;
@@ -1300,10 +1308,11 @@ impl TranscodeEngine for FfmpegTranscoder {
         let poster_out = req.output_dir.join("poster.jpg");
         let thumb_args =
             build_thumbnail_args(&req.input_path, &poster_out, req.probe.duration_secs);
+        let sibling_cancel = cancel.child_token();
         let audio_fut = async {
-            if plan.include_audio {
+            let res = if plan.include_audio {
                 let av_offset_secs = inspector
-                    .probe_stream_timings(&req.input_path, &cancel)
+                    .probe_stream_timings(&req.input_path, &sibling_cancel)
                     .await
                     .map(|t| t.av_start_offset_secs)
                     .unwrap_or(0.0);
@@ -1313,22 +1322,36 @@ impl TranscodeEngine for FfmpegTranscoder {
                     plan_audio_kbps(&plan),
                     av_offset_secs,
                 );
-                run_ffmpeg_subprocess(&audio_args, None, self.transcode_timeout, &cancel).await?;
+                run_ffmpeg_subprocess(&audio_args, None, self.transcode_timeout, &sibling_cancel)
+                    .await?;
                 Ok::<Option<PathBuf>, CoreError>(Some(audio_out))
             } else {
                 Ok(None)
+            };
+            if res.is_err() {
+                sibling_cancel.cancel();
             }
+            res
+        };
+        let thumb_fut = async {
+            let res =
+                run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &sibling_cancel)
+                    .await;
+            if res.is_err() {
+                sibling_cancel.cancel();
+            }
+            res
         };
 
         let (audio_res, thumb_res, storyboard_res) = tokio::join!(
             audio_fut,
-            run_ffmpeg_subprocess(&thumb_args, None, self.transcode_timeout, &cancel),
+            thumb_fut,
             generate_storyboard_nonfatal_with_timeout(
                 &req.input_path,
                 &req.output_dir,
                 req.probe.duration_secs,
                 self.transcode_timeout,
-                &cancel,
+                &sibling_cancel,
             ),
         );
         let audio_path = audio_res?;
@@ -1459,6 +1482,8 @@ pub fn build_remux_copy_args(
         "-c:v".to_string(),
         "copy".to_string(),
         "-an".to_string(),
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
         "-movflags".to_string(),
         "+faststart".to_string(),
         output_dir
@@ -1473,6 +1498,8 @@ pub fn build_remux_copy_args(
             "-c:a".to_string(),
             "copy".to_string(),
             "-vn".to_string(),
+            "-avoid_negative_ts".to_string(),
+            "make_zero".to_string(),
             output_dir.join("audio.m4a").to_string_lossy().into_owned(),
         ]);
     }
@@ -1933,6 +1960,8 @@ pub fn build_video_ladder_args_with_hw_options(
             "2".to_string(),
             "-ar".to_string(),
             "48000".to_string(),
+            "-af".to_string(),
+            "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0".to_string(),
             "-avoid_negative_ts".to_string(),
             "make_zero".to_string(),
             output_dir.join("audio.m4a").to_string_lossy().into_owned(),
@@ -2458,5 +2487,17 @@ mod tests {
         let cancel_res =
             generate_storyboard_nonfatal(&missing_input, dir.path(), 10.0, &cancel).await;
         assert_eq!(cancel_res, Err(CoreError::Cancelled));
+    }
+
+    #[test]
+    fn audio_transcode_args_include_asetpts_and_remux_enforces_avoid_negative_ts() {
+        let remux = build_remux_copy_args(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out"),
+            "1080p",
+            true,
+        );
+        let remux_joined = remux.join(" ");
+        assert!(remux_joined.contains("-avoid_negative_ts make_zero"));
     }
 }

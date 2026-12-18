@@ -76,7 +76,537 @@ pub struct PlatformManifestSpec {
     pub quotas: Option<Vec<TenantQuotaSpec>>,
 }
 
+/// Tagged multi-infra compute executor configuration (`type: embedded | kubernetes_job | ecs_task | external_webhook`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComputeExecutorSpec {
+    Embedded {
+        #[serde(default = "default_embedded_topology")]
+        topology: String,
+        #[serde(default = "default_accel_auto")]
+        accel: String,
+        #[serde(default = "default_max_concurrent_jobs")]
+        max_concurrent_jobs: usize,
+        #[serde(default = "default_min_free_staging_gb")]
+        min_free_staging_gb: u64,
+        #[serde(default)]
+        worker_image: Option<String>,
+        #[serde(default)]
+        autoscaling_hints: BTreeMap<String, String>,
+    },
+    KubernetesJob {
+        #[serde(default = "default_eks_topology")]
+        topology: String,
+        #[serde(default = "default_accel_auto")]
+        accel: String,
+        #[serde(default = "default_max_concurrent_jobs")]
+        max_concurrent_jobs: usize,
+        #[serde(default = "default_min_free_staging_gb")]
+        min_free_staging_gb: u64,
+        #[serde(default)]
+        worker_image: Option<String>,
+        #[serde(default)]
+        k8s_namespace: Option<String>,
+        #[serde(default)]
+        k8s_api_endpoint: Option<String>,
+        #[serde(default)]
+        k8s_ca_cert_pem: Option<String>,
+        #[serde(default)]
+        k8s_bearer_token_secret_ref: Option<String>,
+        #[serde(default)]
+        k8s_service_account: Option<String>,
+        #[serde(default)]
+        k8s_env_from_secrets: Vec<String>,
+        #[serde(default)]
+        k8s_env_from_configmaps: Vec<String>,
+        #[serde(default)]
+        k8s_image_pull_secrets: Vec<String>,
+        #[serde(default)]
+        k8s_cpu_request: Option<String>,
+        #[serde(default)]
+        k8s_cpu_limit: Option<String>,
+        #[serde(default)]
+        k8s_memory_request: Option<String>,
+        #[serde(default)]
+        k8s_memory_limit: Option<String>,
+        #[serde(default)]
+        k8s_ephemeral_storage_request: Option<String>,
+        #[serde(default)]
+        k8s_ephemeral_storage_limit: Option<String>,
+        #[serde(default)]
+        k8s_scratch_size_limit: Option<String>,
+        #[serde(default)]
+        k8s_node_selector: BTreeMap<String, String>,
+        #[serde(default)]
+        k8s_ttl_seconds_after_finished: Option<u32>,
+        #[serde(default)]
+        k8s_run_as_user: Option<u64>,
+        #[serde(default)]
+        k8s_active_deadline_secs: Option<u64>,
+        #[serde(default)]
+        k8s_scratch_dir_env: Option<String>,
+        #[serde(default)]
+        autoscaling_hints: BTreeMap<String, String>,
+    },
+    EcsTask {
+        #[serde(default = "default_ecs_topology")]
+        topology: String,
+        #[serde(default = "default_accel_auto")]
+        accel: String,
+        #[serde(default = "default_max_concurrent_jobs")]
+        max_concurrent_jobs: usize,
+        #[serde(default = "default_min_free_staging_gb")]
+        min_free_staging_gb: u64,
+        #[serde(default)]
+        worker_image: Option<String>,
+        #[serde(default)]
+        ecs_cluster: Option<String>,
+        #[serde(default)]
+        ecs_task_definition: Option<String>,
+        #[serde(default)]
+        ecs_container_name: Option<String>,
+        #[serde(default)]
+        ecs_spot_fallback: bool,
+        #[serde(default)]
+        ecs_region: Option<String>,
+        #[serde(default)]
+        ecs_launch_type: Option<String>,
+        #[serde(default)]
+        ecs_subnets: Vec<String>,
+        #[serde(default)]
+        ecs_security_groups: Vec<String>,
+        #[serde(default)]
+        ecs_assign_public_ip: bool,
+        #[serde(default)]
+        ecs_task_cpu: Option<String>,
+        #[serde(default)]
+        ecs_task_memory: Option<String>,
+        #[serde(default)]
+        ecs_ephemeral_storage_gib: Option<u32>,
+        #[serde(default)]
+        autoscaling_hints: BTreeMap<String, String>,
+    },
+    ExternalWebhook {
+        #[serde(default = "default_remote_topology")]
+        topology: String,
+        #[serde(default = "default_accel_auto")]
+        accel: String,
+        #[serde(default = "default_max_concurrent_jobs")]
+        max_concurrent_jobs: usize,
+        #[serde(default = "default_min_free_staging_gb")]
+        min_free_staging_gb: u64,
+        #[serde(default)]
+        worker_image: Option<String>,
+        #[serde(default)]
+        webhook_url: Option<String>,
+        #[serde(default)]
+        webhook_envelope_mode: Option<String>,
+        #[serde(default)]
+        autoscaling_hints: BTreeMap<String, String>,
+    },
+}
+
+fn default_embedded_topology() -> String {
+    "embedded".to_string()
+}
+fn default_eks_topology() -> String {
+    "eks".to_string()
+}
+fn default_ecs_topology() -> String {
+    "ecs".to_string()
+}
+fn default_remote_topology() -> String {
+    "remote_worker".to_string()
+}
+fn default_accel_auto() -> String {
+    "auto".to_string()
+}
+fn default_max_concurrent_jobs() -> usize {
+    2
+}
+fn default_min_free_staging_gb() -> u64 {
+    1
+}
+
+impl From<ComputeExecutorSpec> for ComputeAttachmentSpec {
+    fn from(spec: ComputeExecutorSpec) -> Self {
+        match spec {
+            ComputeExecutorSpec::Embedded {
+                topology,
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                worker_image,
+                autoscaling_hints,
+            } => Self {
+                topology,
+                worker_executor: "embedded".to_string(),
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                worker_image,
+                autoscaling_hints,
+                ..Self::default()
+            },
+            ComputeExecutorSpec::KubernetesJob {
+                topology,
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                worker_image,
+                k8s_namespace,
+                k8s_api_endpoint,
+                k8s_ca_cert_pem,
+                k8s_bearer_token_secret_ref,
+                k8s_service_account,
+                k8s_env_from_secrets,
+                k8s_env_from_configmaps,
+                k8s_image_pull_secrets,
+                k8s_cpu_request,
+                k8s_cpu_limit,
+                k8s_memory_request,
+                k8s_memory_limit,
+                k8s_ephemeral_storage_request,
+                k8s_ephemeral_storage_limit,
+                k8s_scratch_size_limit,
+                k8s_node_selector,
+                k8s_ttl_seconds_after_finished,
+                k8s_run_as_user,
+                k8s_active_deadline_secs,
+                k8s_scratch_dir_env,
+                autoscaling_hints,
+            } => Self {
+                topology,
+                worker_executor: "kubernetes_job".to_string(),
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                k8s_namespace,
+                k8s_api_endpoint,
+                k8s_ca_cert_pem,
+                k8s_bearer_token_secret_ref,
+                k8s_service_account,
+                k8s_env_from_secrets,
+                k8s_env_from_configmaps,
+                k8s_image_pull_secrets,
+                k8s_cpu_request,
+                k8s_cpu_limit,
+                k8s_memory_request,
+                k8s_memory_limit,
+                k8s_ephemeral_storage_request,
+                k8s_ephemeral_storage_limit,
+                k8s_scratch_size_limit,
+                k8s_node_selector,
+                k8s_ttl_seconds_after_finished,
+                k8s_run_as_user,
+                k8s_active_deadline_secs,
+                k8s_scratch_dir_env,
+                worker_image,
+                autoscaling_hints,
+                ..Self::default()
+            },
+            ComputeExecutorSpec::EcsTask {
+                topology,
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                worker_image,
+                ecs_cluster,
+                ecs_task_definition,
+                ecs_container_name,
+                ecs_spot_fallback,
+                ecs_region,
+                ecs_launch_type,
+                ecs_subnets,
+                ecs_security_groups,
+                ecs_assign_public_ip,
+                ecs_task_cpu,
+                ecs_task_memory,
+                ecs_ephemeral_storage_gib,
+                autoscaling_hints,
+            } => Self {
+                topology,
+                worker_executor: "ecs_task".to_string(),
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                worker_image,
+                ecs_cluster,
+                ecs_task_definition,
+                ecs_container_name,
+                ecs_spot_fallback,
+                ecs_region,
+                ecs_launch_type,
+                ecs_subnets,
+                ecs_security_groups,
+                ecs_assign_public_ip,
+                ecs_task_cpu,
+                ecs_task_memory,
+                ecs_ephemeral_storage_gib,
+                autoscaling_hints,
+                ..Self::default()
+            },
+            ComputeExecutorSpec::ExternalWebhook {
+                topology,
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                worker_image,
+                webhook_url,
+                webhook_envelope_mode,
+                autoscaling_hints,
+            } => Self {
+                topology,
+                worker_executor: "external_webhook".to_string(),
+                accel,
+                max_concurrent_jobs,
+                min_free_staging_gb,
+                worker_image,
+                webhook_url,
+                webhook_envelope_mode,
+                autoscaling_hints,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// Tagged metadata store specification (`type: sqlite | postgres`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MetadataStoreSpec {
+    Sqlite {
+        #[serde(default = "default_meta_max_connections")]
+        max_connections: u32,
+    },
+    Postgres {
+        #[serde(default = "default_meta_max_connections")]
+        max_connections: u32,
+        #[serde(default)]
+        read_replica_url_secret: Option<String>,
+    },
+}
+
+fn default_meta_max_connections() -> u32 {
+    16
+}
+
+impl From<MetadataStoreSpec> for MetadataStoreAttachmentSpec {
+    fn from(spec: MetadataStoreSpec) -> Self {
+        match spec {
+            MetadataStoreSpec::Sqlite { max_connections } => Self {
+                provider: "sqlite".to_string(),
+                max_connections,
+                read_replica_url_secret: None,
+            },
+            MetadataStoreSpec::Postgres {
+                max_connections,
+                read_replica_url_secret,
+            } => Self {
+                provider: "postgres".to_string(),
+                max_connections,
+                read_replica_url_secret,
+            },
+        }
+    }
+}
+
+/// Tagged job queue provider specification (`type: sql_poll | redis_streams | http_bridge`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JobQueueProviderSpec {
+    SqlPoll {
+        #[serde(default = "default_queue_visibility_secs")]
+        visibility_secs: u64,
+    },
+    RedisStreams {
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        queue_name: Option<String>,
+        #[serde(default = "default_queue_visibility_secs")]
+        visibility_secs: u64,
+        #[serde(default)]
+        dlq_name: Option<String>,
+    },
+    HttpBridge {
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        queue_name: Option<String>,
+        #[serde(default = "default_queue_visibility_secs")]
+        visibility_secs: u64,
+        #[serde(default)]
+        dlq_name: Option<String>,
+    },
+}
+
+fn default_queue_visibility_secs() -> u64 {
+    60
+}
+
+impl From<JobQueueProviderSpec> for JobQueueAttachmentSpec {
+    fn from(spec: JobQueueProviderSpec) -> Self {
+        match spec {
+            JobQueueProviderSpec::SqlPoll { visibility_secs } => Self {
+                provider: "sql_poll".to_string(),
+                endpoint: None,
+                queue_name: None,
+                visibility_secs,
+                dlq_name: None,
+            },
+            JobQueueProviderSpec::RedisStreams {
+                endpoint,
+                queue_name,
+                visibility_secs,
+                dlq_name,
+            } => Self {
+                provider: "redis_streams".to_string(),
+                endpoint,
+                queue_name,
+                visibility_secs,
+                dlq_name,
+            },
+            JobQueueProviderSpec::HttpBridge {
+                endpoint,
+                queue_name,
+                visibility_secs,
+                dlq_name,
+            } => Self {
+                provider: "http_bridge".to_string(),
+                endpoint,
+                queue_name,
+                visibility_secs,
+                dlq_name,
+            },
+        }
+    }
+}
+
+/// Tagged KMS / secret cipher provider specification (`type: local_aead | vault_transit | aws_kms`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SecretsKmsProviderSpec {
+    LocalAead {},
+    VaultTransit { key_ref: Option<String> },
+    AwsKms { key_ref: Option<String> },
+}
+
+impl From<SecretsKmsProviderSpec> for SecretsKmsAttachmentSpec {
+    fn from(spec: SecretsKmsProviderSpec) -> Self {
+        match spec {
+            SecretsKmsProviderSpec::LocalAead {} => Self {
+                provider: "local_aead".to_string(),
+                key_ref: None,
+            },
+            SecretsKmsProviderSpec::VaultTransit { key_ref } => Self {
+                provider: "vault_transit".to_string(),
+                key_ref,
+            },
+            SecretsKmsProviderSpec::AwsKms { key_ref } => Self {
+                provider: "aws_kms".to_string(),
+                key_ref,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "snake_case")]
+struct LegacyComputeAttachmentWire {
+    pub topology: String,
+    pub worker_executor: String,
+    pub accel: String,
+    pub max_concurrent_jobs: usize,
+    pub min_free_staging_gb: u64,
+    pub k8s_namespace: Option<String>,
+    pub k8s_api_endpoint: Option<String>,
+    pub k8s_ca_cert_pem: Option<String>,
+    pub k8s_bearer_token_secret_ref: Option<String>,
+    pub k8s_service_account: Option<String>,
+    pub k8s_env_from_secrets: Vec<String>,
+    pub k8s_env_from_configmaps: Vec<String>,
+    pub k8s_image_pull_secrets: Vec<String>,
+    pub k8s_cpu_request: Option<String>,
+    pub k8s_cpu_limit: Option<String>,
+    pub k8s_memory_request: Option<String>,
+    pub k8s_memory_limit: Option<String>,
+    pub k8s_ephemeral_storage_request: Option<String>,
+    pub k8s_ephemeral_storage_limit: Option<String>,
+    pub k8s_scratch_size_limit: Option<String>,
+    pub k8s_node_selector: BTreeMap<String, String>,
+    pub k8s_ttl_seconds_after_finished: Option<u32>,
+    pub k8s_run_as_user: Option<u64>,
+    pub k8s_active_deadline_secs: Option<u64>,
+    pub k8s_scratch_dir_env: Option<String>,
+    pub worker_image: Option<String>,
+    pub ecs_cluster: Option<String>,
+    pub ecs_task_definition: Option<String>,
+    pub ecs_container_name: Option<String>,
+    pub ecs_spot_fallback: bool,
+    pub ecs_region: Option<String>,
+    pub ecs_launch_type: Option<String>,
+    pub ecs_subnets: Vec<String>,
+    pub ecs_security_groups: Vec<String>,
+    pub ecs_assign_public_ip: bool,
+    pub ecs_task_cpu: Option<String>,
+    pub ecs_task_memory: Option<String>,
+    pub ecs_ephemeral_storage_gib: Option<u32>,
+    pub webhook_url: Option<String>,
+    pub webhook_envelope_mode: Option<String>,
+    pub autoscaling_hints: BTreeMap<String, String>,
+}
+
+impl Default for LegacyComputeAttachmentWire {
+    fn default() -> Self {
+        let d = ComputeAttachmentSpec::default();
+        Self {
+            topology: d.topology,
+            worker_executor: d.worker_executor,
+            accel: d.accel,
+            max_concurrent_jobs: d.max_concurrent_jobs,
+            min_free_staging_gb: d.min_free_staging_gb,
+            k8s_namespace: d.k8s_namespace,
+            k8s_api_endpoint: d.k8s_api_endpoint,
+            k8s_ca_cert_pem: d.k8s_ca_cert_pem,
+            k8s_bearer_token_secret_ref: d.k8s_bearer_token_secret_ref,
+            k8s_service_account: d.k8s_service_account,
+            k8s_env_from_secrets: d.k8s_env_from_secrets,
+            k8s_env_from_configmaps: d.k8s_env_from_configmaps,
+            k8s_image_pull_secrets: d.k8s_image_pull_secrets,
+            k8s_cpu_request: d.k8s_cpu_request,
+            k8s_cpu_limit: d.k8s_cpu_limit,
+            k8s_memory_request: d.k8s_memory_request,
+            k8s_memory_limit: d.k8s_memory_limit,
+            k8s_ephemeral_storage_request: d.k8s_ephemeral_storage_request,
+            k8s_ephemeral_storage_limit: d.k8s_ephemeral_storage_limit,
+            k8s_scratch_size_limit: d.k8s_scratch_size_limit,
+            k8s_node_selector: d.k8s_node_selector,
+            k8s_ttl_seconds_after_finished: d.k8s_ttl_seconds_after_finished,
+            k8s_run_as_user: d.k8s_run_as_user,
+            k8s_active_deadline_secs: d.k8s_active_deadline_secs,
+            k8s_scratch_dir_env: d.k8s_scratch_dir_env,
+            worker_image: d.worker_image,
+            ecs_cluster: d.ecs_cluster,
+            ecs_task_definition: d.ecs_task_definition,
+            ecs_container_name: d.ecs_container_name,
+            ecs_spot_fallback: d.ecs_spot_fallback,
+            ecs_region: d.ecs_region,
+            ecs_launch_type: d.ecs_launch_type,
+            ecs_subnets: d.ecs_subnets,
+            ecs_security_groups: d.ecs_security_groups,
+            ecs_assign_public_ip: d.ecs_assign_public_ip,
+            ecs_task_cpu: d.ecs_task_cpu,
+            ecs_task_memory: d.ecs_task_memory,
+            ecs_ephemeral_storage_gib: d.ecs_ephemeral_storage_gib,
+            webhook_url: d.webhook_url,
+            webhook_envelope_mode: d.webhook_envelope_mode,
+            autoscaling_hints: d.autoscaling_hints,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ComputeAttachmentSpec {
     /// Target infrastructure topology: `embedded`, `ecs`, `eks`, or `remote_worker`.
@@ -184,12 +714,108 @@ impl Default for ComputeAttachmentSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for ComputeAttachmentSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if raw.get("type").is_some() {
+            let tagged: ComputeExecutorSpec =
+                serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            return Ok(tagged.into());
+        }
+        let legacy: LegacyComputeAttachmentWire =
+            serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            topology: legacy.topology,
+            worker_executor: legacy.worker_executor,
+            accel: legacy.accel,
+            max_concurrent_jobs: legacy.max_concurrent_jobs,
+            min_free_staging_gb: legacy.min_free_staging_gb,
+            k8s_namespace: legacy.k8s_namespace,
+            k8s_api_endpoint: legacy.k8s_api_endpoint,
+            k8s_ca_cert_pem: legacy.k8s_ca_cert_pem,
+            k8s_bearer_token_secret_ref: legacy.k8s_bearer_token_secret_ref,
+            k8s_service_account: legacy.k8s_service_account,
+            k8s_env_from_secrets: legacy.k8s_env_from_secrets,
+            k8s_env_from_configmaps: legacy.k8s_env_from_configmaps,
+            k8s_image_pull_secrets: legacy.k8s_image_pull_secrets,
+            k8s_cpu_request: legacy.k8s_cpu_request,
+            k8s_cpu_limit: legacy.k8s_cpu_limit,
+            k8s_memory_request: legacy.k8s_memory_request,
+            k8s_memory_limit: legacy.k8s_memory_limit,
+            k8s_ephemeral_storage_request: legacy.k8s_ephemeral_storage_request,
+            k8s_ephemeral_storage_limit: legacy.k8s_ephemeral_storage_limit,
+            k8s_scratch_size_limit: legacy.k8s_scratch_size_limit,
+            k8s_node_selector: legacy.k8s_node_selector,
+            k8s_ttl_seconds_after_finished: legacy.k8s_ttl_seconds_after_finished,
+            k8s_run_as_user: legacy.k8s_run_as_user,
+            k8s_active_deadline_secs: legacy.k8s_active_deadline_secs,
+            k8s_scratch_dir_env: legacy.k8s_scratch_dir_env,
+            worker_image: legacy.worker_image,
+            ecs_cluster: legacy.ecs_cluster,
+            ecs_task_definition: legacy.ecs_task_definition,
+            ecs_container_name: legacy.ecs_container_name,
+            ecs_spot_fallback: legacy.ecs_spot_fallback,
+            ecs_region: legacy.ecs_region,
+            ecs_launch_type: legacy.ecs_launch_type,
+            ecs_subnets: legacy.ecs_subnets,
+            ecs_security_groups: legacy.ecs_security_groups,
+            ecs_assign_public_ip: legacy.ecs_assign_public_ip,
+            ecs_task_cpu: legacy.ecs_task_cpu,
+            ecs_task_memory: legacy.ecs_task_memory,
+            ecs_ephemeral_storage_gib: legacy.ecs_ephemeral_storage_gib,
+            webhook_url: legacy.webhook_url,
+            webhook_envelope_mode: legacy.webhook_envelope_mode,
+            autoscaling_hints: legacy.autoscaling_hints,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LegacyMetadataStoreAttachmentWire {
+    pub provider: String,
+    pub max_connections: u32,
+    pub read_replica_url_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetadataStoreAttachmentSpec {
     pub provider: String,
     pub max_connections: u32,
     pub read_replica_url_secret: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for MetadataStoreAttachmentSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if raw.get("type").is_some() {
+            let tagged: MetadataStoreSpec =
+                serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            return Ok(tagged.into());
+        }
+        let legacy: LegacyMetadataStoreAttachmentWire =
+            serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            provider: if legacy.provider.is_empty() {
+                "sqlite".to_string()
+            } else {
+                legacy.provider
+            },
+            max_connections: if legacy.max_connections == 0 {
+                16
+            } else {
+                legacy.max_connections
+            },
+            read_replica_url_secret: legacy.read_replica_url_secret,
+        })
+    }
 }
 
 impl MetadataStoreAttachmentSpec {
@@ -222,7 +848,17 @@ impl Default for MetadataStoreAttachmentSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LegacyJobQueueAttachmentWire {
+    pub provider: String,
+    pub endpoint: Option<String>,
+    pub queue_name: Option<String>,
+    pub visibility_secs: u64,
+    pub dlq_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JobQueueAttachmentSpec {
     pub provider: String,
@@ -230,6 +866,36 @@ pub struct JobQueueAttachmentSpec {
     pub queue_name: Option<String>,
     pub visibility_secs: u64,
     pub dlq_name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for JobQueueAttachmentSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if raw.get("type").is_some() {
+            let tagged: JobQueueProviderSpec =
+                serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            return Ok(tagged.into());
+        }
+        let defaults = Self::default();
+        let mut legacy: LegacyJobQueueAttachmentWire =
+            serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        if legacy.provider.is_empty() {
+            legacy.provider = defaults.provider;
+        }
+        if legacy.visibility_secs == 0 {
+            legacy.visibility_secs = defaults.visibility_secs;
+        }
+        Ok(Self {
+            provider: legacy.provider,
+            endpoint: legacy.endpoint,
+            queue_name: legacy.queue_name,
+            visibility_secs: legacy.visibility_secs,
+            dlq_name: legacy.dlq_name,
+        })
+    }
 }
 
 impl JobQueueAttachmentSpec {
@@ -253,11 +919,42 @@ impl Default for JobQueueAttachmentSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LegacySecretsKmsAttachmentWire {
+    pub provider: String,
+    pub key_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecretsKmsAttachmentSpec {
     pub provider: String,
     pub key_ref: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SecretsKmsAttachmentSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if raw.get("type").is_some() {
+            let tagged: SecretsKmsProviderSpec =
+                serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            return Ok(tagged.into());
+        }
+        let legacy: LegacySecretsKmsAttachmentWire =
+            serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            provider: if legacy.provider.is_empty() {
+                "local_aead".to_string()
+            } else {
+                legacy.provider
+            },
+            key_ref: legacy.key_ref,
+        })
+    }
 }
 
 impl Default for SecretsKmsAttachmentSpec {
@@ -1018,7 +1715,43 @@ pub fn validate_compute_attachment(
         }
     }
 
-    match compute.worker_executor.trim().to_ascii_lowercase().as_str() {
+    let exec_norm = compute.worker_executor.trim().to_ascii_lowercase();
+    let has_k8s_fields = compute.k8s_namespace.is_some()
+        || compute.k8s_api_endpoint.is_some()
+        || compute.k8s_ca_cert_pem.is_some()
+        || compute.k8s_bearer_token_secret_ref.is_some()
+        || compute.k8s_service_account.is_some()
+        || !compute.k8s_env_from_secrets.is_empty()
+        || !compute.k8s_env_from_configmaps.is_empty()
+        || !compute.k8s_image_pull_secrets.is_empty();
+    let has_ecs_fields = compute.ecs_cluster.is_some()
+        || compute.ecs_task_definition.is_some()
+        || compute.ecs_container_name.is_some()
+        || !compute.ecs_subnets.is_empty()
+        || !compute.ecs_security_groups.is_empty();
+    let has_webhook_fields =
+        compute.webhook_url.is_some() || compute.webhook_envelope_mode.is_some();
+
+    if exec_norm != "kubernetes_job" && has_k8s_fields {
+        return Err(CoreError::Validation(format!(
+            "spec.compute cannot specify Kubernetes fields when worker_executor = '{}'",
+            compute.worker_executor
+        )));
+    }
+    if exec_norm != "ecs_task" && has_ecs_fields {
+        return Err(CoreError::Validation(format!(
+            "spec.compute cannot specify ECS fields when worker_executor = '{}'",
+            compute.worker_executor
+        )));
+    }
+    if exec_norm != "external_webhook" && has_webhook_fields {
+        return Err(CoreError::Validation(format!(
+            "spec.compute cannot specify webhook fields when worker_executor = '{}'",
+            compute.worker_executor
+        )));
+    }
+
+    match exec_norm.as_str() {
         "embedded" => Ok(()),
         "kubernetes_job" => {
             if compute
@@ -2889,5 +3622,55 @@ spec:
         manifest
             .validate_with_custom_profiles(false, &["custom-4k".to_string()])
             .expect("custom profile passed to validate_media_defaults should succeed");
+    }
+
+    #[test]
+    fn tagged_multi_infra_manifest_specs_roundtrip_and_reject_cross_provider_fields() {
+        let tagged_yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: tagged-ecs
+spec:
+  compute:
+    type: ecs_task
+    ecs_cluster: prod-cluster
+    ecs_task_definition: worker-task:3
+    ecs_launch_type: FARGATE
+    ecs_subnets: ["subnet-123"]
+  metadata_store:
+    type: postgres
+    max_connections: 32
+  job_queue:
+    type: redis_streams
+    endpoint: rediss://redis.internal:6379
+    queue_name: vss_jobs
+  secrets_kms:
+    type: aws_kms
+    key_ref: alias/vss-prod
+"#;
+        let doc: PlatformManifestV1 = serde_yaml::from_str(tagged_yaml).expect("tagged yaml parses");
+        assert_eq!(doc.spec.compute.worker_executor, "ecs_task");
+        assert_eq!(doc.spec.compute.ecs_cluster.as_deref(), Some("prod-cluster"));
+        assert_eq!(doc.spec.metadata_store.provider, "postgres");
+        assert_eq!(doc.spec.job_queue.provider, "redis_streams");
+        assert_eq!(doc.spec.secrets_kms.provider, "aws_kms");
+        doc.validate(false).expect("valid tagged manifest passes");
+
+        let cross_provider_yaml = r#"
+api_version: streamstudio.io/v1alpha1
+kind: DeploymentManifest
+metadata:
+  name: invalid-cross-provider
+spec:
+  compute:
+    type: ecs_task
+    ecs_cluster: prod-cluster
+    ecs_task_definition: worker-task:3
+    k8s_namespace: bad-cross-provider
+"#;
+        let parse_err = serde_yaml::from_str::<PlatformManifestV1>(cross_provider_yaml)
+            .expect_err("k8s_namespace inside type: ecs_task must fail at parse time");
+        assert!(parse_err.to_string().contains("k8s_namespace"));
     }
 }

@@ -241,10 +241,11 @@ test('P2-19/P2-20/P2-21/P2-22 fail-closed permissions, redaction, async race gua
   const drawerJs = fs.readFileSync(new URL('./components/drawer.js', import.meta.url), 'utf8');
   const mainJs = fs.readFileSync(new URL('./main.js', import.meta.url), 'utf8');
   const appJs = fs.readFileSync(new URL('../../app.js', import.meta.url), 'utf8');
+  const diagnosticsJs = fs.readFileSync(new URL('../../studio-diagnostics.js', import.meta.url), 'utf8');
   assert.ok(drawerJs.includes('activeDrawerReqId'), 'drawer must guard async timeline fetches');
   assert.ok(mainJs.includes('state.refreshSeq'), 'main.js polling must guard out-of-order responses');
   assert.ok(appJs.includes('activeSelectionSeq') && appJs.includes('activeAttachSeq'), 'Studio must guard video switching/player attachment races');
-  assert.ok(appJs.includes('redactTokenQuery(state.customStreamUrl)'));
+  assert.ok(diagnosticsJs.includes('redactTokenQuery(state.customStreamUrl)'));
   assert.ok(appJs.includes('redactTokenQuery(resolvedUrl)'));
   assert.ok(mainJs.includes('closeTimelineDrawer()') && mainJs.includes("el('reveal-key-modal')?.classList.add('hidden')"));
 

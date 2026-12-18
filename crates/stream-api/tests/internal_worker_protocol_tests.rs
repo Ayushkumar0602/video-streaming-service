@@ -313,15 +313,20 @@ async fn http_worker_protocol_full_lifecycle() {
 
     let job_token = manifest.lease_token.clone();
     let source_url = manifest.source_get_url.clone().expect("source_get_url");
+    assert!(
+        !source_url.contains("token="),
+        "source_get_url leaked query token: {source_url}"
+    );
     let src_uri = path_and_query(&source_url);
 
-    // 3. Download source via source_get_url (fallback /source endpoint gated by job_token)
+    // 3. Download source via source_get_url (fallback /source endpoint gated by Bearer job_token)
     let src_res = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
                 .uri(&src_uri)
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1115,14 +1120,57 @@ async fn control_secret_resolves_job_beyond_200_job_cap() {
         .unwrap();
     }
 
-    // Call /status with ControlSecret (no job_token!) on the oldest job
-    let status_res = app
+    // ControlSecret is rejected on per-job /status (401), while /jobs/{id}/claim resolves jobs > 200 cap
+    // and issues a lease-bound job_token that authorizes /status.
+    let raw_ctrl_status = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
                 .uri(format!("/v1/internal/workers/jobs/{oldest_job_id}/status"))
                 .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_ctrl_status.status(), StatusCode::UNAUTHORIZED);
+
+    let claim_oldest = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/internal/workers/jobs/claim")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&WorkerCapabilities {
+                        worker_id: "oldest-worker".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_oldest.status(), StatusCode::OK);
+    let oldest_manifest: WorkerJobManifest =
+        serde_json::from_slice(&claim_oldest.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(oldest_manifest.job_id, oldest_job_id);
+
+    let status_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/internal/workers/jobs/{oldest_job_id}/status"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", oldest_manifest.lease_token),
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1980,7 +2028,31 @@ async fn worker_control_rejects_webhook_jwt_and_short_secrets() {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
-    // 3. Valid >=32-byte STREAM_WORKER_CONTROL_TOKEN succeeds while webhook/jwt secrets still fail 401
+    // 3. Valid >=32-byte STREAM_DISPATCH_WEBHOOK_SECRET MUST NOT authenticate /claim (even when STREAM_WORKER_CONTROL_TOKEN is unset)
+    {
+        let dispatch_secret = "dispatch-webhook-secret-at-least-32-bytes-long";
+        let _env = WorkerEnvGuard::set(&[
+            ("STREAM_WORKER_CONTROL_TOKEN", None),
+            ("STREAM_DISPATCH_WEBHOOK_SECRET", Some(dispatch_secret)),
+            ("STREAM_MASTER_KEY", None),
+        ]);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/internal/workers/jobs/claim")
+                    .header(header::AUTHORIZATION, format!("Bearer {dispatch_secret}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 4. Valid >=32-byte STREAM_WORKER_CONTROL_TOKEN succeeds while webhook/jwt secrets still fail 401
     {
         let _env = WorkerEnvGuard::with_control_token(Some(WORKER_SECRET));
         for leaked in [webhook_secret, jwt_secret] {
@@ -3205,9 +3277,11 @@ async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_o
         serde_json::from_slice(&claim_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(manifest.attempt, 1);
 
-    // ControlSecret /progress and /stage-timing without attempt MUST be rejected (409),
-    // and WITH matching worker_id + attempt MUST succeed (200).
-    let prog_missing = app
+    let job_token = manifest.lease_token.clone();
+
+    // Shared ControlSecret MUST be rejected (401) on per-job routes (/progress, /stage-timing);
+    // only lease-bound job_token is accepted, and stale attempt / cross-worker mismatches fail 409.
+    let prog_ctrl = app
         .clone()
         .oneshot(
             Request::builder()
@@ -3219,7 +3293,8 @@ async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_o
                     json!({
                         "progress_pct": 25,
                         "stage_detail": "transcoding",
-                        "worker_id": "cs-worker-1"
+                        "worker_id": "cs-worker-1",
+                        "attempt": manifest.attempt
                     })
                     .to_string(),
                 ))
@@ -3227,7 +3302,30 @@ async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_o
         )
         .await
         .unwrap();
-    assert_eq!(prog_missing.status(), StatusCode::CONFLICT);
+    assert_eq!(prog_ctrl.status(), StatusCode::UNAUTHORIZED);
+
+    let prog_stale_attempt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/internal/workers/jobs/{job_id}/progress"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "progress_pct": 25,
+                        "stage_detail": "transcoding",
+                        "worker_id": "cs-worker-1",
+                        "attempt": 99
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prog_stale_attempt.status(), StatusCode::CONFLICT);
 
     let prog_ok = app
         .clone()
@@ -3235,7 +3333,7 @@ async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_o
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/internal/workers/jobs/{job_id}/progress"))
-                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -3258,7 +3356,7 @@ async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_o
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/internal/workers/jobs/{job_id}/stage-timing"))
-                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -3290,7 +3388,7 @@ async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_o
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/internal/workers/jobs/{job_id}/cleanup"))
-                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -3312,13 +3410,12 @@ async fn control_secret_callbacks_require_attempt_and_cancel_preserves_cleanup_o
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/internal/workers/jobs/{job_id}/cleanup"))
-                .header(header::AUTHORIZATION, format!("Bearer {WORKER_SECRET}"))
+                .header(header::AUTHORIZATION, format!("Bearer {job_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
                         "cancel": true,
                         "cmaf_only": false,
-                        "worker_id": "cs-worker-1",
                         "attempt": manifest.attempt
                     })
                     .to_string(),

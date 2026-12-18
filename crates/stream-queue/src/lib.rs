@@ -18,7 +18,7 @@ use stream_core::{
     ExpiredLeaseSweepReport, HeartbeatOutcome, JobQueue, QueueBackendKind, QueueConfig,
     TranscodeJob, VideoStatus,
 };
-use stream_metadata::{check_tenant_active_jobs_quota_sqlite_tx, MetadataBackend};
+use stream_metadata::{check_tenant_active_jobs_quota_sqlite_tx, map_sqlx_err, MetadataBackend};
 use tracing::debug;
 
 /// Creates the backend-appropriate [`JobQueue`] sharing the pool owned by [`MetadataBackend`].
@@ -1651,24 +1651,6 @@ fn from_sqlite_ts(raw: &str, field: &str) -> CoreResult<DateTime<Utc>> {
 fn i64_to_u32(value: i64, field: &str) -> CoreResult<u32> {
     u32::try_from(value)
         .map_err(|_| CoreError::Database(format!("out-of-range u32 in '{field}': {value}")))
-}
-
-pub(crate) fn map_sqlx_err(err: sqlx::Error) -> CoreError {
-    match err {
-        sqlx::Error::RowNotFound => CoreError::NotFound("record not found".to_string()),
-        sqlx::Error::Database(db_err) => {
-            if db_err.is_unique_violation() {
-                CoreError::Conflict(db_err.message().to_string())
-            } else if let Some(code) = db_err.code() {
-                CoreError::Database(format!("[SQLSTATE:{code}] {}", db_err.message()))
-            } else {
-                CoreError::Database(db_err.message().to_string())
-            }
-        }
-        sqlx::Error::PoolTimedOut => CoreError::Database(format!("[SQLSTATE:POOL_TIMEOUT] {err}")),
-        sqlx::Error::Io(_) => CoreError::Database(format!("[SQLSTATE:IO] {err}")),
-        other => CoreError::Database(other.to_string()),
-    }
 }
 
 fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {

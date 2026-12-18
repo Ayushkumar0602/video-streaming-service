@@ -993,8 +993,29 @@ fn build_ffmpeg_args_with_options_honors_custom_preset_and_threads() {
     assert!(args.windows(2).any(|w| w == ["-preset", "superfast"]));
     assert!(!args.windows(2).any(|w| w == ["-preset", "veryfast"]));
 
-    assert_eq!(stream_media::resolve_per_chunk_threads(3, 4), 3);
+    assert!(
+        stream_media::resolve_per_chunk_threads(3, 4)
+            <= (std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(2)
+                / 4)
+            .max(1)
+    );
     assert!(stream_media::resolve_per_chunk_threads(0, 2) >= 1);
+}
+
+#[test]
+fn resolve_per_chunk_threads_respects_max_parallel_even_when_explicit_threads_set() {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    let max_parallel = 4usize;
+    let expected_cap = (cores / max_parallel).max(1);
+    assert!(
+        stream_media::resolve_per_chunk_threads(64, max_parallel) <= expected_cap,
+        "explicit thread override must not oversubscribe CPU across {max_parallel} concurrent chunks"
+    );
+    assert_eq!(stream_media::resolve_per_chunk_threads(1, max_parallel), 1);
 }
 
 #[test]

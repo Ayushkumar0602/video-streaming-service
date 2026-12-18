@@ -240,7 +240,7 @@ impl FfmpegTranscoder {
         progress: &ProgressSink,
         cancel: &CancellationToken,
     ) -> CoreResult<bool> {
-        let chunks_guard =
+        let mut chunks_guard =
             ChunksDirGuard::new(req.output_dir.join(format!("_chunks_{}", new_id())));
         let res = self
             .run_chunked_pipeline(
@@ -253,7 +253,7 @@ impl FfmpegTranscoder {
                 cancel,
             )
             .await;
-        let _ = tokio::fs::remove_dir_all(chunks_guard.path()).await;
+        chunks_guard.cleanup().await;
         res
     }
 
@@ -498,21 +498,41 @@ impl FfmpegTranscoder {
 
 struct ChunksDirGuard {
     path: PathBuf,
+    armed: bool,
 }
 
 impl ChunksDirGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, armed: true }
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+
+    async fn cleanup(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = tokio::fs::remove_dir_all(&self.path).await;
+        }
+    }
 }
 
 impl Drop for ChunksDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if !self.armed {
+            return;
+        }
+        let path = std::mem::take(&mut self.path);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&path);
+                });
+                return;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
 
@@ -1647,13 +1667,15 @@ pub fn resolve_effective_preset(raw: Option<&str>) -> &str {
 }
 
 pub fn resolve_per_chunk_threads(explicit_threads: usize, max_parallel: usize) -> usize {
-    if explicit_threads > 0 {
-        return explicit_threads;
-    }
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(2);
-    (cores / max_parallel.max(1)).max(1)
+    let fair_share = (cores / max_parallel.max(1)).max(1);
+    if explicit_threads > 0 {
+        explicit_threads.min(fair_share).max(1)
+    } else {
+        fair_share
+    }
 }
 
 /// Options controlling encoder preset, thread cap, and zero-copy GPU scaling for FFmpeg args.

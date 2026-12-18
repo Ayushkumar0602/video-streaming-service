@@ -1098,6 +1098,14 @@ pub async fn run_runtime_with_options(
                 .state
                 .as_ref()
                 .map(|s| spawn_api_control_bus_listener(s, shutdown.clone()));
+            let watchdog = if should_spawn_api_watchdog(ServerMode::All) {
+                runtime
+                    .state
+                    .as_ref()
+                    .map(|s| spawn_api_stale_job_watchdog(s, shutdown.clone()))
+            } else {
+                None
+            };
             let maint_task = runtime.maintenance.map(|m| {
                 let tok = shutdown.clone();
                 tokio::spawn(async move { m.run_loop(tok).await })
@@ -1115,6 +1123,9 @@ pub async fn run_runtime_with_options(
             shutdown.cancel();
             let _ = worker_handle.await;
             if let Some(h) = bus_listener {
+                let _ = h.await;
+            }
+            if let Some(h) = watchdog {
                 let _ = h.await;
             }
             if let Some(h) = maint_task {
@@ -1493,6 +1504,10 @@ struct BoundHttpListeners {
 }
 
 const WATCHDOG_LEADER_LOCK_ID: i64 = 0x5653_5744;
+
+fn should_spawn_api_watchdog(mode: ServerMode) -> bool {
+    matches!(mode, ServerMode::Api | ServerMode::All)
+}
 
 fn spawn_api_stale_job_watchdog(
     state: &AppState,
@@ -3025,5 +3040,13 @@ mod tests {
             .is_err(),
             "Distributed --mode api without STREAM_MASTER_KEY or [kms] must not auto-write ./data/.master.key"
         );
+    }
+
+    #[test]
+    fn all_mode_spawns_stale_job_and_reconcile_watchdog() {
+        assert!(should_spawn_api_watchdog(ServerMode::Api));
+        assert!(should_spawn_api_watchdog(ServerMode::All));
+        assert!(!should_spawn_api_watchdog(ServerMode::Worker));
+        assert!(!should_spawn_api_watchdog(ServerMode::WorkerOnce));
     }
 }

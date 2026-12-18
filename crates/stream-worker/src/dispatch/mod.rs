@@ -1,6 +1,6 @@
 //! Non-blocking, SSRF-safe push dispatch bridge for external [`ComputeExecutor`] backends.
 
-pub mod aws_creds;
+pub use stream_storage::aws_creds;
 
 use std::fmt;
 use std::sync::Arc;

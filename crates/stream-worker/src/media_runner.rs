@@ -763,9 +763,43 @@ impl MediaPipelineRunner {
         }
     }
 
+    async fn capabilities_async(&self) -> WorkerCapabilities {
+        let probe = Arc::clone(&self.disk_probe);
+        let dir = self.config.raw_staging_dir.clone();
+        let (free_staging_bytes, total_staging_bytes) = tokio::task::spawn_blocking(move || {
+            (
+                probe.free_bytes(&dir).unwrap_or(0),
+                probe.total_bytes(&dir).unwrap_or(0),
+            )
+        })
+        .await
+        .unwrap_or((0, 0));
+        WorkerCapabilities {
+            worker_id: self.config.worker_id.clone(),
+            hostname: self.config.hostname.clone(),
+            worker_mode: self.config.worker_mode.clone(),
+            executor_kind: self.config.executor_kind.clone(),
+            accel: self.config.accel.as_str().to_string(),
+            max_concurrent_jobs: self.config.max_concurrent_jobs.max(1),
+            free_staging_bytes,
+            total_staging_bytes,
+            supports_ffmpeg: self.config.supports_ffmpeg,
+            supports_shaka: self.config.supports_shaka,
+            encoder: self.config.encoder.clone(),
+        }
+    }
+
+    async fn free_staging_bytes_async(&self) -> CoreResult<u64> {
+        let probe = Arc::clone(&self.disk_probe);
+        let dir = self.config.raw_staging_dir.clone();
+        tokio::task::spawn_blocking(move || probe.free_bytes(&dir))
+            .await
+            .map_err(|err| CoreError::Internal(format!("disk probe task failed: {err}")))?
+    }
+
     /// Claims the next compatible job via [`WorkerControlClient::claim_next`] and executes it.
     pub async fn execute_next(&self, shutdown: CancellationToken) -> CoreResult<Option<String>> {
-        let cap = self.capabilities();
+        let cap = self.capabilities_async().await;
         let Some(manifest) = self.control.claim_next(&cap).await? else {
             return Ok(None);
         };
@@ -780,7 +814,7 @@ impl MediaPipelineRunner {
         job_id: &str,
         shutdown: CancellationToken,
     ) -> CoreResult<bool> {
-        let cap = self.capabilities();
+        let cap = self.capabilities_async().await;
         let Some(manifest) = self.control.claim_by_id(job_id, &cap).await? else {
             return Ok(false);
         };
@@ -822,7 +856,7 @@ impl MediaPipelineRunner {
             }
 
             if self.config.min_free_staging_bytes > 0 {
-                if let Ok(free) = self.disk_probe.free_bytes(&self.config.raw_staging_dir) {
+                if let Ok(free) = self.free_staging_bytes_async().await {
                     if free < self.config.min_free_staging_bytes {
                         drop(permit);
                         let sleep_dur =
@@ -839,7 +873,7 @@ impl MediaPipelineRunner {
                 }
             }
 
-            let cap = self.capabilities();
+            let cap = self.capabilities_async().await;
             match self.control.claim_next(&cap).await {
                 Ok(Some(manifest)) => {
                     idle_backoff = base_backoff;
@@ -1059,10 +1093,11 @@ impl MediaPipelineRunner {
             .source_size(manifest)
             .await
             .unwrap_or(unknown_source_floor);
-        self.check_staging_headroom(
+        self.check_staging_headroom_async(
             est_source_bytes,
             &format!("source '{}'", manifest.source_key),
-        )?;
+        )
+        .await?;
 
         let input_ext = sanitize_extension(&manifest.source_ext);
         let input_path = staging_dir.join(format!("input.{input_ext}"));
@@ -1693,7 +1728,8 @@ impl MediaPipelineRunner {
             .source_size(manifest)
             .await
             .unwrap_or(unknown_chunk_floor);
-        self.check_staging_headroom(est_chunk_bytes, &format!("chunk '{}'", manifest.source_key))?;
+        self.check_staging_headroom_async(est_chunk_bytes, &format!("chunk '{}'", manifest.source_key))
+            .await?;
         let chunk_idx = manifest
             .chunk_index
             .or_else(|| chunk_meta.and_then(|m| m.chunk_index))
@@ -1949,7 +1985,8 @@ impl MediaPipelineRunner {
             .flat_map(|c| c.tracks.iter())
             .map(|t| (u64::from(t.bitrate_kbps).saturating_mul(125)).saturating_mul(est_chunk_secs))
             .fold(0u64, u64::saturating_add);
-        self.check_staging_headroom(est_stitch_bytes, &format!("stitch '{}'", manifest.job_id))?;
+        self.check_staging_headroom_async(est_stitch_bytes, &format!("stitch '{}'", manifest.job_id))
+            .await?;
 
         let mut download_plan: Vec<(String, PathBuf)> = Vec::new();
         for chunk in &completed_chunks {
@@ -2784,6 +2821,22 @@ impl TempDirGuard {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.path.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    handle.spawn_blocking(move || {
+                        if let Err(err) = std::fs::remove_dir_all(&dir) {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                warn!(
+                                    path = %dir.display(),
+                                    error = %err,
+                                    "failed to remove staging directory on async drop"
+                                );
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
             if let Err(err) = std::fs::remove_dir_all(&dir) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     warn!(
@@ -2917,17 +2970,27 @@ pub(crate) fn resolve_executor_kind(default_kind: &str) -> String {
 }
 
 impl MediaPipelineRunner {
-    fn check_staging_headroom(
+    async fn check_staging_headroom_async(
         &self,
         estimated_source_bytes: u64,
         source_desc: &str,
     ) -> Result<(), RunnerFailure> {
-        if let Ok(false) = crate::disk::has_staging_headroom_for_job(
-            self.disk_probe.as_ref(),
-            &self.config.raw_staging_dir,
-            estimated_source_bytes,
-            self.config.min_free_staging_bytes,
-        ) {
+        let probe = Arc::clone(&self.disk_probe);
+        let dir = self.config.raw_staging_dir.clone();
+        let min_free = self.config.min_free_staging_bytes;
+        let has_headroom = tokio::task::spawn_blocking(move || {
+            crate::disk::has_staging_headroom_for_job(
+                probe.as_ref(),
+                &dir,
+                estimated_source_bytes,
+                min_free,
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+        if matches!(has_headroom, Some(false)) {
             self.metrics.record_worker_staging_pressure(true);
             let defer_secs = u64::try_from(self.config.retry_after_secs.clamp(5, 60)).unwrap_or(15);
             return Err(RunnerFailure {

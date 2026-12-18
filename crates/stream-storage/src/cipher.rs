@@ -331,7 +331,7 @@ impl<W: KmsKeyWrapper> SecretCipher for EnvelopeSecretCipher<W> {
             ));
         }
         let wrapped_b64 = BASE64_STANDARD.encode(&dek.wrapped_dek);
-        seal_aes_gcm(
+        let sealed = seal_aes_gcm(
             self.provider_name(),
             &dek.key_id,
             &dek.plaintext_dek,
@@ -339,7 +339,11 @@ impl<W: KmsKeyWrapper> SecretCipher for EnvelopeSecretCipher<W> {
             plaintext,
             Some(wrapped_b64),
             &self.rng,
-        )
+        )?;
+        // Pre-warm the bounded DEK cache so subsequent reads avoid an immediate KMS Decrypt round-trip.
+        self.dek_cache
+            .insert(context, &dek.wrapped_dek, dek.plaintext_dek);
+        Ok(sealed)
     }
 
     async fn decrypt(&self, context: &str, blob: &EncryptedSecret) -> CoreResult<Vec<u8>> {
@@ -684,14 +688,22 @@ mod tests {
         let wrapper = Arc::new(CountingKms(AtomicUsize::new(0)));
         let env_cipher = EnvelopeSecretCipher::new(Arc::clone(&wrapper));
         let blob = env_cipher.encrypt("ctx:a", b"secret-1").await.unwrap();
+        // Encrypt pre-warms DEK cache so immediate decrypt makes 0 KMS decrypt calls.
         assert_eq!(
             env_cipher.decrypt("ctx:a", &blob).await.unwrap(),
             b"secret-1"
         );
-        assert_eq!(wrapper.0.load(Ordering::SeqCst), 1);
-        // Second decrypt with same (context, wrapped_dek) hits DEK cache without calling KMS.
+        assert_eq!(wrapper.0.load(Ordering::SeqCst), 0);
+
+        // Fresh cipher without pre-warmed DEK cache calls KMS decrypt once, then hits cache.
+        let cold_cipher = EnvelopeSecretCipher::new(Arc::clone(&wrapper));
         assert_eq!(
-            env_cipher.decrypt("ctx:a", &blob).await.unwrap(),
+            cold_cipher.decrypt("ctx:a", &blob).await.unwrap(),
+            b"secret-1"
+        );
+        assert_eq!(wrapper.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cold_cipher.decrypt("ctx:a", &blob).await.unwrap(),
             b"secret-1"
         );
         assert_eq!(wrapper.0.load(Ordering::SeqCst), 1);

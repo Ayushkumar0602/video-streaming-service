@@ -332,8 +332,15 @@ impl AutoPackager {
     }
 
     async fn is_shaka_available(&self, cancel: &CancellationToken) -> CoreResult<bool> {
+        static SHAKA_AVAILABLE_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if let Some(available) = self.shaka_available_override {
             return Ok(available);
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some(&cached) = SHAKA_AVAILABLE_CACHE.get() {
+            return Ok(cached);
         }
 
         let mut cmd = Command::new("packager");
@@ -347,9 +354,16 @@ impl AutoPackager {
         )
         .await
         {
-            Ok(out) => Ok(out.status.success()),
+            Ok(out) => {
+                let ok = out.status.success();
+                let _ = SHAKA_AVAILABLE_CACHE.set(ok);
+                Ok(ok)
+            }
             Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
-            Err(_) => Ok(false),
+            Err(_) => {
+                let _ = SHAKA_AVAILABLE_CACHE.set(false);
+                Ok(false)
+            }
         }
     }
 }

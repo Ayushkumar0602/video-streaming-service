@@ -330,15 +330,24 @@ pub async fn run_sandboxed_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     {
+        let cpu_cap_secs = limits
+            .timeout
+            .as_secs()
+            .saturating_add(60)
+            .clamp(30, 86_400) as libc::rlim_t;
         cmd.process_group(0);
         // SAFETY: `pre_exec` runs right before `exec` in the forked child; `getrlimit`/`setrlimit`
         // are async-signal-safe and we clamp soft limits to `rlim_max` so unprivileged containers
         // never fail with EPERM.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 apply_unix_rlimit(libc::RLIMIT_CORE, 0);
                 apply_unix_rlimit(libc::RLIMIT_NOFILE, 1024);
+                apply_unix_rlimit(libc::RLIMIT_CPU, cpu_cap_secs);
+                apply_unix_rlimit(libc::RLIMIT_FSIZE, 64 * 1024 * 1024 * 1024);
+                #[cfg(target_os = "linux")]
+                apply_unix_rlimit(libc::RLIMIT_AS, 8 * 1024 * 1024 * 1024);
                 Ok(())
             });
         }
@@ -386,11 +395,11 @@ pub async fn run_sandboxed_command(
     let outcome = {
         let wait_and_drain = async {
             let status_res = child.wait().await;
-            // Disarm immediately after reaping `child` so subsequent task joins or drops
-            // cannot send `killpg` to a recycled PID.
-            pg_handle.disarm();
             let stdout_res = stdout_task.join().await.unwrap_or_default();
             let stderr_res = stderr_task.join().await.unwrap_or_default();
+            // Disarm only after child AND stdout/stderr pipe-drain tasks finish so orphaned
+            // grandchildren cannot survive beyond wait_and_drain.
+            pg_handle.disarm();
             (status_res, stdout_res, stderr_res)
         };
 
@@ -545,7 +554,18 @@ impl KillProcessGroupOnDrop {
 impl Drop for KillProcessGroupOnDrop {
     fn drop(&mut self) {
         if self.armed.swap(false, Ordering::AcqRel) {
-            kill_process_group(self.child_pid.take());
+            if let Some(pid) = self.child_pid.take() {
+                kill_process_group(Some(pid));
+                #[cfg(unix)]
+                if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+                    if raw_pid > 0 {
+                        // SAFETY: non-blocking reap avoids zombie leak on early Future drop.
+                        unsafe {
+                            let _ = libc::waitpid(raw_pid, std::ptr::null_mut(), libc::WNOHANG);
+                        }
+                    }
+                }
+            }
         }
     }
 }

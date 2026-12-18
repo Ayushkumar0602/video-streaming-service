@@ -193,7 +193,7 @@ impl JwtAuthPolicy {
             )));
         }
         Ok(Self {
-            secret: secret.as_bytes().to_vec(),
+            secret: trimmed.as_bytes().to_vec(),
             expected_issuer: expected_issuer
                 .as_deref()
                 .map(str::trim)
@@ -1355,7 +1355,8 @@ impl HotReloadableAuthPolicy {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|sec| PlaybackTokenSigner::new(sec, playback_token_ttl_secs).ok());
+            .map(|sec| PlaybackTokenSigner::new(sec, playback_token_ttl_secs))
+            .transpose()?;
 
         let policy: Arc<dyn AuthPolicy> = match mode {
             AuthMode::Disabled => Arc::new(AllowAllAuthPolicy),

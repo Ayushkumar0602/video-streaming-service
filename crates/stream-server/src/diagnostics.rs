@@ -122,7 +122,7 @@ fn is_sensitive_field_name(name: &str) -> bool {
         || lower.ends_with("_signature")
 }
 
-fn scrub_diagnostic_secrets(raw: &str) -> String {
+pub(crate) fn scrub_diagnostic_secrets(raw: &str) -> String {
     let mut out = redact_url_userinfo_in_text(raw);
     for marker in [
         "set-cookie:",
@@ -130,18 +130,69 @@ fn scrub_diagnostic_secrets(raw: &str) -> String {
         "bearer ",
         "basic ",
         "authorization:",
+        "\"authorization\":",
         "x-api-key:",
+        "\"x-api-key\":",
+        "x-playback-token:",
+        "\"x-playback-token\":",
+        "x-stream-signature:",
+        "\"x-stream-signature\":",
         "stream_pb=",
         "token=",
+        "\"token\":",
         "signature=",
+        "policy=",
         "x-amz-signature=",
         "x-amz-security-token=",
         "password=",
+        "\"password\":",
         "secret=",
+        "\"secret\":",
         "api_key=",
+        "\"api_key\":",
     ] {
         out = redact_marker_values_ci(&out, marker);
     }
+    redact_raw_jwts(&out)
+}
+
+fn redact_raw_jwts(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find("eyJ") {
+        let start = cursor + rel;
+        if start > 0 && is_b64url(bytes[start - 1]) {
+            out.push_str(&input[cursor..start + 3]);
+            cursor = start + 3;
+            continue;
+        }
+        let mut idx = start;
+        let mut dots = 0usize;
+        let mut seg_lens = [0usize; 3];
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if is_b64url(b) {
+                seg_lens[dots] += 1;
+                idx += 1;
+            } else if b == b'.' && dots < 2 {
+                dots += 1;
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if dots == 2 && seg_lens[0] >= 8 && seg_lens[1] >= 8 && seg_lens[2] >= 8 {
+            out.push_str(&input[cursor..start]);
+            out.push_str("[redacted-jwt]");
+            cursor = idx;
+        } else {
+            out.push_str(&input[cursor..start + 3]);
+            cursor = start + 3;
+        }
+    }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -386,10 +437,14 @@ mod tests {
                 sig_header = "Authorization: Signature keyId=\"k1\",signature=\"sigscheme-secret\"",
                 digest_header = "Authorization: Digest username=\"alice\", realm=\"vss\", response=\"digest-secret-hash\"",
                 json_header = "{\"auth\":\"Authorization: Digest username=\\\"bob\\\", response=\\\"json-digest-secret\\\"\",\"ok\":true}",
+                pb_hdr = "X-Playback-Token: pb-header-secret",
+                sig_hdr = "X-Stream-Signature: sha256=stream-sig-secret",
+                debug_hdr = "\"x-api-key\": \"debug-hdr-api-secret\"",
+                raw_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
                 cookie_header = "Cookie: session=abc; stream_pb=cookie-secret-val",
                 set_cookie_header = "Set-Cookie: stream_pb=set-cookie-secret; HttpOnly",
                 api_hdr = "X-Api-Key: hdr-secret-999",
-                "rejected postgres://dbuser:pg-pass-secret@db.internal:5432/vss token=\"quoted-token-secret\" and https://cdn.example.com/seg.m4s?TOKEN=signed-pb-secret&Signature=aws-sig-secret"
+                "rejected postgres://dbuser:pg-pass-secret@db.internal:5432/vss {{\"token\":\"json-tok-secret\"}} token=\"quoted-token-secret\" Policy=cf-policy-secret and https://cdn.example.com/seg.m4s?TOKEN=signed-pb-secret&Signature=aws-sig-secret"
             );
         });
 
@@ -417,6 +472,15 @@ mod tests {
             msg.contains("\"ok\":true") || msg.contains("\\\"ok\\\":true"),
             "{msg}"
         );
+        assert!(!msg.contains("pb-header-secret"), "{msg}");
+        assert!(!msg.contains("stream-sig-secret"), "{msg}");
+        assert!(!msg.contains("debug-hdr-api-secret"), "{msg}");
+        assert!(
+            !msg.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+            "{msg}"
+        );
+        assert!(!msg.contains("json-tok-secret"), "{msg}");
+        assert!(!msg.contains("cf-policy-secret"), "{msg}");
         assert!(!msg.contains("cookie-secret-val"), "{msg}");
         assert!(!msg.contains("set-cookie-secret"), "{msg}");
         assert!(!msg.contains("hdr-secret-999"), "{msg}");

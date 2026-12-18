@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     AppConfig, CoreError, CoreResult, EncryptionKeyProvider, MediaEncryptionKey,
@@ -110,12 +110,35 @@ pub fn resolve_aes128_derivation_secret(
 #[derive(Clone)]
 pub struct StaticAes128KeyProvider {
     master_secret: Vec<u8>,
+    primary_kid: String,
+    previous_keys: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl Drop for StaticAes128KeyProvider {
     fn drop(&mut self) {
         self.master_secret.zeroize();
+        for v in self.previous_keys.values_mut() {
+            v.zeroize();
+        }
     }
+}
+
+fn hkdf_sha256_expand_16(ikm: &[u8], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 16]> {
+    let mut extract = HmacSha256::new_from_slice(if salt.is_empty() { &[0u8; 32] } else { salt })
+        .expect("HMAC accepts any salt length");
+    extract.update(ikm);
+    let prk_arr: [u8; 32] = extract.finalize().into_bytes().into();
+    let mut prk = Zeroizing::new(prk_arr);
+
+    let mut expand = HmacSha256::new_from_slice(prk.as_slice()).expect("HMAC accepts 32-byte PRK");
+    expand.update(info);
+    expand.update(&[1u8]);
+    let okm_arr: [u8; 32] = expand.finalize().into_bytes().into();
+    let okm = Zeroizing::new(okm_arr);
+    let mut out = Zeroizing::new([0u8; 16]);
+    out.copy_from_slice(&okm[..16]);
+    prk.zeroize();
+    out
 }
 
 impl fmt::Debug for StaticAes128KeyProvider {
@@ -173,6 +196,8 @@ impl StaticAes128KeyProvider {
             if let Ok(decoded) = decode_master_key_32(trimmed) {
                 return Ok(Self {
                     master_secret: decoded.to_vec(),
+                    primary_kid: "v1".to_string(),
+                    previous_keys: std::collections::HashMap::new(),
                 });
             }
         }
@@ -183,7 +208,65 @@ impl StaticAes128KeyProvider {
         }
         Ok(Self {
             master_secret: bytes.to_vec(),
+            primary_kid: "v1".to_string(),
+            previous_keys: std::collections::HashMap::new(),
         })
+    }
+
+    /// Creates a rotation-capable key provider from `primary_kid` + key ring `(kid, secret)`.
+    pub fn from_key_ring(
+        primary_kid: impl Into<String>,
+        keys: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> CoreResult<Self> {
+        let kid = primary_kid.into().trim().to_string();
+        if kid.is_empty() {
+            return Err(CoreError::Validation(
+                "primary_kid must not be empty".into(),
+            ));
+        }
+        let mut ring = std::collections::HashMap::new();
+        for (k, raw) in keys {
+            if raw.len() < MIN_HMAC_SECRET_BYTES {
+                return Err(CoreError::Validation(format!(
+                    "key '{k}' must be at least {MIN_HMAC_SECRET_BYTES} bytes"
+                )));
+            }
+            ring.insert(k, raw);
+        }
+        let primary_secret = ring.remove(&kid).ok_or_else(|| {
+            CoreError::Validation(format!("key ring missing primary_kid '{kid}'"))
+        })?;
+        Ok(Self {
+            master_secret: primary_secret,
+            primary_kid: kid,
+            previous_keys: ring,
+        })
+    }
+
+    /// Derives a 16-byte AES-128 key via HKDF-SHA256 bound to `(kid, tenant_id, video_id)`.
+    pub fn derive_raw_key_with_context(
+        &self,
+        kid: &str,
+        tenant_id: Option<&str>,
+        video_id: &str,
+    ) -> CoreResult<Zeroizing<[u8; 16]>> {
+        let secret = if kid == self.primary_kid {
+            &self.master_secret
+        } else {
+            self.previous_keys.get(kid).ok_or_else(|| {
+                CoreError::NotFound(format!("unknown AES-128 key version '{kid}'"))
+            })?
+        };
+        let scope = tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("_global");
+        let info = format!("stream-aes128-hkdf:v1:{kid}:{scope}:{video_id}");
+        Ok(hkdf_sha256_expand_16(
+            secret,
+            b"stream-media-aes128",
+            info.as_bytes(),
+        ))
     }
 
     /// Derives the raw 16-byte AES-128 content key for `video_id` (`GET /streams/{id}/encryption.key`).
@@ -191,18 +274,20 @@ impl StaticAes128KeyProvider {
         let mut mac =
             HmacSha256::new_from_slice(&self.master_secret).expect("HMAC accepts keys of any size");
         mac.update(format!("stream-aes128-key:{video_id}").as_bytes());
-        let digest = mac.finalize().into_bytes();
+        let digest_arr: [u8; 32] = mac.finalize().into_bytes().into();
+        let digest = Zeroizing::new(digest_arr);
         let mut out = [0u8; 16];
         out.copy_from_slice(&digest[..16]);
         out
     }
 
-    /// Derives the deterministic 16-byte IV for `video_id`.
+    /// Deprecated deterministic 16-byte IV derivation (omitted in `issue_key` in favor of RFC 8216 §5.2 media-sequence IVs).
     pub fn derive_iv(&self, video_id: &str) -> [u8; 16] {
         let mut mac =
             HmacSha256::new_from_slice(&self.master_secret).expect("HMAC accepts keys of any size");
         mac.update(format!("stream-aes128-iv:{video_id}").as_bytes());
-        let digest = mac.finalize().into_bytes();
+        let digest_arr: [u8; 32] = mac.finalize().into_bytes().into();
+        let digest = Zeroizing::new(digest_arr);
         let mut out = [0u8; 16];
         out.copy_from_slice(&digest[..16]);
         out
@@ -219,13 +304,14 @@ impl EncryptionKeyProvider for StaticAes128KeyProvider {
         if !is_aes128_encryption_mode(mode) {
             return Ok(None);
         }
-        let raw_key = self.derive_raw_key(video_id);
-        let iv = self.derive_iv(video_id);
+        let mut raw_key = self.derive_raw_key(video_id);
+        let key_hex = hex::encode(raw_key);
+        raw_key.zeroize();
         Ok(Some(MediaEncryptionKey {
             scheme: "aes-128".to_string(),
-            key_id: format!("k-{video_id}"),
-            key_hex: hex::encode(raw_key),
-            iv_hex: Some(hex::encode(iv)),
+            key_id: format!("{}:k-{video_id}", self.primary_kid),
+            key_hex,
+            iv_hex: None,
             key_uri: format!("/streams/{video_id}/encryption.key"),
         }))
     }
@@ -257,10 +343,8 @@ mod tests {
             .unwrap();
         assert_eq!(k1.key_hex, k2.key_hex);
         assert_eq!(k1.key_hex, "b4260d4782c36ff46ebda454f8db16cb");
-        assert_eq!(
-            k1.iv_hex.as_deref(),
-            Some("48ae8284626ed00ab3e973a5373f0b76")
-        );
+        assert_eq!(k1.iv_hex, None);
+        assert!(k1.key_id.starts_with("v1:"));
         assert_ne!(k1.key_hex, k3.key_hex);
         assert_eq!(k1.key_hex.len(), 32);
         assert_eq!(k1.key_uri, "/streams/vid_1/encryption.key");
@@ -332,5 +416,37 @@ mod tests {
         let p_hex = StaticAes128KeyProvider::from_encoded_or_secret(&hex_key).unwrap();
         let p_b64 = StaticAes128KeyProvider::from_encoded_or_secret(&b64_key).unwrap();
         assert_eq!(p_hex.derive_raw_key("vid-1"), p_b64.derive_raw_key("vid-1"));
+    }
+
+    #[test]
+    fn hkdf_key_derivation_binds_kid_tenant_and_supports_rotation() {
+        let provider = StaticAes128KeyProvider::from_key_ring(
+            "v2",
+            [
+                (
+                    "v1".to_string(),
+                    b"11111111111111111111111111111111".to_vec(),
+                ),
+                (
+                    "v2".to_string(),
+                    b"22222222222222222222222222222222".to_vec(),
+                ),
+            ],
+        )
+        .unwrap();
+        let k_a = provider
+            .derive_raw_key_with_context("v2", Some("tenant-a"), "vid_1")
+            .unwrap();
+        let k_b = provider
+            .derive_raw_key_with_context("v2", Some("tenant-b"), "vid_1")
+            .unwrap();
+        let k_v1 = provider
+            .derive_raw_key_with_context("v1", Some("tenant-a"), "vid_1")
+            .unwrap();
+        assert_ne!(k_a.as_slice(), k_b.as_slice());
+        assert_ne!(k_a.as_slice(), k_v1.as_slice());
+        assert!(provider
+            .derive_raw_key_with_context("v99", None, "vid_1")
+            .is_err());
     }
 }

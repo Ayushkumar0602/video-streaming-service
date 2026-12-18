@@ -36,13 +36,43 @@ pub const AUTO_ENCODER_PRIORITY: [DetectedEncoder; 4] = [
     DetectedEncoder::Vaapi,
 ];
 
-/// Returns the configured VAAPI device path (`VAAPI_DEVICE` env var or [`DEFAULT_VAAPI_DEVICE`]).
+/// Validates a configured VAAPI render node device path (`VAAPI_DEVICE`), blocking flag
+/// injection (`-foo`), traversal (`..`), control chars, and non-`/dev/dri/` paths.
+pub fn validate_vaapi_device(raw: &str) -> stream_core::CoreResult<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(stream_core::CoreError::Validation(
+            "invalid VAAPI_DEVICE path: control characters are not allowed".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("/dev/dri/")
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return Err(stream_core::CoreError::Validation(format!(
+            "invalid VAAPI_DEVICE path '{trimmed}': expected '/dev/dri/<node>'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Returns the validated VAAPI device path (`VAAPI_DEVICE` env var or [`DEFAULT_VAAPI_DEVICE`]).
 pub fn vaapi_device() -> String {
-    std::env::var("VAAPI_DEVICE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_VAAPI_DEVICE.to_string())
+    match std::env::var("VAAPI_DEVICE") {
+        Ok(raw) if !raw.trim().is_empty() => match validate_vaapi_device(&raw) {
+            Ok(valid) => valid,
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring unsafe VAAPI_DEVICE; using default");
+                DEFAULT_VAAPI_DEVICE.to_string()
+            }
+        },
+        _ => DEFAULT_VAAPI_DEVICE.to_string(),
+    }
 }
 
 /// Selects the best H.264 encoder from `ffmpeg -hide_banner -encoders` output, `AccelMode`,
@@ -487,5 +517,35 @@ pub async fn detect_capabilities(accel: AccelMode, _packager: PackagerMode) -> M
         shaka_available,
         encoder,
         supports_hw_scale,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_vaapi_device;
+
+    #[test]
+    fn vaapi_device_validation_accepts_render_node_and_blocks_injection() {
+        assert_eq!(
+            validate_vaapi_device("/dev/dri/renderD128").unwrap(),
+            "/dev/dri/renderD128"
+        );
+        assert_eq!(
+            validate_vaapi_device(" /dev/dri/card0 ").unwrap(),
+            "/dev/dri/card0"
+        );
+        for bad in [
+            "",
+            "-hwaccel",
+            "/dev/dri/../etc/passwd",
+            "/tmp/renderD128",
+            "/dev/dri/renderD128 --extra",
+            "/dev/dri/renderD128\n",
+        ] {
+            assert!(
+                validate_vaapi_device(bad).is_err(),
+                "expected validate_vaapi_device to reject {bad:?}"
+            );
+        }
     }
 }

@@ -1858,7 +1858,7 @@ mod tests {
         let mut cfg = test_config(&dir, ServerMode::Api, "stream_auth.db");
         cfg.auth.mode = AuthMode::ApiKey;
         cfg.auth.api_keys = vec![ApiKeyEntry {
-            key: "sk-server-test".into(),
+            key: "sk-server-test-1234".into(),
             tenant_id: Some("tenant-server".into()),
             roles: vec!["writer".into()],
         }];
@@ -1884,7 +1884,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/v1/videos")
-                    .header("x-api-key", "sk-server-test")
+                    .header("x-api-key", "sk-server-test-1234")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2543,6 +2543,7 @@ mod tests {
             roles: vec!["admin".into()],
         }];
         cfg.auth.playback_signing_secret = Some("0123456789abcdef0123456789abcdef".into());
+        cfg.observability.metrics_auth_token = Some("metrics_secret_token_1234".into());
         cfg.validate().unwrap();
 
         // Seed persisted auth_policy_state with mode = "disabled".
@@ -2825,6 +2826,8 @@ mod tests {
         }];
         hardened_worker_cfg.auth.playback_signing_secret =
             Some("0123456789abcdef0123456789abcdef".into());
+        hardened_worker_cfg.observability.metrics_auth_token =
+            Some("metrics_secret_token_1234".into());
         hardened_worker_cfg.validate().unwrap();
         let cipher: Arc<dyn SecretCipher> = Arc::new(
             stream_storage::LocalAesGcmCipher::from_key_bytes("test-worker-key", [9u8; 32]),
@@ -2930,6 +2933,7 @@ mod tests {
             timeout_secs: 5,
             allow_private_endpoints: false,
         };
+        cfg.observability.metrics_auth_token = Some("metrics_secret_token_1234".into());
         cfg.validate().unwrap();
 
         let cipher =

@@ -21,7 +21,7 @@ pub type ResourceMetadata = ManifestMetadata;
 
 /// Versioned declarative platform topology & attachment contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlatformManifestV1 {
     pub api_version: String,
     pub kind: String,
@@ -41,7 +41,7 @@ impl Default for PlatformManifestV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ManifestMetadata {
     pub name: String,
     pub environment: Option<String>,
@@ -49,7 +49,7 @@ pub struct ManifestMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlatformManifestSpec {
     pub compute: ComputeAttachmentSpec,
     pub metadata_store: MetadataStoreAttachmentSpec,
@@ -77,7 +77,7 @@ pub struct PlatformManifestSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ComputeAttachmentSpec {
     /// Target infrastructure topology: `embedded`, `ecs`, `eks`, or `remote_worker`.
     pub topology: String,
@@ -185,11 +185,31 @@ impl Default for ComputeAttachmentSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MetadataStoreAttachmentSpec {
     pub provider: String,
     pub max_connections: u32,
     pub read_replica_url_secret: Option<String>,
+}
+
+impl MetadataStoreAttachmentSpec {
+    /// Returns a copy with embedded credentials scrubbed from `read_replica_url_secret`.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        if let Some(raw) = copy.read_replica_url_secret.as_deref() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                copy.read_replica_url_secret = None;
+            } else if trimmed.starts_with("secret://") {
+                copy.read_replica_url_secret = Some(trimmed.to_string());
+            } else if trimmed.contains("://") {
+                copy.read_replica_url_secret = Some(redact_url_userinfo(trimmed));
+            } else {
+                copy.read_replica_url_secret = Some("secret://metadata/read-replica".to_string());
+            }
+        }
+        copy
+    }
 }
 
 impl Default for MetadataStoreAttachmentSpec {
@@ -203,13 +223,22 @@ impl Default for MetadataStoreAttachmentSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct JobQueueAttachmentSpec {
     pub provider: String,
     pub endpoint: Option<String>,
     pub queue_name: Option<String>,
     pub visibility_secs: u64,
     pub dlq_name: Option<String>,
+}
+
+impl JobQueueAttachmentSpec {
+    /// Returns a copy with any embedded URL userinfo credentials scrubbed from `endpoint`.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.endpoint = copy.endpoint.as_deref().map(redact_url_userinfo);
+        copy
+    }
 }
 
 impl Default for JobQueueAttachmentSpec {
@@ -225,7 +254,7 @@ impl Default for JobQueueAttachmentSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecretsKmsAttachmentSpec {
     pub provider: String,
     pub key_ref: Option<String>,
@@ -242,7 +271,7 @@ impl Default for SecretsKmsAttachmentSpec {
 
 /// Declarative external storage profile entry attached to the Core Box.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageProfileManifestSpec {
     pub id: String,
     pub tenant_id: Option<String>,
@@ -307,13 +336,22 @@ impl fmt::Debug for StorageProfileManifestSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuthIdpAttachmentSpec {
     pub mode: String,
     pub issuer: Option<String>,
     pub jwks_uri: Option<String>,
     pub audience: Option<String>,
     pub tenant_claim: Option<String>,
+}
+
+impl AuthIdpAttachmentSpec {
+    /// Returns a copy with any embedded URL userinfo credentials scrubbed from `jwks_uri`.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.jwks_uri = copy.jwks_uri.as_deref().map(redact_url_userinfo);
+        copy
+    }
 }
 
 impl Default for AuthIdpAttachmentSpec {
@@ -341,7 +379,7 @@ fn default_distributed_split_min_secs() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MediaDefaultsSpec {
     pub profiles: Vec<String>,
     pub remux_if_compatible: bool,
@@ -399,7 +437,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RetentionPolicySpec {
     #[serde(default = "default_upload_retention_secs")]
     pub upload_retention_secs: u64,
@@ -442,7 +480,7 @@ fn default_max_buffer_secs() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AbrPlayerPolicySpec {
     #[serde(default = "default_abr_strategy")]
     pub strategy: String,
@@ -482,7 +520,7 @@ fn default_cloudfront_prefix_bucket_secs() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EdgeDeliveryPolicySpec {
     pub edge_signing_mode: Option<String>,
     #[serde(default = "default_edge_signed_url_ttl_secs")]
@@ -504,7 +542,7 @@ impl Default for EdgeDeliveryPolicySpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecurityPolicySpec {
     #[serde(default)]
     pub embed_frame_ancestors: Vec<String>,
@@ -525,7 +563,7 @@ impl Default for SecurityPolicySpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ObservabilitySpec {
     #[serde(default = "default_true")]
     pub prometheus_enabled: bool,
@@ -548,7 +586,7 @@ impl Default for ObservabilitySpec {
 
 /// Independent declarative `StorageProfile` manifest resource (`kind: "StorageProfile"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageProfileResource {
     pub api_version: String,
     pub kind: String,
@@ -569,7 +607,7 @@ impl Default for StorageProfileResource {
 
 /// Optional playback-plane policy block (`streamstudio.io/v1alpha2` additive schema).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlaybackPlaneSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<crate::AuthMode>,
@@ -585,7 +623,7 @@ pub struct PlaybackPlaneSpec {
 
 /// Optional distributed GOP-split transcode policy block (`streamstudio.io/v1alpha2` additive schema).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DistributedTranscodeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -595,7 +633,7 @@ pub struct DistributedTranscodeSpec {
 
 /// Declarative per-tenant admission and media processing quota specification (`kind: "TenantQuota"`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TenantQuotaSpec {
     pub tenant_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -685,7 +723,7 @@ impl TenantQuotaSpec {
 
 /// Independent declarative `TenantQuota` manifest resource (`kind: "TenantQuota"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TenantQuotaResource {
     pub api_version: String,
     pub kind: String,
@@ -706,7 +744,7 @@ impl Default for TenantQuotaResource {
 
 /// Specification payload for an independent `RuntimePolicy` resource.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RuntimePolicySpec {
     pub auth_idp: AuthIdpAttachmentSpec,
     pub media_defaults: MediaDefaultsSpec,
@@ -724,7 +762,7 @@ pub struct RuntimePolicySpec {
 
 /// Independent declarative `RuntimePolicy` manifest resource (`kind: "RuntimePolicy"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RuntimePolicyResource {
     pub api_version: String,
     pub kind: String,
@@ -747,18 +785,27 @@ impl Default for RuntimePolicyResource {
 pub type DispatchPolicySpec = ComputeAttachmentSpec;
 
 impl ComputeAttachmentSpec {
-    /// Returns a copy with any embedded URL userinfo credentials scrubbed.
+    /// Returns a copy with embedded URL userinfo and raw secret refs scrubbed.
     pub fn redacted(&self) -> Self {
         let mut copy = self.clone();
         copy.k8s_api_endpoint = copy.k8s_api_endpoint.as_deref().map(redact_url_userinfo);
         copy.webhook_url = copy.webhook_url.as_deref().map(redact_url_userinfo);
+        if let Some(tok_ref) = copy.k8s_bearer_token_secret_ref.as_deref() {
+            let t = tok_ref.trim();
+            if t.is_empty() {
+                copy.k8s_bearer_token_secret_ref = None;
+            } else if !t.starts_with("secret://") {
+                copy.k8s_bearer_token_secret_ref =
+                    Some("secret://compute/k8s-bearer-token".to_string());
+            }
+        }
         copy
     }
 }
 
 /// Independent declarative `DispatchPolicy` manifest resource (`kind: "DispatchPolicy"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DispatchPolicyResource {
     pub api_version: String,
     pub kind: String,
@@ -836,6 +883,8 @@ fn redact_storage_profile(profile: &mut StorageProfileManifestSpec) {
     {
         profile.secret_ref = Some(format!("secret://profile/{}", profile.id.trim()));
     }
+    profile.endpoint = profile.endpoint.as_deref().map(redact_url_userinfo);
+    profile.public_base_url = profile.public_base_url.as_deref().map(redact_url_userinfo);
     profile.access_key_id = None;
     profile.secret_access_key = None;
 }
@@ -893,6 +942,82 @@ pub fn validate_compute_attachment(
         ));
     }
 
+    match compute.topology.trim().to_ascii_lowercase().as_str() {
+        "embedded" | "ecs" | "eks" | "remote_worker" | "split" | "all" => {}
+        other => {
+            return Err(CoreError::Validation(format!(
+                "unsupported spec.compute.topology '{other}'"
+            )));
+        }
+    }
+
+    match compute.accel.trim().to_ascii_lowercase().as_str() {
+        "auto" | "cpu" | "nvenc" | "qsv" | "vaapi" | "videotoolbox" | "none" | "libx264" => {}
+        other => {
+            return Err(CoreError::Validation(format!(
+                "unsupported spec.compute.accel '{other}'"
+            )));
+        }
+    }
+
+    if let Some(uid) = compute.k8s_run_as_user {
+        if uid == 0 {
+            return Err(CoreError::Validation(
+                "spec.compute.k8s_run_as_user must not be 0 (root UID is disallowed)".into(),
+            ));
+        }
+    }
+    if let Some(ref pem) = compute.k8s_ca_cert_pem {
+        let trimmed = pem.trim();
+        if !trimmed.is_empty() && !trimmed.contains("BEGIN CERTIFICATE") {
+            return Err(CoreError::Validation(
+                "spec.compute.k8s_ca_cert_pem must be a valid PEM certificate".into(),
+            ));
+        }
+    }
+    if let Some(ref secret_ref) = compute.k8s_bearer_token_secret_ref {
+        let trimmed = secret_ref.trim();
+        if !trimmed.is_empty() && (!trimmed.starts_with("secret://") || trimmed == "secret://") {
+            return Err(CoreError::Validation(
+                "spec.compute.k8s_bearer_token_secret_ref must start with 'secret://'".into(),
+            ));
+        }
+    }
+    if let Some(ref ns) = compute.k8s_namespace {
+        let trimmed = ns.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 63
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(CoreError::Validation(
+                "spec.compute.k8s_namespace must match ^[a-z0-9-]{1,63}$".into(),
+            ));
+        }
+    }
+    if let Some(ref lt) = compute.ecs_launch_type {
+        let trimmed = lt.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("FARGATE")
+            && !trimmed.eq_ignore_ascii_case("EC2")
+        {
+            return Err(CoreError::Validation(format!(
+                "unsupported spec.compute.ecs_launch_type '{trimmed}' (expected FARGATE or EC2)"
+            )));
+        }
+    }
+    if let Some(ref env_mode) = compute.webhook_envelope_mode {
+        let trimmed = env_mode.trim().to_ascii_lowercase();
+        if !trimmed.is_empty()
+            && !matches!(trimmed.as_str(), "signed_job_token" | "signed_stateless")
+        {
+            return Err(CoreError::Validation(format!(
+                "unsupported spec.compute.webhook_envelope_mode '{trimmed}'"
+            )));
+        }
+    }
+
     match compute.worker_executor.trim().to_ascii_lowercase().as_str() {
         "embedded" => Ok(()),
         "kubernetes_job" => {
@@ -915,8 +1040,7 @@ pub fn validate_compute_attachment(
                     allow_private_endpoints,
                 )?;
                 let host_lower = parsed_ep.host.trim().to_ascii_lowercase();
-                let is_loopback =
-                    host_lower == "127.0.0.1" || host_lower == "::1" || host_lower == "localhost";
+                let is_loopback = crate::config::is_loopback_host(&host_lower);
                 if !parsed_ep.is_https && !is_loopback {
                     return Err(CoreError::Validation(
                         "spec.compute.k8s_api_endpoint must use https:// for non-loopback hosts"
@@ -987,13 +1111,162 @@ pub fn validate_compute_attachment(
                             .into(),
                     )
                 })?;
-            validate_webhook_target_url("spec.compute.webhook_url", url, allow_private_endpoints)?;
+            let parsed_wh = validate_webhook_target_url(
+                "spec.compute.webhook_url",
+                url,
+                allow_private_endpoints,
+            )?;
+            if !parsed_wh.is_https && !crate::config::is_loopback_host(&parsed_wh.host) {
+                return Err(CoreError::Validation(
+                    "spec.compute.webhook_url must use https:// for non-loopback hosts".into(),
+                ));
+            }
             Ok(())
         }
         other => Err(CoreError::Validation(format!(
             "unsupported spec.compute.worker_executor '{other}'"
         ))),
     }
+}
+
+/// Validates metadata store attachment settings.
+pub fn validate_metadata_store_attachment(meta: &MetadataStoreAttachmentSpec) -> CoreResult<()> {
+    match meta.provider.trim().to_ascii_lowercase().as_str() {
+        "sqlite" | "postgres" | "postgresql" => {}
+        other => {
+            return Err(CoreError::Validation(format!(
+                "unsupported spec.metadata_store.provider '{other}'"
+            )));
+        }
+    }
+    if meta.max_connections == 0 {
+        return Err(CoreError::Validation(
+            "spec.metadata_store.max_connections must be greater than 0".into(),
+        ));
+    }
+    if let Some(ref replica) = meta.read_replica_url_secret {
+        if replica.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "spec.metadata_store.read_replica_url_secret must not be empty when set".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates job queue attachment settings and SSRF safety of any configured endpoint.
+pub fn validate_job_queue_attachment(
+    jq: &JobQueueAttachmentSpec,
+    allow_private_endpoints: bool,
+) -> CoreResult<()> {
+    let provider = jq.provider.trim().to_ascii_lowercase();
+    if !matches!(
+        provider.as_str(),
+        "sql_poll" | "redis_streams" | "http_bridge"
+    ) {
+        return Err(CoreError::Validation(format!(
+            "unsupported spec.job_queue.provider '{provider}'"
+        )));
+    }
+    if jq.visibility_secs == 0 {
+        return Err(CoreError::Validation(
+            "spec.job_queue.visibility_secs must be greater than 0".into(),
+        ));
+    }
+    if let Some(ref name) = jq.queue_name {
+        if name.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "spec.job_queue.queue_name must not be empty when set".into(),
+            ));
+        }
+    }
+    if let Some(ref dlq) = jq.dlq_name {
+        if dlq.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "spec.job_queue.dlq_name must not be empty when set".into(),
+            ));
+        }
+    }
+    if let Some(ref ep) = jq.endpoint {
+        let ep_t = ep.trim();
+        if !ep_t.is_empty() {
+            let lower = ep_t.to_ascii_lowercase();
+            if lower.starts_with("redis://") || lower.starts_with("rediss://") {
+                if !allow_private_endpoints && lower.starts_with("redis://") {
+                    return Err(CoreError::Validation(
+                        "spec.job_queue.endpoint must use rediss:// when private endpoints are disallowed"
+                            .into(),
+                    ));
+                }
+            } else {
+                validate_webhook_target_url(
+                    "spec.job_queue.endpoint",
+                    ep_t,
+                    allow_private_endpoints,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates KMS / secrets attachment settings.
+pub fn validate_secrets_kms_attachment(kms: &SecretsKmsAttachmentSpec) -> CoreResult<()> {
+    match kms.provider.trim().to_ascii_lowercase().as_str() {
+        "local_aead" | "local" | "vault_transit" | "aws_kms" => {}
+        other => {
+            return Err(CoreError::Validation(format!(
+                "unsupported spec.secrets_kms.provider '{other}'"
+            )));
+        }
+    }
+    if let Some(ref key_ref) = kms.key_ref {
+        if key_ref.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "spec.secrets_kms.key_ref must not be empty when set".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates upload/deletion retention policy bounds.
+pub fn validate_retention_policy(ret: &RetentionPolicySpec) -> CoreResult<()> {
+    if ret.upload_retention_secs < 60 {
+        return Err(CoreError::Validation(
+            "spec.retention.upload_retention_secs must be at least 60 seconds".into(),
+        ));
+    }
+    if ret.recommended_chunk_bytes < 1024 * 1024 {
+        return Err(CoreError::Validation(
+            "spec.retention.recommended_chunk_bytes must be at least 1 MiB".into(),
+        ));
+    }
+    if ret.deletion_batch_size == 0 {
+        return Err(CoreError::Validation(
+            "spec.retention.deletion_batch_size must be greater than 0".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates observability scrape interval and socket listen addresses.
+pub fn validate_observability_spec(obs: &ObservabilitySpec) -> CoreResult<()> {
+    if obs.prometheus_enabled && obs.scrape_interval.trim().is_empty() {
+        return Err(CoreError::Validation(
+            "spec.observability.scrape_interval must not be empty when prometheus_enabled is true"
+                .into(),
+        ));
+    }
+    if let Some(ref addr) = obs.worker_metrics_listen_addr {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() || trimmed.parse::<std::net::SocketAddr>().is_err() {
+            return Err(CoreError::Validation(format!(
+                "spec.observability.worker_metrics_listen_addr must be a valid host:port socket address, got '{trimmed}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates authentication / IdP attachment configuration and OIDC JWKS SSRF safety.
@@ -1049,6 +1322,11 @@ pub fn validate_media_defaults_with_custom(
             "spec.media_defaults.segment_duration_secs ({}) must be between 1 and 60 seconds",
             media.segment_duration_secs
         )));
+    }
+    if media.gop_size == 0 {
+        return Err(CoreError::Validation(
+            "spec.media_defaults.gop_size must be greater than 0".into(),
+        ));
     }
     if media.profiles.is_empty() {
         return Err(CoreError::Validation(
@@ -1108,6 +1386,23 @@ pub fn validate_edge_delivery_policy(edge: &EdgeDeliveryPolicySpec) -> CoreResul
 
 /// Validates ABR player policy settings.
 pub fn validate_abr_player_policy(abr: &AbrPlayerPolicySpec) -> CoreResult<()> {
+    match abr.strategy.trim().to_ascii_lowercase().as_str() {
+        "youtube_balanced"
+        | "low_latency"
+        | "quality_first"
+        | "conservative"
+        | "bandwidth_conservative" => {}
+        other => {
+            return Err(CoreError::Validation(format!(
+                "unsupported spec.abr_player.strategy '{other}'"
+            )));
+        }
+    }
+    if abr.min_payload_sample_bytes == 0 {
+        return Err(CoreError::Validation(
+            "spec.abr_player.min_payload_sample_bytes must be greater than 0".into(),
+        ));
+    }
     if abr.default_bandwidth_bps < 50_000 || abr.default_bandwidth_bps > 500_000_000 {
         return Err(CoreError::Validation(
             "spec.abr_player.default_bandwidth_bps must be between 50000 and 500000000".into(),
@@ -1384,9 +1679,18 @@ impl StorageProfileResource {
 }
 
 impl RuntimePolicyResource {
-    /// Returns a redacted copy of this resource.
+    /// Returns a redacted copy of this resource with v1alpha1/v1alpha2 mirrors synchronized.
     pub fn redacted(&self) -> Self {
-        self.clone()
+        let mut copy = self.clone();
+        copy.spec.auth_idp = copy.spec.auth_idp.redacted();
+        sync_v1alpha2_runtime_mirrors(
+            &mut copy.spec.auth_idp,
+            &mut copy.spec.abr_player,
+            &mut copy.spec.media_defaults,
+            copy.spec.playback_plane.as_ref(),
+            copy.spec.distributed_transcode.as_ref(),
+        );
+        copy
     }
 
     /// Serializes this resource cleanly as YAML.
@@ -1416,6 +1720,8 @@ impl RuntimePolicyResource {
             allow_private_endpoints,
         )?;
         validate_media_defaults_with_custom(&self.spec.media_defaults, custom_profile_names)?;
+        validate_retention_policy(&self.spec.retention)?;
+        validate_observability_spec(&self.spec.observability)?;
         validate_abr_player_policy(&self.spec.abr_player)?;
         validate_edge_delivery_policy(&self.spec.edge_delivery)?;
         crate::config::validate_csp_values(
@@ -1568,7 +1874,115 @@ impl ManifestResource {
     }
 }
 
+fn yaml_submap<'a>(m: &'a serde_yaml::Mapping, key: &str) -> Option<&'a serde_yaml::Mapping> {
+    m.get(serde_yaml::Value::String(key.into()))
+        .and_then(serde_yaml::Value::as_mapping)
+}
+
+fn detect_manifest_conflicts_in_value(value: &serde_yaml::Value) -> CoreResult<()> {
+    let Some(root) = value.as_mapping() else {
+        return Ok(());
+    };
+    let Some(spec) = root
+        .get(serde_yaml::Value::String("spec".into()))
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(());
+    };
+    if let (Some(auth_idp), Some(playback)) = (
+        yaml_submap(spec, "auth_idp"),
+        yaml_submap(spec, "playback_plane"),
+    ) {
+        if let (Some(a_mode), Some(p_mode)) = (
+            auth_idp
+                .get(serde_yaml::Value::String("mode".into()))
+                .and_then(serde_yaml::Value::as_str),
+            playback
+                .get(serde_yaml::Value::String("auth_mode".into()))
+                .and_then(serde_yaml::Value::as_str),
+        ) {
+            if !a_mode.trim().eq_ignore_ascii_case(p_mode.trim()) {
+                return Err(CoreError::Validation(format!(
+                    "conflicting v1alpha1 spec.auth_idp.mode ('{a_mode}') and v1alpha2 spec.playback_plane.auth_mode ('{p_mode}')"
+                )));
+            }
+        }
+    }
+    if let (Some(abr), Some(playback)) = (
+        yaml_submap(spec, "abr_player"),
+        yaml_submap(spec, "playback_plane"),
+    ) {
+        if let (Some(a_cookie), Some(p_cookie)) = (
+            abr.get(serde_yaml::Value::String("cookie_enabled".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            playback
+                .get(serde_yaml::Value::String("cookie_enabled".into()))
+                .and_then(serde_yaml::Value::as_bool),
+        ) {
+            if a_cookie != p_cookie {
+                return Err(CoreError::Validation(
+                    "conflicting v1alpha1 spec.abr_player.cookie_enabled and v1alpha2 spec.playback_plane.cookie_enabled"
+                        .into(),
+                ));
+            }
+        }
+        if let (Some(direct), Some(suppress)) = (
+            abr.get(serde_yaml::Value::String("direct_segment_uris".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            playback
+                .get(serde_yaml::Value::String(
+                    "suppress_unsigned_direct_urls".into(),
+                ))
+                .and_then(serde_yaml::Value::as_bool),
+        ) {
+            if direct == suppress {
+                return Err(CoreError::Validation(
+                    "conflicting v1alpha1 spec.abr_player.direct_segment_uris and v1alpha2 spec.playback_plane.suppress_unsigned_direct_urls"
+                        .into(),
+                ));
+            }
+        }
+    }
+    if let (Some(media), Some(dist)) = (
+        yaml_submap(spec, "media_defaults"),
+        yaml_submap(spec, "distributed_transcode"),
+    ) {
+        if let (Some(m_en), Some(d_en)) = (
+            media
+                .get(serde_yaml::Value::String("distributed_chunking".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            dist.get(serde_yaml::Value::String("enabled".into()))
+                .and_then(serde_yaml::Value::as_bool),
+        ) {
+            if m_en != d_en {
+                return Err(CoreError::Validation(
+                    "conflicting v1alpha1 spec.media_defaults.distributed_chunking and v1alpha2 spec.distributed_transcode.enabled"
+                        .into(),
+                ));
+            }
+        }
+        if let (Some(m_secs), Some(d_secs)) = (
+            media
+                .get(serde_yaml::Value::String(
+                    "distributed_split_min_secs".into(),
+                ))
+                .and_then(serde_yaml::Value::as_u64),
+            dist.get(serde_yaml::Value::String("split_min_secs".into()))
+                .and_then(serde_yaml::Value::as_u64),
+        ) {
+            if m_secs != d_secs {
+                return Err(CoreError::Validation(
+                    "conflicting v1alpha1 spec.media_defaults.distributed_split_min_secs and v1alpha2 spec.distributed_transcode.split_min_secs"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_manifest_resource_value(value: serde_yaml::Value) -> CoreResult<ManifestResource> {
+    detect_manifest_conflicts_in_value(&value)?;
     let mapping = value.as_mapping().ok_or_else(|| {
         CoreError::Validation("manifest resource document must be a YAML/JSON mapping".into())
     })?;
@@ -1594,11 +2008,18 @@ fn parse_manifest_resource_value(value: serde_yaml::Value) -> CoreResult<Manifes
 
     match kind {
         MANIFEST_KIND => {
-            let doc: PlatformManifestV1 = serde_yaml::from_value(value).map_err(|err| {
+            let mut doc: PlatformManifestV1 = serde_yaml::from_value(value).map_err(|err| {
                 CoreError::Validation(format!(
                     "failed to parse {MANIFEST_KIND} manifest resource: {err}"
                 ))
             })?;
+            sync_v1alpha2_runtime_mirrors(
+                &mut doc.spec.auth_idp,
+                &mut doc.spec.abr_player,
+                &mut doc.spec.media_defaults,
+                doc.spec.playback_plane.as_ref(),
+                doc.spec.distributed_transcode.as_ref(),
+            );
             Ok(ManifestResource::Deployment(Box::new(doc)))
         }
         STORAGE_PROFILE_KIND => {
@@ -1610,11 +2031,18 @@ fn parse_manifest_resource_value(value: serde_yaml::Value) -> CoreResult<Manifes
             Ok(ManifestResource::StorageProfile(Box::new(doc)))
         }
         RUNTIME_POLICY_KIND => {
-            let doc: RuntimePolicyResource = serde_yaml::from_value(value).map_err(|err| {
+            let mut doc: RuntimePolicyResource = serde_yaml::from_value(value).map_err(|err| {
                 CoreError::Validation(format!(
                     "failed to parse {RUNTIME_POLICY_KIND} manifest resource: {err}"
                 ))
             })?;
+            sync_v1alpha2_runtime_mirrors(
+                &mut doc.spec.auth_idp,
+                &mut doc.spec.abr_player,
+                &mut doc.spec.media_defaults,
+                doc.spec.playback_plane.as_ref(),
+                doc.spec.distributed_transcode.as_ref(),
+            );
             Ok(ManifestResource::RuntimePolicy(Box::new(doc)))
         }
         DISPATCH_POLICY_KIND => {
@@ -1715,22 +2143,52 @@ pub fn validate_manifest_stream_with_options(
         }
     }
 
-    let standalone_profiles = resources.iter().filter_map(|res| match res {
-        ManifestResource::StorageProfile(sp) => Some(&sp.spec),
-        _ => None,
+    let all_profiles = resources.iter().flat_map(|res| match res {
+        ManifestResource::StorageProfile(sp) => std::slice::from_ref(&sp.spec).iter(),
+        ManifestResource::Deployment(m) => m.spec.storage_profiles.iter(),
+        _ => [].iter(),
     });
     warnings.extend(validate_storage_profiles_batch(
-        standalone_profiles,
+        all_profiles,
         allow_private_storage_endpoints,
     )?);
 
-    let standalone_quotas = resources.iter().filter_map(|res| match res {
-        ManifestResource::TenantQuota(tq) => Some(&tq.spec),
-        _ => None,
+    let all_quotas = resources.iter().flat_map(|res| match res {
+        ManifestResource::TenantQuota(tq) => std::slice::from_ref(&tq.spec).iter(),
+        ManifestResource::Deployment(m) => m.spec.quotas.as_deref().unwrap_or(&[]).iter(),
+        _ => [].iter(),
     });
-    validate_tenant_quotas_batch(standalone_quotas)?;
+    validate_tenant_quotas_batch(all_quotas)?;
 
     Ok(warnings)
+}
+
+fn sync_v1alpha2_runtime_mirrors(
+    auth_idp: &mut AuthIdpAttachmentSpec,
+    abr_player: &mut AbrPlayerPolicySpec,
+    media_defaults: &mut MediaDefaultsSpec,
+    playback_plane: Option<&PlaybackPlaneSpec>,
+    distributed_transcode: Option<&DistributedTranscodeSpec>,
+) {
+    if let Some(pp) = playback_plane {
+        if let Some(mode) = pp.auth_mode {
+            auth_idp.mode = mode.as_str().to_string();
+        }
+        if let Some(cookie) = pp.cookie_enabled {
+            abr_player.cookie_enabled = cookie;
+        }
+        if let Some(suppress) = pp.suppress_unsigned_direct_urls {
+            abr_player.direct_segment_uris = !suppress;
+        }
+    }
+    if let Some(dt) = distributed_transcode {
+        if let Some(enabled) = dt.enabled {
+            media_defaults.distributed_chunking = enabled;
+        }
+        if let Some(secs) = dt.split_min_secs {
+            media_defaults.distributed_split_min_secs = secs;
+        }
+    }
 }
 
 impl PlatformManifestV1 {
@@ -1742,11 +2200,25 @@ impl PlatformManifestV1 {
                 "manifest document must not be empty".into(),
             ));
         }
-        serde_yaml::from_str::<Self>(trimmed).map_err(|err| {
+        let value: serde_yaml::Value = serde_yaml::from_str(trimmed).map_err(|err| {
             CoreError::Validation(format!(
                 "failed to parse deployment manifest YAML/JSON: {err}"
             ))
-        })
+        })?;
+        detect_manifest_conflicts_in_value(&value)?;
+        let mut parsed = serde_yaml::from_value::<Self>(value).map_err(|err| {
+            CoreError::Validation(format!(
+                "failed to parse deployment manifest YAML/JSON: {err}"
+            ))
+        })?;
+        sync_v1alpha2_runtime_mirrors(
+            &mut parsed.spec.auth_idp,
+            &mut parsed.spec.abr_player,
+            &mut parsed.spec.media_defaults,
+            parsed.spec.playback_plane.as_ref(),
+            parsed.spec.distributed_transcode.as_ref(),
+        );
+        Ok(parsed)
     }
 
     /// Serializes this manifest cleanly as YAML.
@@ -1758,9 +2230,19 @@ impl PlatformManifestV1 {
     pub fn redacted(&self) -> Self {
         let mut copy = self.clone();
         copy.spec.compute = copy.spec.compute.redacted();
+        copy.spec.metadata_store = copy.spec.metadata_store.redacted();
+        copy.spec.job_queue = copy.spec.job_queue.redacted();
+        copy.spec.auth_idp = copy.spec.auth_idp.redacted();
         for profile in &mut copy.spec.storage_profiles {
             redact_storage_profile(profile);
         }
+        sync_v1alpha2_runtime_mirrors(
+            &mut copy.spec.auth_idp,
+            &mut copy.spec.abr_player,
+            &mut copy.spec.media_defaults,
+            copy.spec.playback_plane.as_ref(),
+            copy.spec.distributed_transcode.as_ref(),
+        );
         copy
     }
 
@@ -1796,23 +2278,13 @@ impl PlatformManifestV1 {
     ) -> CoreResult<Vec<String>> {
         validate_api_version(&self.api_version)?;
         validate_expected_kind(&self.kind, MANIFEST_KIND)?;
+        validate_non_empty_metadata_name(&self.metadata, MANIFEST_KIND)?;
         validate_compute_attachment(&self.spec.compute, allow_private_webhook_urls)?;
-
-        match self
-            .spec
-            .job_queue
-            .provider
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "sql_poll" | "redis_streams" | "http_bridge" => {}
-            other => {
-                return Err(CoreError::Validation(format!(
-                    "unsupported spec.job_queue.provider '{other}'"
-                )));
-            }
-        }
+        validate_metadata_store_attachment(&self.spec.metadata_store)?;
+        validate_job_queue_attachment(&self.spec.job_queue, allow_private_webhook_urls)?;
+        validate_secrets_kms_attachment(&self.spec.secrets_kms)?;
+        validate_retention_policy(&self.spec.retention)?;
+        validate_observability_spec(&self.spec.observability)?;
 
         if let Some(ref playback) = self.spec.playback_plane {
             validate_playback_plane(playback)?;
@@ -1822,6 +2294,8 @@ impl PlatformManifestV1 {
             allow_private_webhook_urls,
         )?;
         validate_media_defaults_with_custom(&self.spec.media_defaults, custom_profile_names)?;
+        validate_retention_policy(&self.spec.retention)?;
+        validate_observability_spec(&self.spec.observability)?;
         validate_abr_player_policy(&self.spec.abr_player)?;
         validate_edge_delivery_policy(&self.spec.edge_delivery)?;
         crate::config::validate_csp_values(
@@ -2377,6 +2851,8 @@ spec:
     #[test]
     fn platform_manifest_queue_provider_matches_config_backend_and_host_checks() {
         let mut manifest = PlatformManifestV1::default();
+        assert!(manifest.validate(false).is_err());
+        manifest.metadata.name = "test-cluster".into();
         manifest.spec.job_queue.provider = "sqs".into();
         assert!(manifest.validate(false).is_err());
 

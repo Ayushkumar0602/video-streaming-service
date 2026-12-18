@@ -716,10 +716,10 @@ async fn sync_runtime_policy_auth_snapshot(
     Ok(())
 }
 
-pub(crate) async fn sync_auth_policy_from_manifest(
+pub(crate) async fn persist_auth_policy_from_manifest(
     state: &AppState,
     auth_spec: &stream_core::AuthIdpAttachmentSpec,
-) -> Result<(), ApiError> {
+) -> Result<i64, ApiError> {
     let mode = parse_mode(&auth_spec.mode)?;
     if mode == AuthMode::Disabled {
         ensure_auth_mode_disable_allowed(state)?;
@@ -792,11 +792,18 @@ pub(crate) async fn sync_auth_policy_from_manifest(
     let saved = state.metadata.upsert_auth_policy_state(&next_state).await?;
     sync_dynamic_auth_if_present(state).await?;
     state.manifest_cache.invalidate_all();
+    Ok(saved.version)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn sync_auth_policy_from_manifest(
+    state: &AppState,
+    auth_spec: &stream_core::AuthIdpAttachmentSpec,
+) -> Result<(), ApiError> {
+    let version = persist_auth_policy_from_manifest(state, auth_spec).await?;
     let _ = state
         .control_bus
-        .publish(ClusterEvent::AuthPolicyChanged {
-            version: saved.version,
-        })
+        .publish(ClusterEvent::AuthPolicyChanged { version })
         .await;
     Ok(())
 }

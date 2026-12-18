@@ -433,9 +433,9 @@ async fn diff_apply_idempotent_zero_drift_rollback_and_secret_redaction() {
 
     let raw_secret = "SUPER_SECRET_R2_KEY_DO_NOT_ECHO_847261";
     let raw_access_key = "AKIA_TEST_ACCESS_KEY_12345";
-    std::env::set_var("STREAM_IT_R2_EP_1", &s3_ep);
-    std::env::set_var("STREAM_IT_R2_AK_1", raw_access_key);
-    std::env::set_var("STREAM_IT_R2_SK_1", raw_secret);
+    std::env::set_var("STREAM_MANIFEST_IT_R2_EP_1", &s3_ep);
+    std::env::set_var("STREAM_MANIFEST_IT_R2_AK_1", raw_access_key);
+    std::env::set_var("STREAM_MANIFEST_IT_R2_SK_1", raw_secret);
 
     let manifests_dir = h._dir.path().join("gitops");
     fs::create_dir_all(manifests_dir.join("nested")).expect("mkdir");
@@ -448,11 +448,11 @@ metadata:
 spec:
   id: r2_main
   provider: r2
-  endpoint: ${STREAM_IT_R2_EP_1}
+  endpoint: ${STREAM_MANIFEST_IT_R2_EP_1}
   bucket: stream-it-bucket
   region: auto
-  access_key_id: ${STREAM_IT_R2_AK_1}
-  secret_access_key: ${STREAM_IT_R2_SK_1}
+  access_key_id: ${STREAM_MANIFEST_IT_R2_AK_1}
+  secret_access_key: ${STREAM_MANIFEST_IT_R2_SK_1}
   delete_raw_after_ready: true
   is_default_upload: true
   enabled: true
@@ -485,8 +485,8 @@ spec:
       endpoint: {s3_ep}
       bucket: stream-it-bucket
       region: auto
-      access_key_id: ${{STREAM_IT_R2_AK_1}}
-      secret_access_key: ${{STREAM_IT_R2_SK_1}}
+      access_key_id: ${{STREAM_MANIFEST_IT_R2_AK_1}}
+      secret_access_key: ${{STREAM_MANIFEST_IT_R2_SK_1}}
       delete_raw_after_ready: true
       is_default_upload: true
       enabled: true

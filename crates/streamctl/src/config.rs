@@ -59,13 +59,31 @@ pub struct ContextEntry {
 }
 
 impl ContextEntry {
+    fn matches_prod_label(raw: &str) -> bool {
+        let norm = raw.trim().to_ascii_lowercase();
+        matches!(norm.as_str(), "production" | "prod" | "prd")
+            || norm.starts_with("prod-")
+            || norm.starts_with("prod_")
+            || norm.starts_with("prd-")
+            || norm.starts_with("prd_")
+            || norm.starts_with("production-")
+            || norm.starts_with("production_")
+            || norm.ends_with("-prod")
+            || norm.ends_with("_prod")
+            || norm.ends_with("-prd")
+            || norm.ends_with("_prd")
+            || norm.ends_with("-production")
+            || norm.ends_with("_production")
+    }
+
     /// Returns `true` when this context targets a production environment.
     pub fn is_production(&self) -> bool {
         self.production
             || self
                 .environment
                 .as_deref()
-                .is_some_and(|env| env.trim().eq_ignore_ascii_case("production"))
+                .is_some_and(Self::matches_prod_label)
+            || Self::matches_prod_label(&self.name)
     }
 }
 
@@ -305,9 +323,12 @@ where
         },
     };
 
-    let raw_server = non_empty_opt(server_override)
+    let explicit_server = non_empty_opt(server_override)
         .map(ToOwned::to_owned)
-        .or_else(|| non_empty_env(&get_env, "STREAMCTL_SERVER"))
+        .or_else(|| non_empty_env(&get_env, "STREAMCTL_SERVER"));
+
+    let raw_server = explicit_server
+        .clone()
         .or_else(|| selected_context.map(|c| c.server.clone()))
         .ok_or_else(|| {
             CliError::Config(
@@ -321,22 +342,33 @@ where
         return Err(CliError::Config("server URL cannot be empty".to_string()));
     }
 
+    // Isolate `--server` overrides targeting a server different from the selected/current context:
+    // never ship saved context tokens or inherit dev `tls_insecure` across servers.
+    let isolated_server_override = explicit_server.is_some()
+        && selected_context.is_some_and(|c| normalize_server_url(&c.server) != server);
+
+    let effective_context = if isolated_server_override {
+        None
+    } else {
+        selected_context
+    };
+
     let token = non_empty_opt(token_override)
         .map(ToOwned::to_owned)
         .or_else(|| non_empty_env(&get_env, "STREAMCTL_TOKEN"))
-        .or_else(|| selected_context.map(|c| c.token.clone()))
+        .or_else(|| effective_context.map(|c| c.token.clone()))
         .unwrap_or_default();
 
     Ok(ResolvedConnection {
-        context_name: selected_context.map(|c| c.name.clone()),
+        context_name: effective_context.map(|c| c.name.clone()),
         server,
         token,
-        auth_header: selected_context
+        auth_header: effective_context
             .map(|c| c.auth_header)
             .unwrap_or(AuthHeaderMode::Auto),
-        tls_insecure: selected_context.is_some_and(|c| c.tls_insecure),
+        tls_insecure: effective_context.is_some_and(|c| c.tls_insecure),
         allow_insecure_http: false,
-        is_production: selected_context.is_some_and(ContextEntry::is_production),
+        is_production: effective_context.is_some_and(ContextEntry::is_production),
     })
 }
 
@@ -723,5 +755,52 @@ updated_at = "2026-11-30T12:00:00Z"
 
         assert!(!cfg.contexts["prod_env"].tls_insecure);
         assert!(cfg.contexts["prod_env"].is_production());
+    }
+
+    #[test]
+    fn server_override_does_not_inherit_dev_tls_insecure_or_context_token() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = ClientConfig::default();
+        let mut dev = sample_context("dev", "https://dev.local:8443", "dev-secret-token");
+        dev.tls_insecure = true;
+        dev.auth_header = AuthHeaderMode::AdminToken;
+        cfg.contexts.insert("dev".to_string(), dev);
+        cfg.current_context = Some("dev".to_string());
+        save_config(&cfg_path, &cfg).expect("save");
+
+        let resolved = resolve_effective_connection_with_env(
+            Some(&cfg_path),
+            None,
+            Some("https://prod.example.com/"),
+            None,
+            |_| None,
+        )
+        .expect("resolve with server override");
+        assert_eq!(resolved.server, "https://prod.example.com");
+        assert_eq!(resolved.context_name, None);
+        assert_eq!(resolved.token, "");
+        assert!(!resolved.tls_insecure);
+        assert_eq!(resolved.auth_header, AuthHeaderMode::Auto);
+    }
+
+    #[test]
+    fn is_production_matches_prod_prd_and_prefixed_names() {
+        for (name, env, expected) in [
+            ("prod", None, true),
+            ("prd", None, true),
+            ("prod-us-east", None, true),
+            ("us-east-prod", None, true),
+            ("staging", Some("prod"), true),
+            ("cluster-a", Some("prd-eu"), true),
+            ("cluster-b", Some("production_primary"), true),
+            ("nonprod", Some("staging"), false),
+            ("staging", Some("dev"), false),
+        ] {
+            let mut ctx = sample_context(name, "https://stream.example.com", "tok");
+            ctx.environment = env.map(str::to_string);
+            assert_eq!(ctx.is_production(), expected, "name={name} env={env:?}");
+        }
     }
 }

@@ -95,9 +95,13 @@ pub struct DiffArgs {
     #[arg(long)]
     pub allow_private_urls: bool,
 
-    /// Explicitly allow interpolating non-`STREAM_*` environment variable names.
+    /// Explicitly allow interpolating non-`STREAM_MANIFEST_*` environment variable names.
     #[arg(long = "allow-env", value_name = "VAR")]
     pub allow_env: Vec<String>,
+
+    /// Permit `--allow-env` on restricted secret/runtime env vars (`*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `STREAM_MASTER_KEY`, `STREAM_DATABASE__URL`).
+    #[arg(long = "allow-secret-env")]
+    pub allow_secret_env: bool,
 }
 
 /// Arguments for `streamctl apply`.
@@ -127,9 +131,13 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub allow_private_urls: bool,
 
-    /// Explicitly allow interpolating non-`STREAM_*` environment variable names.
+    /// Explicitly allow interpolating non-`STREAM_MANIFEST_*` environment variable names.
     #[arg(long = "allow-env", value_name = "VAR")]
     pub allow_env: Vec<String>,
+
+    /// Permit `--allow-env` on restricted secret/runtime env vars (`*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `STREAM_MASTER_KEY`, `STREAM_DATABASE__URL`).
+    #[arg(long = "allow-secret-env")]
+    pub allow_secret_env: bool,
 
     /// Guard apply against concurrent edits by requiring this active manifest revision version.
     #[arg(long, value_name = "VERSION")]
@@ -186,9 +194,13 @@ pub struct StorageTestArgs {
     #[arg(long)]
     pub allow_private_urls: bool,
 
-    /// Explicitly allow interpolating non-`STREAM_*` environment variable names.
+    /// Explicitly allow interpolating non-`STREAM_MANIFEST_*` environment variable names.
     #[arg(long = "allow-env", value_name = "VAR")]
     pub allow_env: Vec<String>,
+
+    /// Permit `--allow-env` on restricted secret/runtime env vars (`*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `STREAM_MASTER_KEY`, `STREAM_DATABASE__URL`).
+    #[arg(long = "allow-secret-env")]
+    pub allow_secret_env: bool,
 }
 
 /// Arguments for `streamctl storage verify-playback`.
@@ -567,6 +579,7 @@ fn load_bundle_from_args(
     recursive: bool,
     allow_private_urls: bool,
     allow_env: &[String],
+    allow_secret_env: bool,
     stdin: &mut dyn Read,
     verbose: bool,
     stderr: &mut dyn Write,
@@ -597,6 +610,7 @@ fn load_bundle_from_args(
             recursive,
             allow_private_urls,
             env_allowlist: allow_env.to_vec(),
+            allow_secret_env,
         },
         stdin_content.as_deref(),
         |key| std::env::var(key).ok(),
@@ -676,6 +690,7 @@ pub(crate) async fn handle_diff(
         args.recursive,
         args.allow_private_urls,
         &args.allow_env,
+        args.allow_secret_env,
         stdin,
         cli.verbose,
         stderr,
@@ -689,6 +704,7 @@ pub(crate) async fn handle_diff(
                 dry_run: true,
                 prune: args.prune,
                 force_prune: false,
+                expected_revision: None,
             },
         )
         .await?;
@@ -734,6 +750,7 @@ pub(crate) async fn handle_apply(
         args.recursive,
         args.allow_private_urls,
         &args.allow_env,
+        args.allow_secret_env,
         stdin,
         cli.verbose,
         stderr,
@@ -747,6 +764,7 @@ pub(crate) async fn handle_apply(
                 dry_run: true,
                 prune: args.prune,
                 force_prune: args.force_prune,
+                expected_revision: args.expected_revision,
             },
         )
         .await?;
@@ -768,6 +786,7 @@ pub(crate) async fn handle_apply(
                 dry_run: false,
                 prune: args.prune,
                 force_prune: args.force_prune,
+                expected_revision: args.expected_revision,
             },
         )
         .await?;
@@ -836,6 +855,7 @@ pub(crate) async fn handle_storage(
                     false,
                     test_args.allow_private_urls,
                     &test_args.allow_env,
+                    test_args.allow_secret_env,
                     stdin,
                     cli.verbose,
                     stderr,
@@ -2146,6 +2166,8 @@ mod tests {
                     manifest: PlatformManifestV1::default(),
                     redacted_yaml: "api_version: streamstudio.io/v1alpha1\n".to_string(),
                     diff_summary: vec!["rolled back".to_string()],
+                    restart_required: false,
+                    restart_required_fields: Vec::new(),
                 })
             }),
         );
@@ -2205,6 +2227,7 @@ mod tests {
             false,
             false,
             &[],
+            false,
             &mut infinite,
             false,
             &mut stderr,

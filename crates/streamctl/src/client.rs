@@ -51,6 +51,10 @@ pub struct ManifestBatchResponse {
     pub warnings: Vec<String>,
     pub diff_summary: Vec<String>,
     pub redacted_yaml: String,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default)]
+    pub restart_required_fields: Vec<String>,
 }
 
 /// Response returned by `POST /v1/admin/manifest/rollback/{version}`.
@@ -60,6 +64,10 @@ pub struct ManifestApplyResponse {
     pub manifest: PlatformManifestV1,
     pub redacted_yaml: String,
     pub diff_summary: Vec<String>,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default)]
+    pub restart_required_fields: Vec<String>,
 }
 
 /// Response returned by `POST /v1/storage/profiles/{id}/test` and `POST /v1/storage/profiles/test`.
@@ -78,6 +86,7 @@ pub struct ManifestBatchOptions {
     pub dry_run: bool,
     pub prune: bool,
     pub force_prune: bool,
+    pub expected_revision: Option<i64>,
 }
 
 /// Query options for `GET /v1/admin/blueprints/{target}`.
@@ -507,14 +516,16 @@ impl ControlPlaneClient {
         let dry_run = opts.dry_run.to_string();
         let prune = opts.prune.to_string();
         let force_prune = opts.force_prune.to_string();
-        let path = Self::build_path_with_query(
-            "/v1/admin/manifests/batch",
-            &[
-                ("dry_run", &dry_run),
-                ("prune", &prune),
-                ("force_prune", &force_prune),
-            ],
-        )?;
+        let expected_rev = opts.expected_revision.map(|v| v.to_string());
+        let mut pairs = vec![
+            ("dry_run", dry_run.as_str()),
+            ("prune", prune.as_str()),
+            ("force_prune", force_prune.as_str()),
+        ];
+        if let Some(ref rev) = expected_rev {
+            pairs.push(("expected_revision", rev.as_str()));
+        }
+        let path = Self::build_path_with_query("/v1/admin/manifests/batch", &pairs)?;
         let resp = self
             .send_authed(Method::POST, &path, action, |r| {
                 r.header("Content-Type", "application/yaml")

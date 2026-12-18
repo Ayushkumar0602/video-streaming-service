@@ -15,13 +15,15 @@ use stream_core::{
     manifest::normalize_profile_delivery_options, parse_manifest_stream,
     validate_manifest_stream_with_options, validate_storage_profiles, validate_tenant_quota_id,
     validate_tenant_quotas_batch, AuthMode, AuthPolicyState, ClusterEvent, CoreError,
-    DeploymentManifestRecord, JobQueueAttachmentSpec, ManifestDryRunReport, ManifestMetadata,
-    ManifestResource, MetadataStoreAttachmentSpec, PlatformManifestSpec, PlatformManifestV1,
-    PlaybackPlaneSpec, RuntimePolicySnapshot, SecretsKmsAttachmentSpec, StorageProfileInput,
-    StorageProfileManifestSpec, StorageProfileRecord, StorageProfileRegistry,
+    DeploymentManifestRecord, JobQueueAttachmentSpec, MaintenanceLockGuard, ManifestDryRunReport,
+    ManifestMetadata, ManifestResource, MetadataStoreAttachmentSpec, PlatformManifestSpec,
+    PlatformManifestV1, PlaybackPlaneSpec, RuntimePolicySnapshot, SecretsKmsAttachmentSpec,
+    StorageProfileInput, StorageProfileManifestSpec, StorageProfileRecord, StorageProfileRegistry,
     StorageProfileSettingsPatch, TenantQuotaPolicy, TenantQuotaSpec, TenantScope,
     MANIFEST_API_VERSION, MANIFEST_KIND,
 };
+
+const MANIFEST_APPLY_LOCK_KEY: i64 = 0x5653_534d_414e_4946;
 
 use crate::error::ApiError;
 use crate::state::{
@@ -44,6 +46,8 @@ pub struct ManifestBatchQuery {
     pub prune: bool,
     #[serde(default)]
     pub force_prune: bool,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 /// Response returned by `POST /v1/admin/manifests/batch`.
@@ -60,6 +64,10 @@ pub struct ManifestBatchResponse {
     pub warnings: Vec<String>,
     pub diff_summary: Vec<String>,
     pub redacted_yaml: String,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required_fields: Vec<String>,
 }
 
 /// Body accepted by `POST /v1/admin/manifest/dry-run` and `POST /v1/admin/manifest/apply`.
@@ -86,6 +94,10 @@ pub struct ManifestApplyResponse {
     pub manifest: PlatformManifestV1,
     pub redacted_yaml: String,
     pub diff_summary: Vec<String>,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required_fields: Vec<String>,
 }
 
 impl From<DeploymentManifestRecord> for ManifestRevisionSummary {
@@ -279,115 +291,125 @@ pub async fn apply_manifest(
     .await?;
     require_admin_access(&state, &headers, &scope, "apply platform manifest")?;
 
-    let current = build_effective_redacted_manifest(&state).await?;
-    let parsed = parse_manifest_payload(&body)?;
-    let custom_profiles: Vec<String> = state
-        .config
-        .transcoder
-        .custom_profiles
-        .keys()
-        .cloned()
-        .collect();
-    let warnings = parsed.validate_with_options(
-        state.config.effective_allow_private_storage_endpoints(),
-        state.config.webhooks.allow_private_urls,
-        &custom_profiles,
-    )?;
-    let profile_refs: Vec<&StorageProfileManifestSpec> =
-        parsed.spec.storage_profiles.iter().collect();
-    preflight_storage_profiles(&state, &profile_refs, true).await?;
+    with_manifest_mutation_lock(&state, true, || async {
+        let current = build_effective_redacted_manifest(&state).await?;
+        let parsed = parse_manifest_payload(&body)?;
+        let custom_profiles: Vec<String> = state
+            .config
+            .transcoder
+            .custom_profiles
+            .keys()
+            .cloned()
+            .collect();
+        let warnings = parsed.validate_with_options(
+            state.config.effective_allow_private_storage_endpoints(),
+            state.config.webhooks.allow_private_urls,
+            &custom_profiles,
+        )?;
+        let profile_refs: Vec<&StorageProfileManifestSpec> =
+            parsed.spec.storage_profiles.iter().collect();
+        preflight_storage_profiles(&state, &profile_refs, true).await?;
 
-    let prior_profiles: HashMap<String, StorageProfileRecord> = state
-        .metadata
-        .list_storage_profiles()
-        .await?
-        .into_iter()
-        .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec))
-        .collect();
-    let prior_default_target = state.storage_resolver.default_upload_location();
-    let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
-    let prior_auth_policy_state = state.metadata.get_auth_policy_state().await?;
-    let prior_quotas = state.metadata.list_tenant_quotas().await?;
-    let reconciled_ids: Vec<String> = parsed
-        .spec
-        .storage_profiles
-        .iter()
-        .map(|p| p.id.trim().to_ascii_lowercase())
-        .collect();
-    let reconciled_quota_ids: Vec<String> = parsed
-        .spec
-        .quotas
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
-        .collect();
+        let prior_profiles: HashMap<String, StorageProfileRecord> = state
+            .metadata
+            .list_storage_profiles()
+            .await?
+            .into_iter()
+            .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec))
+            .collect();
+        let prior_default_target = state.storage_resolver.default_upload_location();
+        let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
+        let prior_auth_policy_state = state.metadata.get_auth_policy_state().await?;
+        let prior_quotas = state.metadata.list_tenant_quotas().await?;
+        let reconciled_ids: Vec<String> = parsed
+            .spec
+            .storage_profiles
+            .iter()
+            .map(|p| p.id.trim().to_ascii_lowercase())
+            .collect();
+        let reconciled_quota_ids: Vec<String> = parsed
+            .spec
+            .quotas
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+            .collect();
 
-    let current_policy = load_effective_runtime_policy(&state).await?;
-    let next_policy = policy_from_deployment_manifest(&current_policy, &parsed);
-    let actor = scope
-        .subject
-        .clone()
-        .or_else(|| scope.tenant_id.clone())
-        .or_else(|| Some("admin".to_string()));
+        let current_policy = load_effective_runtime_policy(&state).await?;
+        let next_policy = policy_from_deployment_manifest(&current_policy, &parsed);
+        let actor = scope
+            .subject
+            .clone()
+            .or_else(|| scope.tenant_id.clone())
+            .or_else(|| Some("admin".to_string()));
+        let restart_required_fields = detect_restart_required_fields(&state, Some(&parsed), None);
 
-    let apply_res: Result<DeploymentManifestRecord, ApiError> = async {
-        reconcile_manifest_profiles(&state, &parsed).await?;
-        if let Some(ref quotas) = parsed.spec.quotas {
-            reconcile_tenant_quotas(&state, quotas).await?;
-        }
-        persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
-        persist_redacted_revision(&state, &parsed, actor, "active").await
-    }
-    .await;
-
-    let saved = match apply_res {
-        Ok(saved) => saved,
-        Err(err) => {
-            compensate_batch_step4(
-                &state,
-                &prior_profiles,
-                &reconciled_ids,
-                &[],
-                &prior_default_target,
-                prior_runtime_policy.as_ref(),
-                prior_auth_policy_state.as_ref(),
-                &prior_quotas,
-                &reconciled_quota_ids,
-            )
+        let apply_res: Result<(DeploymentManifestRecord, PersistedPolicyEvents), ApiError> =
+            async {
+                reconcile_manifest_profiles(&state, &parsed).await?;
+                if let Some(ref quotas) = parsed.spec.quotas {
+                    reconcile_tenant_quotas(&state, quotas).await?;
+                }
+                let persisted_policy = persist_runtime_policy_only(&state, &next_policy).await?;
+                let saved = persist_redacted_revision(&state, &parsed, actor, "active").await?;
+                Ok((saved, persisted_policy))
+            }
             .await;
-            return Err(err);
-        }
-    };
-    let redacted = parsed.redacted();
-    let redacted_yaml = saved.manifest_yaml.clone();
-    let diff_summary = compute_manifest_diff(&current, &redacted);
-    let version_str = saved.version.to_string();
 
-    record_control_audit_event(
-        &state,
-        &headers,
-        &scope,
-        AuditRecordInput {
-            action: "manifest.apply",
-            target_type: "deployment_manifest",
-            target_id: Some(&version_str),
-            outcome: "ok",
-            metadata: serde_json::json!({
-                "version": saved.version,
-                "checksum_sha256": saved.checksum_sha256,
-                "warnings": warnings,
-            }),
-        },
-    )
-    .await;
+        let (saved, persisted_policy) = match apply_res {
+            Ok(res) => res,
+            Err(err) => {
+                compensate_batch_step4(
+                    &state,
+                    &prior_profiles,
+                    &reconciled_ids,
+                    &[],
+                    &prior_default_target,
+                    prior_runtime_policy.as_ref(),
+                    prior_auth_policy_state.as_ref(),
+                    &prior_quotas,
+                    &reconciled_quota_ids,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        broadcast_persisted_policy_events(&state, &persisted_policy).await;
+        let redacted = parsed.redacted();
+        let redacted_yaml = saved.manifest_yaml.clone();
+        let diff_summary = compute_manifest_diff(&current, &redacted);
+        let version_str = saved.version.to_string();
 
-    Ok(Json(ManifestApplyResponse {
-        revision: saved.into(),
-        manifest: redacted,
-        redacted_yaml,
-        diff_summary,
-    }))
+        record_control_audit_event(
+            &state,
+            &headers,
+            &scope,
+            AuditRecordInput {
+                action: "manifest.apply",
+                target_type: "deployment_manifest",
+                target_id: Some(&version_str),
+                outcome: "ok",
+                metadata: serde_json::json!({
+                    "version": saved.version,
+                    "checksum_sha256": saved.checksum_sha256,
+                    "warnings": warnings,
+                    "restart_required_fields": restart_required_fields,
+                }),
+            },
+        )
+        .await;
+
+        Ok(Json(ManifestApplyResponse {
+            revision: saved.into(),
+            manifest: redacted,
+            redacted_yaml,
+            diff_summary,
+            restart_required: !restart_required_fields.is_empty(),
+            restart_required_fields,
+        }))
+    })
+    .await
 }
 
 /// `POST /v1/admin/manifests/batch` atomically pre-validates and applies a multi-resource manifest stream.
@@ -460,7 +482,21 @@ pub async fn batch_manifests(
         .map(|p| p.id.trim().to_ascii_lowercase())
         .collect();
 
-    let existing_profiles = state.metadata.list_storage_profiles().await?;
+    with_manifest_mutation_lock(&state, !query.dry_run, || async {
+        if let Some(expected_rev) = query.expected_revision {
+            let active_rev = state
+                .metadata
+                .get_active_deployment_manifest()
+                .await?
+                .map_or(0, |rec| rec.version);
+            if active_rev != expected_rev {
+                return Err(ApiError(CoreError::Conflict(format!(
+                    "manifest revision mismatch: expected revision {expected_rev}, active revision is {active_rev}"
+                ))));
+            }
+        }
+
+        let existing_profiles = state.metadata.list_storage_profiles().await?;
     let existing_by_id: HashMap<String, StorageProfileRecord> = existing_profiles
         .iter()
         .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec.clone()))
@@ -513,6 +549,7 @@ pub async fn batch_manifests(
     let mut next_policy = current_policy.clone();
     let mut policy_changed = false;
     let mut last_deployment: Option<&PlatformManifestV1> = None;
+    let mut last_runtime: Option<&stream_core::RuntimePolicyResource> = None;
     let mut redacted_docs = Vec::with_capacity(resources.len());
 
     for resource in &resources {
@@ -529,6 +566,7 @@ pub async fn batch_manifests(
                 last_deployment = Some(m.as_ref());
             }
             ManifestResource::RuntimePolicy(rp) => {
+                last_runtime = Some(rp.as_ref());
                 let mut next_media = rp.spec.media_defaults.clone();
                 if rp.spec.distributed_transcode.is_none()
                     && !next_media.distributed_chunking
@@ -631,6 +669,9 @@ pub async fn batch_manifests(
         diff_summary.push(NO_EFFECTIVE_CHANGES_MSG.to_string());
     }
 
+    let restart_required_fields =
+        detect_restart_required_fields(&state, last_deployment, last_runtime);
+
     if query.dry_run {
         return Ok(Json(ManifestBatchResponse {
             dry_run: true,
@@ -643,6 +684,8 @@ pub async fn batch_manifests(
             warnings,
             diff_summary,
             redacted_yaml,
+            restart_required: !restart_required_fields.is_empty(),
+            restart_required_fields,
         }));
     }
 
@@ -677,7 +720,7 @@ pub async fn batch_manifests(
     )
     .await;
 
-    let (saved_policy, saved_revision) = match mutation_res {
+    let (saved_policy, saved_revision, persisted_events) = match mutation_res {
         Ok(res) => res,
         Err(err) => {
             compensate_batch_step4(
@@ -695,6 +738,9 @@ pub async fn batch_manifests(
             return Err(err);
         }
     };
+    if let Some(ref events) = persisted_events {
+        broadcast_persisted_policy_events(&state, events).await;
+    }
 
     let revision_summary = saved_revision.map(Into::into);
     let target_id_str = revision_summary
@@ -718,6 +764,7 @@ pub async fn batch_manifests(
                 "tenant_quotas_reconciled": reconciled_quota_ids,
                 "runtime_policy_version": saved_policy.as_ref().map(|p| p.version),
                 "warnings": warnings,
+                "restart_required_fields": restart_required_fields,
             }),
         },
     )
@@ -734,7 +781,11 @@ pub async fn batch_manifests(
         warnings,
         diff_summary,
         redacted_yaml,
+        restart_required: !restart_required_fields.is_empty(),
+        restart_required_fields,
     }))
+    })
+    .await
 }
 
 /// `POST /v1/admin/manifest/rollback/{version}` promotes a previously applied revision to active.
@@ -752,154 +803,165 @@ pub async fn rollback_manifest(
     .await?;
     require_admin_access(&state, &headers, &scope, "rollback platform manifest")?;
 
-    let current = build_effective_redacted_manifest(&state).await?;
-    let target = state
-        .metadata
-        .get_deployment_manifest(version)
-        .await?
-        .ok_or_else(|| {
-            ApiError(CoreError::NotFound(format!(
-                "deployment manifest version {version}"
-            )))
-        })?;
-    let target_manifest = PlatformManifestV1::parse_yaml_or_json(&target.manifest_yaml)?;
-    let profile_refs: Vec<&StorageProfileManifestSpec> =
-        target_manifest.spec.storage_profiles.iter().collect();
-    preflight_storage_profiles(&state, &profile_refs, false).await?;
+    with_manifest_mutation_lock(&state, true, || async {
+        let current = build_effective_redacted_manifest(&state).await?;
+        let target = state
+            .metadata
+            .get_deployment_manifest(version)
+            .await?
+            .ok_or_else(|| {
+                ApiError(CoreError::NotFound(format!(
+                    "deployment manifest version {version}"
+                )))
+            })?;
+        let target_manifest = PlatformManifestV1::parse_yaml_or_json(&target.manifest_yaml)?;
+        let profile_refs: Vec<&StorageProfileManifestSpec> =
+            target_manifest.spec.storage_profiles.iter().collect();
+        preflight_storage_profiles(&state, &profile_refs, false).await?;
 
-    let prior_profiles: HashMap<String, StorageProfileRecord> = state
-        .metadata
-        .list_storage_profiles()
-        .await?
-        .into_iter()
-        .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec))
-        .collect();
-    let prior_default_target = state.storage_resolver.default_upload_location();
-    let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
-    let prior_auth_policy_state = state.metadata.get_auth_policy_state().await?;
-    let prior_quotas = state.metadata.list_tenant_quotas().await?;
-    let current_active_deployment = state.metadata.get_active_deployment_manifest().await?;
-    let current_managed_tids: HashSet<String> = current_active_deployment
-        .as_ref()
-        .and_then(|rec| PlatformManifestV1::parse_yaml_or_json(&rec.manifest_yaml).ok())
-        .and_then(|m| m.spec.quotas)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
-        .collect();
-
-    let reconciled_ids: Vec<String> = target_manifest
-        .spec
-        .storage_profiles
-        .iter()
-        .map(|p| p.id.trim().to_ascii_lowercase())
-        .collect();
-    let target_quota_tids: Vec<String> = target_manifest
-        .spec
-        .quotas
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
-        .collect();
-    let keep_tids: HashSet<String> = target_quota_tids.iter().cloned().collect();
-    let delete_tids: Vec<String> = if target_manifest.spec.quotas.is_some() {
-        current_managed_tids
+        let prior_profiles: HashMap<String, StorageProfileRecord> = state
+            .metadata
+            .list_storage_profiles()
+            .await?
             .into_iter()
-            .filter(|tid| !keep_tids.contains(tid))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut touched_quota_ids = target_quota_tids.clone();
-    for tid in &delete_tids {
-        if !touched_quota_ids.contains(tid) {
-            touched_quota_ids.push(tid.clone());
-        }
-    }
+            .map(|rec| (rec.id.trim().to_ascii_lowercase(), rec))
+            .collect();
+        let prior_default_target = state.storage_resolver.default_upload_location();
+        let prior_runtime_policy = state.metadata.get_runtime_policy().await?;
+        let prior_auth_policy_state = state.metadata.get_auth_policy_state().await?;
+        let prior_quotas = state.metadata.list_tenant_quotas().await?;
+        let current_active_deployment = state.metadata.get_active_deployment_manifest().await?;
+        let current_managed_tids: HashSet<String> = current_active_deployment
+            .as_ref()
+            .and_then(|rec| PlatformManifestV1::parse_yaml_or_json(&rec.manifest_yaml).ok())
+            .and_then(|m| m.spec.quotas)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+            .collect();
 
-    let current_policy = load_effective_runtime_policy(&state).await?;
-    let next_policy = policy_from_deployment_manifest(&current_policy, &target_manifest);
-    let actor = scope.subject.clone().or_else(|| Some("admin".to_string()));
-
-    let rollback_res: Result<DeploymentManifestRecord, ApiError> = async {
-        reconcile_manifest_profiles(&state, &target_manifest).await?;
-        let has_global_default = target_manifest
+        let reconciled_ids: Vec<String> = target_manifest
             .spec
             .storage_profiles
             .iter()
-            .any(|p| p.tenant_id.is_none() && p.enabled && p.is_default_upload);
-        if !has_global_default {
-            let default_backend = state.storage_resolver.status().default_backend;
-            if state.storage_resolver.default_upload_location() != default_backend {
-                state
-                    .storage_resolver
-                    .set_active_upload_target(&default_backend)
+            .map(|p| p.id.trim().to_ascii_lowercase())
+            .collect();
+        let target_quota_tids: Vec<String> = target_manifest
+            .spec
+            .quotas
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|q| validate_tenant_quota_id(&q.tenant_id).ok())
+            .collect();
+        let keep_tids: HashSet<String> = target_quota_tids.iter().cloned().collect();
+        let delete_tids: Vec<String> = if target_manifest.spec.quotas.is_some() {
+            current_managed_tids
+                .into_iter()
+                .filter(|tid| !keep_tids.contains(tid))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut touched_quota_ids = target_quota_tids.clone();
+        for tid in &delete_tids {
+            if !touched_quota_ids.contains(tid) {
+                touched_quota_ids.push(tid.clone());
+            }
+        }
+
+        let current_policy = load_effective_runtime_policy(&state).await?;
+        let next_policy = policy_from_deployment_manifest(&current_policy, &target_manifest);
+        let actor = scope.subject.clone().or_else(|| Some("admin".to_string()));
+        let restart_required_fields =
+            detect_restart_required_fields(&state, Some(&target_manifest), None);
+
+        let rollback_res: Result<(DeploymentManifestRecord, PersistedPolicyEvents), ApiError> =
+            async {
+                reconcile_manifest_profiles(&state, &target_manifest).await?;
+                let has_global_default = target_manifest
+                    .spec
+                    .storage_profiles
+                    .iter()
+                    .any(|p| p.tenant_id.is_none() && p.enabled && p.is_default_upload);
+                if !has_global_default {
+                    let default_backend = state.storage_resolver.status().default_backend;
+                    if state.storage_resolver.default_upload_location() != default_backend {
+                        state
+                            .storage_resolver
+                            .set_active_upload_target(&default_backend)
+                            .await?;
+                    }
+                }
+                state.storage_resolver.sync_from_store().await?;
+
+                if let Some(ref target_quotas) = target_manifest.spec.quotas {
+                    reconcile_tenant_quotas_slice(&state, target_quotas).await?;
+                    for tid in &delete_tids {
+                        state.metadata.delete_tenant_quota(tid).await?;
+                    }
+                }
+
+                let persisted_policy = persist_runtime_policy_only(&state, &next_policy).await?;
+                let saved = state
+                    .metadata
+                    .rollback_deployment_manifest(version, actor.as_deref())
                     .await?;
+                Ok((saved, persisted_policy))
             }
-        }
-        state.storage_resolver.sync_from_store().await?;
-
-        if let Some(ref target_quotas) = target_manifest.spec.quotas {
-            reconcile_tenant_quotas_slice(&state, target_quotas).await?;
-            for tid in &delete_tids {
-                state.metadata.delete_tenant_quota(tid).await?;
-            }
-        }
-
-        persist_and_broadcast_runtime_policy(&state, &next_policy).await?;
-        Ok(state
-            .metadata
-            .rollback_deployment_manifest(version, actor.as_deref())
-            .await?)
-    }
-    .await;
-
-    let saved = match rollback_res {
-        Ok(saved) => saved,
-        Err(err) => {
-            compensate_batch_step4(
-                &state,
-                &prior_profiles,
-                &reconciled_ids,
-                &[],
-                &prior_default_target,
-                prior_runtime_policy.as_ref(),
-                prior_auth_policy_state.as_ref(),
-                &prior_quotas,
-                &touched_quota_ids,
-            )
             .await;
-            return Err(err);
-        }
-    };
-    let parsed = PlatformManifestV1::parse_yaml_or_json(&saved.manifest_yaml)?;
-    let diff_summary = compute_manifest_diff(&current, &parsed);
-    let version_str = saved.version.to_string();
 
-    record_control_audit_event(
-        &state,
-        &headers,
-        &scope,
-        AuditRecordInput {
-            action: "manifest.rollback",
-            target_type: "deployment_manifest",
-            target_id: Some(&version_str),
-            outcome: "ok",
-            metadata: serde_json::json!({
-                "rolled_back_to_version": version,
-                "new_version": saved.version,
-            }),
-        },
-    )
-    .await;
+        let (saved, persisted_policy) = match rollback_res {
+            Ok(res) => res,
+            Err(err) => {
+                compensate_batch_step4(
+                    &state,
+                    &prior_profiles,
+                    &reconciled_ids,
+                    &[],
+                    &prior_default_target,
+                    prior_runtime_policy.as_ref(),
+                    prior_auth_policy_state.as_ref(),
+                    &prior_quotas,
+                    &touched_quota_ids,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        broadcast_persisted_policy_events(&state, &persisted_policy).await;
+        let parsed = PlatformManifestV1::parse_yaml_or_json(&saved.manifest_yaml)?;
+        let diff_summary = compute_manifest_diff(&current, &parsed);
+        let version_str = saved.version.to_string();
 
-    Ok(Json(ManifestApplyResponse {
-        revision: saved.clone().into(),
-        manifest: parsed,
-        redacted_yaml: saved.manifest_yaml,
-        diff_summary,
-    }))
+        record_control_audit_event(
+            &state,
+            &headers,
+            &scope,
+            AuditRecordInput {
+                action: "manifest.rollback",
+                target_type: "deployment_manifest",
+                target_id: Some(&version_str),
+                outcome: "ok",
+                metadata: serde_json::json!({
+                    "rolled_back_to_version": version,
+                    "new_version": saved.version,
+                    "restart_required_fields": restart_required_fields,
+                }),
+            },
+        )
+        .await;
+
+        Ok(Json(ManifestApplyResponse {
+            revision: saved.clone().into(),
+            manifest: parsed,
+            redacted_yaml: saved.manifest_yaml,
+            diff_summary,
+            restart_required: !restart_required_fields.is_empty(),
+            restart_required_fields,
+        }))
+    })
+    .await
 }
 
 fn parse_manifest_payload(raw_body: &str) -> Result<PlatformManifestV1, ApiError> {
@@ -1205,24 +1267,161 @@ fn auth_spec_equivalent(
                 .unwrap_or("tenant_id")
 }
 
-async fn persist_and_broadcast_runtime_policy(
+struct PersistedPolicyEvents {
+    saved_runtime: RuntimePolicySnapshot,
+    auth_policy_version: Option<i64>,
+}
+
+async fn with_manifest_mutation_lock<T, Fut>(
+    state: &AppState,
+    locked: bool,
+    op: impl FnOnce() -> Fut,
+) -> Result<T, ApiError>
+where
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    if !locked {
+        return op().await;
+    }
+    let _inproc_guard = state.idempotency_locks.lock("__manifest__", "apply").await;
+    let leader_guard = acquire_manifest_leader_lock(state).await?;
+    let res = op().await;
+    leader_guard.release().await;
+    res
+}
+
+async fn acquire_manifest_leader_lock(
+    state: &AppState,
+) -> Result<Box<dyn MaintenanceLockGuard>, ApiError> {
+    state
+        .metadata
+        .try_acquire_maintenance_leader(MANIFEST_APPLY_LOCK_KEY)
+        .await?
+        .ok_or_else(|| {
+            ApiError(CoreError::Conflict(
+                "another manifest apply or rollback is currently in progress".into(),
+            ))
+        })
+}
+
+async fn persist_runtime_policy_only(
     state: &AppState,
     policy: &RuntimePolicySnapshot,
-) -> Result<RuntimePolicySnapshot, ApiError> {
+) -> Result<PersistedPolicyEvents, ApiError> {
     let prev_auth = state.runtime_policy.get().await.auth;
-    if state.dynamic_auth().is_some() && !auth_spec_equivalent(&policy.auth, &prev_auth) {
-        super::auth_admin::sync_auth_policy_from_manifest(state, &policy.auth).await?;
-    }
+    let auth_policy_version =
+        if state.dynamic_auth().is_some() && !auth_spec_equivalent(&policy.auth, &prev_auth) {
+            Some(super::auth_admin::persist_auth_policy_from_manifest(state, &policy.auth).await?)
+        } else {
+            None
+        };
     let saved = state.metadata.upsert_runtime_policy(policy).await?;
     state.runtime_policy.set(saved.clone()).await;
     state.manifest_cache.invalidate_all();
+    Ok(PersistedPolicyEvents {
+        saved_runtime: saved,
+        auth_policy_version,
+    })
+}
+
+async fn broadcast_persisted_policy_events(state: &AppState, events: &PersistedPolicyEvents) {
+    if let Some(auth_version) = events.auth_policy_version {
+        let _ = state
+            .control_bus
+            .publish(ClusterEvent::AuthPolicyChanged {
+                version: auth_version,
+            })
+            .await;
+    }
     let _ = state
         .control_bus
         .publish(ClusterEvent::RuntimePolicyChanged {
-            version: saved.version,
+            version: events.saved_runtime.version,
         })
         .await;
-    Ok(saved)
+}
+
+fn detect_restart_required_fields(
+    state: &AppState,
+    deployment: Option<&PlatformManifestV1>,
+    runtime: Option<&stream_core::RuntimePolicyResource>,
+) -> Vec<String> {
+    let mut fields = Vec::new();
+    let cfg = &state.config;
+    if let Some(m) = deployment {
+        let active_db = if cfg
+            .database
+            .url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("postgres")
+        {
+            "postgres"
+        } else {
+            "sqlite"
+        };
+        if !m
+            .spec
+            .metadata_store
+            .provider
+            .trim()
+            .eq_ignore_ascii_case(active_db)
+            || m.spec.metadata_store.max_connections != cfg.database.max_connections
+        {
+            fields.push("spec.metadata_store".to_string());
+        }
+        if !m
+            .spec
+            .job_queue
+            .provider
+            .trim()
+            .eq_ignore_ascii_case(cfg.queue.backend.as_str())
+        {
+            fields.push("spec.job_queue.provider".to_string());
+        }
+        if !m
+            .spec
+            .secrets_kms
+            .provider
+            .trim()
+            .eq_ignore_ascii_case(cfg.kms.provider.as_str())
+        {
+            fields.push("spec.secrets_kms.provider".to_string());
+        }
+        if m.spec.compute.topology.trim() != cfg.server.mode.as_str()
+            && !m
+                .spec
+                .compute
+                .topology
+                .trim()
+                .eq_ignore_ascii_case("embedded")
+        {
+            fields.push("spec.compute.topology".to_string());
+        }
+        if m.spec.observability.worker_metrics_listen_addr
+            != cfg.observability.worker_metrics_listen_addr
+        {
+            fields.push("spec.observability.worker_metrics_listen_addr".to_string());
+        }
+        if let Some(ref pp) = m.spec.playback_plane {
+            if pp.streams_rate_limit_rps.is_some() || pp.streams_rate_limit_burst.is_some() {
+                fields.push("spec.playback_plane.streams_rate_limit".to_string());
+            }
+        }
+    }
+    if let Some(rp) = runtime {
+        if rp.spec.observability.worker_metrics_listen_addr
+            != cfg.observability.worker_metrics_listen_addr
+        {
+            fields.push("spec.observability.worker_metrics_listen_addr".to_string());
+        }
+        if let Some(ref pp) = rp.spec.playback_plane {
+            if pp.streams_rate_limit_rps.is_some() || pp.streams_rate_limit_burst.is_some() {
+                fields.push("spec.playback_plane.streams_rate_limit".to_string());
+            }
+        }
+    }
+    fields
 }
 
 fn manifest_profile_to_input(
@@ -1371,6 +1570,7 @@ async fn execute_batch_mutations(
     (
         Option<RuntimePolicySnapshot>,
         Option<DeploymentManifestRecord>,
+        Option<PersistedPolicyEvents>,
     ),
     ApiError,
 > {
@@ -1396,8 +1596,8 @@ async fn execute_batch_mutations(
         reconcile_tenant_quotas_refs(state, plan.all_quotas).await?;
     }
 
-    let saved_policy = if let Some(policy) = plan.next_policy {
-        Some(persist_and_broadcast_runtime_policy(state, policy).await?)
+    let persisted_events = if let Some(policy) = plan.next_policy {
+        Some(persist_runtime_policy_only(state, policy).await?)
     } else {
         None
     };
@@ -1408,7 +1608,10 @@ async fn execute_batch_mutations(
         None
     };
 
-    Ok((saved_policy, saved_revision))
+    let saved_policy = persisted_events
+        .as_ref()
+        .map(|events| events.saved_runtime.clone());
+    Ok((saved_policy, saved_revision, persisted_events))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1490,27 +1693,38 @@ async fn compensate_batch_step4(
         compensate_tenant_quotas(state, prior_quotas, reconciled_quota_ids).await;
     }
 
-    if let Some(prev_policy) = prior_runtime_policy {
-        if let Ok(Some(current)) = state.metadata.get_runtime_policy().await {
-            if current.media != prev_policy.media
-                || current.auth != prev_policy.auth
-                || current.dispatch != prev_policy.dispatch
-                || current.abr_player != prev_policy.abr_player
-                || current.retention != prev_policy.retention
-                || current.security != prev_policy.security
-                || current.observability != prev_policy.observability
-                || current.edge_delivery != prev_policy.edge_delivery
-            {
-                if let Ok(restored) = state.metadata.upsert_runtime_policy(prev_policy).await {
-                    state.runtime_policy.set(restored.clone()).await;
-                    state.manifest_cache.invalidate_all();
-                    let _ = state
-                        .control_bus
-                        .publish(ClusterEvent::RuntimePolicyChanged {
-                            version: restored.version,
-                        })
-                        .await;
-                }
+    let fallback_default_policy;
+    let target_prev_policy = match prior_runtime_policy {
+        Some(prev) => prev,
+        None => {
+            fallback_default_policy = crate::RuntimePolicyCache::from_config(&state.config)
+                .get()
+                .await;
+            &fallback_default_policy
+        }
+    };
+    if let Ok(Some(current)) = state.metadata.get_runtime_policy().await {
+        if current.media != target_prev_policy.media
+            || current.auth != target_prev_policy.auth
+            || current.dispatch != target_prev_policy.dispatch
+            || current.abr_player != target_prev_policy.abr_player
+            || current.retention != target_prev_policy.retention
+            || current.security != target_prev_policy.security
+            || current.observability != target_prev_policy.observability
+            || current.edge_delivery != target_prev_policy.edge_delivery
+        {
+            let mut restored_input = target_prev_policy.clone();
+            restored_input.version = current.version + 1;
+            restored_input.updated_at = chrono::Utc::now();
+            if let Ok(restored) = state.metadata.upsert_runtime_policy(&restored_input).await {
+                state.runtime_policy.set(restored.clone()).await;
+                state.manifest_cache.invalidate_all();
+                let _ = state
+                    .control_bus
+                    .publish(ClusterEvent::RuntimePolicyChanged {
+                        version: restored.version,
+                    })
+                    .await;
             }
         }
     }

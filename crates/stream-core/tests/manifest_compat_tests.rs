@@ -140,8 +140,6 @@ kind: DeploymentManifest
 metadata:
   name: oidc-no-jwks
 spec:
-  auth_idp:
-    mode: disabled
   playback_plane:
     auth_mode: oidc
 "#;
@@ -154,8 +152,6 @@ kind: RuntimePolicy
 metadata:
   name: rt-oidc-no-jwks
 spec:
-  auth_idp:
-    mode: disabled
   playback_plane:
     auth_mode: oidc
 "#;
@@ -317,4 +313,105 @@ spec:
 "#;
     let parsed = PlatformManifestV1::parse_yaml_or_json(yaml).expect("parse");
     assert!(parsed.validate(false).is_err());
+}
+
+#[test]
+fn unknown_field_and_conflicting_v1alpha1_v1alpha2_keys_rejected() {
+    let unknown_field_yaml = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: prod-box
+spec:
+  hardend: true
+"#;
+    assert!(
+        PlatformManifestV1::parse_yaml_or_json(unknown_field_yaml).is_err(),
+        "unknown field typo must be rejected by deny_unknown_fields"
+    );
+    assert!(parse_manifest_stream(unknown_field_yaml).is_err());
+
+    let conflicting_auth_yaml = r#"
+api_version: streamstudio.io/v1alpha2
+kind: RuntimePolicy
+metadata:
+  name: rt-conflict
+spec:
+  auth_idp:
+    mode: disabled
+  playback_plane:
+    auth_mode: oidc
+"#;
+    assert!(
+        parse_manifest_stream(conflicting_auth_yaml).is_err(),
+        "conflicting auth_idp.mode and playback_plane.auth_mode must fail parse"
+    );
+
+    let conflicting_dist_yaml = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: dist-conflict
+spec:
+  media_defaults:
+    distributed_chunking: false
+  distributed_transcode:
+    enabled: true
+"#;
+    assert!(
+        PlatformManifestV1::parse_yaml_or_json(conflicting_dist_yaml).is_err(),
+        "conflicting media_defaults.distributed_chunking and distributed_transcode.enabled must fail"
+    );
+}
+
+#[test]
+fn redacted_scrubs_read_replica_redis_and_profile_userinfo() {
+    let yaml = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: prod-redact
+spec:
+  metadata_store:
+    provider: postgres
+    max_connections: 32
+    read_replica_url_secret: postgres://replica_user:replica_secret@ro.db.internal:5432/vss
+  job_queue:
+    provider: redis_streams
+    endpoint: rediss://:redis_pw@redis.internal:6380/0
+  auth_idp:
+    mode: oidc
+    jwks_uri: https://client:secret@idp.example.com/.well-known/jwks.json
+  compute:
+    topology: eks
+    worker_executor: kubernetes_job
+    worker_image: ghcr.io/example/worker:v1
+    k8s_bearer_token_secret_ref: raw-inline-token-should-redact
+  storage_profiles:
+    - id: r2_edge
+      provider: r2
+      bucket: media
+      endpoint: https://key:secret_ep@acct.r2.cloudflarestorage.com
+      public_base_url: https://u:p@cdn.example.com
+      access_key_id: AKIA_RAW
+      secret_access_key: SK_RAW
+"#;
+    let parsed = PlatformManifestV1::parse_yaml_or_json(yaml).unwrap();
+    let redacted_yaml = parsed.redacted().to_yaml().unwrap();
+    for leak in [
+        "replica_secret",
+        "redis_pw",
+        "client:secret",
+        "raw-inline-token-should-redact",
+        "secret_ep",
+        "u:p@",
+        "AKIA_RAW",
+        "SK_RAW",
+    ] {
+        assert!(
+            !redacted_yaml.contains(leak),
+            "redacted manifest leaked '{leak}':\n{redacted_yaml}"
+        );
+    }
+    assert!(redacted_yaml.contains("secret://profile/r2_edge"));
 }

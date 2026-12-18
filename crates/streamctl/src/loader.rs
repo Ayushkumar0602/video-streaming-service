@@ -20,6 +20,7 @@ pub struct ManifestLoadOptions {
     pub recursive: bool,
     pub allow_private_urls: bool,
     pub env_allowlist: Vec<String>,
+    pub allow_secret_env: bool,
 }
 
 /// Loaded, validated, and topologically sorted manifest bundle ready for `diff` or `apply`.
@@ -94,18 +95,67 @@ pub fn expand_env_vars<F>(raw: &str, lookup: F) -> CliResult<String>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    expand_env_vars_with_allowlist(raw, None, lookup, None)
+    expand_env_vars_with_allowlist(raw, None, false, lookup, None)
 }
 
-fn is_env_var_allowed(name: &str, allowlist: &[String]) -> bool {
-    name.starts_with("STREAM_") || allowlist.iter().any(|allowed| allowed == name)
+fn is_sensitive_secret_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "STREAM_MASTER_KEY" | "STREAM_DATABASE_URL" | "STREAM_DATABASE__URL"
+    ) || upper.contains("__")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+}
+
+fn is_env_var_allowed(name: &str, allowlist: &[String], allow_secret_env: bool) -> CliResult<()> {
+    if is_sensitive_secret_env_name(name) {
+        let explicitly_allowlisted = allowlist.iter().any(|allowed| allowed == name);
+        if !(allow_secret_env && explicitly_allowlisted) {
+            return Err(CliError::Validation(format!(
+                "environment variable '{name}' is restricted as a sensitive secret/runtime variable; pass both `--allow-env {name}` and `--allow-secret-env` to permit it"
+            )));
+        }
+        return Ok(());
+    }
+    if name.starts_with("STREAM_MANIFEST_")
+        || name.starts_with("STREAM_PUBLIC_")
+        || allowlist.iter().any(|allowed| allowed == name)
+    {
+        return Ok(());
+    }
+    Err(CliError::Validation(format!(
+        "environment variable '{name}' is not allowlisted for manifest interpolation (only STREAM_MANIFEST_* and STREAM_PUBLIC_* variables are allowed by default; pass `--allow-env {name}` to permit it)"
+    )))
+}
+
+fn percent_encode_ascii_component(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
 }
 
 fn redact_secrets_in_str(text: &str, resolved: &[(String, String)]) -> String {
     let mut out = text.to_string();
     for (name, val) in resolved {
-        if val.len() >= 3 {
-            out = out.replace(val, &format!("[REDACTED:{name}]"));
+        if !val.is_empty() && (val.len() >= 3 || is_sensitive_secret_env_name(name)) {
+            let marker = format!("[REDACTED:{name}]");
+            out = out.replace(val, &marker);
+            let encoded = percent_encode_ascii_component(val);
+            if encoded != *val {
+                out = out.replace(&encoded, &marker);
+                let lower_encoded = encoded.to_ascii_lowercase();
+                if lower_encoded != encoded {
+                    out = out.replace(&lower_encoded, &marker);
+                }
+            }
         }
     }
     out
@@ -114,6 +164,7 @@ fn redact_secrets_in_str(text: &str, resolved: &[(String, String)]) -> String {
 fn expand_env_vars_with_allowlist<F>(
     raw: &str,
     allowlist: Option<&[String]>,
+    allow_secret_env: bool,
     mut lookup: F,
     mut resolved_out: Option<&mut Vec<(String, String)>>,
 ) -> CliResult<String>
@@ -161,11 +212,7 @@ where
             }
 
             if let Some(allowed) = allowlist {
-                if !is_env_var_allowed(name, allowed) {
-                    return Err(CliError::Validation(format!(
-                        "environment variable '{name}' is not allowlisted for manifest interpolation (only STREAM_* variables are allowed by default; pass `--allow-env {name}` to permit it)"
-                    )));
-                }
+                is_env_var_allowed(name, allowed, allow_secret_env)?;
             }
 
             let val = lookup(name).ok_or_else(|| {
@@ -227,6 +274,7 @@ pub fn load_manifest_inputs(
             recursive,
             allow_private_urls,
             env_allowlist: Vec::new(),
+            allow_secret_env: false,
         },
         stdin_content,
         |key| std::env::var(key).ok(),
@@ -262,6 +310,7 @@ where
             recursive,
             allow_private_urls,
             env_allowlist: Vec::new(),
+            allow_secret_env: false,
         },
         stdin_content,
         lookup,
@@ -310,18 +359,34 @@ where
             }
             ManifestSource::File(path) => {
                 let label = path.display().to_string();
-                let meta = fs::metadata(&path).map_err(|err| {
+                let file = fs::File::open(&path).map_err(|err| {
+                    CliError::Validation(format!("failed to open manifest '{label}': {err}"))
+                })?;
+                let meta = file.metadata().map_err(|err| {
                     CliError::Validation(format!("failed to stat manifest '{label}': {err}"))
                 })?;
+                if !meta.is_file() {
+                    return Err(CliError::Validation(format!(
+                        "manifest '{label}' is not a regular file"
+                    )));
+                }
                 if meta.len() > MAX_MANIFEST_FILE_BYTES {
                     return Err(CliError::Validation(format!(
                         "manifest '{label}' exceeds maximum allowed size of {} bytes",
                         MAX_MANIFEST_FILE_BYTES
                     )));
                 }
-                let content = fs::read_to_string(&path).map_err(|err| {
+                let mut content = String::new();
+                let mut limited = std::io::Read::take(file, MAX_MANIFEST_FILE_BYTES + 1);
+                std::io::Read::read_to_string(&mut limited, &mut content).map_err(|err| {
                     CliError::Validation(format!("failed to read manifest '{label}': {err}"))
                 })?;
+                if content.len() as u64 > MAX_MANIFEST_FILE_BYTES {
+                    return Err(CliError::Validation(format!(
+                        "manifest '{label}' exceeds maximum allowed size of {} bytes",
+                        MAX_MANIFEST_FILE_BYTES
+                    )));
+                }
                 (label, content)
             }
         };
@@ -329,6 +394,7 @@ where
         let expanded = expand_yaml_stream_ast(
             &raw,
             &options.env_allowlist,
+            options.allow_secret_env,
             &mut lookup,
             &mut resolved_secrets,
         )
@@ -381,72 +447,107 @@ where
 
 const MAX_YAML_DEPTH: usize = 32;
 const MAX_YAML_NODES: usize = 100_000;
+fn is_yaml_block_scalar_header(line_without_comment: &str) -> bool {
+    let trimmed = line_without_comment.trim_end();
+    let Some((prefix, rest)) = trimmed.rsplit_once(|c| c == '|' || c == '>') else {
+        return false;
+    };
+    let valid_prefix = prefix.is_empty()
+        || prefix.ends_with(':')
+        || prefix.ends_with('-')
+        || prefix.ends_with(char::is_whitespace);
+    if !valid_prefix {
+        return false;
+    }
+    rest.trim()
+        .chars()
+        .all(|c| matches!(c, '+' | '-') || c.is_ascii_digit())
+}
+
 fn check_yaml_alias_bomb_budget(raw: &str) -> CliResult<()> {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
-    let mut in_comment = false;
-    let mut prev_space_or_delim = true;
+    let mut block_scalar_indent: Option<usize> = None;
 
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\n' || c == '\r' {
-            in_comment = false;
-            prev_space_or_delim = true;
-            if in_double {
-                escaped = false;
+    for raw_line in raw.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let leading_spaces = line.chars().take_while(|c| *c == ' ').count();
+        if let Some(min_indent) = block_scalar_indent {
+            if line.trim().is_empty() || leading_spaces > min_indent {
+                continue;
             }
-            continue;
+            block_scalar_indent = None;
         }
-        if in_comment {
-            continue;
-        }
-        if in_single {
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    let _ = chars.next();
-                } else {
-                    in_single = false;
+
+        let mut in_comment = false;
+        let mut prev_space_or_delim = true;
+        let mut comment_start_byte: Option<usize> = None;
+        let mut chars = line.char_indices().peekable();
+        let line_started_quoted = in_single || in_double;
+
+        while let Some((idx, c)) = chars.next() {
+            if in_comment {
+                continue;
+            }
+            if in_single {
+                if c == '\'' {
+                    if chars.peek().is_some_and(|(_, nc)| *nc == '\'') {
+                        let _ = chars.next();
+                    } else {
+                        in_single = false;
+                        prev_space_or_delim = false;
+                    }
+                }
+                continue;
+            }
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_double = false;
                     prev_space_or_delim = false;
                 }
+                continue;
             }
-            continue;
+            if c == '#' && prev_space_or_delim {
+                in_comment = true;
+                comment_start_byte = Some(idx);
+                continue;
+            }
+            if prev_space_or_delim && c == '\'' {
+                in_single = true;
+                continue;
+            }
+            if prev_space_or_delim && c == '"' {
+                in_double = true;
+                continue;
+            }
+            if prev_space_or_delim && (c == '&' || c == '*') {
+                let next_is_anchor_or_alias_char = chars.peek().is_some_and(|(_, n)| {
+                    !n.is_whitespace() && !matches!(n, '[' | ']' | '{' | '}' | ',')
+                });
+                if next_is_anchor_or_alias_char {
+                    return Err(CliError::Validation(
+                        "manifest YAML anchors and aliases are not permitted in declarative manifests"
+                            .to_string(),
+                    ));
+                }
+            }
+            prev_space_or_delim = c.is_whitespace() || matches!(c, '[' | '{' | ',' | ':' | '-');
         }
+
         if in_double {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_double = false;
-                prev_space_or_delim = false;
-            }
-            continue;
+            escaped = false;
         }
-        if c == '#' && prev_space_or_delim {
-            in_comment = true;
-            continue;
-        }
-        if prev_space_or_delim && c == '\'' {
-            in_single = true;
-            continue;
-        }
-        if prev_space_or_delim && c == '"' {
-            in_double = true;
-            continue;
-        }
-        if prev_space_or_delim && (c == '&' || c == '*') {
-            let next_is_anchor_or_alias_char = chars
-                .peek()
-                .is_some_and(|n| !n.is_whitespace() && !matches!(n, '[' | ']' | '{' | '}' | ','));
-            if next_is_anchor_or_alias_char {
-                return Err(CliError::Validation(
-                    "manifest YAML anchors and aliases are not permitted in declarative manifests"
-                        .to_string(),
-                ));
+        if !line_started_quoted && !in_single && !in_double {
+            let uncommented = comment_start_byte.map_or(line, |i| &line[..i]);
+            if is_yaml_block_scalar_header(uncommented) {
+                block_scalar_indent = Some(leading_spaces);
             }
         }
-        prev_space_or_delim = c.is_whitespace() || matches!(c, '[' | '{' | ',' | ':' | '-');
     }
     Ok(())
 }
@@ -454,6 +555,7 @@ fn check_yaml_alias_bomb_budget(raw: &str) -> CliResult<()> {
 fn expand_yaml_stream_ast<F>(
     raw: &str,
     allowlist: &[String],
+    allow_secret_env: bool,
     lookup: &mut F,
     resolved_secrets: &mut Vec<(String, String)>,
 ) -> CliResult<String>
@@ -485,6 +587,7 @@ where
         let expanded_val = expand_yaml_value_ast(
             value,
             allowlist,
+            allow_secret_env,
             lookup,
             resolved_secrets,
             0,
@@ -517,6 +620,7 @@ where
 fn expand_yaml_value_ast<F>(
     value: serde_yaml::Value,
     allowlist: &[String],
+    allow_secret_env: bool,
     lookup: &mut F,
     resolved_secrets: &mut Vec<(String, String)>,
     depth: usize,
@@ -541,6 +645,7 @@ where
             let expanded = expand_env_vars_with_allowlist(
                 &s,
                 Some(allowlist),
+                allow_secret_env,
                 lookup,
                 Some(resolved_secrets),
             )?;
@@ -552,6 +657,7 @@ where
                 out.push(expand_yaml_value_ast(
                     item,
                     allowlist,
+                    allow_secret_env,
                     lookup,
                     resolved_secrets,
                     depth + 1,
@@ -574,6 +680,7 @@ where
                 let ev = expand_yaml_value_ast(
                     v,
                     allowlist,
+                    allow_secret_env,
                     lookup,
                     resolved_secrets,
                     depth + 1,
@@ -587,6 +694,7 @@ where
             let ev = expand_yaml_value_ast(
                 tagged.value,
                 allowlist,
+                allow_secret_env,
                 lookup,
                 resolved_secrets,
                 depth + 1,
@@ -1470,6 +1578,7 @@ spec:
                     "S3_ACCESS_KEY".to_string(),
                     "S3_SECRET_KEY".to_string(),
                 ],
+                allow_secret_env: false,
             },
             None,
             env_lookup(&[
@@ -1616,6 +1725,7 @@ spec:
                 recursive: false,
                 allow_private_urls: false,
                 env_allowlist: vec!["AWS_SECRET_ACCESS_KEY".into()],
+                allow_secret_env: false,
             },
             None,
             env_lookup(&[("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/SECRET")]),
@@ -1633,7 +1743,7 @@ kind: StorageProfile
 metadata:
   name: ast-test
 spec:
-  id: ${STREAM_INJECTED_ID}
+  id: ${STREAM_MANIFEST_INJECTED_ID}
   provider: r2
   bucket: media
 "#,
@@ -1644,11 +1754,13 @@ spec:
             false,
             None,
             false,
-            env_lookup(&[("STREAM_INJECTED_ID", secret_injection)]),
+            env_lookup(&[("STREAM_MANIFEST_INJECTED_ID", secret_injection)]),
         )
         .unwrap_err();
         assert!(!err.to_string().contains(secret_injection));
-        assert!(err.to_string().contains("[REDACTED:STREAM_INJECTED_ID]"));
+        assert!(err
+            .to_string()
+            .contains("[REDACTED:STREAM_MANIFEST_INJECTED_ID]"));
 
         // 3. Symlink escaping root rejected on Unix + >10 MiB file rejected.
         #[cfg(unix)]
@@ -1723,11 +1835,92 @@ spec:
         let quoted_wildcards = dir.path().join("wildcard.yaml");
         write_file(
             &quoted_wildcards,
-            "api_version: streamstudio.io/v1alpha2\nkind: TenantQuota\nmetadata:\n  name: default\n  url: https://example.com/cb?a=1&b=2\nspec:\n  tenant_id: \"*\"\n  max_storage_bytes: 1024\n",
+            "api_version: streamstudio.io/v1alpha2\nkind: TenantQuota\nmetadata:\n  name: default\n  labels:\n    url: https://example.com/cb?a=1&b=2\nspec:\n  tenant_id: \"*\"\n  max_storage_bytes: 1024\n",
         );
         let ok_wild =
             load_manifest_inputs_with_env(&[quoted_wildcards], false, None, false, env_lookup(&[]))
                 .unwrap();
         assert_eq!(ok_wild.resources.len(), 1);
+    }
+
+    #[test]
+    fn rejects_stream_master_key_interpolation_by_default_and_handles_pem_block_scalars() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. STREAM_MASTER_KEY and STREAM_DATABASE__URL are blocked by default AND even with --allow-env alone.
+        let master_exfil = dir.path().join("master.yaml");
+        write_file(
+            &master_exfil,
+            "api_version: streamstudio.io/v1alpha1\nkind: RuntimePolicy\nmetadata:\n  name: p\n  labels:\n    leak: ${STREAM_MASTER_KEY}\nspec:\n  auth_idp:\n    mode: api_key\n",
+        );
+        assert!(load_manifest_inputs_with_env(
+            std::slice::from_ref(&master_exfil),
+            false,
+            None,
+            false,
+            env_lookup(&[("STREAM_MASTER_KEY", "secret-master-key-val")]),
+        )
+        .is_err());
+
+        // Even --allow-env STREAM_MASTER_KEY without allow_secret_env is blocked.
+        assert!(load_manifest_inputs_with_options(
+            std::slice::from_ref(&master_exfil),
+            &ManifestLoadOptions {
+                env_allowlist: vec!["STREAM_MASTER_KEY".into()],
+                allow_secret_env: false,
+                ..Default::default()
+            },
+            None,
+            env_lookup(&[("STREAM_MASTER_KEY", "secret-master-key-val")]),
+        )
+        .is_err());
+
+        // Arbitrary STREAM_* vars outside STREAM_MANIFEST_* / STREAM_PUBLIC_* are rejected by default.
+        let non_manifest = dir.path().join("non-manifest.yaml");
+        write_file(
+            &non_manifest,
+            "api_version: streamstudio.io/v1alpha1\nkind: RuntimePolicy\nmetadata:\n  name: p\n  labels:\n    env: ${STREAM_RANDOM_INTERNAL_VAR}\nspec:\n  auth_idp:\n    mode: api_key\n",
+        );
+        assert!(load_manifest_inputs_with_env(
+            &[non_manifest],
+            false,
+            None,
+            false,
+            env_lookup(&[("STREAM_RANDOM_INTERNAL_VAR", "val")]),
+        )
+        .is_err());
+
+        // STREAM_PUBLIC_* and STREAM_MANIFEST_* work without extra flags, and PEM/text block scalars
+        // containing `*` or `&` characters do not falsely trigger YAML anchor/alias rejection.
+        let block_scalar_pem = dir.path().join("pem-block.yaml");
+        write_file(
+            &block_scalar_pem,
+            r#"
+api_version: streamstudio.io/v1alpha1
+kind: DispatchPolicy
+metadata:
+  name: ${STREAM_PUBLIC_CLUSTER_NAME}
+spec:
+  topology: eks
+  worker_executor: kubernetes_job
+  worker_image: ghcr.io/example/worker:v1
+  k8s_api_endpoint: https://eks.example.com:6443
+  k8s_ca_cert_pem: |
+    -----BEGIN CERTIFICATE-----
+    *leading-star &leading-amp
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A
+    -----END CERTIFICATE-----
+  max_concurrent_jobs: 2
+"#,
+        );
+        let ok_pem = load_manifest_inputs_with_env(
+            &[block_scalar_pem],
+            false,
+            None,
+            false,
+            env_lookup(&[("STREAM_PUBLIC_CLUSTER_NAME", "eks-us-east")]),
+        )
+        .unwrap();
+        assert_eq!(ok_pem.resources.len(), 1);
     }
 }

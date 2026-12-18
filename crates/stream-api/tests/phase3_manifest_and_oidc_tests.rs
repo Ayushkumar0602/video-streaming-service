@@ -1759,6 +1759,12 @@ impl MetadataStore for FailingBatchMeta {
     async fn delete_tenant_quota(&self, tenant_id: &str) -> stream_core::CoreResult<bool> {
         self.inner.delete_tenant_quota(tenant_id).await
     }
+    async fn try_acquire_maintenance_leader(
+        &self,
+        lock_key: i64,
+    ) -> stream_core::CoreResult<Option<Box<dyn stream_core::MaintenanceLockGuard>>> {
+        self.inner.try_acquire_maintenance_leader(lock_key).await
+    }
 }
 
 #[tokio::test]
@@ -3156,4 +3162,209 @@ spec:
             .mode,
         "api_key"
     );
+}
+
+#[tokio::test]
+async fn concurrent_batch_and_missing_prior_policy_compensation_safe() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig {
+        auth: AuthConfig {
+            mode: AuthMode::ApiKey,
+            api_keys: vec![ApiKeyEntry {
+                key: "admin-key-123".into(),
+                tenant_id: None,
+                roles: vec!["admin".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.storage.backend = StorageBackendKind::Local;
+    cfg.storage.local_root = dir.path().join("storage").to_string_lossy().into_owned();
+
+    let raw_meta = Arc::new(
+        SqliteMetadataStore::connect_and_migrate(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("manifest_race_comp.db").display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let failing_meta = Arc::new(FailingBatchMeta {
+        inner: Arc::clone(&raw_meta),
+        fail_upsert_runtime_policy: AtomicBool::new(false),
+        fail_save_deployment_manifest: AtomicBool::new(true),
+    });
+    let metadata: Arc<dyn MetadataStore> = failing_meta.clone();
+
+    let queue = Arc::new(SqliteJobQueue::new(raw_meta.pool().clone()));
+    let primary: Arc<dyn stream_core::StorageBackend> =
+        Arc::new(OpenDalStorage::from_config(&cfg.storage).await.unwrap());
+    let cipher: Arc<dyn stream_core::SecretCipher> = Arc::new(LocalAesGcmCipher::from_key_bytes(
+        "manifest-comp",
+        [7u8; 32],
+    ));
+    let control_bus = Arc::new(InProcessControlBus::default());
+    let mut bus_rx =
+        <InProcessControlBus as stream_core::ClusterControlBus>::subscribe(&*control_bus);
+    let resolver: Arc<dyn StorageResolver> = Arc::new(
+        ClusterStorageResolver::new(
+            StorageBackendKind::Local,
+            Arc::clone(&primary),
+            Arc::clone(&metadata),
+            Arc::clone(&cipher),
+            Some(control_bus.clone()),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+    let auth: Arc<dyn stream_core::AuthPolicy> = build_auth_policy(&cfg.auth).unwrap();
+
+    let state = AppState {
+        config: cfg.clone(),
+        storage: primary,
+        storage_resolver: resolver,
+        metadata: Arc::clone(&metadata),
+        queue,
+        auth,
+        cancellations: Arc::new(CancellationRegistry::new()),
+        control_bus,
+        runtime_policy: stream_api::RuntimePolicyCache::from_config(&cfg),
+        dispatch_bridge: Arc::new(NoopJobDispatcher),
+        capabilities: MediaCapabilities::default(),
+        diagnostics_logs: Arc::new(NoopDiagnosticsLogStore),
+        manifest_cache: Arc::new(BoundedManifestCache::default()),
+        ready_cache: Arc::new(BoundedReadyStatusCache::default()),
+        url_signer: Arc::new(NoopEdgeUrlSigner),
+        rate_limiter: Arc::new(TokenBucketRateLimiter::from_config(&cfg.server)),
+        streams_rate_limiter: Arc::new(TokenBucketRateLimiter::streams_from_config(&cfg.server)),
+        idempotency_locks: IdempotencyLockPool::default(),
+        playback_signer: AppState::build_playback_signer(&cfg.auth),
+        metrics: Arc::new(PrometheusMetricsRecorder::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+    };
+    let app = build_router(state.clone(), None);
+
+    // 1. Fresh cluster has `prior_runtime_policy == None`. Fail save_deployment_manifest AFTER
+    // runtime_policy is updated: compensation must reset runtime_policy back to config defaults
+    // AND RuntimePolicyChanged must NOT be published on failure.
+    let fail_batch_yaml = r#"
+api_version: streamstudio.io/v1alpha2
+kind: DeploymentManifest
+metadata:
+  name: initial-fail
+spec:
+  compute:
+    topology: embedded
+    worker_executor: embedded
+    max_concurrent_jobs: 2
+  metadata_store:
+    provider: sqlite
+    max_connections: 64
+  media_defaults:
+    remux_if_compatible: true
+    profiles: ["720p"]
+"#;
+    let err_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(fail_batch_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    assert!(
+        !state.runtime_policy.get().await.media.remux_if_compatible,
+        "runtime_policy in memory must reset to config default when prior_runtime_policy was None"
+    );
+    assert!(
+        !raw_meta
+            .get_runtime_policy()
+            .await
+            .unwrap()
+            .unwrap()
+            .media
+            .remux_if_compatible,
+        "runtime_policy in DB must reset to config default"
+    );
+    while let Ok(evt) = bus_rx.try_recv() {
+        assert!(
+            !matches!(evt, ClusterEvent::RuntimePolicyChanged { version: 1 }),
+            "forward RuntimePolicyChanged (version 1) must never broadcast before deployment revision commits: {evt:?}"
+        );
+    }
+
+    // 2. Concurrent leader lock held by another replica -> 409 Conflict; mismatched expected_revision -> 409 Conflict.
+    failing_meta
+        .fail_save_deployment_manifest
+        .store(false, Ordering::SeqCst);
+    let leader_guard = metadata
+        .try_acquire_maintenance_leader(0x5653_534d_414e_4946)
+        .await
+        .unwrap()
+        .expect("acquire manifest leader lock");
+    let busy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(fail_batch_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), StatusCode::CONFLICT);
+    leader_guard.release().await;
+
+    let stale_rev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?expected_revision=99")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(fail_batch_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_rev_resp.status(), StatusCode::CONFLICT);
+
+    // 3. Matching expected_revision=0 succeeds, publishes RuntimePolicyChanged after revision commit,
+    // and reports restart_required + restart_required_fields for boot-time max_connections change.
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/manifests/batch?expected_revision=0")
+                .header(header::AUTHORIZATION, "Bearer admin-key-123")
+                .body(Body::from(fail_batch_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["restart_required"], true);
+    assert!(ok_json["restart_required_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "spec.metadata_store"));
 }

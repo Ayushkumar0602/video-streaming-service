@@ -1,10 +1,10 @@
 //! Cluster-shared DB-backed [`StorageResolver`] + [`StorageProfileRegistry`] eliminating
 //! single-node split-brain across API and Worker replicas and supporting per-tenant BYOS.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -26,6 +26,7 @@ use crate::{OpenDalStorage, StorageProviderFactory};
 
 const PROFILE_ID_MAX_LEN: usize = 64;
 const LEGACY_R2_CIPHER_CONTEXT: &str = "r2_runtime:secret_access_key";
+const DEFAULT_MAX_CACHED_PROFILE_BACKENDS: usize = 128;
 
 type ValidatedProfileParts = (
     String,
@@ -99,16 +100,95 @@ struct LegacyPersistedR2State {
 }
 
 #[derive(Clone)]
-struct LoadedProfile {
+struct CachedProfileMeta {
     record: StorageProfileRecord,
     cfg: ProfileConfigJson,
-    backend: Arc<dyn StorageBackend>,
     summary: StorageProfileSummary,
+}
+
+#[derive(Clone)]
+struct CachedBackendEntry {
+    version: i64,
+    updated_at: DateTime<Utc>,
+    config_json: String,
+    encrypted_secrets_json: Option<String>,
+    backend: Arc<dyn StorageBackend>,
+}
+
+struct ProfileBackendLru {
+    max_entries: usize,
+    entries: HashMap<String, CachedBackendEntry>,
+    order: VecDeque<String>,
+}
+
+impl ProfileBackendLru {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn touch(&mut self, id: &str) {
+        self.order.retain(|existing| existing != id);
+        self.order.push_back(id.to_string());
+    }
+
+    fn get_if_fresh(&mut self, record: &StorageProfileRecord) -> Option<Arc<dyn StorageBackend>> {
+        let hit = self.entries.get(&record.id).and_then(|entry| {
+            if entry.version == record.version
+                && entry.updated_at == record.updated_at
+                && entry.config_json == record.config_json
+                && entry.encrypted_secrets_json == record.encrypted_secrets_json
+            {
+                Some(Arc::clone(&entry.backend))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() {
+            self.touch(&record.id);
+        }
+        hit
+    }
+
+    fn insert(&mut self, record: &StorageProfileRecord, backend: Arc<dyn StorageBackend>) {
+        let entry = CachedBackendEntry {
+            version: record.version,
+            updated_at: record.updated_at,
+            config_json: record.config_json.clone(),
+            encrypted_secrets_json: record.encrypted_secrets_json.clone(),
+            backend,
+        };
+        self.entries.insert(record.id.clone(), entry);
+        self.touch(&record.id);
+        while self.entries.len() > self.max_entries {
+            if let Some(evict_id) = self.order.pop_front() {
+                self.entries.remove(&evict_id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn retain_matching(&mut self, active: &BTreeMap<String, CachedProfileMeta>) {
+        self.entries.retain(|id, entry| {
+            active.get(id).is_some_and(|meta| {
+                meta.record.enabled
+                    && entry.version == meta.record.version
+                    && entry.updated_at == meta.record.updated_at
+                    && entry.config_json == meta.record.config_json
+                    && entry.encrypted_secrets_json == meta.record.encrypted_secrets_json
+            })
+        });
+        self.order.retain(|id| self.entries.contains_key(id));
+    }
 }
 
 #[derive(Default)]
 struct ClusterCache {
-    profiles: BTreeMap<String, LoadedProfile>,
+    profiles: BTreeMap<String, CachedProfileMeta>,
     global_default_id: Option<String>,
     tenant_defaults: HashMap<String, String>,
 }
@@ -124,6 +204,7 @@ pub struct ClusterStorageResolver {
     allow_plaintext_dev_secrets: bool,
     cache_initialized: AtomicBool,
     cache: RwLock<ClusterCache>,
+    backend_lru: StdMutex<ProfileBackendLru>,
 }
 
 impl ClusterStorageResolver {
@@ -150,6 +231,7 @@ impl ClusterStorageResolver {
             allow_plaintext_dev_secrets,
             cache_initialized: AtomicBool::new(false),
             cache: RwLock::new(ClusterCache::default()),
+            backend_lru: StdMutex::new(ProfileBackendLru::new(DEFAULT_MAX_CACHED_PROFILE_BACKENDS)),
         };
 
         if let Some(ref path) = legacy_r2_path {
@@ -157,6 +239,22 @@ impl ClusterStorageResolver {
         }
         resolver.sync_from_store().await?;
         Ok(resolver)
+    }
+
+    /// Configures the bounded LRU capacity of instantiated [`StorageBackend`] clients.
+    pub fn with_max_cached_backends(self, max_entries: usize) -> Self {
+        {
+            let mut lru = self.backend_lru.lock().unwrap_or_else(|p| p.into_inner());
+            lru.max_entries = max_entries.max(1);
+            while lru.entries.len() > lru.max_entries {
+                if let Some(evict_id) = lru.order.pop_front() {
+                    lru.entries.remove(&evict_id);
+                } else {
+                    break;
+                }
+            }
+        }
+        self
     }
 
     async fn migrate_legacy_r2_file(&self, path: &std::path::Path) {
@@ -428,7 +526,7 @@ impl ClusterStorageResolver {
         verified_at: Option<DateTime<Utc>>,
     ) -> CoreResult<StorageProfileRecord> {
         self.ensure_cipher_can_persist()?;
-        let (id, provider, normalized, _backend, (upload_mode, edge_delivery, signed_url_ttl_secs)) =
+        let (id, provider, normalized, backend, (upload_mode, edge_delivery, signed_url_ttl_secs)) =
             self.validate_profile_input(&input)?;
         let cfg_json = ProfileConfigJson::from_normalized(
             &normalized,
@@ -464,7 +562,15 @@ impl ClusterStorageResolver {
             created_at: now,
             updated_at: now,
         };
-        self.save_and_sync_profile(&record, expected_version).await
+        let saved = self.save_and_sync_profile(&record, expected_version).await?;
+        if saved.enabled {
+            let backend_arc: Arc<dyn StorageBackend> = Arc::new(backend);
+            self.backend_lru
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(&saved, backend_arc);
+        }
+        Ok(saved)
     }
 
     async fn save_and_sync_profile(
@@ -532,15 +638,19 @@ impl ClusterStorageResolver {
             return Ok(Arc::clone(&self.primary));
         }
 
-        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
-        if let Some(loaded) = guard.profiles.get(&normalized) {
-            if !loaded.record.enabled {
+        let meta_opt = {
+            let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            guard.profiles.get(&normalized).cloned()
+        };
+
+        if let Some(meta) = meta_opt {
+            if !meta.record.enabled {
                 return Err(CoreError::Validation(format!(
                     "storage profile '{normalized}' is disabled"
                 )));
             }
             if enforce_tenant {
-                if let Some(owner) = loaded.record.tenant_id.as_deref() {
+                if let Some(owner) = meta.record.tenant_id.as_deref() {
                     let caller = tenant_id.map(str::trim).filter(|s| !s.is_empty());
                     if caller != Some(owner) {
                         return Err(CoreError::Forbidden(format!(
@@ -549,7 +659,21 @@ impl ClusterStorageResolver {
                     }
                 }
             }
-            return Ok(Arc::clone(&loaded.backend));
+            if let Some(cached) = self
+                .backend_lru
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_if_fresh(&meta.record)
+            {
+                return Ok(cached);
+            }
+
+            let backend = self.decrypt_and_build_backend_sync(&meta)?;
+            self.backend_lru
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(&meta.record, Arc::clone(&backend));
+            return Ok(backend);
         }
 
         if normalized == "r2" {
@@ -561,6 +685,26 @@ impl ClusterStorageResolver {
         Err(CoreError::Validation(format!(
             "unsupported or unconfigured storage location '{location}' on server with default '{default_loc}'"
         )))
+    }
+
+    fn decrypt_and_build_backend_sync(
+        &self,
+        meta: &CachedProfileMeta,
+    ) -> CoreResult<Arc<dyn StorageBackend>> {
+        block_on_storage_future(async {
+            let secret_str = zeroize::Zeroizing::new(self.decrypt_profile_secret(&meta.record).await?);
+            let storage = StorageProviderFactory::build_profile_backend(
+                &meta.record.provider,
+                &meta.cfg.bucket,
+                &meta.cfg.region,
+                &meta.cfg.endpoint,
+                &meta.cfg.access_key_id,
+                secret_str.as_str(),
+                meta.cfg.public_base_url.as_deref(),
+                self.allow_private_endpoints,
+            )?;
+            Ok(Arc::new(storage) as Arc<dyn StorageBackend>)
+        })
     }
 }
 
@@ -622,10 +766,6 @@ impl StorageResolver for ClusterStorageResolver {
 
     async fn sync_from_store(&self) -> CoreResult<()> {
         let rows = self.metadata.list_storage_profiles().await?;
-        let prev_profiles: BTreeMap<String, LoadedProfile> = {
-            let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            guard.profiles.clone()
-        };
         let mut next = ClusterCache::default();
 
         for record in rows {
@@ -637,62 +777,19 @@ impl StorageResolver for ClusterStorageResolver {
                 }
             };
 
-            let reused_backend = prev_profiles.get(&record.id).and_then(|prev| {
-                if prev.record.version == record.version
-                    && prev.record.updated_at == record.updated_at
-                    && prev.record.config_json == record.config_json
-                    && prev.record.encrypted_secrets_json == record.encrypted_secrets_json
-                {
-                    Some((Arc::clone(&prev.backend), prev.cfg.clone()))
-                } else {
-                    None
-                }
-            });
-
-            let (storage_backend, effective_cfg) = match reused_backend {
-                Some((backend, prev_cfg)) => (backend, prev_cfg),
-                None => {
-                    let secret_str = match self.decrypt_profile_secret(&record).await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            warn!(profile_id = %record.id, error = %err, "failed to load storage profile secret");
-                            continue;
-                        }
-                    };
-
-                    let storage = match StorageProviderFactory::build_profile_backend(
-                        &record.provider,
-                        &cfg.bucket,
-                        &cfg.region,
-                        &cfg.endpoint,
-                        &cfg.access_key_id,
-                        &secret_str,
-                        cfg.public_base_url.as_deref(),
-                        self.allow_private_endpoints,
-                    ) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            warn!(profile_id = %record.id, error = %err, "failed constructing storage backend for profile");
-                            continue;
-                        }
-                    };
-                    (Arc::new(storage) as Arc<dyn StorageBackend>, cfg)
-                }
-            };
-
             let summary = StorageProfileSummary {
                 id: record.id.clone(),
                 tenant_id: record.tenant_id.clone(),
                 provider: record.provider.clone(),
-                bucket: Some(effective_cfg.bucket.clone()),
-                endpoint: Some(effective_cfg.endpoint.clone()),
-                region: Some(effective_cfg.region.clone()),
-                public_base_url: effective_cfg.public_base_url.clone(),
-                upload_mode: effective_cfg.upload_mode.clone(),
-                edge_delivery: effective_cfg.edge_delivery.clone(),
-                signed_url_ttl_secs: effective_cfg.signed_url_ttl_secs,
-                delete_raw_after_ready: effective_cfg.delete_raw_after_ready,
-                access_key_id_masked: Some(mask_secret(&effective_cfg.access_key_id)),
+                bucket: Some(cfg.bucket.clone()),
+                endpoint: Some(cfg.endpoint.clone()),
+                region: Some(cfg.region.clone()),
+                public_base_url: cfg.public_base_url.clone(),
+                upload_mode: cfg.upload_mode.clone(),
+                edge_delivery: cfg.edge_delivery.clone(),
+                signed_url_ttl_secs: cfg.signed_url_ttl_secs,
+                delete_raw_after_ready: cfg.delete_raw_after_ready,
+                access_key_id_masked: Some(mask_secret(&cfg.access_key_id)),
                 is_default_upload: record.is_default_upload,
                 enabled: record.enabled,
                 version: record.version,
@@ -711,15 +808,18 @@ impl StorageResolver for ClusterStorageResolver {
 
             next.profiles.insert(
                 record.id.clone(),
-                LoadedProfile {
+                CachedProfileMeta {
                     record,
-                    cfg: effective_cfg,
-                    backend: storage_backend,
+                    cfg,
                     summary,
                 },
             );
         }
 
+        {
+            let mut lru = self.backend_lru.lock().unwrap_or_else(|p| p.into_inner());
+            lru.retain_matching(&next.profiles);
+        }
         let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
         *guard = next;
         self.cache_initialized.store(true, Ordering::Release);
@@ -1186,4 +1286,34 @@ pub async fn probe_storage_roundtrip(storage: &dyn StorageBackend) -> CoreResult
         ));
     }
     Ok(started.elapsed().as_millis() as u64)
+}
+
+fn block_on_storage_future<F, T>(fut: F) -> CoreResult<T>
+where
+    F: std::future::Future<Output = CoreResult<T>> + Send,
+    T: Send,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| handle.block_on(fut));
+        }
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| {
+                        CoreError::External(format!("failed starting resolver runtime: {err}"))
+                    })?;
+                rt.block_on(fut)
+            })
+            .join()
+            .unwrap_or_else(|_| {
+                Err(CoreError::External(
+                    "storage profile lazy resolver thread panicked".into(),
+                ))
+            })
+    })
 }

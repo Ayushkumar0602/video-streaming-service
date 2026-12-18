@@ -275,25 +275,47 @@ impl RuntimeStorageResolver {
                 let json = serde_json::to_vec_pretty(&state).map_err(|err| {
                     CoreError::External(format!("failed to serialize R2 config: {err}"))
                 })?;
-                let tmp = path.with_extension("json.tmp");
-                tokio::fs::write(&tmp, &json).await.map_err(|err| {
-                    CoreError::Storage(format!(
+                let tmp_name = format!(
+                    "{}.{}.tmp",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("r2-runtime.json"),
+                    new_id()
+                );
+                let tmp = path.with_file_name(tmp_name);
+                let write_res: Result<(), std::io::Error> = {
+                    use tokio::io::AsyncWriteExt;
+                    let mut opts = tokio::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    opts.mode(0o600);
+                    match opts.open(&tmp).await {
+                        Ok(mut file) => {
+                            let res = file.write_all(&json).await;
+                            let sync_res = if res.is_ok() {
+                                file.sync_all().await
+                            } else {
+                                Ok(())
+                            };
+                            res.and(sync_res)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Err(err) = write_res {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(CoreError::Storage(format!(
                         "failed to write R2 config '{}': {err}",
                         tmp.display()
-                    ))
-                })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = std::fs::Permissions::from_mode(0o600);
-                    let _ = tokio::fs::set_permissions(&tmp, perms).await;
+                    )));
                 }
-                tokio::fs::rename(&tmp, path).await.map_err(|err| {
-                    CoreError::Storage(format!(
+                if let Err(err) = tokio::fs::rename(&tmp, path).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(CoreError::Storage(format!(
                         "failed to finalize R2 config '{}': {err}",
                         path.display()
-                    ))
-                })?;
+                    )));
+                }
             }
             None => {
                 if tokio::fs::try_exists(path).await.unwrap_or(false) {
@@ -780,5 +802,49 @@ mod tests {
         assert_eq!(cleared.active_upload_target, "local");
         assert_eq!(cleared.available_targets, vec!["local"]);
         assert!(!persist_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persist_state_enforces_0600_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let persist_path = dir.path().join("r2-runtime.json");
+        let local_op: Arc<dyn StorageBackend> = Arc::new(
+            OpenDalStorage::from_config(&stream_core::StorageConfig {
+                backend: StorageBackendKind::Local,
+                local_root: dir.path().join("storage").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let resolver = RuntimeStorageResolver::with_cipher(
+            StorageBackendKind::Local,
+            local_op,
+            Some(persist_path.clone()),
+            false,
+            false,
+            Arc::new(LocalAesGcmCipher::ephemeral_for_tests()),
+        )
+        .await;
+        resolver
+            .persist_runtime_config(Some((
+                sample_cfg("https://100f5fd4bd6ee508a3ccb4a06eb42461.r2.cloudflarestorage.com"),
+                "r2".into(),
+                None,
+            )))
+            .await
+            .unwrap();
+
+        let mode = std::fs::metadata(&persist_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "r2-runtime.json must be 0600");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(entries.is_empty(), "temp files must be cleaned up after atomic persist");
     }
 }

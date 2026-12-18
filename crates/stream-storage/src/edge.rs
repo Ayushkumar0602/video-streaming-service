@@ -62,10 +62,8 @@ impl CloudflareHmacSigner {
     }
 
     pub fn sign_at(&self, raw_url: &str, expires_at_unix: i64) -> CoreResult<String> {
+        let parsed = validate_edge_sign_url(raw_url, "CloudflareHmacSigner")?;
         let trimmed = raw_url.trim();
-        let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
-            CoreError::Validation(format!("invalid URL passed to CloudflareHmacSigner: {err}"))
-        })?;
         let canonical = match parsed.query() {
             Some(q) => format!("{}?{q}\n{expires_at_unix}", parsed.path()),
             None => format!("{}\n{expires_at_unix}", parsed.path()),
@@ -122,10 +120,17 @@ impl fmt::Debug for CloudFrontSignedUrlSigner {
 
 impl CloudFrontSignedUrlSigner {
     pub fn from_pem(key_pair_id: impl Into<String>, private_key_pem: &str) -> CoreResult<Self> {
-        let key_pair_id = key_pair_id.into();
-        if key_pair_id.trim().is_empty() {
+        let raw_id = key_pair_id.into();
+        let key_pair_id = raw_id.trim();
+        if key_pair_id.is_empty()
+            || key_pair_id.len() > 64
+            || !key_pair_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
             return Err(CoreError::Validation(
-                "CloudFront key_pair_id must not be empty".into(),
+                "CloudFront key_pair_id must be 1..=64 ASCII alphanumeric, '-', or '_' characters"
+                    .into(),
             ));
         }
         let pem = private_key_pem.trim();
@@ -137,7 +142,7 @@ impl CloudFrontSignedUrlSigner {
                 ))
             })?;
         Ok(Self {
-            key_pair_id: key_pair_id.trim().to_string(),
+            key_pair_id: key_pair_id.to_string(),
             signing_key: SigningKey::<Sha1>::new(rsa_key),
             prefix_mode: false,
         })
@@ -225,17 +230,45 @@ impl EdgeUrlSigner for CloudFrontSignedUrlSigner {
     }
 }
 
-fn policy_json(resource_url: &str, expires_at_unix: i64) -> CoreResult<String> {
-    let trimmed = resource_url.trim();
+fn validate_edge_sign_url(raw_url: &str, signer_name: &str) -> CoreResult<reqwest::Url> {
+    if raw_url.chars().any(|c| c.is_control()) {
+        return Err(CoreError::Validation(format!(
+            "{signer_name} URL contains control characters"
+        )));
+    }
+    let trimmed = raw_url.trim();
     if trimmed.is_empty()
         || trimmed.contains('"')
         || trimmed.contains('\\')
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.chars().any(|c| c.is_whitespace())
     {
-        return Err(CoreError::Validation(
-            "CloudFront policy resource URL contains invalid characters".into(),
-        ));
+        return Err(CoreError::Validation(format!(
+            "{signer_name} URL contains invalid or control characters"
+        )));
     }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
+        CoreError::Validation(format!("invalid URL passed to {signer_name}: {err}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::Validation(format!(
+            "{signer_name} URL scheme must be http or https"
+        )));
+    }
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(CoreError::Validation(format!(
+            "{signer_name} URL must not contain userinfo or fragments"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn policy_json(resource_url: &str, expires_at_unix: i64) -> CoreResult<String> {
+    let trimmed = resource_url.trim();
+    let _ = validate_edge_sign_url(trimmed, "CloudFrontSignedUrlSigner")?;
     Ok(format!(
         "{{\"Statement\":[{{\"Resource\":\"{trimmed}\",\"Condition\":{{\"DateLessThan\":{{\"AWS:EpochTime\":{expires_at_unix}}}}}}}]}}"
     ))
@@ -501,5 +534,42 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn edge_url_validation_rejects_fragments_userinfo_non_http_and_bad_key_pair_id() {
+        let hmac = CloudflareHmacSigner::new(b"0123456789abcdef0123456789abcdef").unwrap();
+        for bad_url in [
+            "https://cdn.example.com/videos/v1/seg.m4s#frag",
+            "https://user:pass@cdn.example.com/videos/v1/seg.m4s",
+            "ftp://cdn.example.com/videos/v1/seg.m4s",
+            "https://cdn.example.com/videos/v1/seg.m4s\n",
+        ] {
+            assert!(
+                hmac.sign_at(bad_url, 1_900_000_000).is_err(),
+                "HMAC signer should reject malformed URL: {bad_url}"
+            );
+        }
+
+        let mut rng = rand::thread_rng();
+        let private_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let pem = private_key
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+
+        assert!(
+            CloudFrontSignedUrlSigner::from_pem("KID&Injected=1", &pem).is_err(),
+            "CloudFront key_pair_id with query delimiter must be rejected"
+        );
+        let cf = CloudFrontSignedUrlSigner::from_pem("KTEST123", &pem).unwrap();
+        for bad_url in [
+            "https://cdn.example.com/videos/v1/master.m3u8#frag",
+            "https://user:secret@cdn.example.com/videos/v1/master.m3u8",
+            "javascript:alert(1)",
+        ] {
+            assert!(cf.sign_at(bad_url, 1_900_000_000).is_err());
+            assert!(cf.sign_prefix_at(bad_url, 1_900_000_000).is_err());
+        }
     }
 }

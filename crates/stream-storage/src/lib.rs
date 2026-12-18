@@ -280,6 +280,10 @@ fn build_s3_operator(cfg: &StorageConfig) -> CoreResult<Operator> {
         builder = builder.endpoint(endpoint);
     }
 
+    if cfg.s3_virtual_host_style {
+        builder = builder.enable_virtual_host_style();
+    }
+
     Operator::new(builder).map_err(map_opendal_err)
 }
 

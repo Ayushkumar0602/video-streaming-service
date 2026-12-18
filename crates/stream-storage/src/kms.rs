@@ -611,10 +611,32 @@ impl KmsKeyWrapper for AwsKmsHttpWrapper {
             return Ok(*cached);
         }
         let req_body = json!({
+            "KeyId": self.key_id,
             "CiphertextBlob": BASE64_STANDARD.encode(wrapped_dek),
             "EncryptionContext": { "stream_context": context },
         });
         let resp = self.call_kms("TrentService.Decrypt", &req_body).await?;
+
+        if let Some(resp_key_id) = resp
+            .get("KeyId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expected = self.key_id.trim();
+            if !expected.starts_with("alias/") {
+                let matches_expected = if expected.starts_with("arn:") {
+                    resp_key_id == expected
+                } else {
+                    resp_key_id == expected || resp_key_id.ends_with(&format!(":key/{expected}"))
+                };
+                if !matches_expected {
+                    return Err(CoreError::External(format!(
+                        "AWS KMS Decrypt KeyId mismatch: expected '{expected}', got '{resp_key_id}'"
+                    )));
+                }
+            }
+        }
 
         let mut plaintext_b64 = resp
             .get("Plaintext")

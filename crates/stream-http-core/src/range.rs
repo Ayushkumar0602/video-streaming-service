@@ -26,7 +26,7 @@ pub fn parse_http_range(header: &str, total_size: u64) -> Result<(u64, u64), Ran
         return Err(RangeError::Malformed);
     }
 
-    let spec = &trimmed[6..];
+    let spec = trimmed[6..].trim();
     if spec.is_empty() {
         return Err(RangeError::Malformed);
     }
@@ -100,4 +100,29 @@ fn parse_ascii_u64(s: &str) -> Result<u64, RangeError> {
         return Err(RangeError::Malformed);
     }
     s.parse::<u64>().map_err(|_| RangeError::Malformed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_parser_handles_ows_suffix_bounds_and_invalid_cases() {
+        assert_eq!(parse_http_range("bytes=0-3", 10), Ok((0, 3)));
+        assert_eq!(parse_http_range("bytes= 0-3", 10), Ok((0, 3)));
+        assert_eq!(parse_http_range("bytes=4-", 10), Ok((4, 9)));
+        assert_eq!(parse_http_range("bytes=-4", 10), Ok((6, 9)));
+        assert_eq!(parse_http_range("bytes=-50", 10), Ok((0, 9)));
+        assert_eq!(parse_http_range("bytes=0-999", 10), Ok((0, 9)));
+
+        assert_eq!(parse_http_range("bytes=0-0", 0), Err(RangeError::Unsatisfiable));
+        assert_eq!(parse_http_range("bytes=10-12", 10), Err(RangeError::Unsatisfiable));
+        assert_eq!(parse_http_range("bytes=5-2", 10), Err(RangeError::Unsatisfiable));
+        assert_eq!(parse_http_range("bytes=0-1, 2-3", 10), Err(RangeError::Unsatisfiable));
+        assert_eq!(parse_http_range("bytes=-0", 10), Err(RangeError::Unsatisfiable));
+
+        assert_eq!(parse_http_range("items=0-3", 10), Err(RangeError::Malformed));
+        assert_eq!(parse_http_range("bytes=-", 10), Err(RangeError::Malformed));
+        assert_eq!(parse_http_range("bytes=0-1,", 10), Err(RangeError::Malformed));
+    }
 }

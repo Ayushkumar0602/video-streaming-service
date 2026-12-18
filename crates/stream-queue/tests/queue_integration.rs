@@ -122,8 +122,8 @@ async fn job_queue_complete_heartbeat_and_fail_enforce_lease_ownership() {
     ));
 
     let job_id = queue.enqueue("vid_own", 3).await.unwrap();
-    // Claim with immediately expired lease, then extend via heartbeat so worker_b cannot steal it.
-    let claimed = queue.claim_next("worker_a", 0).await.unwrap().unwrap();
+    // Claim with an active lease and extend via heartbeat; worker_b cannot steal an active lease.
+    let claimed = queue.claim_next("worker_a", 60).await.unwrap().unwrap();
     assert_eq!(claimed.claimed_by.as_deref(), Some("worker_a"));
 
     queue.heartbeat(&job_id, "worker_a", 60).await.unwrap();
@@ -341,7 +341,7 @@ async fn job_queue_heartbeat_checked_returns_cancel_requested_when_video_deleted
     let queue = SqliteJobQueue::new(meta.pool().clone());
 
     let job_id = queue.enqueue("vid_hb_cancel", 3).await.unwrap();
-    let claimed = queue.claim_next("worker_hb", 0).await.unwrap().unwrap();
+    let claimed = queue.claim_next("worker_hb", 60).await.unwrap().unwrap();
     assert_eq!(claimed.id, job_id);
 
     let active = queue
@@ -564,7 +564,10 @@ async fn sqlite_reclaim_or_deadletter_expired_leases_recovers_and_deadletters_zo
         report.requeued[0],
         (j1.clone(), "vid_z_requeue".to_string())
     );
-    assert_eq!(report.requeued_generations.get(&j1), Some(&2));
+    assert_eq!(
+        report.requeued_generations.get(&j1),
+        Some(&(claimed1.dispatch_generation + 1))
+    );
     assert_eq!(report.dead_lettered.len(), 1);
     assert_eq!(report.dead_lettered[0].0, j2);
     assert_eq!(report.dead_lettered[0].1, "vid_z_dead");
@@ -757,4 +760,179 @@ async fn reclaim_expired_leases_bounds_lock_batch_and_uses_skip_locked() {
         .await
         .unwrap();
     assert_eq!(report.requeued.len(), 5);
+}
+
+#[tokio::test]
+async fn aba_worker_reclaim_with_same_worker_id_and_reset_attempts_rejected_by_dispatch_generation() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+    let mut asset = VideoAsset::new_vod("vid_aba", None, Some("clip.mp4".into()), None);
+    asset.status = VideoStatus::Queued;
+    meta.create_video(&asset, &test_upload("up_aba", "vid_aba", 100))
+        .await
+        .unwrap();
+    let job_id = queue.enqueue("vid_aba", 3).await.unwrap();
+
+    // Claim 1 by worker-0 -> attempt=1, dispatch_generation increments cleanly.
+    let claim1 = queue.claim_next("worker-0", 60).await.unwrap().unwrap();
+    assert_eq!(claim1.attempts, 1);
+    assert!(claim1.dispatch_generation >= 2);
+
+    // Worker-0 releases lease (decrements attempts back to 0) and then re-claims -> attempt=1 again,
+    // same worker_id = "worker-0", but HIGHER dispatch_generation!
+    queue
+        .release_lease_after_fenced(
+            &job_id,
+            "worker-0",
+            std::time::Duration::ZERO,
+            Some(claim1.attempts),
+            Some(claim1.dispatch_generation),
+        )
+        .await
+        .unwrap();
+
+    let claim2 = queue.claim_next("worker-0", 60).await.unwrap().unwrap();
+    assert_eq!(claim2.attempts, 1);
+    assert!(claim2.dispatch_generation > claim1.dispatch_generation);
+
+    // Stale worker-0 lease carrying old dispatch_generation MUST be rejected on every mutation.
+    let stale_hb = queue
+        .heartbeat_checked_fenced(
+            &job_id,
+            "worker-0",
+            60,
+            Some(claim1.attempts),
+            Some(claim1.dispatch_generation),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_hb, CoreError::Conflict(_)));
+
+    let stale_fail = queue
+        .fail_with_options_fenced(
+            &job_id,
+            "worker-0",
+            "stale failure",
+            0,
+            true,
+            Some(claim1.attempts),
+            Some(claim1.dispatch_generation),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_fail, CoreError::Conflict(_)));
+
+    let stale_complete = queue
+        .complete_fenced(
+            &job_id,
+            "worker-0",
+            Some(claim1.attempts),
+            Some(claim1.dispatch_generation),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_complete, CoreError::Conflict(_)));
+
+    // Current dispatch_generation succeeds cleanly.
+    queue
+        .complete_fenced(
+            &job_id,
+            "worker-0",
+            Some(claim2.attempts),
+            Some(claim2.dispatch_generation),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn heartbeat_checked_rejects_expired_lease_even_before_sweeper() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+    let mut asset = VideoAsset::new_vod("vid_hb_exp", None, Some("clip.mp4".into()), None);
+    asset.status = VideoStatus::Queued;
+    meta.create_video(&asset, &test_upload("up_hb_exp", "vid_hb_exp", 100))
+        .await
+        .unwrap();
+    let job_id = queue.enqueue("vid_hb_exp", 3).await.unwrap();
+    let claimed = queue.claim_next("worker-hb-exp", 0).await.unwrap().unwrap();
+
+    // Lease already expired at claim time (`lease_secs = 0`) even though sweeper hasn't run yet.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let err = queue
+        .heartbeat_checked_fenced(
+            &job_id,
+            "worker-hb-exp",
+            60,
+            Some(claimed.attempts),
+            Some(claimed.dispatch_generation),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn cancel_siblings_cancels_both_pending_and_leased_jobs() {
+    let meta = SqliteMetadataStore::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let queue = SqliteJobQueue::new(meta.pool().clone());
+    let mut asset = VideoAsset::new_vod("vid_sib", None, Some("clip.mp4".into()), None);
+    asset.status = VideoStatus::Queued;
+    meta.create_video(&asset, &test_upload("up_sib", "vid_sib", 100))
+        .await
+        .unwrap();
+    meta.transition_video_status("vid_sib", VideoStatus::Processing, None, None)
+        .await
+        .unwrap();
+    let parent_id = queue.enqueue("vid_sib", 2).await.unwrap();
+    let parent = queue.claim_job_by_id(&parent_id, "split-w", 60).await.unwrap().unwrap();
+    let children = queue
+        .enqueue_chunk_fanout(
+            &parent.id,
+            "split-w",
+            parent.attempts,
+            None,
+            &[
+                stream_core::ChunkFanoutItem {
+                    chunk_index: 0,
+                    chunk_source_key: "videos/vid_sib/tmp_chunks/c0.mp4".into(),
+                    chunk_meta_json: "{}".into(),
+                },
+                stream_core::ChunkFanoutItem {
+                    chunk_index: 1,
+                    chunk_source_key: "videos/vid_sib/tmp_chunks/c1.mp4".into(),
+                    chunk_meta_json: "{}".into(),
+                },
+                stream_core::ChunkFanoutItem {
+                    chunk_index: 2,
+                    chunk_source_key: "videos/vid_sib/tmp_chunks/c2.mp4".into(),
+                    chunk_meta_json: "{}".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Claim chunk 0 AND chunk 1, leave chunk 2 pending. Non-retryably fail chunk 0.
+    let c0 = queue.claim_job_by_id(&children[0].id, "w0", 60).await.unwrap().unwrap();
+    let _c1 = queue.claim_job_by_id(&children[1].id, "w1", 60).await.unwrap().unwrap();
+    queue
+        .fail_with_options(&c0.id, "w0", "fatal chunk error", 0, false)
+        .await
+        .unwrap();
+
+    for sib in [&children[1], &children[2]] {
+        let status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?1")
+            .bind(&sib.id)
+            .fetch_one(meta.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled", "sibling {} must be cancelled even when leased", sib.id);
+    }
 }

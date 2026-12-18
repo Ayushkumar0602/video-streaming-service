@@ -1585,8 +1585,44 @@ impl JobQueue for BrokerBackedJobQueue {
             .await
     }
 
+    async fn heartbeat_checked_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<HeartbeatOutcome> {
+        self.durable
+            .heartbeat_checked_fenced(
+                job_id,
+                worker_id,
+                lease_secs,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
+            .await
+    }
+
     async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
-        self.durable.complete(job_id, worker_id).await?;
+        self.complete_fenced(job_id, worker_id, None, None).await
+    }
+
+    async fn complete_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.durable
+            .complete_fenced(
+                job_id,
+                worker_id,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
+            .await?;
         let receipt = self
             .pending_acks
             .lock()
@@ -1617,8 +1653,30 @@ impl JobQueue for BrokerBackedJobQueue {
         retry_after_secs: i64,
         retryable: bool,
     ) -> CoreResult<()> {
+        self.fail_with_options_fenced(job_id, worker_id, error, retry_after_secs, retryable, None, None)
+            .await
+    }
+
+    async fn fail_with_options_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
         self.durable
-            .fail_with_options(job_id, worker_id, error, retry_after_secs, retryable)
+            .fail_with_options_fenced(
+                job_id,
+                worker_id,
+                error,
+                retry_after_secs,
+                retryable,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
             .await?;
         let receipt = self
             .pending_acks
@@ -1632,17 +1690,8 @@ impl JobQueue for BrokerBackedJobQueue {
     }
 
     async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
-        self.durable.release_lease(job_id, worker_id).await?;
-        let receipt = self
-            .pending_acks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(job_id);
-        if let Some(receipt) = receipt {
-            self.ack_best_effort(job_id, &receipt).await;
-        }
-        self.wake.notify_one();
-        Ok(())
+        self.release_lease_after_fenced(job_id, worker_id, Duration::ZERO, None, None)
+            .await
     }
 
     async fn release_lease_after(
@@ -1651,8 +1700,26 @@ impl JobQueue for BrokerBackedJobQueue {
         worker_id: &str,
         delay: Duration,
     ) -> CoreResult<()> {
+        self.release_lease_after_fenced(job_id, worker_id, delay, None, None)
+            .await
+    }
+
+    async fn release_lease_after_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: Duration,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
         self.durable
-            .release_lease_after(job_id, worker_id, delay)
+            .release_lease_after_fenced(
+                job_id,
+                worker_id,
+                delay,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
             .await?;
         let receipt = self
             .pending_acks
@@ -1747,12 +1814,33 @@ impl JobQueue for BrokerBackedJobQueue {
         parent_meta_json: Option<&str>,
         chunks: &[ChunkFanoutItem],
     ) -> CoreResult<Vec<TranscodeJob>> {
+        self.enqueue_chunk_fanout_fenced(
+            parent_job_id,
+            worker_id,
+            expected_attempt,
+            None,
+            parent_meta_json,
+            chunks,
+        )
+        .await
+    }
+
+    async fn enqueue_chunk_fanout_fenced(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        expected_dispatch_generation: Option<u32>,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
         let created = self
             .durable
-            .enqueue_chunk_fanout(
+            .enqueue_chunk_fanout_fenced(
                 parent_job_id,
                 worker_id,
                 expected_attempt,
+                expected_dispatch_generation,
                 parent_meta_json,
                 chunks,
             )
@@ -1789,12 +1877,31 @@ impl JobQueue for BrokerBackedJobQueue {
         expected_attempt: u32,
         chunk_meta_json: &str,
     ) -> CoreResult<Option<TranscodeJob>> {
+        self.try_complete_chunk_and_enqueue_stitch_fenced(
+            chunk_job_id,
+            worker_id,
+            expected_attempt,
+            None,
+            chunk_meta_json,
+        )
+        .await
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch_fenced(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        expected_dispatch_generation: Option<u32>,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
         let stitch_opt = self
             .durable
-            .try_complete_chunk_and_enqueue_stitch(
+            .try_complete_chunk_and_enqueue_stitch_fenced(
                 chunk_job_id,
                 worker_id,
                 expected_attempt,
+                expected_dispatch_generation,
                 chunk_meta_json,
             )
             .await?;

@@ -303,12 +303,13 @@ impl JobQueue for SqliteJobQueue {
                 "UPDATE jobs
                  SET status = 'leased',
                      attempts = attempts + 1,
+                     dispatch_generation = dispatch_generation + 1,
                      claimed_by = ?1,
                      lease_expires_at = ?2,
                      updated_at = ?3
                  WHERE id = ?4
                  RETURNING id, video_id, source_key, attempts, max_attempts,
-                           claimed_by, lease_expires_at, next_run_at, last_error,
+                           dispatch_generation, claimed_by, lease_expires_at, next_run_at, last_error,
                            parent_job_id, job_kind, chunk_index, chunk_meta_json,
                            created_at, updated_at",
             )
@@ -362,6 +363,7 @@ impl JobQueue for SqliteJobQueue {
             "UPDATE jobs
              SET status = 'leased',
                  attempts = attempts + 1,
+                 dispatch_generation = dispatch_generation + 1,
                  claimed_by = ?1,
                  lease_expires_at = ?2,
                  updated_at = ?3
@@ -375,7 +377,7 @@ impl JobQueue for SqliteJobQueue {
                    OR (status = 'leased' AND lease_expires_at <= ?3)
                )
              RETURNING id, video_id, source_key, attempts, max_attempts,
-                       claimed_by, lease_expires_at, next_run_at, last_error,
+                       dispatch_generation, claimed_by, lease_expires_at, next_run_at, last_error,
                        parent_job_id, job_kind, chunk_index, chunk_meta_json,
                        created_at, updated_at",
         )
@@ -395,7 +397,7 @@ impl JobQueue for SqliteJobQueue {
     async fn get_job(&self, job_id: &str) -> CoreResult<Option<TranscodeJob>> {
         validate_non_empty(job_id, "job_id")?;
         let row = sqlx::query(
-            "SELECT id, video_id, source_key, attempts, max_attempts,
+            "SELECT id, video_id, source_key, attempts, max_attempts, dispatch_generation,
                     claimed_by, lease_expires_at, next_run_at, last_error,
                     parent_job_id, job_kind, chunk_index, chunk_meta_json,
                     created_at, updated_at
@@ -420,6 +422,219 @@ impl JobQueue for SqliteJobQueue {
         worker_id: &str,
         lease_secs: i64,
     ) -> CoreResult<HeartbeatOutcome> {
+        self.heartbeat_checked_inner(job_id, worker_id, lease_secs, None, None)
+            .await
+    }
+
+    async fn heartbeat_checked_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<HeartbeatOutcome> {
+        self.heartbeat_checked_inner(
+            job_id,
+            worker_id,
+            lease_secs,
+            expected_attempt,
+            expected_dispatch_generation,
+        )
+        .await
+    }
+
+    async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.complete_inner(job_id, worker_id, None, None).await
+    }
+
+    async fn complete_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.complete_inner(
+            job_id,
+            worker_id,
+            expected_attempt,
+            expected_dispatch_generation,
+        )
+        .await
+    }
+
+    async fn fail(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> CoreResult<()> {
+        self.fail_with_options(job_id, worker_id, error, retry_after_secs, true)
+            .await
+    }
+
+    async fn fail_with_options(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+    ) -> CoreResult<()> {
+        self.fail_with_options_inner(job_id, worker_id, error, retry_after_secs, retryable, None, None)
+            .await
+    }
+
+    async fn fail_with_options_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.fail_with_options_inner(
+            job_id,
+            worker_id,
+            error,
+            retry_after_secs,
+            retryable,
+            expected_attempt,
+            expected_dispatch_generation,
+        )
+        .await
+    }
+
+    async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+        self.release_lease_with_delay(job_id, worker_id, std::time::Duration::ZERO, None, None)
+            .await
+    }
+
+    async fn release_lease_after(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: std::time::Duration,
+    ) -> CoreResult<()> {
+        self.release_lease_with_delay(job_id, worker_id, delay, None, None)
+            .await
+    }
+
+    async fn release_lease_after_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: std::time::Duration,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.release_lease_with_delay(
+            job_id,
+            worker_id,
+            delay,
+            expected_attempt,
+            expected_dispatch_generation,
+        )
+        .await
+    }
+
+    async fn reclaim_or_deadletter_expired_leases(
+        &self,
+        now: DateTime<Utc>,
+        retry_after_secs: i64,
+    ) -> CoreResult<ExpiredLeaseSweepReport> {
+        self.reclaim_or_deadletter_expired_leases_inner(now, retry_after_secs)
+            .await
+    }
+
+    async fn enqueue_chunk_fanout(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
+        self.enqueue_chunk_fanout_inner(
+            parent_job_id,
+            worker_id,
+            expected_attempt,
+            None,
+            parent_meta_json,
+            chunks,
+        )
+        .await
+    }
+
+    async fn enqueue_chunk_fanout_fenced(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        expected_dispatch_generation: Option<u32>,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
+        self.enqueue_chunk_fanout_inner(
+            parent_job_id,
+            worker_id,
+            expected_attempt,
+            expected_dispatch_generation,
+            parent_meta_json,
+            chunks,
+        )
+        .await
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        self.try_complete_chunk_and_enqueue_stitch_inner(
+            chunk_job_id,
+            worker_id,
+            expected_attempt,
+            None,
+            chunk_meta_json,
+        )
+        .await
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch_fenced(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        expected_dispatch_generation: Option<u32>,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        self.try_complete_chunk_and_enqueue_stitch_inner(
+            chunk_job_id,
+            worker_id,
+            expected_attempt,
+            expected_dispatch_generation,
+            chunk_meta_json,
+        )
+        .await
+    }
+}
+
+impl SqliteJobQueue {
+    async fn heartbeat_checked_inner(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<HeartbeatOutcome> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
@@ -432,12 +647,20 @@ impl JobQueue for SqliteJobQueue {
                 "UPDATE jobs
                  SET lease_expires_at = ?1,
                      updated_at = ?2
-                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4",
+                 WHERE id = ?3
+                   AND status = 'leased'
+                   AND claimed_by = ?4
+                   AND lease_expires_at IS NOT NULL
+                   AND lease_expires_at > ?2
+                   AND (?5 IS NULL OR attempts = ?5)
+                   AND (?6 IS NULL OR dispatch_generation = ?6)",
             )
             .bind(&lease_expires_ts)
             .bind(&now_ts)
             .bind(job_id)
             .bind(worker_id)
+            .bind(expected_attempt.map(i64::from))
+            .bind(expected_dispatch_generation.map(i64::from))
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
@@ -477,7 +700,13 @@ impl JobQueue for SqliteJobQueue {
         }
     }
 
-    async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
+    async fn complete_inner(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
@@ -489,11 +718,17 @@ impl JobQueue for SqliteJobQueue {
                  SET status = 'completed',
                      lease_expires_at = NULL,
                      updated_at = ?1
-                 WHERE id = ?2 AND status = 'leased' AND claimed_by = ?3",
+                 WHERE id = ?2
+                   AND status = 'leased'
+                   AND claimed_by = ?3
+                   AND (?4 IS NULL OR attempts = ?4)
+                   AND (?5 IS NULL OR dispatch_generation = ?5)",
             )
             .bind(&now_ts)
             .bind(job_id)
             .bind(worker_id)
+            .bind(expected_attempt.map(i64::from))
+            .bind(expected_dispatch_generation.map(i64::from))
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
@@ -519,31 +754,24 @@ impl JobQueue for SqliteJobQueue {
         }
     }
 
-    async fn fail(
-        &self,
-        job_id: &str,
-        worker_id: &str,
-        error: &str,
-        retry_after_secs: i64,
-    ) -> CoreResult<()> {
-        self.fail_with_options(job_id, worker_id, error, retry_after_secs, true)
-            .await
-    }
-
-    async fn fail_with_options(
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_with_options_inner(
         &self,
         job_id: &str,
         worker_id: &str,
         error: &str,
         retry_after_secs: i64,
         retryable: bool,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
     ) -> CoreResult<()> {
         validate_non_empty(worker_id, "worker_id")?;
 
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
             let row = sqlx::query(
-                "SELECT status, claimed_by, attempts, max_attempts, parent_job_id FROM jobs WHERE id = ?1",
+                "SELECT status, claimed_by, attempts, max_attempts, dispatch_generation, parent_job_id
+                 FROM jobs WHERE id = ?1",
             )
             .bind(job_id)
             .fetch_optional(tx.conn())
@@ -553,13 +781,22 @@ impl JobQueue for SqliteJobQueue {
 
             let status: String = row.try_get("status").map_err(map_sqlx_err)?;
             let claimed_by: Option<String> = row.try_get("claimed_by").map_err(map_sqlx_err)?;
-            if status != "leased" || claimed_by.as_deref() != Some(worker_id) {
+            let attempts: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
+            let dispatch_generation: i64 =
+                row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
+            let attempt_mismatch = expected_attempt.is_some_and(|exp| attempts != i64::from(exp));
+            let gen_mismatch = expected_dispatch_generation
+                .is_some_and(|exp| dispatch_generation != i64::from(exp));
+            if status != "leased"
+                || claimed_by.as_deref() != Some(worker_id)
+                || attempt_mismatch
+                || gen_mismatch
+            {
                 return Err(CoreError::Conflict(format!(
-                    "job '{job_id}' cannot be failed by '{worker_id}' (status={status}, claimed_by={claimed_by:?})"
+                    "job '{job_id}' cannot be failed by '{worker_id}' (status={status}, claimed_by={claimed_by:?}, attempts={attempts}, dispatch_generation={dispatch_generation})"
                 )));
             }
 
-            let attempts: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
             let max_attempts: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
             let parent_job_id: Option<String> = row.try_get("parent_job_id").map_err(map_sqlx_err)?;
 
@@ -574,7 +811,7 @@ impl JobQueue for SqliteJobQueue {
                 ("dead", now_ts.clone())
             };
 
-            sqlx::query(
+            let updated = sqlx::query(
                 "UPDATE jobs
                  SET status = ?1,
                      last_error = ?2,
@@ -582,7 +819,11 @@ impl JobQueue for SqliteJobQueue {
                      lease_expires_at = NULL,
                      next_run_at = ?3,
                      updated_at = ?4
-                 WHERE id = ?5 AND status = 'leased' AND claimed_by = ?6",
+                 WHERE id = ?5
+                   AND status = 'leased'
+                   AND claimed_by = ?6
+                   AND (?7 IS NULL OR attempts = ?7)
+                   AND (?8 IS NULL OR dispatch_generation = ?8)",
             )
             .bind(next_status)
             .bind(error)
@@ -590,18 +831,27 @@ impl JobQueue for SqliteJobQueue {
             .bind(&now_ts)
             .bind(job_id)
             .bind(worker_id)
+            .bind(expected_attempt.map(i64::from))
+            .bind(expected_dispatch_generation.map(i64::from))
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
+            if updated.rows_affected() != 1 {
+                return Err(CoreError::Conflict(format!(
+                    "job '{job_id}' lease changed concurrently during fail"
+                )));
+            }
 
             if next_status == "dead" {
                 if let Some(ref pid) = parent_job_id {
                     sqlx::query(
                         "UPDATE jobs
                          SET status = 'cancelled',
+                             claimed_by = NULL,
+                             lease_expires_at = NULL,
                              last_error = COALESCE(last_error, 'sibling distributed job dead-lettered'),
                              updated_at = ?1
-                         WHERE parent_job_id = ?2 AND status = 'pending' AND id != ?3",
+                         WHERE parent_job_id = ?2 AND status IN ('pending', 'leased') AND id != ?3",
                     )
                     .bind(&now_ts)
                     .bind(pid)
@@ -636,35 +886,12 @@ impl JobQueue for SqliteJobQueue {
         }
     }
 
-    async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
-        self.release_lease_with_delay(job_id, worker_id, std::time::Duration::ZERO)
-            .await
-    }
-
-    async fn release_lease_after(
-        &self,
-        job_id: &str,
-        worker_id: &str,
-        delay: std::time::Duration,
-    ) -> CoreResult<()> {
-        self.release_lease_with_delay(job_id, worker_id, delay)
-            .await
-    }
-
-    async fn reclaim_or_deadletter_expired_leases(
-        &self,
-        now: DateTime<Utc>,
-        retry_after_secs: i64,
-    ) -> CoreResult<ExpiredLeaseSweepReport> {
-        self.reclaim_or_deadletter_expired_leases_inner(now, retry_after_secs)
-            .await
-    }
-
-    async fn enqueue_chunk_fanout(
+    async fn enqueue_chunk_fanout_inner(
         &self,
         parent_job_id: &str,
         worker_id: &str,
         expected_attempt: u32,
+        expected_dispatch_generation: Option<u32>,
         parent_meta_json: Option<&str>,
         chunks: &[ChunkFanoutItem],
     ) -> CoreResult<Vec<TranscodeJob>> {
@@ -680,7 +907,7 @@ impl JobQueue for SqliteJobQueue {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let res = async {
             let parent_row = sqlx::query(
-                "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts, j.job_kind, v.status AS video_status
+                "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts, j.dispatch_generation, j.job_kind, v.status AS video_status
                  FROM jobs j
                  INNER JOIN videos v ON v.id = j.video_id
                  WHERE j.id = ?1",
@@ -695,16 +922,21 @@ impl JobQueue for SqliteJobQueue {
             let claimed_by: Option<String> = parent_row.try_get("claimed_by").map_err(map_sqlx_err)?;
             let attempts_raw: i64 = parent_row.try_get("attempts").map_err(map_sqlx_err)?;
             let max_attempts_raw: i64 = parent_row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let dispatch_generation_raw: i64 =
+                parent_row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
             let job_kind: String = parent_row.try_get("job_kind").map_err(map_sqlx_err)?;
             let video_id: String = parent_row.try_get("video_id").map_err(map_sqlx_err)?;
             let video_status: String = parent_row.try_get("video_status").map_err(map_sqlx_err)?;
+            let gen_mismatch = expected_dispatch_generation
+                .is_some_and(|exp| dispatch_generation_raw != i64::from(exp));
 
             if status != "leased"
                 || claimed_by.as_deref() != Some(worker_id)
                 || attempts_raw != i64::from(expected_attempt)
+                || gen_mismatch
             {
                 return Err(CoreError::Conflict(format!(
-                    "parent job '{parent_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt} (status={status}, claimed_by={claimed_by:?}, attempts={attempts_raw})"
+                    "parent job '{parent_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt} (status={status}, claimed_by={claimed_by:?}, attempts={attempts_raw}, dispatch_generation={dispatch_generation_raw})"
                 )));
             }
             if !matches!(job_kind.as_str(), "full" | "split") {
@@ -729,13 +961,18 @@ impl JobQueue for SqliteJobQueue {
                      lease_expires_at = NULL,
                      chunk_meta_json = COALESCE(?1, chunk_meta_json),
                      updated_at = ?2
-                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4 AND attempts = ?5",
+                 WHERE id = ?3
+                   AND status = 'leased'
+                   AND claimed_by = ?4
+                   AND attempts = ?5
+                   AND (?6 IS NULL OR dispatch_generation = ?6)",
             )
             .bind(parent_meta_json)
             .bind(&now_ts)
             .bind(parent_job_id)
             .bind(worker_id)
             .bind(i64::from(expected_attempt))
+            .bind(expected_dispatch_generation.map(i64::from))
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
@@ -761,7 +998,7 @@ impl JobQueue for SqliteJobQueue {
                         ?5, ?5
                     )
                     RETURNING id, video_id, source_key, attempts, max_attempts,
-                              claimed_by, lease_expires_at, next_run_at, last_error,
+                              dispatch_generation, claimed_by, lease_expires_at, next_run_at, last_error,
                               parent_job_id, job_kind, chunk_index, chunk_meta_json,
                               created_at, updated_at",
                 )
@@ -794,11 +1031,12 @@ impl JobQueue for SqliteJobQueue {
         }
     }
 
-    async fn try_complete_chunk_and_enqueue_stitch(
+    async fn try_complete_chunk_and_enqueue_stitch_inner(
         &self,
         chunk_job_id: &str,
         worker_id: &str,
         expected_attempt: u32,
+        expected_dispatch_generation: Option<u32>,
         chunk_meta_json: &str,
     ) -> CoreResult<Option<TranscodeJob>> {
         validate_non_empty(chunk_job_id, "chunk_job_id")?;
@@ -813,7 +1051,7 @@ impl JobQueue for SqliteJobQueue {
         let res = async {
             let chunk_row = sqlx::query(
                 "SELECT j.video_id, j.status, j.claimed_by, j.attempts, j.max_attempts,
-                        j.parent_job_id, j.job_kind, j.chunk_index, v.status AS video_status
+                        j.dispatch_generation, j.parent_job_id, j.job_kind, j.chunk_index, v.status AS video_status
                  FROM jobs j
                  INNER JOIN videos v ON v.id = j.video_id
                  WHERE j.id = ?1",
@@ -828,18 +1066,23 @@ impl JobQueue for SqliteJobQueue {
             let claimed_by: Option<String> = chunk_row.try_get("claimed_by").map_err(map_sqlx_err)?;
             let attempts_raw: i64 = chunk_row.try_get("attempts").map_err(map_sqlx_err)?;
             let max_attempts_raw: i64 = chunk_row.try_get("max_attempts").map_err(map_sqlx_err)?;
+            let dispatch_generation_raw: i64 =
+                chunk_row.try_get("dispatch_generation").map_err(map_sqlx_err)?;
             let job_kind: String = chunk_row.try_get("job_kind").map_err(map_sqlx_err)?;
             let parent_job_id: Option<String> =
                 chunk_row.try_get("parent_job_id").map_err(map_sqlx_err)?;
             let video_id: String = chunk_row.try_get("video_id").map_err(map_sqlx_err)?;
             let video_status: String = chunk_row.try_get("video_status").map_err(map_sqlx_err)?;
+            let gen_mismatch = expected_dispatch_generation
+                .is_some_and(|exp| dispatch_generation_raw != i64::from(exp));
 
             if status != "leased"
                 || claimed_by.as_deref() != Some(worker_id)
                 || attempts_raw != i64::from(expected_attempt)
+                || gen_mismatch
             {
                 return Err(CoreError::Conflict(format!(
-                    "chunk job '{chunk_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt} (status={status}, claimed_by={claimed_by:?}, attempts={attempts_raw})"
+                    "chunk job '{chunk_job_id}' lease mismatch for worker '{worker_id}' attempt {expected_attempt} (status={status}, claimed_by={claimed_by:?}, attempts={attempts_raw}, dispatch_generation={dispatch_generation_raw})"
                 )));
             }
             if job_kind != "chunk" {
@@ -860,13 +1103,19 @@ impl JobQueue for SqliteJobQueue {
                      lease_expires_at = NULL,
                      chunk_meta_json = ?1,
                      updated_at = ?2
-                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4 AND attempts = ?5 AND job_kind = 'chunk'",
+                 WHERE id = ?3
+                   AND status = 'leased'
+                   AND claimed_by = ?4
+                   AND attempts = ?5
+                   AND (?6 IS NULL OR dispatch_generation = ?6)
+                   AND job_kind = 'chunk'",
             )
             .bind(chunk_meta_json)
             .bind(&now_ts)
             .bind(chunk_job_id)
             .bind(worker_id)
             .bind(i64::from(expected_attempt))
+            .bind(expected_dispatch_generation.map(i64::from))
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
@@ -995,7 +1244,7 @@ impl JobQueue for SqliteJobQueue {
                 )
                 ON CONFLICT (parent_job_id) WHERE job_kind = 'stitch' AND parent_job_id IS NOT NULL DO NOTHING
                 RETURNING id, video_id, source_key, attempts, max_attempts,
-                          claimed_by, lease_expires_at, next_run_at, last_error,
+                          dispatch_generation, claimed_by, lease_expires_at, next_run_at, last_error,
                           parent_job_id, job_kind, chunk_index, chunk_meta_json,
                           created_at, updated_at",
             )
@@ -1033,6 +1282,8 @@ impl SqliteJobQueue {
         job_id: &str,
         worker_id: &str,
         delay: std::time::Duration,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
     ) -> CoreResult<()> {
         validate_non_empty(worker_id, "worker_id")?;
 
@@ -1051,16 +1302,23 @@ impl SqliteJobQueue {
                 "UPDATE jobs
                  SET status = 'pending',
                      attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                     dispatch_generation = dispatch_generation + 1,
                      claimed_by = NULL,
                      lease_expires_at = NULL,
                      next_run_at = ?1,
                      updated_at = ?2
-                 WHERE id = ?3 AND status = 'leased' AND claimed_by = ?4",
+                 WHERE id = ?3
+                   AND status = 'leased'
+                   AND claimed_by = ?4
+                   AND (?5 IS NULL OR attempts = ?5)
+                   AND (?6 IS NULL OR dispatch_generation = ?6)",
             )
             .bind(&next_run_ts)
             .bind(&now_ts)
             .bind(job_id)
             .bind(worker_id)
+            .bind(expected_attempt.map(i64::from))
+            .bind(expected_dispatch_generation.map(i64::from))
             .execute(tx.conn())
             .await
             .map_err(map_sqlx_err)?;
@@ -1261,9 +1519,11 @@ impl SqliteJobQueue {
                             sqlx::query(
                                 "UPDATE jobs
                                  SET status = 'cancelled',
+                                     claimed_by = NULL,
+                                     lease_expires_at = NULL,
                                      last_error = COALESCE(last_error, 'sibling distributed job dead-lettered'),
                                      updated_at = ?1
-                                 WHERE parent_job_id = ?2 AND status = 'pending' AND id != ?3",
+                                 WHERE parent_job_id = ?2 AND status IN ('pending', 'leased') AND id != ?3",
                             )
                             .bind(&now_ts)
                             .bind(pid)
@@ -1314,11 +1574,11 @@ impl ImmediateTx {
 
     async fn commit(mut self) -> CoreResult<()> {
         let mut conn = self.conn.take().expect("transaction already finalized");
-        sqlx::query("COMMIT")
-            .execute(&mut *conn)
-            .await
-            .map(|_| ())
-            .map_err(map_sqlx_err)
+        if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(map_sqlx_err(err));
+        }
+        Ok(())
     }
 
     async fn rollback(mut self) {
@@ -1414,6 +1674,9 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> CoreError {
 fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {
     let attempts_raw: i64 = row.try_get("attempts").map_err(map_sqlx_err)?;
     let max_attempts_raw: i64 = row.try_get("max_attempts").map_err(map_sqlx_err)?;
+    let dispatch_generation_raw: i64 = row
+        .try_get("dispatch_generation")
+        .map_err(map_sqlx_err)?;
     let lease_expires_at_raw: Option<String> =
         row.try_get("lease_expires_at").map_err(map_sqlx_err)?;
     let next_run_at_raw: String = row.try_get("next_run_at").map_err(map_sqlx_err)?;
@@ -1435,6 +1698,7 @@ fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {
         source_key: row.try_get("source_key").map_err(map_sqlx_err)?,
         attempts: i64_to_u32(attempts_raw, "attempts")?,
         max_attempts: i64_to_u32(max_attempts_raw, "max_attempts")?,
+        dispatch_generation: i64_to_u32(dispatch_generation_raw, "dispatch_generation")?,
         claimed_by: row.try_get("claimed_by").map_err(map_sqlx_err)?,
         lease_expires_at: lease_expires_at_raw
             .as_deref()
@@ -1449,4 +1713,51 @@ fn row_to_transcode_job(row: &SqliteRow) -> CoreResult<TranscodeJob> {
         created_at: from_sqlite_ts(&created_at_raw, "created_at")?,
         updated_at: from_sqlite_ts(&updated_at_raw, "updated_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImmediateTx;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn immediate_tx_rolls_back_instead_of_leaking_connection_on_commit_error() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE parents (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE children (
+                id INTEGER PRIMARY KEY,
+                parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut tx = ImmediateTx::begin(&pool).await.unwrap();
+        sqlx::query("INSERT INTO children (id, parent_id) VALUES (1, 999)")
+            .execute(tx.conn())
+            .await
+            .unwrap();
+        assert!(
+            tx.commit().await.is_err(),
+            "deferred FK constraint must fail COMMIT"
+        );
+
+        let tx2 = ImmediateTx::begin(&pool).await.expect(
+            "pooled connection must be rolled back on COMMIT failure so subsequent BEGIN IMMEDIATE succeeds",
+        );
+        tx2.rollback().await;
+    }
 }

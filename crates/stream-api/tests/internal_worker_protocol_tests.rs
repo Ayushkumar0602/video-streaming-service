@@ -1010,6 +1010,7 @@ async fn http_worker_rejects_tampered_tokens_and_object_traversal() {
             exp_unix: Utc::now().timestamp() + 300,
             worker_id: None,
             attempt: None,
+            dispatch_generation: None,
         },
     )
     .unwrap();
@@ -1224,12 +1225,50 @@ impl JobQueue for FailingOnceQueue {
             .heartbeat_checked(job_id, worker_id, lease_secs)
             .await
     }
+    async fn heartbeat_checked_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<HeartbeatOutcome> {
+        self.inner
+            .heartbeat_checked_fenced(
+                job_id,
+                worker_id,
+                lease_secs,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
+            .await
+    }
     async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
         self.complete_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_next_complete.swap(false, Ordering::SeqCst) {
             return Err(CoreError::Database("simulated transient DB failure".into()));
         }
         self.inner.complete(job_id, worker_id).await
+    }
+    async fn complete_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.complete_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_complete.swap(false, Ordering::SeqCst) {
+            return Err(CoreError::Database("simulated transient DB failure".into()));
+        }
+        self.inner
+            .complete_fenced(
+                job_id,
+                worker_id,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
+            .await
     }
     async fn fail(
         &self,
@@ -1254,6 +1293,28 @@ impl JobQueue for FailingOnceQueue {
             .fail_with_options(job_id, worker_id, error, retry_after_secs, retryable)
             .await
     }
+    async fn fail_with_options_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.inner
+            .fail_with_options_fenced(
+                job_id,
+                worker_id,
+                error,
+                retry_after_secs,
+                retryable,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
+            .await
+    }
     async fn release_lease(&self, job_id: &str, worker_id: &str) -> CoreResult<()> {
         self.inner.release_lease(job_id, worker_id).await
     }
@@ -1265,6 +1326,24 @@ impl JobQueue for FailingOnceQueue {
     ) -> CoreResult<()> {
         self.inner
             .release_lease_after(job_id, worker_id, delay)
+            .await
+    }
+    async fn release_lease_after_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: std::time::Duration,
+        expected_attempt: Option<u32>,
+        expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.inner
+            .release_lease_after_fenced(
+                job_id,
+                worker_id,
+                delay,
+                expected_attempt,
+                expected_dispatch_generation,
+            )
             .await
     }
 }
@@ -1840,6 +1919,7 @@ async fn stale_worker_token_fenced_after_lease_expiry_and_reclaim() {
             exp_unix: Utc::now().timestamp() + 300,
             worker_id: None,
             attempt: None,
+            dispatch_generation: None,
         },
     )
     .unwrap();
@@ -3237,6 +3317,7 @@ async fn worker_protocol_blocks_forwarded_host_spoofing_and_master_key_fallback(
             exp_unix: Utc::now().timestamp() + 300,
             worker_id: Some("w1".into()),
             attempt: Some(1),
+            dispatch_generation: None,
         },
     );
     assert!(

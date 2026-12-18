@@ -1397,7 +1397,17 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         let lease_secs = i64::try_from(req.lease_secs.max(1)).unwrap_or(60);
         let outcome = self
             .queue
-            .heartbeat_checked(job_id, &worker_id, lease_secs)
+            .heartbeat_checked_fenced(
+                job_id,
+                &worker_id,
+                lease_secs,
+                self.get_context(job_id)
+                    .ok()
+                    .map(|c| c.job.attempts.max(1)),
+                self.get_context(job_id)
+                    .ok()
+                    .map(|c| c.job.dispatch_generation.max(1)),
+            )
             .await?;
 
         // Single-shot / worker-once / worker-http runs do not spawn the outer loop's 20s
@@ -1572,10 +1582,11 @@ impl WorkerControlClient for DirectSqlWorkerClient {
         })?;
         let created = self
             .queue
-            .enqueue_chunk_fanout(
+            .enqueue_chunk_fanout_fenced(
                 job_id,
                 &ctx.worker_id,
                 ctx.job.attempts.max(1),
+                Some(ctx.job.dispatch_generation.max(1)),
                 Some(&parent_meta_json),
                 &req.chunks,
             )
@@ -1667,10 +1678,11 @@ impl WorkerControlClient for DirectSqlWorkerClient {
 
         let stitch_opt = self
             .queue
-            .try_complete_chunk_and_enqueue_stitch(
+            .try_complete_chunk_and_enqueue_stitch_fenced(
                 job_id,
                 &ctx.worker_id,
                 ctx.job.attempts.max(1),
+                Some(ctx.job.dispatch_generation.max(1)),
                 &chunk_meta_json,
             )
             .await?;
@@ -1824,7 +1836,16 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             }
         }
 
-        if let Err(err) = self.queue.complete(job_id, &ctx.worker_id).await {
+        if let Err(err) = self
+            .queue
+            .complete_fenced(
+                job_id,
+                &ctx.worker_id,
+                Some(ctx.job.attempts.max(1)),
+                Some(ctx.job.dispatch_generation.max(1)),
+            )
+            .await
+        {
             warn!(
                 job_id = %job_id,
                 worker_id = %ctx.worker_id,
@@ -1906,12 +1927,14 @@ impl WorkerControlClient for DirectSqlWorkerClient {
 
         if let Err(q_err) = self
             .queue
-            .fail_with_options(
+            .fail_with_options_fenced(
                 job_id,
                 &ctx.worker_id,
                 err,
                 self.worker.retry_after_secs,
                 retryable,
+                Some(ctx.job.attempts.max(1)),
+                Some(ctx.job.dispatch_generation.max(1)),
             )
             .await
         {
@@ -2015,13 +2038,16 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 .transition_video_status(video_id, VideoStatus::Queued, Some(0), None)
                 .await;
         }
-        let release_res = if let Some(delay) = defer_after {
-            self.queue
-                .release_lease_after(job_id, &ctx.worker_id, delay)
-                .await
-        } else {
-            self.queue.release_lease(job_id, &ctx.worker_id).await
-        };
+        let release_res = self
+            .queue
+            .release_lease_after_fenced(
+                job_id,
+                &ctx.worker_id,
+                defer_after.unwrap_or(Duration::ZERO),
+                Some(ctx.job.attempts.max(1)),
+                Some(ctx.job.dispatch_generation.max(1)),
+            )
+            .await;
         if let Err(err) = release_res {
             warn!(
                 job_id = %job_id,
@@ -2055,7 +2081,16 @@ impl WorkerControlClient for DirectSqlWorkerClient {
                 .await;
             }
         }
-        if let Err(err) = self.queue.complete(job_id, &ctx.worker_id).await {
+        if let Err(err) = self
+            .queue
+            .complete_fenced(
+                job_id,
+                &ctx.worker_id,
+                Some(ctx.job.attempts.max(1)),
+                Some(ctx.job.dispatch_generation.max(1)),
+            )
+            .await
+        {
             warn!(
                 job_id = %job_id,
                 worker_id = %ctx.worker_id,
@@ -2219,7 +2254,16 @@ impl WorkerControlClient for DirectSqlWorkerClient {
             video_id = %ctx.job.video_id,
             "video already ready; completing duplicate job idempotently"
         );
-        if let Err(err) = self.queue.complete(job_id, &ctx.worker_id).await {
+        if let Err(err) = self
+            .queue
+            .complete_fenced(
+                job_id,
+                &ctx.worker_id,
+                Some(ctx.job.attempts.max(1)),
+                Some(ctx.job.dispatch_generation.max(1)),
+            )
+            .await
+        {
             warn!(
                 job_id = %job_id,
                 worker_id = %ctx.worker_id,

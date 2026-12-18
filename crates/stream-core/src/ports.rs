@@ -1352,6 +1352,7 @@ pub struct FinalizeVideoCompletion<'a> {
     pub job_id: &'a str,
     pub worker_id: &'a str,
     pub attempt: i32,
+    pub expected_dispatch_generation: Option<u32>,
     pub video_id: &'a str,
     pub duration_secs: f64,
     pub source_width: u32,
@@ -1417,7 +1418,28 @@ pub trait JobQueue: Send + Sync {
             .await
             .map(|()| HeartbeatOutcome::Continue)
     }
+    /// Lease-fenced heartbeat enforcing expected `(attempt, dispatch_generation)` when provided.
+    async fn heartbeat_checked_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_secs: i64,
+        _expected_attempt: Option<u32>,
+        _expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<HeartbeatOutcome> {
+        self.heartbeat_checked(job_id, worker_id, lease_secs).await
+    }
     async fn complete(&self, job_id: &str, worker_id: &str) -> CoreResult<()>;
+    /// Lease-fenced completion enforcing expected `(attempt, dispatch_generation)` when provided.
+    async fn complete_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        _expected_attempt: Option<u32>,
+        _expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.complete(job_id, worker_id).await
+    }
     async fn fail(
         &self,
         job_id: &str,
@@ -1437,6 +1459,21 @@ pub trait JobQueue: Send + Sync {
     ) -> CoreResult<()> {
         self.fail(job_id, worker_id, error, retry_after_secs).await
     }
+    /// Lease-fenced failure transition enforcing expected `(attempt, dispatch_generation)` when provided.
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_with_options_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        error: &str,
+        retry_after_secs: i64,
+        retryable: bool,
+        _expected_attempt: Option<u32>,
+        _expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.fail_with_options(job_id, worker_id, error, retry_after_secs, retryable)
+            .await
+    }
     /// Releases a claimed lease cleanly back to `pending` (for SIGTERM / Spot / disk deferral)
     /// without consuming a retry attempt.
     async fn release_lease(&self, _job_id: &str, _worker_id: &str) -> CoreResult<()> {
@@ -1450,6 +1487,17 @@ pub trait JobQueue: Send + Sync {
         _delay: Duration,
     ) -> CoreResult<()> {
         self.release_lease(job_id, worker_id).await
+    }
+    /// Lease-fenced release enforcing expected `(attempt, dispatch_generation)` when provided.
+    async fn release_lease_after_fenced(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        delay: Duration,
+        _expected_attempt: Option<u32>,
+        _expected_dispatch_generation: Option<u32>,
+    ) -> CoreResult<()> {
+        self.release_lease_after(job_id, worker_id, delay).await
     }
     /// Waits up to `max_wait` for a newly enqueued job signal (push wake via `LISTEN/NOTIFY` or fallback sleep).
     async fn wait_until_ready(&self, max_wait: Duration) {
@@ -1480,6 +1528,25 @@ pub trait JobQueue: Send + Sync {
         ))
     }
 
+    async fn enqueue_chunk_fanout_fenced(
+        &self,
+        parent_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        _expected_dispatch_generation: Option<u32>,
+        parent_meta_json: Option<&str>,
+        chunks: &[ChunkFanoutItem],
+    ) -> CoreResult<Vec<TranscodeJob>> {
+        self.enqueue_chunk_fanout(
+            parent_job_id,
+            worker_id,
+            expected_attempt,
+            parent_meta_json,
+            chunks,
+        )
+        .await
+    }
+
     /// Atomically marks a leased `'chunk'` job completed with `chunk_meta_json` and, when all
     /// sibling `'chunk'` jobs sharing `parent_job_id` are completed, atomically inserts 1 `'stitch'`
     /// job guarded by `idx_jobs_unique_stitch_per_parent`.
@@ -1493,6 +1560,23 @@ pub trait JobQueue: Send + Sync {
         Err(CoreError::Validation(
             "distributed chunk fan-in is not supported on this job queue".into(),
         ))
+    }
+
+    async fn try_complete_chunk_and_enqueue_stitch_fenced(
+        &self,
+        chunk_job_id: &str,
+        worker_id: &str,
+        expected_attempt: u32,
+        _expected_dispatch_generation: Option<u32>,
+        chunk_meta_json: &str,
+    ) -> CoreResult<Option<TranscodeJob>> {
+        self.try_complete_chunk_and_enqueue_stitch(
+            chunk_job_id,
+            worker_id,
+            expected_attempt,
+            chunk_meta_json,
+        )
+        .await
     }
 }
 

@@ -139,6 +139,7 @@ impl ExternalWebhookExecutor {
                     exp_unix,
                     worker_id: None,
                     attempt: None,
+                    dispatch_generation: req.dispatch_generation,
                 },
             )?;
             let progress_callback_url = self
